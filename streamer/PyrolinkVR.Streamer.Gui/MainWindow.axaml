@@ -1,0 +1,369 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="PyrolinkVR.Streamer.Gui.MainWindow"
+        Title="PyrolinkVR Streamer"
+        Width="860" Height="620"
+        MinWidth="760" MinHeight="480"
+        Icon="avares://PyrolinkVR/Assets/pyrolinkvr_logo_256.png"
+        WindowStartupLocation="CenterScreen">
+  <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,*" Margin="14">
+
+    <!-- Compact Header -->
+    <Border Grid.Row="0" Classes="Card" Margin="0,0,0,8" Padding="12,8">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <Border Grid.Column="0" CornerRadius="8" Margin="0,0,12,0" VerticalAlignment="Center"
+                BorderThickness="1.5" ClipToBounds="True">
+          <Border.BorderBrush>
+            <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
+              <GradientStop Color="#00E5FF" Offset="0" />
+              <GradientStop Color="#D946EF" Offset="1" />
+            </LinearGradientBrush>
+          </Border.BorderBrush>
+          <Image Source="avares://PyrolinkVR/Assets/pyrolinkvr_logo_tile_256.png"
+                 Width="44" Height="44" />
+        </Border>
+        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <TextBlock Text="PYROLINKVR" FontSize="19" FontWeight="Bold" LetterSpacing="1.2" Foreground="#F0F6FA" />
+            <Border Background="#0B2A3E" BorderBrush="#00E5FF" BorderThickness="1" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
+              <TextBlock x:Name="VersionBadgeText" Text="LINK v0.60" FontSize="10" FontWeight="Bold" LetterSpacing="0.8" Foreground="#22D3EE" />
+            </Border>
+          </StackPanel>
+          <TextBlock x:Name="HeadsetInfoText"
+                     Text="Wireless PCVR Streamer // Ready"
+                     FontSize="11" Foreground="#7EA2C0" />
+        </StackPanel>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <Border x:Name="StatusPill" Background="#081322" BorderBrush="#194262" BorderThickness="1"
+                  CornerRadius="12" Padding="10,5" VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" Spacing="7">
+              <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#64748B" VerticalAlignment="Center" />
+              <TextBlock x:Name="StatusText" Text="Idle" FontSize="11" FontWeight="SemiBold" Foreground="#D4E4F4" VerticalAlignment="Center" />
+            </StackPanel>
+          </Border>
+          <Button x:Name="StartStopButton" Content="Start Streamer" Click="OnStartStopClick"
+                  Background="#0891B2" Foreground="White" FontWeight="Bold"
+                  Padding="14,7" CornerRadius="7" FontSize="12" />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- Headset Profiles Bar -->
+    <Border x:Name="ProfileCard" Grid.Row="1" Classes="Card" Margin="0,0,0,8" Padding="12,7">
+      <StackPanel Spacing="6">
+        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto">
+          <TextBlock Classes="SectionTitle" Text="// PROFILE" VerticalAlignment="Center" Margin="0,0,10,0" />
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <ComboBox x:Name="ProfileCombo" MinWidth="220" SelectionChanged="OnProfileComboChanged" />
+            <Border x:Name="ProfileBadge" Background="#081322" BorderBrush="#194262" BorderThickness="1"
+                    CornerRadius="10" Padding="8,3" VerticalAlignment="Center">
+              <TextBlock x:Name="ProfileBadgeText" Text="Auto" FontSize="11" FontWeight="SemiBold" Foreground="#7EA2C0" />
+            </Border>
+          </StackPanel>
+          <Button x:Name="SaveProfileButton" Grid.Column="2" Content="Save Custom" Click="OnSaveProfileClick"
+                  Background="#0891B2" Foreground="White" FontWeight="SemiBold"
+                  Padding="11,5" Margin="8,0,0,0" CornerRadius="6" FontSize="12" />
+          <Button x:Name="NewProfileToggleButton" Grid.Column="3" Content="+ New" Click="OnNewProfileToggleClick"
+                  Background="#1E293B" Foreground="#E2E8F0" FontWeight="SemiBold"
+                  Padding="10,5" Margin="6,0,0,0" CornerRadius="6" FontSize="12" />
+          <Button x:Name="ResetProfileButton" Grid.Column="4" Content="Reset Default" Click="OnResetProfileClick"
+                  Background="#1E293B" Foreground="#FDA4AF" FontWeight="SemiBold"
+                  Padding="10,5" Margin="6,0,0,0" CornerRadius="6" FontSize="12" IsEnabled="False" />
+        </Grid>
+
+        <Grid x:Name="NewProfileBar" IsVisible="False" ColumnDefinitions="*,Auto,Auto">
+          <TextBox x:Name="NewProfileNameBox" Grid.Column="0"
+                   Watermark="Custom profile name (e.g. PlayForDreamMR High Bitrate)"
+                   Background="#050810" Foreground="#F0F6FA" BorderBrush="#194262"
+                   CornerRadius="6" Padding="8,4" FontSize="12" />
+          <Button Grid.Column="1" Content="Create" Click="OnCreateProfileClick"
+                  Background="#7E22CE" Foreground="White" FontWeight="SemiBold"
+                  Padding="12,4" Margin="8,0,0,0" CornerRadius="6" FontSize="12" />
+          <Button Grid.Column="2" Content="Cancel" Click="OnCancelNewProfileClick"
+                  Background="#1E293B" Foreground="#CBD5E1"
+                  Padding="10,4" Margin="6,0,0,0" CornerRadius="6" FontSize="12" />
+        </Grid>
+      </StackPanel>
+    </Border>
+
+    <!-- Pending Pairing Approval Banner -->
+    <Border x:Name="PairingBanner" Grid.Row="2" IsVisible="False"
+            Background="#101A32" BorderBrush="#D946EF" BorderThickness="1"
+            CornerRadius="8" Padding="10" Margin="0,0,0,8">
+      <Grid ColumnDefinitions="*,Auto,Auto">
+        <StackPanel Spacing="2" VerticalAlignment="Center">
+          <TextBlock x:Name="PairingTitleText" Text="Pair Request" FontWeight="SemiBold" Foreground="#F0F6FA" />
+          <TextBlock x:Name="PairingSubText" Text="" FontSize="12" Foreground="#E879F9" />
+        </StackPanel>
+        <Button Grid.Column="1" Content="Approve" Click="OnApprovePairingClick"
+                Background="#0891B2" Foreground="White" FontWeight="SemiBold"
+                Padding="14,5" Margin="8,0" CornerRadius="6" />
+        <Button Grid.Column="2" Content="Decline" Click="OnDeclinePairingClick"
+                Background="#1E293B" Foreground="#E2E8F0"
+                Padding="14,5" CornerRadius="6" />
+      </Grid>
+    </Border>
+
+    <!-- Slim Telemetry Strip -->
+    <Grid Grid.Row="3" ColumnDefinitions="*,*,*,*" Margin="0,0,0,8">
+      <Border Grid.Column="0" Classes="Card" Margin="0,0,8,0" Padding="10,6" BorderBrush="#0E7490">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock Classes="StatLabel" Text="FRAME RATE" VerticalAlignment="Center" />
+          <TextBlock x:Name="StatFps" Grid.Column="1" FontSize="15" FontWeight="Bold" Foreground="#22D3EE" Text="-- fps" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+      <Border Grid.Column="1" Classes="Card" Margin="0,0,8,0" Padding="10,6" BorderBrush="#6B21A8">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock Classes="StatLabel" Text="BITRATE" VerticalAlignment="Center" />
+          <TextBlock x:Name="StatMbps" Grid.Column="1" FontSize="15" FontWeight="Bold" Foreground="#E879F9" Text="-- Mbps" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+      <Border Grid.Column="2" Classes="Card" Margin="0,0,8,0" Padding="10,6" BorderBrush="#0E7490">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock Classes="StatLabel" Text="ENCODE" VerticalAlignment="Center" />
+          <TextBlock x:Name="StatEnc" Grid.Column="1" FontSize="15" FontWeight="Bold" Foreground="#F0F6FA" Text="-- ms" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+      <Border Grid.Column="3" Classes="Card" Padding="10,6" BorderBrush="#6B21A8">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock Classes="StatLabel" Text="DRIVER / CAP" VerticalAlignment="Center" />
+          <TextBlock x:Name="StatDriver" Grid.Column="1" FontSize="15" FontWeight="Bold" Foreground="#F0F6FA" Text="-- ms" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+    </Grid>
+
+    <!-- Segmented Cyberpunk Tab Bar -->
+    <Border Grid.Row="4" Background="#08111E" BorderBrush="#16354E" BorderThickness="1"
+            CornerRadius="8" Padding="4" Margin="0,0,0,8" HorizontalAlignment="Left">
+      <StackPanel Orientation="Horizontal" Spacing="4">
+        <Button x:Name="SettingsTabButton" Classes="NavTab" Content="Visuals" Tag="settings" Click="OnTabClick"
+                Background="#0B354C" BorderBrush="#00E5FF" Foreground="#ECFEFF" />
+        <Button x:Name="AudioSystemTabButton" Classes="NavTab" Content="Audio &amp; System" Tag="audio" Click="OnTabClick" />
+        <Button x:Name="GamesTabButton" Classes="NavTab" Content="Steam Games" Tag="games" Click="OnTabClick" />
+        <Button x:Name="LogsTabButton" Classes="NavTab" Content="Streamer Logs" Tag="logs" Click="OnTabClick" />
+      </StackPanel>
+    </Border>
+
+    <!-- Tab Panels -->
+    <Grid Grid.Row="5">
+
+      <!-- Panel 1: Visuals (Bitrate, Sharpness & Foveated Streaming) -->
+      <ScrollViewer x:Name="SettingsTabPanel"
+                    IsVisible="True"
+                    VerticalScrollBarVisibility="Auto"
+                    HorizontalScrollBarVisibility="Disabled">
+        <Grid ColumnDefinitions="*,*" VerticalAlignment="Top" Margin="0,0,4,4">
+
+          <!-- Left Column: Bitrate & Sharpness -->
+          <Border Grid.Column="0" Classes="Card" Margin="0,0,8,0" Padding="12,10" VerticalAlignment="Top">
+            <StackPanel Spacing="5">
+              <TextBlock Classes="SectionTitle" Text="// BITRATE &amp; SHARPNESS" Margin="0,0,0,2" />
+
+              <Grid x:Name="VrModeRow" Classes="SettingRow" ColumnDefinitions="*,Auto" IsVisible="False" IsEnabled="False">
+                <TextBlock Text="VR Mode (SteamVR)" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="VrModeToggle" Grid.Column="1" IsChecked="True" IsEnabled="False" OnContent="On" OffContent="Off" />
+              </Grid>
+
+              <StackPanel x:Name="MbpsRow" Classes="SettingRow" Margin="0,2,0,0">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Bitrate Cap" FontSize="12" Foreground="#DCE2EC" />
+                  <TextBlock x:Name="MbpsLabel" Grid.Column="1" Text="1500 Mbps" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                </Grid>
+                <Slider x:Name="MbpsSlider" Minimum="100" Maximum="2000" Value="1500" TickFrequency="50" IsSnapToTickEnabled="True"
+                        ValueChanged="OnSliderChanged" />
+              </StackPanel>
+
+              <StackPanel x:Name="FpsRow" Classes="SettingRow" Margin="0,0,0,2">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Target Refresh (0 = Auto)" FontSize="12" Foreground="#DCE2EC" />
+                  <TextBlock x:Name="FpsLabel" Grid.Column="1" Text="Auto" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                </Grid>
+                <Slider x:Name="FpsSlider" Minimum="0" Maximum="120" Value="0" TickFrequency="10" IsSnapToTickEnabled="True"
+                        ValueChanged="OnSliderChanged" />
+              </StackPanel>
+
+              <Grid x:Name="Chroma444Row" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                <TextBlock Text="Pyrowave 4:4:4 Focus Color" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="Chroma444Toggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                              IsCheckedChanged="OnChroma444Changed" />
+              </Grid>
+
+              <Grid x:Name="CompositorFilterRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                <TextBlock Text="Compositor Supersample + Sharpen" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="CompositorFilterToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                              IsCheckedChanged="OnSharpnessOptionChanged" />
+              </Grid>
+
+              <Grid x:Name="ClientLumaSharpenRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                <TextBlock Text="Client Luma Sharpening" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="ClientLumaSharpenToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                              IsCheckedChanged="OnSharpnessOptionChanged" />
+              </Grid>
+
+              <Grid x:Name="HudOverlayRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                <TextBlock Text="VR Performance Overlay" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="HudOverlayToggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"
+                              IsCheckedChanged="OnHudOverlayChanged" />
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <!-- Right Column: Foveated Streaming & Adaptation -->
+          <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Top">
+            <Border Classes="Card" Padding="12,10">
+              <StackPanel Spacing="6">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Classes="SectionTitle" Text="// FOVEATED STREAMING" VerticalAlignment="Center" />
+                  <Border x:Name="FoveatedResBadge" Grid.Column="1"
+                          Background="#071324" BorderBrush="#194262" BorderThickness="1"
+                          CornerRadius="5" Padding="8,2">
+                    <TextBlock x:Name="FoveatedResBadgeText"
+                               Text="Periph --  ·  Focus --"
+                               FontSize="11" FontWeight="SemiBold" Foreground="#7EA2C0"
+                               FontFamily="Consolas, Monospace" />
+                  </Border>
+                </Grid>
+
+                <Grid x:Name="FoveatedStreamingRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Foveated Streaming" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="FoveatedStreamingToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off" />
+                </Grid>
+
+                <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto">
+                  <StackPanel x:Name="PeriphRow" Grid.Row="0" Grid.Column="0" Classes="SettingRow" Margin="0,0,10,4">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Text="Peripheral Scale" FontSize="12" Foreground="#DCE2EC" />
+                      <TextBlock x:Name="PeriphLabel" Grid.Column="1" Text="0.30" FontSize="12" FontWeight="SemiBold" Foreground="#E879F9" />
+                    </Grid>
+                    <Slider x:Name="PeriphSlider" Minimum="0.10" Maximum="1.00" Value="0.30" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                            ValueChanged="OnSliderChanged" />
+                  </StackPanel>
+
+                  <StackPanel x:Name="FocusMultRow" Grid.Row="0" Grid.Column="1" Classes="SettingRow" Margin="0,0,0,4">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Text="Focus Multiplier" FontSize="12" Foreground="#DCE2EC" />
+                      <TextBlock x:Name="FocusMultLabel" Grid.Column="1" Text="1.00" FontSize="12" FontWeight="SemiBold" Foreground="#E879F9" />
+                    </Grid>
+                    <Slider x:Name="FocusMultSlider" Minimum="0.25" Maximum="2.00" Value="1.00" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                            ValueChanged="OnSliderChanged" />
+                  </StackPanel>
+
+                  <StackPanel x:Name="FocusXRow" Grid.Row="1" Grid.Column="0" Classes="SettingRow" Margin="0,0,10,0">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Text="Horiz Focus" FontSize="12" Foreground="#DCE2EC" />
+                      <TextBlock x:Name="FocusXLabel" Grid.Column="1" Text="0.35" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                    </Grid>
+                    <Slider x:Name="FocusXSlider" Minimum="0.10" Maximum="0.90" Value="0.35" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                            ValueChanged="OnSliderChanged" />
+                  </StackPanel>
+
+                  <StackPanel x:Name="FocusYRow" Grid.Row="1" Grid.Column="1" Classes="SettingRow">
+                    <Grid ColumnDefinitions="*,Auto">
+                      <TextBlock Text="Vert Focus" FontSize="12" Foreground="#DCE2EC" />
+                      <TextBlock x:Name="FocusYLabel" Grid.Column="1" Text="0.35" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                    </Grid>
+                    <Slider x:Name="FocusYSlider" Minimum="0.10" Maximum="0.90" Value="0.35" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                            ValueChanged="OnSliderChanged" />
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <Border Classes="Card" Padding="12,10">
+              <StackPanel Spacing="4">
+                <TextBlock Classes="SectionTitle" Text="// LINK ADAPTATION" Margin="0,0,0,2" />
+
+                <Grid x:Name="MotionBitrateRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Motion Bitrate Scaling" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="MotionBitrateToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                                IsCheckedChanged="OnMotionBitrateChanged" />
+                </Grid>
+
+                <Grid x:Name="DynamicPeriphRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Dynamic Peripheral Resolution" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="DynamicPeriphToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                                IsCheckedChanged="OnDynamicPeriphChanged" />
+                </Grid>
+              </StackPanel>
+            </Border>
+          </StackPanel>
+
+        </Grid>
+      </ScrollViewer>
+
+      <!-- Panel 2: Audio & System -->
+      <ScrollViewer x:Name="AudioSystemTabPanel"
+                    IsVisible="False"
+                    VerticalScrollBarVisibility="Auto"
+                    HorizontalScrollBarVisibility="Disabled">
+        <Grid ColumnDefinitions="*,*" VerticalAlignment="Top" Margin="0,0,4,4">
+          <Border Grid.Column="0" Classes="Card" Margin="0,0,8,0" Padding="12,10" VerticalAlignment="Top">
+            <StackPanel Spacing="8">
+              <TextBlock Classes="SectionTitle" Text="// AUDIO &amp; MICROPHONE" />
+              <Grid x:Name="AudioOutputRow" Classes="SettingRow" ColumnDefinitions="115,*">
+                <TextBlock Text="PC Audio Out" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ComboBox x:Name="AudioOutputCombo" Grid.Column="1" HorizontalAlignment="Stretch" />
+              </Grid>
+              <Grid x:Name="MicTargetRow" Classes="SettingRow" ColumnDefinitions="115,*">
+                <TextBlock Text="Headset Mic Sink" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ComboBox x:Name="MicTargetCombo" Grid.Column="1" HorizontalAlignment="Stretch" />
+              </Grid>
+            </StackPanel>
+          </Border>
+
+          <Border Grid.Column="1" Classes="Card" Padding="12,10" VerticalAlignment="Top">
+            <StackPanel Spacing="8">
+              <TextBlock Classes="SectionTitle" Text="// SECURITY &amp; DIAGNOSTICS" />
+              <Grid x:Name="AutoApproveRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                <TextBlock Text="Auto-Approve LAN Pairing" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="AutoApproveToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Prompt" />
+              </Grid>
+              <Grid x:Name="LogLevelRow" Classes="SettingRow" ColumnDefinitions="*,120">
+                <TextBlock Text="Log Level" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ComboBox x:Name="LogLevelCombo" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="0"
+                          SelectionChanged="OnLogLevelChanged">
+                  <ComboBoxItem Content="Info" />
+                  <ComboBoxItem Content="Debug" />
+                </ComboBox>
+              </Grid>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </ScrollViewer>
+
+      <!-- Panel 2: Steam Game Launcher -->
+      <Border x:Name="GamesTabPanel" IsVisible="False" Classes="Card" Padding="14" VerticalAlignment="Top">
+        <StackPanel Spacing="10">
+          <TextBlock Classes="SectionTitle" Text="// LAUNCH INSTALLED STEAM GAME" />
+          <Grid ColumnDefinitions="*,Auto">
+            <ComboBox x:Name="GameCombo" HorizontalAlignment="Stretch" Margin="0,0,10,0" />
+            <Button x:Name="LaunchGameButton" Grid.Column="1" Content="Launch" Click="OnLaunchGameClick"
+                    Background="#7E22CE" Foreground="White" FontWeight="SemiBold" Padding="18,7" CornerRadius="6" />
+          </Grid>
+          <TextBlock Text="Tip: Start or connect your headset at any time while standby broadcasting is active; SteamVR will launch automatically when a headset connects."
+                     FontSize="12" Foreground="#7EA2C0" TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
+
+      <!-- Panel 3: Live Logs -->
+      <Border x:Name="LogsTabPanel" IsVisible="False" Classes="Card" Padding="12" ClipToBounds="True">
+        <Grid RowDefinitions="Auto,*">
+          <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,8">
+            <TextBlock Classes="SectionTitle" Text="// STREAMER LOG" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+              <Button x:Name="CopyLogButton" Content="Copy" Click="OnCopyLogClick" Padding="10,4" FontSize="11" />
+              <Button Content="Clear" Click="OnClearLogClick" Padding="10,4" FontSize="11" />
+            </StackPanel>
+          </Grid>
+          <TextBox x:Name="LogBox" Grid.Row="1" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                   FontFamily="Consolas, Cascadia Mono, monospace" FontSize="12"
+                   Background="#050810" Foreground="#A5F3FC" BorderBrush="#13293D" BorderThickness="1"
+                   CornerRadius="6" Padding="8" Focusable="False"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto" />
+        </Grid>
+      </Border>
+
+    </Grid>
+  </Grid>
+</Window>

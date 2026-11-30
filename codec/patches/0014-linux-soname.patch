@@ -1,0 +1,37 @@
+# Give the Linux shared library the same base name the managed loader asks for
+#
+# The managed side loads "libpyrowave-shared-0" (CodecDevice.DllName and
+# NativeMethods.LibraryName). On Windows that resolves to libpyrowave-shared-0.dll, because
+# DLL_NAME_WITH_SOVERSION puts the SOVERSION in the middle of the file name.
+#
+# That property is Windows-only: CMake documents it as affecting DLLs, and on Linux the
+# normal VERSION/SOVERSION rules apply instead, producing libpyrowave-shared.so.0.6.0 with
+# symlinks libpyrowave-shared.so.0 and libpyrowave-shared.so. The managed loader looks for
+# libpyrowave-shared-0.so, finds nothing, and every codec call fails with
+# DllNotFoundException even though the library is sitting right there.
+#
+# Setting OUTPUT_NAME on non-Windows makes the artifact libpyrowave-shared-0.so.0.6.0 with
+# symlinks libpyrowave-shared-0.so.0 and libpyrowave-shared-0.so, so the same base name
+# works on both platforms and the loader needs no special case.
+#
+# The version symlinks are kept deliberately: they are what lets a future ABI-compatible
+# 0.7.0 drop in without relinking, and the loader resolves the unversioned name.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 45cb2c6..ef2e937 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -155,6 +155,13 @@ if (${PROJECT_IS_TOP_LEVEL})
+             SOVERSION ${PYROWAVE_API_VERSION_MAJOR}
+             DLL_NAME_WITH_SOVERSION ON)
+ 
++    # DLL_NAME_WITH_SOVERSION only affects DLLs, so on Linux the artifact would be
++    # libpyrowave-shared.so.0.6.0 and the managed loader (which asks for
++    # libpyrowave-shared-0) would not find it. Pin the base name instead.
++    if (NOT WIN32)
++        set_target_properties(pyrowave-shared PROPERTIES OUTPUT_NAME pyrowave-shared-0)
++    endif()
++
+     install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/pyrowave.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pyrowave)
+     install(TARGETS pyrowave-shared EXPORT pyrowave-sharedConfig
+             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

@@ -1,0 +1,76 @@
+// In-headset telemetry HUD overlay controller (remote toggles, PC STAT packets, 4 Hz refresh).
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+
+namespace pyrolinkvr {
+
+class Presenter;
+
+// Per-frame headset/session runtime inputs used by HudController when rasterizing an update.
+struct HudRuntimeInputs {
+    double first_frame_ms = -1.0;
+    uint64_t window_decoded = 0;
+    uint64_t window_presented = 0;
+    double rt_fps = 0.0;
+    double rt_present_fps = 0.0;
+    double rt_repeat_percent = 0.0;
+    uint64_t rt_frames_dropped = 0;
+    double rt_decode_ms = 0.0;
+    float xr_refresh_hz = 0.0f;
+    bool have_gaze = false;
+    bool layout_foveated = false;
+    bool chroma444 = false;
+    int wifi_freq_mhz = 0;
+    int wifi_link_mbps = 0;
+    double ping_rtt_ms = 0.0;
+    double ping_min_rtt_ms = 0.0;
+    double pose_rtt_mean_ms = 0.0;
+    double lead_mean_ms = -1.0;
+    double rx_span_mean_ms = 0.0;
+};
+
+// Coordinates HUD overlay visibility, streamer STAT ingestion, and throttled 250 ms raster updates.
+class HudController {
+public:
+    // Clears visibility, sequence tracking, and cached PC stats for a fresh streaming session.
+    void ResetSession();
+
+    // Handles a remote HUDO packet on the receive thread.
+    void OnRemoteHudPacket(const uint8_t* plaintext, size_t plaintext_len, Presenter& presenter);
+
+    // Handles a remote STAT packet (telemetry + optional HUD visibility sync) on the receive thread.
+    void OnRemoteStatPacket(const uint8_t* plaintext, size_t plaintext_len, Presenter& presenter);
+
+    // Flips HUD visibility from local controller input (both thumbsticks clicked).
+    void ToggleLocal(Presenter& presenter);
+
+    // Re-rasterizes the HUD onto Presenter at most once every 250 ms (or immediately when dirtied).
+    void RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, Presenter& presenter);
+
+    bool visible() const { return visible_.load(std::memory_order_relaxed); }
+    double last_update_ms() const { return last_update_ms_.load(std::memory_order_relaxed); }
+    bool IsDue(double now_ms) const;
+
+private:
+    void ApplyRemoteToggle(bool want_hud, uint8_t hud_seq, Presenter& presenter);
+
+    std::atomic<bool> visible_{false};
+    uint8_t last_pc_seq_ = 0;
+    std::atomic<double> last_update_ms_{0.0};
+
+    std::mutex pc_stat_mutex_;
+    bool has_pc_stat_ = false;
+    float pc_game_ms_ = 0.0f;
+    float pc_encoding_ms_ = 0.0f;
+    float pc_bitrate_mbps_ = 0.0f;
+    uint16_t pc_target_fps_ = 90;
+    uint8_t pc_flags_ = 0;
+    uint8_t pc_motion_pct_ = 100;
+    char pc_gpu_name_[48]{};
+};
+
+} // namespace pyrolinkvr

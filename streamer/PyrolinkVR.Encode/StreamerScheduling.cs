@@ -1,0 +1,924 @@
+using System.Diagnostics;
+using PyrolinkVR.Transport;
+
+namespace PyrolinkVR.Encode;
+
+/// <summary>
+/// Pure rate-control, pacing, FEC group-size, motion-ABR, and remote-HUD control policies
+/// consumed by <see cref="BringUpStreamer"/>.
+/// </summary>
+public enum StreamerLogLevel : byte
+{
+    Info = 0,
+    Debug = 1,
+}
+
+public static class StreamerScheduling
+{
+    public static byte NextControlCommandSeq(byte current)
+    {
+        var next = (byte)(current + 1);
+        return next == 0 ? (byte)1 : next;
+    }
+
+    public static byte NextHudCommandSeq(byte current) => NextControlCommandSeq(current);
+
+    private static void EncodeFlagControlPayload(ReadOnlySpan<byte> tag, byte value, byte seq, Span<byte> destination)
+    {
+        tag.CopyTo(destination);
+        destination[4] = value;
+        destination[5] = seq;
+    }
+
+    public static void EncodeHudControlPayload(bool enabled, byte seq, Span<byte> destination) =>
+        EncodeFlagControlPayload("HUDO"u8, enabled ? (byte)1 : (byte)0, seq, destination);
+
+    public static void EncodeLogLevelControlPayload(StreamerLogLevel level, byte seq, Span<byte> destination) =>
+        EncodeFlagControlPayload("LOGL"u8, (byte)level, seq, destination);
+
+    public static void EncodeSharpenControlPayload(
+        bool compositorFilter, bool lumaSharpen, bool qualityTier, byte seq, Span<byte> destination)
+    {
+        byte flags = (byte)((compositorFilter ? 0x01 : 0) | (lumaSharpen ? 0x02 : 0) | (qualityTier ? 0x04 : 0));
+        EncodeFlagControlPayload("SHRP"u8, flags, seq, destination);
+    }
+
+    /// <summary>
+    /// Selects the active XOR FEC group size from the latest feedback interval: multi-packet
+    /// burst losses (&gt;= 2 consecutive missing fragments) switch to compact 5-fragment groups,
+    /// isolated losses/repairs engage 10-fragment groups, and sustained clean intervals relax
+    /// 5 -&gt; 10 -&gt; off.
+    /// </summary>
+    public static int UpdateFecGroupSize(
+        int currentGroupSize,
+        ref int cleanStreak,
+        uint lossCount,
+        uint fecRepairedDelta,
+        long rejectedCount,
+        ushort maxBurstLoss)
+    {
+        if (maxBurstLoss >= 2)
+        {
+            cleanStreak = 0;
+            return DatagramCodec.BurstFecGroupSize;
+        }
+        if (lossCount > 0 || fecRepairedDelta > 0 || rejectedCount > 0)
+        {
+            cleanStreak = 0;
+            return currentGroupSize == DatagramCodec.BurstFecGroupSize
+                ? DatagramCodec.BurstFecGroupSize
+                : DatagramCodec.DefaultFecGroupSize;
+        }
+
+        cleanStreak++;
+        if (currentGroupSize == DatagramCodec.BurstFecGroupSize)
+        {
+            if (cleanStreak >= 10)
+            {
+                cleanStreak = 0;
+                return DatagramCodec.DefaultFecGroupSize;
+            }
+            return currentGroupSize;
+        }
+        if (cleanStreak >= 15)
+            return 0;
+        return currentGroupSize;
+    }
+
+    /// <summary>
+    /// View-aware FEC: when FEC is active, protects high-acuity focus views at BurstFecGroupSize (5:1)
+    /// while peripheral views use the adaptive group size (10:1 clean / 5:1 burst). When clean intervals
+    /// turn FEC off (0), both classes run parity-free.
+    /// </summary>
+    public static int ComputeViewFecGroupSize(int baseGroupSize, bool isFocusView)
+    {
+        if (baseGroupSize <= 0) return 0;
+        return isFocusView ? DatagramCodec.BurstFecGroupSize : baseGroupSize;
+    }
+
+    /// <summary>
+    /// Wire-to-payload headroom factor accounting for 64 B per-datagram headers (4.4%) and
+    /// active view-aware FEC parity (0% off, ~12.5% clean mixed 5:1/10:1, ~20% burst 5:1).
+    /// </summary>
+    public static double ComputeFecWireHeadroom(int fecGroupSize)
+    {
+        if (fecGroupSize <= 0) return 0.956;
+        if (fecGroupSize <= DatagramCodec.BurstFecGroupSize) return 0.78;
+        return 0.86;
+    }
+
+    public static long ComputePaceTicks(int packetCount, int targetFps)
+    {
+        if (packetCount <= 8) return 0L;
+        var framePeriodMs = 1000.0 / Math.Max(30, targetFps);
+        var maxPaceMs = Math.Clamp(framePeriodMs * 0.35, 2.0, 4.5);
+        var paceMs = Math.Min(maxPaceMs, packetCount * 0.0055);
+        return (long)(paceMs * Stopwatch.Frequency / 1000.0);
+    }
+
+    /// <summary>
+    /// Adaptive UDP pacing duration: shrinks toward the active floor on sustained clean links
+    /// and widens back toward 1.0–1.35x when loss, repairs, rejects, or AP queue delay appear.
+    /// </summary>
+    public static long ComputeAdaptivePaceTicks(int packetCount, int targetFps, double paceScale)
+    {
+        var baseTicks = ComputePaceTicks(packetCount, targetFps);
+        if (baseTicks <= 0L) return 0L;
+        var scale = Math.Clamp(paceScale, 0.35, 1.35);
+        return (long)(baseTicks * scale);
+    }
+
+    public const double DefaultPaceScale = 0.75;
+    public const double MinPaceFloor = 0.40;
+    public const double MaxPaceFloor = 0.92;
+    public const double MaxPaceScale = 1.35;
+    private const int PaceCleanHoldIntervals = 20;
+
+    /// <summary>
+    /// Asymmetric router-adaptive pacing controller (10 Hz feedback cadence):
+    /// holds a learned session floor that ratchets upward quickly on queue delay/loss and
+    /// slowly probes downward only after sustained clean intervals.
+    /// </summary>
+    public static double UpdateAdaptivePaceScale(
+        double currentScale,
+        ref double floorScale,
+        ref int cleanStreak,
+        uint lossCount,
+        uint fecRepairedDelta,
+        long rejectedDelta,
+        ushort maxBurstLoss,
+        double queueDelayMs)
+    {
+        floorScale = Math.Clamp(floorScale, MinPaceFloor, MaxPaceFloor);
+        var current = Math.Clamp(currentScale, floorScale, MaxPaceScale);
+
+        var linkLoss = lossCount > 0 || maxBurstLoss > 0 || rejectedDelta > 0;
+        var severe = linkLoss || queueDelayMs >= 22.0;
+        var mild = fecRepairedDelta > 0 || queueDelayMs >= 8.0;
+
+        if (severe)
+        {
+            cleanStreak = 0;
+            floorScale = Math.Min(MaxPaceFloor, floorScale + 0.05);
+            var target = queueDelayMs >= 22.0
+                ? Math.Min(MaxPaceScale, Math.Max(current + 0.20, 1.05))
+                : Math.Min(1.20, Math.Max(current + 0.20, floorScale + 0.15));
+            return Math.Clamp(target, floorScale, MaxPaceScale);
+        }
+
+        if (mild)
+        {
+            cleanStreak = 0;
+            if (fecRepairedDelta > 0)
+            {
+                floorScale = Math.Min(MaxPaceFloor, floorScale + 0.02);
+                return Math.Clamp(Math.Max(current + 0.10, floorScale + 0.10), floorScale, 1.15);
+            }
+
+            // Moderate RTT/queue shift without any packet loss or FEC repairs: smooth up toward
+            // 1.00x (nominal frame-pacing budget) without stretching past 1.0x and self-inflating RTT.
+            floorScale = Math.Min(MaxPaceFloor, floorScale + 0.01);
+            return Math.Clamp(Math.Min(1.00, Math.Max(current + 0.05, floorScale + 0.05)), floorScale, 1.00);
+        }
+
+        cleanStreak++;
+        if (current > 1.0)
+        {
+            if (cleanStreak >= 3)
+                return Math.Max(1.0, current - 0.04);
+            return current;
+        }
+        if (cleanStreak >= PaceCleanHoldIntervals && queueDelayMs < 8.0)
+        {
+            if (cleanStreak >= 28 && (cleanStreak - 28) % 4 == 0 && floorScale > MinPaceFloor)
+                floorScale = Math.Max(MinPaceFloor, floorScale - 0.01);
+            return Math.Max(floorScale, current - 0.01);
+        }
+        return Math.Clamp(current, floorScale, MaxPaceScale);
+    }
+
+    public const int QosReleaseStreakThreshold = 25;
+    public const int QosRestoreCleanStreakThreshold = 50;
+    public const double DefaultPcStallCooldownMs = 4000.0;
+
+    public enum QosAction
+    {
+        None = 0,
+        Release = 1,
+        Restore = 2,
+    }
+
+    public static bool IsWithinPcStallCooldown(
+        long nowTick,
+        long lastPcStallTick,
+        long frequency,
+        double cooldownMs = DefaultPcStallCooldownMs)
+    {
+        if (lastPcStallTick <= 0 || frequency <= 0) return false;
+        var elapsedMs = (nowTick - lastPcStallTick) * 1000.0 / frequency;
+        return elapsedMs >= 0.0 && elapsedMs < cooldownMs;
+    }
+
+    public static bool ShouldHoldCongestionOnStall(
+        bool withinStallCooldown,
+        uint lossCount,
+        uint fecRepairedDelta,
+        long rejectedDelta) =>
+        withinStallCooldown && lossCount == 0 && fecRepairedDelta == 0 && rejectedDelta == 0;
+
+    /// <summary>
+    /// Releases WMM AC_VI only on sustained non-stall congestion and restores it automatically
+    /// once the wireless link stays clean and unqueued.
+    /// </summary>
+    public static QosAction UpdateQosState(
+        bool qosDisabled,
+        ref int congestionStreak,
+        ref int cleanStreak,
+        double queueDelayMs,
+        double paceScale,
+        uint lossCount,
+        uint fecRepairedDelta,
+        long rejectedDelta,
+        bool holdCongestion)
+    {
+        if (qosDisabled)
+        {
+            congestionStreak = 0;
+            if (!holdCongestion && queueDelayMs < 8.0 && lossCount == 0 && fecRepairedDelta == 0 && rejectedDelta == 0)
+            {
+                cleanStreak++;
+                if (cleanStreak >= QosRestoreCleanStreakThreshold)
+                {
+                    cleanStreak = 0;
+                    return QosAction.Restore;
+                }
+            }
+            else
+            {
+                cleanStreak = 0;
+            }
+            return QosAction.None;
+        }
+
+        cleanStreak = 0;
+        if (!holdCongestion && (queueDelayMs >= 20.0 || rejectedDelta > 0) && (paceScale >= 1.0 || lossCount > 0))
+        {
+            congestionStreak++;
+            if (congestionStreak >= QosReleaseStreakThreshold)
+            {
+                congestionStreak = 0;
+                return QosAction.Release;
+            }
+        }
+        else if (queueDelayMs < 10.0 && lossCount == 0 && rejectedDelta == 0)
+        {
+            congestionStreak = 0;
+        }
+        return QosAction.None;
+    }
+
+    /// <summary>
+    /// Allocates a single view's pacing duration within a shared frame-wide deadline so
+    /// multi-view foveated frames never stack multiple per-view pacing delays past the frame budget.
+    /// </summary>
+    public static long ComputeRemainingFramePaceTicks(
+        long frameDeadlineTick,
+        long nowTick,
+        int viewDatagrams,
+        int remainingFrameDatagrams)
+    {
+        if (viewDatagrams <= 4 || remainingFrameDatagrams <= 0 || frameDeadlineTick <= nowTick)
+            return 0L;
+        var remainingBudget = frameDeadlineTick - nowTick;
+        var share = Math.Clamp((double)viewDatagrams / remainingFrameDatagrams, 0.0, 1.0);
+        return Math.Max(0L, (long)(remainingBudget * share));
+    }
+
+    public const double MotionDeadzoneRadPerSec = 1.00;
+    public const double MotionMaxTurnRadPerSec = 4.50;
+    public const double MotionCleanMinScale = 0.88;
+    public const double MotionMinScale = 0.58;
+    public const double MotionSectorMinScale = 0.68;
+    public const double MotionAttackTauSec = 0.025;
+    public const double MotionReleaseTauSec = 0.055;
+    public const double MotionFloorMbps = 120.0;
+    public const int YawRfSectorCount = 8;
+
+    /// <summary>
+    /// Computes the instantaneous bitrate multiplier [minScale..1.00] from headset angular speed (rad/s).
+    /// Stationary and small fixation movements stay at 1.00; fast head turns taper smoothly down to
+    /// <paramref name="minScale"/>.
+    /// </summary>
+    public static double ComputeMotionBitrateTargetScale(
+        double angularSpeedRadPerSec,
+        double minScale = MotionCleanMinScale)
+    {
+        var floor = Math.Clamp(minScale, MotionMinScale, 1.0);
+        if (!double.IsFinite(angularSpeedRadPerSec) || angularSpeedRadPerSec <= MotionDeadzoneRadPerSec)
+            return 1.0;
+        if (angularSpeedRadPerSec >= MotionMaxTurnRadPerSec)
+            return floor;
+        var t = (angularSpeedRadPerSec - MotionDeadzoneRadPerSec) / (MotionMaxTurnRadPerSec - MotionDeadzoneRadPerSec);
+        var smooth = t * t * (3.0 - 2.0 * t);
+        return 1.0 - (1.0 - floor) * smooth;
+    }
+
+    /// <summary>
+    /// Closed-loop update for the proactive motion floor: stays light (<see cref="MotionCleanMinScale"/>)
+    /// when turns are clean, deepens toward <see cref="MotionMinScale"/> when turns coincide with Wi-Fi
+    /// queue spikes/repeats/loss, and gradually relaxes back up after sustained clean feedback.
+    /// </summary>
+    public static double UpdateAdaptiveMotionFloor(
+        double proactiveFloor,
+        ref int cleanFeedbackStreak,
+        bool turningOrRecentTurn,
+        double queueDelayMs,
+        uint lossCount,
+        uint clientRepeatsDelta,
+        bool holdCongestion)
+    {
+        var floor = Math.Clamp(proactiveFloor, MotionMinScale, MotionCleanMinScale);
+        if (holdCongestion)
+            return floor;
+
+        var severePressure = queueDelayMs >= 30.0 || lossCount > 0 || clientRepeatsDelta >= 2;
+        var mildPressure = queueDelayMs >= 12.0 || clientRepeatsDelta > 0;
+        if (turningOrRecentTurn && (severePressure || mildPressure))
+        {
+            cleanFeedbackStreak = 0;
+            var step = severePressure ? 0.15 : 0.08;
+            return Math.Max(MotionMinScale, floor - step);
+        }
+
+        if (queueDelayMs < 8.0 && lossCount == 0 && clientRepeatsDelta == 0)
+        {
+            if (floor < MotionCleanMinScale)
+            {
+                cleanFeedbackStreak++;
+                if (cleanFeedbackStreak >= 150)
+                {
+                    cleanFeedbackStreak = 130; // relax +0.02 every ~2 s after 15 s clean
+                    return Math.Min(MotionCleanMinScale, floor + 0.02);
+                }
+            }
+            else
+            {
+                cleanFeedbackStreak = 0;
+            }
+        }
+        else if (mildPressure)
+        {
+            cleanFeedbackStreak = 0;
+        }
+        return floor;
+    }
+
+    /// <summary>
+    /// Computes an instantaneous active turn floor from live queue delay so even the very first
+    /// orientation dip drains the Wi-Fi queue before hitting 50+ ms stalls.
+    /// </summary>
+    public static double ComputePressureMotionFloor(double proactiveFloor, double queueDelayMs)
+    {
+        var baseFloor = Math.Clamp(proactiveFloor, MotionMinScale, MotionCleanMinScale);
+        if (!double.IsFinite(queueDelayMs) || queueDelayMs <= 12.0)
+            return baseFloor;
+        var t = Math.Clamp((queueDelayMs - 12.0) / 23.0, 0.0, 1.0); // 12..35 ms -> baseFloor..MotionMinScale
+        return baseFloor - (baseFloor - MotionMinScale) * t;
+    }
+
+    /// <summary>
+    /// Asymmetric attack/release envelope for velocity-based bitrate scaling: reacts rapidly when a
+    /// head turn or RF-sector dip begins and recovers smoothly once the head settles.
+    /// </summary>
+    public static double UpdateMotionBitrateScale(
+        double currentScale,
+        double angularSpeedRadPerSec,
+        double dtSec,
+        double effectiveMinScale = MotionCleanMinScale,
+        double sectorScale = 1.0)
+    {
+        var current = Math.Clamp(currentScale, MotionMinScale, 1.0);
+        var turnTarget = ComputeMotionBitrateTargetScale(angularSpeedRadPerSec, effectiveMinScale);
+        var clampedSector = double.IsFinite(sectorScale) ? Math.Clamp(sectorScale, MotionSectorMinScale, 1.0) : 1.0;
+        var target = Math.Min(turnTarget, clampedSector);
+        var dt = Math.Clamp(dtSec, 0.001, 0.100);
+        var tau = target < current ? MotionAttackTauSec : MotionReleaseTauSec;
+        var alpha = 1.0 - Math.Exp(-dt / tau);
+        return Math.Clamp(current + (target - current) * alpha, MotionMinScale, 1.0);
+    }
+
+    /// <summary>
+    /// Extracts head yaw in radians [-pi, pi] from an OpenXR right-handed Y-up quaternion.
+    /// </summary>
+    public static double ExtractYawRad(float qx, float qy, float qz, float qw)
+    {
+        double siny = 2.0 * (qw * qy + qx * qz);
+        double cosy = 1.0 - 2.0 * (qx * qx + qy * qy);
+        if (!double.IsFinite(siny) || !double.IsFinite(cosy))
+            return 0.0;
+        return Math.Atan2(siny, cosy);
+    }
+
+    /// <summary>
+    /// Maps yaw in radians to an 8-sector ring index [0..7] (45 degrees per sector).
+    /// </summary>
+    public static int YawToSector(double yawRad)
+    {
+        if (!double.IsFinite(yawRad)) return 0;
+        const double twoPi = Math.PI * 2.0;
+        var wrapped = ((yawRad + Math.PI) % twoPi + twoPi) % twoPi;
+        var idx = (int)Math.Floor(wrapped / (twoPi / YawRfSectorCount));
+        return Math.Clamp(idx, 0, YawRfSectorCount - 1);
+    }
+
+    /// <summary>
+    /// Lightweight 8-sector yaw RF quality map: tracks EWMA Wi-Fi queue delay per facing direction
+    /// (with slow passive decay) so turning toward an occluded/beamforming-dip direction proactively
+    /// trims bitrate while clean directions stay near 1.00x.
+    /// </summary>
+    public sealed class YawRfMap
+    {
+        private readonly double[] _sectorDelayMs = new double[YawRfSectorCount];
+
+        public void Reset() => Array.Clear(_sectorDelayMs);
+
+        public double GetSectorDelayMs(int sector) =>
+            _sectorDelayMs[Math.Clamp(sector, 0, YawRfSectorCount - 1)];
+
+        public void RecordFeedback(
+            double yawRad,
+            double queueDelayMs,
+            uint lossCount,
+            uint clientRepeatsDelta,
+            bool holdCongestion)
+        {
+            // Passive decay across all sectors (~0.995 per 100 ms => half-life ~14 s) so stale
+            // orientation dips fade automatically if the user moves or rotates their playspace.
+            for (var i = 0; i < _sectorDelayMs.Length; i++)
+                _sectorDelayMs[i] *= 0.995;
+
+            if (holdCongestion || !double.IsFinite(queueDelayMs))
+                return;
+
+            var sector = YawToSector(yawRad);
+            var sampleMs = Math.Max(0.0, queueDelayMs);
+            if (lossCount > 0 || clientRepeatsDelta > 0)
+                sampleMs = Math.Max(sampleMs, 22.0) + Math.Min(20.0, (lossCount + clientRepeatsDelta) * 5.0);
+
+            var cur = _sectorDelayMs[sector];
+            var alpha = sampleMs > cur ? 0.28 : 0.08;
+            _sectorDelayMs[sector] = cur + (sampleMs - cur) * alpha;
+        }
+
+        public double ComputeSectorScale(double yawRad, double angularYawVelRadPerSec)
+        {
+            var curSector = YawToSector(yawRad);
+            var predYaw = yawRad + (double.IsFinite(angularYawVelRadPerSec)
+                ? Math.Clamp(angularYawVelRadPerSec, -8.0, 8.0) * 0.12
+                : 0.0);
+            var predSector = YawToSector(predYaw);
+            var worstDelayMs = Math.Max(_sectorDelayMs[curSector], _sectorDelayMs[predSector]);
+            if (worstDelayMs <= 10.0)
+                return 1.0;
+            var t = Math.Clamp((worstDelayMs - 10.0) / 25.0, 0.0, 1.0); // 10..35 ms -> 1.00..MotionSectorMinScale
+            return 1.0 - (1.0 - MotionSectorMinScale) * t;
+        }
+    }
+
+    public const double DynamicPeriphTargetBpp = 0.34;
+    public const double DynamicPeriphMinScale = 0.25;
+    public const double DynamicPeriphStepSize = 0.05;
+    public const double DynamicPeriphStepDownHoldSec = 2.0;
+    public const double DynamicPeriphStepUpHoldSec = 12.0;
+    public const double DynamicPeriphCooldownSec = 4.0;
+
+    /// <summary>
+    /// Computes the quantized peripheral scale (in 0.05 steps, clamped to [0.25, userMaxScale])
+    /// that keeps total coded pixels at or above <see cref="DynamicPeriphTargetBpp"/> bits/pixel
+    /// for the current ABR base bitrate so lower bitrates stay sharp instead of starving bpp.
+    /// </summary>
+    /// <summary>
+    /// Latched escalation for headset GPU decode saturation: escalates up to 3 peripheral scale
+    /// steps while sustained GPU decode exceeds budget, latches for 5 s to prevent 14 s limit-cycling,
+    /// and clears only after 12 s of clean zero-decode-repeat operation.
+    /// </summary>
+    public static void UpdateDecodeSaturationLatch(
+        ref int escalationSteps,
+        ref double cleanHoldSec,
+        double emaGpuDecodeMs,
+        uint decodeRepeats,
+        double periodMs,
+        double dtSec)
+    {
+        var safePeriod = periodMs > 0.0 ? periodMs : 12.5;
+        var dt = Math.Clamp(dtSec, 0.0, 0.25);
+        var saturated = double.IsFinite(emaGpuDecodeMs) && emaGpuDecodeMs > 0.0 &&
+                        ((emaGpuDecodeMs > safePeriod * 0.58 && decodeRepeats > 0) || emaGpuDecodeMs > safePeriod * 0.72);
+        if (saturated)
+        {
+            cleanHoldSec = 0.0;
+            if (escalationSteps < 3)
+                escalationSteps++;
+        }
+        else if (escalationSteps > 0 && decodeRepeats == 0 &&
+                 (!double.IsFinite(emaGpuDecodeMs) || emaGpuDecodeMs <= safePeriod * 0.52))
+        {
+            cleanHoldSec += dt;
+            if (cleanHoldSec >= DynamicPeriphStepUpHoldSec)
+            {
+                escalationSteps--;
+                cleanHoldSec = 0.0;
+            }
+        }
+        else if (decodeRepeats > 0)
+        {
+            cleanHoldSec = 0.0;
+        }
+    }
+
+    public static double ComputeTargetDynamicPeripheralScale(
+        double baseMbps,
+        double fecHeadroom,
+        int targetFps,
+        int eyeWidth,
+        int eyeHeight,
+        int focusWidth,
+        int focusHeight,
+        double userMaxScale,
+        double gpuDecodeMs = 0.0,
+        uint decodeRepeats = 0,
+        int decodeEscalationSteps = 0)
+    {
+        var maxScale = Math.Clamp(userMaxScale, DynamicPeriphMinScale, 1.0);
+        if (!double.IsFinite(baseMbps) || baseMbps <= 0.0 || targetFps <= 0 || eyeWidth <= 0 || eyeHeight <= 0)
+            return maxScale;
+
+        var effHeadroom = Math.Clamp(fecHeadroom, 0.5, 1.0);
+        var bitsPerFrame = baseMbps * 1_000_000.0 * effHeadroom / targetFps;
+        var maxTotalPixels = bitsPerFrame / DynamicPeriphTargetBpp;
+        var focusPixelsPerEye = Math.Max(0.0, (double)focusWidth * focusHeight);
+        var periphBudgetPixelsPerEye = maxTotalPixels * 0.5 - focusPixelsPerEye;
+        var eyePixels = (double)eyeWidth * eyeHeight;
+        double bppTarget;
+        if (periphBudgetPixelsPerEye <= 0.0)
+        {
+            bppTarget = DynamicPeriphMinScale;
+        }
+        else
+        {
+            var idealScale = Math.Sqrt(periphBudgetPixelsPerEye / eyePixels);
+            if (idealScale >= maxScale)
+                bppTarget = maxScale;
+            else
+                bppTarget = Math.Clamp(Math.Round(Math.Round(idealScale / DynamicPeriphStepSize) * DynamicPeriphStepSize, 2), DynamicPeriphMinScale, maxScale);
+        }
+
+        // Close the headset GPU decode-time loop with latched escalation (up to 3 steps).
+        var periodMs = 1000.0 / Math.Max(30, targetFps);
+        var activeSteps = Math.Clamp(decodeEscalationSteps, 0, 3);
+        if (activeSteps == 0 && double.IsFinite(gpuDecodeMs) && gpuDecodeMs > 0.0 &&
+            ((gpuDecodeMs > periodMs * 0.58 && decodeRepeats > 0) || gpuDecodeMs > periodMs * 0.72))
+        {
+            activeSteps = 1;
+        }
+        if (activeSteps > 0)
+        {
+            var decodeCap = Math.Round(Math.Max(DynamicPeriphMinScale, bppTarget - activeSteps * DynamicPeriphStepSize), 2);
+            return Math.Min(bppTarget, decodeCap);
+        }
+        return bppTarget;
+    }
+
+    /// <summary>
+    /// Hysteresis and cooldown filter for dynamic peripheral resolution scaling: requires sustained
+    /// ABR pressure (2 s) before stepping down and sustained recovery (5 s) before stepping back up,
+    /// with a 4 s cooldown between resizes so Vulkan encoders/decoders never thrash.
+    /// </summary>
+    public static double UpdateDynamicPeripheralScale(
+        double currentScale,
+        double desiredScale,
+        double userMaxScale,
+        double dtSec,
+        ref double holdTimerSec,
+        ref double cooldownSec)
+    {
+        var maxScale = Math.Clamp(userMaxScale, DynamicPeriphMinScale, 1.0);
+        var cur = Math.Clamp(currentScale, DynamicPeriphMinScale, maxScale);
+        var desired = Math.Clamp(desiredScale, DynamicPeriphMinScale, maxScale);
+        var dt = Math.Clamp(dtSec, 0.0, 0.25);
+
+        if (cooldownSec > 0.0)
+            cooldownSec = Math.Max(0.0, cooldownSec - dt);
+
+        var delta = desired - cur;
+        if (Math.Abs(delta) < DynamicPeriphStepSize * 0.5)
+        {
+            holdTimerSec = 0.0;
+            return cur;
+        }
+
+        if (cooldownSec > 0.0)
+            return cur;
+
+        if (delta < 0.0)
+        {
+            // Stepping down: negative holdTimer tracks consecutive down-demand duration.
+            holdTimerSec = holdTimerSec < 0.0 ? holdTimerSec - dt : -dt;
+            if (-holdTimerSec >= DynamicPeriphStepDownHoldSec)
+            {
+                holdTimerSec = 0.0;
+                cooldownSec = DynamicPeriphCooldownSec;
+                return Math.Round(Math.Max(desired, Math.Round((cur - DynamicPeriphStepSize) / DynamicPeriphStepSize) * DynamicPeriphStepSize), 2);
+            }
+        }
+        else
+        {
+            // Stepping up: positive holdTimer tracks consecutive up-demand duration.
+            holdTimerSec = holdTimerSec > 0.0 ? holdTimerSec + dt : dt;
+            if (holdTimerSec >= DynamicPeriphStepUpHoldSec)
+            {
+                holdTimerSec = 0.0;
+                cooldownSec = DynamicPeriphCooldownSec;
+                return Math.Round(Math.Min(desired, Math.Round((cur + DynamicPeriphStepSize) / DynamicPeriphStepSize) * DynamicPeriphStepSize), 2);
+            }
+        }
+        return cur;
+    }
+
+    /// <summary>
+    /// Derives default normalized focus crop fractions (X, Y) from per-eye OpenXR FOV radians
+    /// so a fixed physical foveal cone (default +/-18 deg) maps consistently across narrow- and wide-FOV headsets.
+    /// </summary>
+    public static (double FocusX, double FocusY) ComputeOpticsDerivedFocusSection(
+        float fovLeftRad,
+        float fovRightRad,
+        float fovUpRad,
+        float fovDownRad,
+        double fovealHalfAngleDeg = 18.0)
+    {
+        if (fovRightRad <= fovLeftRad + 1e-3f || fovUpRad <= fovDownRad + 1e-3f)
+            return (0.35, 0.35);
+        var halfRad = Math.Clamp(fovealHalfAngleDeg, 8.0, 35.0) * Math.PI / 180.0;
+        var spanX = Math.Tan(fovRightRad) - Math.Tan(fovLeftRad);
+        var spanY = Math.Tan(fovUpRad) - Math.Tan(fovDownRad);
+        if (spanX <= 1e-4 || spanY <= 1e-4)
+            return (0.35, 0.35);
+        var coneSpan = 2.0 * Math.Tan(halfRad);
+        var fx = Math.Clamp(Math.Round((coneSpan / spanX) * 20.0) / 20.0, 0.18, 0.55);
+        var fy = Math.Clamp(Math.Round((coneSpan / spanY) * 20.0) / 20.0, 0.18, 0.55);
+        return (fx, fy);
+    }
+
+    /// <summary>
+    /// Budget-conditioned Focus 4:4:4 policy: honors 4:4:4 only when the configured bitrate can
+    /// carry full-chroma focus without starving luma detail (>= 320 Mbps).
+    /// </summary>
+    public static bool ShouldEnableFocusChroma444(bool requestedChroma444, double configuredBitrateMbps)
+        => requestedChroma444 && (!double.IsFinite(configuredBitrateMbps) || configuredBitrateMbps >= 320.0);
+
+    /// <summary>
+    /// Applies the motion scale to the base bitrate while respecting the VR quality floor.
+    /// </summary>
+    public static double ApplyMotionBitrateScale(double baseMbps, double motionScale)
+    {
+        if (baseMbps <= 0.0) return baseMbps;
+        var clampedScale = Math.Clamp(motionScale, MotionMinScale, 1.0);
+        return Math.Min(baseMbps, Math.Max(MotionFloorMbps, baseMbps * clampedScale));
+    }
+
+    /// <summary>
+    /// Excludes smoothed PC game-render + encode work from client pose delivery RTT so heavier
+    /// GPU scenes do not trigger false Wi-Fi congestion, max pacing floors, or WMM teardown.
+    /// </summary>
+    public static double ComputeAdjustedNetworkRttMs(double feedbackRttMs, double pcRenderPlusEncodeMs)
+    {
+        if (feedbackRttMs <= 0.0) return 0.0;
+        var pcWork = Math.Clamp(pcRenderPlusEncodeMs, 0.0, Math.Max(0.0, feedbackRttMs - 1.0));
+        return Math.Max(1.0, feedbackRttMs - pcWork);
+    }
+
+    /// <summary>
+    /// Updates ABR bitrate from a 10 Hz feedback sample, guarding against startup/loading spikes
+    /// and requiring sustained delay (&gt;= 2 consecutive intervals) or loss before cutting.
+    /// </summary>
+    public static bool UpdateAbrStep(
+        RateController rateController,
+        ref double minFeedbackRttMs,
+        ref int delayStreak,
+        ref long lastCutTick,
+        long nowTick,
+        double elapsedMs,
+        float feedbackRttMs,
+        uint lossFrames)
+    {
+        if (feedbackRttMs > 0.0f)
+        {
+            if (minFeedbackRttMs <= 0.0 || feedbackRttMs < minFeedbackRttMs)
+                minFeedbackRttMs = feedbackRttMs;
+            else if (lossFrames == 0)
+                minFeedbackRttMs += Math.Min(0.15, (feedbackRttMs - minFeedbackRttMs) * 0.01);
+            else
+                minFeedbackRttMs += 0.02;
+        }
+
+        if (elapsedMs < 2500.0)
+            return false;
+
+        var queueDelay = feedbackRttMs > 0.0f ? Math.Max(0.0, feedbackRttMs - minFeedbackRttMs) : 0.0;
+        if (queueDelay > rateController.DelayThresholdMs)
+            delayStreak++;
+        else
+            delayStreak = 0;
+
+        var delayCongested = delayStreak >= 2;
+        var lossCongested = lossFrames >= 2;
+        if (queueDelay > rateController.DelayThresholdMs || lossFrames > 0)
+        {
+            if (!delayCongested && !lossCongested)
+                return false;
+
+            // On a zero-loss link, do not spiral bitrate below 75% of MaxBps on moderate
+            // RTT baseline shifts alone; reserve deeper cuts for actual loss or severe bloat.
+            if (!lossCongested && queueDelay <= rateController.DelayThresholdMs * 1.5 &&
+                rateController.CurrentBps <= rateController.MaxBps * 0.75)
+            {
+                return false;
+            }
+
+            var cooldownOk = lastCutTick == 0 ||
+                             (nowTick - lastCutTick) * 1000.0 / Stopwatch.Frequency >= 400.0;
+            if (!cooldownOk)
+                return false;
+
+            var effDelay = delayCongested ? queueDelay : 0.0;
+            var lossPct = lossCongested ? Math.Min(100.0, lossFrames * 5.0) : 0.0;
+            var prev = rateController.CurrentBps;
+            if (rateController.Update(effDelay, lossPct) < prev)
+            {
+                lastCutTick = nowTick;
+                return true;
+            }
+            return false;
+        }
+
+        rateController.Update(queueDelay, 0.0);
+        return false;
+    }
+
+    /// <summary>
+    /// VR airtime- and reprojection-aware ABR step: trims bitrate not only on multi-frame RTT bloat,
+    /// but also when Wi-Fi burst span / packet gaps saturate &gt;45% of the frame period alongside
+    /// non-stall client reprojection repeats, and holds recovery while airtime remains tight (&gt;= 38%).
+    /// </summary>
+    public static bool UpdateVrAbrStep(
+        RateController rateController,
+        ref double minFeedbackRttMs,
+        ref int delayStreak,
+        ref long lastCutTick,
+        long nowTick,
+        double elapsedMs,
+        float feedbackRttMs,
+        uint lossFrames,
+        double periodMs,
+        uint clientRepeats = 0,
+        double rxSpanMs = 0.0,
+        double pktGapMaxMs = 0.0,
+        bool withinPcStallCooldown = false,
+        double meanFrameWireBytes = 0.0,
+        double pingMinRttMs = 0.0,
+        bool repeatedCutsInWindow = false)
+    {
+        if (feedbackRttMs > 0.0f)
+        {
+            if (minFeedbackRttMs <= 0.0 || (elapsedMs < 2500.0 && feedbackRttMs < minFeedbackRttMs))
+            {
+                minFeedbackRttMs = feedbackRttMs;
+            }
+            else if (feedbackRttMs < minFeedbackRttMs)
+            {
+                // Dampen post-warmup single-sample downward plunges (e.g. pcWork EMA lag during
+                // scene/pipeline transitions) so one outlier cannot drag minFeedbackRttMs down
+                // and manufacture phantom queueDelay on subsequent intervals.
+                var drop = minFeedbackRttMs - feedbackRttMs;
+                var smoothThreshold = Math.Max(1.0, minFeedbackRttMs * 0.25);
+                if (drop <= smoothThreshold)
+                    minFeedbackRttMs -= drop * 0.35;
+                else
+                    minFeedbackRttMs -= Math.Min(0.8, drop * 0.20);
+            }
+            else if (lossFrames == 0)
+            {
+                minFeedbackRttMs += Math.Min(0.15, (feedbackRttMs - minFeedbackRttMs) * 0.015);
+            }
+            else
+            {
+                minFeedbackRttMs += 0.02;
+            }
+        }
+        // Re-anchor baseline against idle Channel::Ping min RTT so prolonged busy stretches
+        // cannot leave minFeedbackRttMs permanently inflated above the true link floor.
+        if (elapsedMs >= 2500.0 && lossFrames == 0 && pingMinRttMs > 0.0 && double.IsFinite(pingMinRttMs) &&
+            minFeedbackRttMs > pingMinRttMs + 4.0)
+        {
+            minFeedbackRttMs -= Math.Min(0.4, (minFeedbackRttMs - pingMinRttMs) * 0.08);
+        }
+
+        if (elapsedMs < 2500.0)
+            return false;
+
+        var safePeriod = periodMs > 0.0 ? periodMs : 12.5;
+        var queueDelay = feedbackRttMs > 0.0f ? Math.Max(0.0, feedbackRttMs - minFeedbackRttMs) : 0.0;
+        // Scale queue delay trigger proportionally with the headset frame period (<= ~1 display period)
+        // so 72/80/90/120 Hz sessions all cut queueing bloat before it spans multiple frames.
+        var periodScaledDelayMs = safePeriod * 0.96;
+        var effDelayThresholdMs = rateController.DelayThresholdMs > 0.0
+            ? Math.Min(rateController.DelayThresholdMs, periodScaledDelayMs)
+            : periodScaledDelayMs;
+        var moderateQueueDelayMs = safePeriod * 0.48;
+        // Period-normalized airtime occupancy: >72% triggers congestion when paired with queue bloat or misses;
+        // >=78% represents genuine near-saturation that holds recovery and learns a throughput ceiling.
+        var airtimeSaturated = rxSpanMs > safePeriod * 0.72;
+        var airtimeNearFull = rxSpanMs >= safePeriod * 0.78;
+        var clientRepeatingFromLoad = !withinPcStallCooldown && clientRepeats >= 2 &&
+                                      (airtimeSaturated || queueDelay > effDelayThresholdMs * 0.8 || lossFrames > 0);
+
+        if (queueDelay > effDelayThresholdMs || (airtimeSaturated && (clientRepeats > 0 || queueDelay > moderateQueueDelayMs)) || clientRepeatingFromLoad)
+            delayStreak++;
+        else
+            delayStreak = 0;
+
+        var delayCongested = delayStreak >= 2;
+        var lossCongested = lossFrames >= 2;
+        if (queueDelay > effDelayThresholdMs || lossFrames > 0 || (airtimeSaturated && (clientRepeats > 0 || queueDelay > moderateQueueDelayMs)) || clientRepeatingFromLoad)
+        {
+            if (!delayCongested && !lossCongested)
+                return false;
+
+            if (!lossCongested && !airtimeSaturated && !clientRepeatingFromLoad &&
+                queueDelay <= effDelayThresholdMs * 1.5 &&
+                rateController.CurrentBps <= rateController.MaxBps * 0.75)
+            {
+                return false;
+            }
+
+            var cooldownOk = lastCutTick == 0 ||
+                             (nowTick - lastCutTick) * 1000.0 / Stopwatch.Frequency >= 400.0;
+            if (!cooldownOk)
+                return false;
+
+            var effDelay = queueDelay;
+            if (queueDelay > effDelayThresholdMs && rateController.DelayThresholdMs > effDelayThresholdMs)
+            {
+                effDelay = Math.Max(effDelay, rateController.DelayThresholdMs * 1.05);
+            }
+            if (lossCongested || airtimeSaturated || clientRepeatingFromLoad)
+            {
+                effDelay = Math.Max(effDelay, Math.Max(effDelayThresholdMs, rateController.DelayThresholdMs) * 1.6);
+            }
+            var lossPct = lossCongested
+                ? Math.Min(100.0, lossFrames * 5.0)
+                : 0.0;
+            var gapDominatedStall = pktGapMaxMs > safePeriod * 0.55 && pktGapMaxMs > rxSpanMs * 0.45;
+            // Ratchet the learned throughput ceiling on real packet loss, genuine near-full
+            // non-gap-dominated airtime saturation (>= 78% of frame period), or repeated cuts
+            // within a 30 s window (prevents perpetual sawtoothing back into 50+ ms stalls).
+            var throughputSaturated = lossCongested || (!gapDominatedStall && airtimeNearFull) || repeatedCutsInWindow;
+            var prev = rateController.CurrentBps;
+            if (rateController.Update(effDelay, lossPct, throughputSaturated) < prev)
+            {
+                // When sustained Wi-Fi saturation + measured wire bytes give an empirical goodput
+                // ceiling below the stepped-down rate, snap below ~88% of delivered capacity,
+                // while ignoring transient RF retry gaps and bounding single-tick collapses.
+                if (airtimeSaturated && meanFrameWireBytes > 0.0 && rxSpanMs > 0.5)
+                {
+                    if (!gapDominatedStall)
+                    {
+                        var effectiveSpanMs = Math.Min(rxSpanMs, safePeriod * 1.15);
+                        var observedWireBps = (meanFrameWireBytes * 8.0) / (effectiveSpanMs * 0.001);
+                        var capacityTargetBps = observedWireBps * 0.88;
+                        var boundedMinBps = Math.Max(rateController.MinBps, prev * 0.60);
+                        if (capacityTargetBps > rateController.MinBps && capacityTargetBps < rateController.CurrentBps)
+                        {
+                            rateController.CurrentBps = Math.Max(boundedMinBps, capacityTargetBps);
+                        }
+                    }
+                }
+                lastCutTick = nowTick;
+                return true;
+            }
+            return false;
+        }
+
+        // Only hold recovery when Wi-Fi airtime is genuinely near saturation (>= 78%) or frames are lost.
+        if (airtimeNearFull || lossFrames > 0)
+            return false;
+
+        var airtimeHeadroom = rxSpanMs > 0.0
+            ? Math.Clamp((safePeriod * 0.78 - rxSpanMs) / (safePeriod * 0.45), 0.0, 1.0)
+            : 0.45;
+        var delayHeadroom = Math.Clamp(1.0 - (queueDelay / Math.Max(1.0, effDelayThresholdMs * 0.6)), 0.0, 1.0);
+        var headroomRatio = airtimeHeadroom * delayHeadroom;
+        rateController.Update(queueDelay, 0.0, throughputSaturated: true, headroomRatio: headroomRatio);
+        return false;
+    }
+}

@@ -1,0 +1,71 @@
+# Visual Studio / .NET
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.suo
+TestResults/
+*.trx
+
+# MSVC intermediates and conformance harness output
+*.obj
+*.ilk
+*.pdb
+*.exe
+!protocol/cpp/thirdparty/flatc/flatc.exe
+protocol/cpp/conformance/out/
+
+# Codec build output. The vendored copy is read-only source; builds happen in a
+# scratch directory with the patch set applied, never in place.
+codec/build/
+codec/vendor/Granite/
+
+# OS noise
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Local scratch
+*.log
+# GPU bench build output (the copy of the codec DLL is staged here by the build script).
+codec/gpu-encode-bench/build/
+
+# One-off distribution packages. The zip exists only to carry the bench to a
+# machine that has no toolchain; it is rebuilt on demand by
+# scripts/build-gpu-bench.ps1, so it is never the source of truth.
+pyrolinkvr-gpu-bench.zip
+dist/
+
+# Docs to ignore
+docs/ignore
+
+# Scratch output from manual two-process runs (redirection targets).
+host-out.txt
+host-err.txt
+viewer-shot.png
+
+# Client build output and vendored dependencies. The libsodium tarball/source and the
+# cross-built static lib are fetched/built by client-android/third_party/build-sodium-direct.sh;
+# the OpenXR loader is a prebuilt binary. None are source of truth.
+client-android/build/
+client-android/third_party/libsodium-1.0.20/
+client-android/third_party/libsodium-*.tar.gz
+client-android/third_party/sodium-arm64/
+client-android/third_party/openxr/lib/
+client-android/third_party/yvr_sdk/
+client-android/third_party/yvr_openxr_sdk.zip
+# Shader SPIR-V binaries: regenerated from the GLSL sources on every build by
+# scripts/build-client.ps1 (glslc from the NDK) into shaders/spv_data.inc, which is
+# committed so the sources are the only hand-edited artifacts.
+client-android/native/shaders/*.spv
+
+# Signing keystores: never commit real release signing material.
+# Deliberate exception: the debug-signing keystore IS source of truth for
+# stable sideload-upgrade signatures across releases (CI fallback regeneration
+# would change the signature; see SECURITY.md and release.yml).
+*.keystore
+*.jks
+!codec/android-probe/debug.keystore
+
+# Avalonia XAML compiler cache
+.avalonia-build-tasks/

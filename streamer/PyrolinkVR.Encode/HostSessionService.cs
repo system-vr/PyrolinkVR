@@ -1,0 +1,900 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using PyrolinkVR.Codec;
+using PyrolinkVR.Platform;
+using PyrolinkVR.Protocol;
+using PyrolinkVR.Transport;
+using PyrolinkVR.Video;
+
+namespace PyrolinkVR.Encode;
+
+public sealed record HostSessionConfig(
+    StreamerOptions StreamerOptions,
+    IPAddress BindAddress,
+    int HandshakePort = BringUpHandshake.DefaultPort,
+    int Seconds = 0,
+    bool AutoApprovePairing = false,
+    string? StateDirectory = null,
+    bool WaitIndefinitely = false,
+    bool Continuous = false,
+    Func<HostSessionConfig>? ReloadConfig = null,
+    Func<ClientDeviceHint?, HostSessionConfig>? ResolveConfigForClient = null,
+    string? ResolvedProfileKey = null);
+
+public enum HostSessionState
+{
+    Idle,
+    WaitingForHeadset,
+    PreparingSteamVr,
+    Streaming,
+    Stopping,
+    Stopped,
+    Faulted,
+}
+
+public sealed record HostSessionStatus(
+    HostSessionState State,
+    string Summary,
+    string? ClientEndPoint = null,
+    string? HeadsetModel = null,
+    string? ControllerFamily = null,
+    string? InteractionProfile = null,
+    int CodedWidth = 0,
+    int CodedHeight = 0,
+    int TargetFps = 0,
+    int FoveatedPeriphWidth = 0,
+    int FoveatedPeriphHeight = 0,
+    int FoveatedFocusWidth = 0,
+    int FoveatedFocusHeight = 0,
+    string? ResolvedProfileKey = null);
+
+public sealed record HostTelemetrySnapshot(
+    double Fps,
+    double MeanMbps,
+    double ActiveAbrMbps,
+    int ConfiguredMbps,
+    double CaptureMs,
+    double ConvertMs,
+    double EncodeMs,
+    double SendMs,
+    double GameMs,
+    double DriverMs,
+    double HandoffMs,
+    long Frames,
+    long SkippedDriverFramesDelta,
+    double PoseForwardMeanMs,
+    double PoseForwardMaxMs,
+    double PosesPerSec,
+    long RejectedFragments,
+    bool HasPose,
+    ulong PoseId,
+    float PoseX,
+    float PoseY,
+    float PoseZ,
+    long TrackingDatagramsSeen,
+    long TrackingDatagramsRejected,
+    bool Idle,
+    double ElapsedSeconds,
+    bool UsesGpuEncode,
+    bool IsVr,
+    int FoveatedPeriphWidth = 0,
+    int FoveatedPeriphHeight = 0,
+    int FoveatedFocusWidth = 0,
+    int FoveatedFocusHeight = 0);
+
+/// <summary>
+/// Headless host streaming orchestrator shared by both the CLI and the Avalonia GUI.
+/// Manages LAN discovery/pairing, headset optics &amp; device-profile pre-sync, SteamVR lifecycle,
+/// reconnects, live settings commands, and structured telemetry without stdout parsing.
+/// </summary>
+public sealed class HostSessionService : IDisposable
+{
+    private readonly object _stateLock = new();
+    private CancellationTokenSource? _cts;
+    private Task<int>? _runTask;
+    private BringUpStreamer? _activeStreamer;
+    private DiscoveryResponder? _activeDiscovery;
+    private volatile StreamerLogLevel _logLevel = StreamerLogLevel.Info;
+    private bool _disposed;
+
+    public StreamerLogLevel LogLevel => _logLevel;
+
+    /// <summary>
+    /// Updates the global diagnostic log level for both standby/future sessions and any active stream.
+    /// </summary>
+    public void SetLogLevel(StreamerLogLevel level)
+    {
+        var changed = _logLevel != level;
+        _logLevel = level;
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        if (s is not null)
+        {
+            var cmd = level == StreamerLogLevel.Debug ? "log debug" : "log info";
+            if (s.ApplyLiveCommand(cmd, out var summary) && summary is not null)
+                EmitLog($"  {summary}");
+        }
+        else if (changed)
+        {
+            EmitLog($"  log level   {level}");
+        }
+    }
+
+    public event Action<HostSessionStatus>? StatusChanged;
+    public event Action<HostTelemetrySnapshot>? TelemetryUpdated;
+    public event Action<string>? LogMessage;
+    public event Action<DiscoveryPayload>? PairRequested;
+
+    /// <summary>
+    /// Raised when the streamer wants to restart SteamVR and needs the user to agree.
+    /// </summary>
+    /// <remarks>
+    /// Restarting SteamVR closes whatever the user is running in it. That was acceptable
+    /// when the streamer was a foreground app the user had just launched; it is not
+    /// acceptable from an app that is resident from login and may be reacting to a headset
+    /// the user is not looking at. The handler returns true to allow the restart.
+    /// </remarks>
+    public Func<string, bool>? ConfirmSteamVrRestart { get; set; }
+
+    /// <summary>
+    /// Stops a running SteamVR so it can be restarted with the streamer's driver settings.
+    /// </summary>
+    /// <remarks>
+    /// Replaceable so a test can assert that a restart was requested without killing the
+    /// developer's own SteamVR, and so a host that would rather not touch the user's
+    /// processes can substitute a no-op.
+    /// </remarks>
+    public ISteamVrProcessControl SteamVrProcesses { get; set; } = SteamVrProcessControl.Instance;
+
+    public bool IsRunning
+    {
+        get
+        {
+            lock (_stateLock)
+                return _runTask is { IsCompleted: false };
+        }
+    }
+
+    public HostSessionStatus CurrentStatus { get; private set; } = new(HostSessionState.Idle, "Idle");
+
+    public PairingStore? PairingStore
+    {
+        get
+        {
+            lock (_stateLock) return _activeDiscovery?.Store;
+        }
+    }
+
+    public bool Start(HostSessionConfig config)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_stateLock)
+        {
+            if (_runTask is { IsCompleted: false }) return false;
+            _cts = new CancellationTokenSource();
+            var ct = _cts.Token;
+            _runTask = Task.Run(() => RunHostInternal(config, ct), CancellationToken.None);
+            return true;
+        }
+    }
+
+    public int RunBlocking(HostSessionConfig config, CancellationToken cancellationToken = default)
+        => RunHostInternal(config, cancellationToken);
+
+    public void Stop()
+    {
+        Task? t;
+        lock (_stateLock)
+        {
+            if (CurrentStatus.State is HostSessionState.WaitingForHeadset or HostSessionState.PreparingSteamVr or HostSessionState.Streaming)
+                PublishStatus(CurrentStatus with { State = HostSessionState.Stopping, Summary = "Stopping..." });
+            _cts?.Cancel();
+            t = _runTask;
+        }
+        try { t?.Wait(5000); }
+        catch { }
+    }
+
+    public void WaitForExit()
+    {
+        Task? t;
+        lock (_stateLock) t = _runTask;
+        t?.GetAwaiter().GetResult();
+    }
+
+    public bool ApplyLiveCommand(string? command, out string? summary)
+    {
+        if (!string.IsNullOrWhiteSpace(command))
+        {
+            var parts = command.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && parts[0].Equals("log", StringComparison.OrdinalIgnoreCase))
+            {
+                if (parts[1].Equals("debug", StringComparison.OrdinalIgnoreCase))
+                {
+                    _logLevel = StreamerLogLevel.Debug;
+                }
+                else if (parts[1].Equals("info", StringComparison.OrdinalIgnoreCase))
+                {
+                    _logLevel = StreamerLogLevel.Info;
+                }
+            }
+        }
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        if (s is null)
+        {
+            summary = null;
+            return false;
+        }
+        var ok = s.ApplyLiveCommand(command, out summary);
+        if (ok && summary is not null) EmitLog($"  {summary}");
+        return ok;
+    }
+
+    public void ApprovePairing(byte[] deviceId, string name) => _activeDiscovery?.ApproveDevice(deviceId, name);
+    public void DeclinePairing(byte[] deviceId) => _activeDiscovery?.DeclineDevice(deviceId);
+
+    private void PublishStatus(HostSessionStatus status)
+    {
+        CurrentStatus = status;
+        StatusChanged?.Invoke(status);
+    }
+
+    private void EmitLog(string line) => LogMessage?.Invoke(line);
+
+    private int RunHostInternal(HostSessionConfig config, CancellationToken ct)
+    {
+        var stateDir = string.IsNullOrWhiteSpace(config.StateDirectory)
+            ? AppPaths.StateDirectory
+            : config.StateDirectory;
+
+        EmitLog("PyrolinkVR bring-up streamer (host mode)");
+
+        try
+        {
+            using var discovery = DiscoveryResponder.TryStart(
+                pairingStore: new PairingStore(Path.Combine(stateDir, "approved_devices.json")),
+                autoApproveNewDevices: config.AutoApprovePairing);
+            if (discovery is not null)
+            {
+                discovery.PairRequested += payload => PairRequested?.Invoke(payload);
+                lock (_stateLock) _activeDiscovery = discovery;
+                EmitLog($"  discovery   listening on UDP {DiscoveryMessage.DefaultPort} (auto-broadcast ready)");
+            }
+
+            do
+            {
+                config = config.ReloadConfig?.Invoke() ?? config;
+                var options = config.StreamerOptions;
+                var rateHz = options.FramesPerSecond > 0 ? options.FramesPerSecond : 90;
+
+                using var handshake = BringUpHandshakeHost.Create(config.BindAddress, config.HandshakePort);
+                handshake.SetSpeedTestLogger(EmitLog);
+                EmitLog($"  handshake   UDP {handshake.Port}");
+                foreach (var address in LocalAddresses())
+                    EmitLog($"  connect     UDP {address}:{handshake.Port}");
+
+                PublishStatus(new HostSessionStatus(
+                    HostSessionState.WaitingForHeadset,
+                    $"Broadcasting // Waiting for headset on UDP {handshake.Port}..."));
+
+                if (!WaitForHelloLoop(handshake, config.WaitIndefinitely, ct,
+                    out var client, out var clientKey, out var reqHz, out var reqHeight, out var clientOptics, out var clientDevice))
+                {
+                    PublishStatus(new HostSessionStatus(HostSessionState.Stopped, "Stopped"));
+                    return 0;
+                }
+
+                while (handshake.TryPollClientHello(out var dupClient, out var dupKey, out var dupHz, out var dupHeight, out var dupOptics, out var dupDev))
+                {
+                    if (dupKey.AsSpan().SequenceEqual(clientKey))
+                    {
+                        client = dupClient;
+                        reqHz = dupHz;
+                        reqHeight = dupHeight;
+                        if (dupOptics.HasValue) clientOptics = dupOptics;
+                        if (dupDev.HasValue) clientDevice = dupDev;
+                    }
+                }
+
+                // Refresh standby configuration or resolve the connected headset's default/custom profile.
+                config = config.ResolveConfigForClient?.Invoke(clientDevice)
+                    ?? config.ReloadConfig?.Invoke()
+                    ?? config;
+                options = config.StreamerOptions with { LogLevel = _logLevel };
+                rateHz = options.FramesPerSecond > 0
+                    ? options.FramesPerSecond
+                    : (clientOptics is { RefreshHz: >= 20f and <= 240f } optHz
+                        ? (int)Math.Round(optHz.RefreshHz)
+                        : (reqHz is >= 20 and <= 240 ? reqHz : 90));
+
+                int canvasWidth, canvasHeight;
+                int codedWidth, codedHeight;
+                byte layout;
+                var split = options.EffectiveViewSplit;
+                ScreenCaptureSelection? preOpenedDesktop = null;
+
+                if (options.Source == FrameSource.Vr)
+                {
+                    layout = options.FoveatedStreaming ? BringUpHandshake.LayoutFoveated : BringUpHandshake.LayoutSideBySide;
+
+                    var syncResult = OpticsCacheSync.SyncFiles(stateDir, clientOptics, reqHeight, reqHz, clientDevice);
+                    if (reqHeight > 0 || reqHz > 0)
+                        EmitLog($"  client req  height={reqHeight} hz={reqHz}");
+                    if (clientOptics.HasValue)
+                        EmitLog($"  client opt  ipd={clientOptics.Value.IpdMeters:F4}m hz={clientOptics.Value.RefreshHz:F0} ({syncResult.Summary})");
+                    if (clientDevice.HasValue)
+                        EmitLog($"  headset     {clientDevice.Value.Manufacturer} {clientDevice.Value.Model} ({OpticsCacheSync.FamilyWireName(clientDevice.Value.Family)}) [{clientDevice.Value.InteractionProfile}]");
+
+                    PublishStatus(new HostSessionStatus(
+                        HostSessionState.PreparingSteamVr,
+                        "Preparing SteamVR...",
+                        client.ToString(),
+                        clientDevice?.Model,
+                        clientDevice.HasValue ? OpticsCacheSync.FamilyWireName(clientDevice.Value.Family) : null,
+                        clientDevice?.InteractionProfile,
+                        ResolvedProfileKey: config.ResolvedProfileKey));
+
+                    var regResult = SteamVrEnvironment.EnsureDriverRegistered();
+                    if (!string.IsNullOrWhiteSpace(regResult.Note))
+                        EmitLog($"  {regResult.Note}");
+
+                    var vrProbe = ScreenCaptureFactory.TryCreateVr(out var vrProbeReason);
+                    if (vrProbe is not null && syncResult.AnyChanged)
+                    {
+                        // Restarting SteamVR closes whatever the user is running in it, so it
+                        // is asked for rather than assumed. A headless run has no one to ask
+                        // and keeps the old behaviour, which is what a scripted run expects.
+                        var reason = $"SteamVR is running with a stale optics/display cache ({syncResult.Summary}).";
+                        var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;
+                        if (confirmed)
+                        {
+                            EmitLog($"  {reason} Restarting SteamVR...");
+                            vrProbe.Dispose();
+                            vrProbe = null;
+                            SteamVrProcesses.Stop(ct);
+                        }
+                        else
+                        {
+                            EmitLog($"  {reason} Restart declined; the headset may show a distorted image.");
+                        }
+                    }
+                    else if (vrProbe is null && regResult.NewlyRegistered && SteamVrProcesses.IsRunning())
+                    {
+                        var reason = "SteamVR is already running without the PyrolinkVR driver loaded.";
+                        var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;
+                        if (confirmed)
+                        {
+                            EmitLog($"  {reason} Restarting SteamVR...");
+                            SteamVrProcesses.Stop(ct);
+                        }
+                        else
+                        {
+                            EmitLog($"  {reason} Restart declined.");
+                        }
+                    }
+                    if (vrProbe is null && !ct.IsCancellationRequested)
+                    {
+                        if (SteamVrProcesses.IsRunning())
+                        {
+                            EmitLog("  SteamVR is already running; waiting for the PyrolinkVR driver...");
+                        }
+                        else
+                        {
+                            EmitLog("  SteamVR is not running; launching SteamVR...");
+                            if (!SteamVrEnvironment.TryLaunchSteamVr(out var launchNote, out var launchErr))
+                                EmitLog($"  could not launch SteamVR: {launchErr}");
+                            else if (!string.IsNullOrWhiteSpace(launchNote))
+                                EmitLog($"  launched SteamVR ({launchNote})");
+                        }
+                        var waitMs = OperatingSystem.IsLinux() ? 45_000 : 30_000;
+                        var waitDeadline = Environment.TickCount64 + waitMs;
+                        while (vrProbe is null && Environment.TickCount64 < waitDeadline && !ct.IsCancellationRequested)
+                        {
+                            Thread.Sleep(250);
+                            vrProbe = ScreenCaptureFactory.TryCreateVr(out vrProbeReason);
+                        }
+                    }
+                    while (handshake.TryPollClientHello(out var latestClient, out var latestKey, out _, out _, out _, out var latestDev))
+                    {
+                        if (latestKey.AsSpan().SequenceEqual(clientKey))
+                        {
+                            client = latestClient;
+                            if (latestDev.HasValue) clientDevice = latestDev;
+                        }
+                    }
+                    if (ct.IsCancellationRequested)
+                    {
+                        vrProbe?.Dispose();
+                        PublishStatus(new HostSessionStatus(HostSessionState.Stopped, "Stopped"));
+                        return 0;
+                    }
+                    if (vrProbe is null)
+                    {
+                        var diagnosed = SteamVrEnvironment.DiagnoseVrFailure(vrProbeReason);
+                        var err = $"VR source unavailable: {diagnosed}";
+                        EmitLog($"  {err}");
+                        PublishStatus(new HostSessionStatus(HostSessionState.Faulted, err));
+                        if (config.Continuous && !ct.IsCancellationRequested)
+                        {
+                            ct.WaitHandle.WaitOne(2000);
+                            continue;
+                        }
+                        return 3;
+                    }
+                    using (vrProbe)
+                    {
+                        canvasWidth = vrProbe.Width & ~1;
+                        canvasHeight = vrProbe.Height & ~1;
+                    }
+                    EmitLog($"  capture     {canvasWidth}x{canvasHeight} side-by-side from the SteamVR driver");
+                    EmitLog($"  eyes        {canvasWidth / 2}x{canvasHeight} each (stereo)");
+                }
+                else
+                {
+                    layout = BringUpHandshake.LayoutMono;
+                    // Reuse the opened capture session instead of tearing down and re-prompting a
+                    // Wayland ScreenCast portal session milliseconds before starting the streamer.
+                    preOpenedDesktop = ScreenCaptureFactory.CreateDesktop();
+                    canvasWidth = preOpenedDesktop.Width;
+                    canvasHeight = preOpenedDesktop.Height;
+                    EmitLog(preOpenedDesktop.Note is null
+                        ? $"  capture     {canvasWidth}x{canvasHeight} desktop capture ready"
+                        : $"  capture     {canvasWidth}x{canvasHeight} ({preOpenedDesktop.Note})");
+                }
+
+                var announceScale = options.FoveatedStreaming
+                    ? 1.0
+                    : (options.EncodeScale > 0
+                        ? options.EncodeScale
+                        : BringUpStreamer.ChooseEncodeScale(canvasWidth, canvasHeight, rateHz, gpuEncoding: true));
+                codedWidth = Math.Max(2, (int)(canvasWidth * announceScale) & ~1);
+                codedHeight = Math.Max(2, (int)(canvasHeight * announceScale) & ~1);
+
+                BringUpStreamer streamer;
+                try
+                {
+                    handshake.SendHostReply(client, codedWidth, codedHeight, layout,
+                        (byte)Math.Round(split.FocusSectionX * 100),
+                        (byte)Math.Round(split.FocusSectionY * 100),
+                        (byte)Math.Round(split.PeripheralScale * 100),
+                        (byte)Math.Round(split.EffectiveFocusMultiplier * 100),
+                        options.Chroma444,
+                        message => EmitLog($"  {message}"),
+                        options.CompositorFilter,
+                        options.ClientLumaSharpen);
+
+                    var handedDesktop = preOpenedDesktop;
+                    preOpenedDesktop = null;
+                    streamer = BringUpStreamer.Create(
+                        options, client, clientKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
+                        out var note, handedDesktop);
+                    if (note is not null) EmitLog($"  note        {note}");
+                }
+                catch
+                {
+                    preOpenedDesktop?.Capture.Dispose();
+                    throw;
+                }
+                using var ownedStreamer = streamer;
+                lock (_stateLock) _activeStreamer = streamer;
+
+                if (streamer.CodedWidth != codedWidth || streamer.CodedHeight != codedHeight)
+                {
+                    throw new InvalidOperationException(
+                        $"announced {codedWidth}x{codedHeight} in the handshake but the encoder is " +
+                        $"{streamer.CodedWidth}x{streamer.CodedHeight}; the client would not be able to decode");
+                }
+
+                PublishStatus(new HostSessionStatus(
+                    HostSessionState.Streaming,
+                    $"Streaming to {streamer.ClientEndPoint}",
+                    streamer.ClientEndPoint,
+                    clientDevice?.Model,
+                    clientDevice.HasValue ? OpticsCacheSync.FamilyWireName(clientDevice.Value.Family) : null,
+                    clientDevice?.InteractionProfile,
+                    streamer.CodedWidth,
+                    streamer.CodedHeight,
+                    streamer.TargetFps,
+                    streamer.FoveatedPeriphWidth,
+                    streamer.FoveatedPeriphHeight,
+                    streamer.FoveatedFocusWidth,
+                    streamer.FoveatedFocusHeight,
+                    ResolvedProfileKey: config.ResolvedProfileKey));
+
+                EmitLog($"  streaming {streamer.CodedWidth}x{streamer.CodedHeight} at {rateHz} Hz, cap {options.BitrateMbps} Mbps" +
+                    (options.FramesPerSecond > 0 ? "" : " (rate follows the headset once a pose arrives)"));
+                EmitLog($"  tracking    expecting poses from {streamer.ClientEndPoint}");
+                var stageLabel = streamer.UsesGpuEncode ? "upload" : "conv";
+                EmitLog(streamer.UsesGpuEncode
+                    ? "  path        GPU (BGRA upload + GPU colour convert + GPU encode)"
+                    : "  path        CPU fallback (BGRAâ†’NV12 on CPU)");
+
+                RunStreamingLoop(streamer, handshake, options, codedWidth, codedHeight, layout, clientKey, ref clientDevice, stageLabel, ct);
+                lock (_stateLock) _activeStreamer = null;
+
+                if (config.Continuous && !ct.IsCancellationRequested)
+                {
+                    EmitLog("  session ended; returning to auto-broadcast standby.");
+                }
+            }
+            while (config.Continuous && !ct.IsCancellationRequested);
+
+            PublishStatus(new HostSessionStatus(HostSessionState.Stopped, "Stopped"));
+            return 0;
+        }
+        catch (OperationCanceledException)
+        {
+            PublishStatus(new HostSessionStatus(HostSessionState.Stopped, "Stopped"));
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            EmitLog($"error: {ex.Message}");
+            PublishStatus(new HostSessionStatus(HostSessionState.Faulted, $"Error: {ex.Message}"));
+            return 1;
+        }
+        finally
+        {
+            lock (_stateLock)
+            {
+                _activeStreamer = null;
+                _activeDiscovery = null;
+            }
+        }
+    }
+
+    private bool WaitForHelloLoop(
+        BringUpHandshakeHost handshake,
+        bool waitIndefinitely,
+        CancellationToken ct,
+        out IPEndPoint client,
+        out byte[] clientKey,
+        out int reqHz,
+        out int reqHeight,
+        out ClientOpticsHint? optics,
+        out ClientDeviceHint? device)
+    {
+        EmitLog($"  waiting for a viewer on UDP {handshake.Port}");
+        var deadline = waitIndefinitely ? long.MaxValue : Environment.TickCount64 + 300_000;
+        while (!ct.IsCancellationRequested && (waitIndefinitely || Environment.TickCount64 < deadline))
+        {
+            if (handshake.TryPollClientHello(out client, out clientKey, out reqHz, out reqHeight, out optics, out device))
+                return true;
+            Thread.Sleep(25);
+        }
+        client = null!;
+        clientKey = [];
+        reqHz = 0;
+        reqHeight = 0;
+        optics = null;
+        device = null;
+        if (!ct.IsCancellationRequested)
+            throw new TimeoutException($"no viewer connected within 300000 ms on UDP {handshake.Port}");
+        return false;
+    }
+
+    private void RunStreamingLoop(
+        BringUpStreamer streamer,
+        BringUpHandshakeHost handshake,
+        StreamerOptions options,
+        int codedWidth,
+        int codedHeight,
+        byte layout,
+        byte[] activeClientKey,
+        ref ClientDeviceHint? knownDevice,
+        string stageLabel,
+        CancellationToken ct)
+    {
+        using var fineTimer = FramePacer.RequestFineTimer();
+        long frames = 0, totalDatagrams = 0, totalWireBytes = 0;
+        long noFrame = 0;
+        double captureMs = 0, convertMs = 0, encodeMs = 0;
+        double gameMs = 0, driverMs = 0, handoffMs = 0, sendMs = 0;
+        var lastReport = Stopwatch.GetTimestamp();
+        var started = Stopwatch.GetTimestamp();
+        long lastFrames = 0, lastWireBytes = 0, lastNoFrame = 0, lastSkipped = 0;
+        double prevCaptureMs = 0, prevConvertMs = 0, prevEncodeMs = 0;
+        double prevGameMs = 0, prevDriverMs = 0, prevHandoffMs = 0, prevSendMs = 0;
+        double maxGameMs = 0, maxDriverMs = 0, maxHandoffMs = 0, maxCaptureMs = 0;
+        double maxConvertMs = 0, maxEncodeMs = 0, maxSendMs = 0, maxFrameGapMs = 0;
+        double poseAgeSumMs = 0, poseAgeMaxMs = 0;
+        double poseSubSumMs = 0, poseSubMaxMs = 0;
+        double encFocusSumMs = 0, encFocusMaxMs = 0;
+        long totalEncodedBytes = 0, focusPktsSum = 0, periphPktsSum = 0;
+        int poseAgeCount = 0;
+        int fovStatCount = 0;
+        long lastDeliveredTick = 0;
+        long lastTraceTick = 0;
+
+        var vrServerExited = 0;
+        using var vrMonitorCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        Task? vrMonitorTask = null;
+        if (options.Source == FrameSource.Vr)
+        {
+            vrMonitorTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!vrMonitorCts.Token.IsCancellationRequested)
+                    {
+                        await Task.Delay(1000, vrMonitorCts.Token).ConfigureAwait(false);
+                        if (Process.GetProcessesByName("vrserver").Length == 0)
+                        {
+                            Interlocked.Exchange(ref vrServerExited, 1);
+                            break;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }, vrMonitorCts.Token);
+        }
+
+        try
+        {
+        while (!ct.IsCancellationRequested)
+        {
+            while (handshake.TryPollClientHello(out var nextClient, out var nextKey, out _, out _, out _, out var nextDev))
+            {
+                var curSplit = streamer.CurrentViewSplit;
+                var fxPct = (byte)Math.Round(curSplit.FocusSectionX * 100);
+                var fyPct = (byte)Math.Round(curSplit.FocusSectionY * 100);
+                var ppPct = (byte)Math.Round(curSplit.PeripheralScale * 100);
+                var fmPct = (byte)Math.Round(curSplit.EffectiveFocusMultiplier * 100);
+                if (nextDev.HasValue) knownDevice = nextDev;
+                if (activeClientKey is not null && nextKey.AsSpan().SequenceEqual(activeClientKey))
+                {
+                    handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
+                        fxPct, fyPct, ppPct, fmPct, options.Chroma444,
+                        log: null, options.CompositorFilter, options.ClientLumaSharpen);
+                }
+                else
+                {
+                    handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
+                        fxPct, fyPct, ppPct, fmPct, options.Chroma444,
+                        message => EmitLog($"  {message}"));
+                    streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey);
+                    activeClientKey = nextKey;
+                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint}");
+                }
+            }
+
+            if (streamer.Tracking.LatestDeviceProfile is { } liveDev &&
+                (!knownDevice.HasValue || OpticsCacheSync.DeviceProfilesDiffer(knownDevice.Value, liveDev)))
+            {
+                knownDevice = liveDev;
+                PublishStatus(CurrentStatus with
+                {
+                    HeadsetModel = liveDev.Model,
+                    ControllerFamily = OpticsCacheSync.FamilyWireName(liveDev.Family),
+                    InteractionProfile = liveDev.InteractionProfile,
+                    TargetFps = streamer.TargetFps,
+                });
+            }
+
+            var startedFrame = Stopwatch.GetTimestamp();
+            var stats = streamer.SendOneFrame();
+            if (stats is not null)
+            {
+                var deliveredTick = Stopwatch.GetTimestamp();
+                if (lastDeliveredTick != 0)
+                {
+                    var gapMs = (deliveredTick - lastDeliveredTick) * 1000.0 / Stopwatch.Frequency;
+                    if (gapMs > maxFrameGapMs) maxFrameGapMs = gapMs;
+                }
+                lastDeliveredTick = deliveredTick;
+                frames++;
+                totalDatagrams += stats.Value.Datagrams;
+                totalWireBytes += stats.Value.WireBytes;
+                captureMs += stats.Value.CaptureMs;
+                convertMs += stats.Value.ConvertMs;
+                encodeMs += stats.Value.EncodeMs;
+                gameMs += stats.Value.GameMs;
+                driverMs += stats.Value.DriverMs;
+                handoffMs += stats.Value.HandoffMs;
+                sendMs += stats.Value.SendMs;
+                if (stats.Value.GameMs > maxGameMs) maxGameMs = stats.Value.GameMs;
+                if (stats.Value.DriverMs > maxDriverMs) maxDriverMs = stats.Value.DriverMs;
+                if (stats.Value.HandoffMs > maxHandoffMs) maxHandoffMs = stats.Value.HandoffMs;
+                if (stats.Value.CaptureMs > maxCaptureMs) maxCaptureMs = stats.Value.CaptureMs;
+                if (stats.Value.ConvertMs > maxConvertMs) maxConvertMs = stats.Value.ConvertMs;
+                if (stats.Value.EncodeMs > maxEncodeMs) maxEncodeMs = stats.Value.EncodeMs;
+                if (stats.Value.SendMs > maxSendMs) maxSendMs = stats.Value.SendMs;
+                if (stats.Value.PoseAgeCapMs > 0)
+                {
+                    poseAgeSumMs += stats.Value.PoseAgeCapMs;
+                    poseSubSumMs += stats.Value.PoseToSubMs;
+                    poseAgeCount++;
+                    if (stats.Value.PoseAgeCapMs > poseAgeMaxMs) poseAgeMaxMs = stats.Value.PoseAgeCapMs;
+                    if (stats.Value.PoseToSubMs > poseSubMaxMs) poseSubMaxMs = stats.Value.PoseToSubMs;
+                }
+                totalEncodedBytes += stats.Value.EncodedBytes;
+                if (stats.Value.FocusDatagrams > 0 || stats.Value.PeriphDatagrams > 0)
+                {
+                    encFocusSumMs += stats.Value.EncFocusMs;
+                    if (stats.Value.EncFocusMs > encFocusMaxMs) encFocusMaxMs = stats.Value.EncFocusMs;
+                    focusPktsSum += stats.Value.FocusDatagrams;
+                    periphPktsSum += stats.Value.PeriphDatagrams;
+                    fovStatCount++;
+                }
+                if (streamer.LogLevel == StreamerLogLevel.Debug)
+                {
+                    var periodMs = 1000.0 / Math.Max(1, streamer.TargetFps);
+                    var isAnchor = frames == 1 || frames % 360 == 0;
+                    var isAnomaly = stats.Value.GameMs > periodMs * 1.15 ||
+                                    (stats.Value.EncodeMs + stats.Value.SendMs) > periodMs * 0.85 ||
+                                    stats.Value.SendMs > 3.5 ||
+                                    stats.Value.PoseAgeCapMs > periodMs * 1.8;
+                    if (isAnchor || (isAnomaly && (deliveredTick - lastTraceTick) * 1000.0 / Stopwatch.Frequency >= 500.0))
+                    {
+                        lastTraceTick = deliveredTick;
+                        EmitLog(
+                            $"        [diag pc-trace] wire={stats.Value.WireFrameIndex} pose={stats.Value.PoseId} " +
+                            $"game={stats.Value.GameMs:F2} drv={stats.Value.DriverMs:F2} wait={stats.Value.HandoffMs:F2} " +
+                            $"sub={stats.Value.PoseToSubMs:F2} age={stats.Value.PoseAgeCapMs:F2} " +
+                            $"focEnc={stats.Value.EncFocusMs:F2} enc={stats.Value.EncodeMs:F2} tx={stats.Value.SendMs:F2} " +
+                            $"kb={stats.Value.EncodedBytes / 1024} pkts={stats.Value.FocusDatagrams}/{stats.Value.PeriphDatagrams}");
+                    }
+                }
+            }
+            else
+            {
+                noFrame++;
+            }
+
+            var now = Stopwatch.GetTimestamp();
+            var sinceReport = (now - lastReport) / (double)Stopwatch.Frequency;
+            if (sinceReport >= 1.0)
+            {
+                if (options.Source == FrameSource.Vr && Volatile.Read(ref vrServerExited) != 0)
+                {
+                    EmitLog("  SteamVR exited; stopping stream.");
+                    break;
+                }
+                var fps = (frames - lastFrames) / sinceReport;
+                var meanMbps = (totalWireBytes - lastWireBytes) * 8.0 / sinceReport / 1e6;
+                lastWireBytes = totalWireBytes;
+                var windowFrames = Math.Max(1, (int)(frames - lastFrames));
+                var capMs = (captureMs - prevCaptureMs) / windowFrames;
+                var convMs = (convertMs - prevConvertMs) / windowFrames;
+                var encMs = (encodeMs - prevEncodeMs) / windowFrames;
+                var gMs = (gameMs - prevGameMs) / windowFrames;
+                var dMs = (driverMs - prevDriverMs) / windowFrames;
+                var hMs = (handoffMs - prevHandoffMs) / windowFrames;
+                var sMs = (sendMs - prevSendMs) / windowFrames;
+                prevCaptureMs = captureMs;
+                prevConvertMs = convertMs;
+                prevEncodeMs = encodeMs;
+                prevGameMs = gameMs;
+                prevDriverMs = driverMs;
+                prevHandoffMs = handoffMs;
+                prevSendMs = sendMs;
+
+                var pipelineMs = capMs + convMs + encMs;
+                var windowNoFrame = noFrame - lastNoFrame;
+                var idle = windowNoFrame > Math.Max(1, frames - lastFrames);
+                var head = streamer.Tracking.LatestHead;
+                var elapsedSec = (now - started) / (double)Stopwatch.Frequency;
+                var rejected = streamer.TakeRejectedFragments();
+                var skippedNow = streamer.DriverFramesSkipped;
+                var skippedDelta = skippedNow - lastSkipped;
+                lastSkipped = skippedNow;
+                var (fwdMean, fwdMax, fwdCount) = streamer.TakePoseForwardStats();
+
+                string trackingText = head.HasValue
+                    ? $"   pose {head.Value.PoseId} ({head.Value.PositionX:F2}, {head.Value.PositionY:F2}, {head.Value.PositionZ:F2})"
+                    : (streamer.TrackingDatagramsSeen == 0
+                        ? "   pose none (no datagrams on the video socket)"
+                        : $"   pose none ({streamer.TrackingDatagramsSeen} datagrams, {streamer.TrackingDatagramsRejected} rejected)");
+
+                var line =
+                    $"  {fps,5:F1} fps   {meanMbps,6:F0} Mbps mean   frames {frames}   " +
+                    $"cap {capMs:F1} {stageLabel} {convMs:F1} enc {encMs:F1} ms   " +
+                    $"pipeline {pipelineMs:F1} ms   {elapsedSec:F0}s" +
+                    (idle ? "   idle" : string.Empty) + trackingText +
+                    (rejected > 0 ? $"   SEND DROPS {rejected}" : string.Empty);
+                EmitLog(line);
+
+                if (options.Source == FrameSource.Vr)
+                {
+                    var pcTotal = gMs + dMs + hMs + capMs + convMs + encMs + sMs;
+                    EmitLog(
+                        $"        game {gMs:F1}  driver {dMs:F1}  wait {hMs:F1}  " +
+                        $"cap {capMs:F1}  conv {convMs:F1}  enc {encMs:F1}  send {sMs:F1} ms" +
+                        $"   PC total {pcTotal:F1} ms   abr {streamer.ActiveBitrateMbps:F0}/{streamer.ConfiguredBitrateMbps} Mbps");
+                    EmitLog(
+                        $"        cadence: driver frames skipped {skippedDelta}  " +
+                        $"poses to driver {fwdCount / sinceReport:F1}/s  " +
+                        $"pose forward mean {fwdMean:F1} max {fwdMax:F1} ms");
+                }
+
+                var (pacerDiag, fbDiag) = streamer.TakeDiagnostics();
+                var poseAgeMean = poseAgeCount > 0 ? poseAgeSumMs / poseAgeCount : 0.0;
+                var poseSubMean = poseAgeCount > 0 ? poseSubSumMs / poseAgeCount : 0.0;
+                var meanFrameKb = totalEncodedBytes / 1024.0 / windowFrames;
+                if (streamer.LogLevel == StreamerLogLevel.Debug)
+                {
+                    var fovText = fovStatCount > 0
+                        ? $" | encFoc {encFocusSumMs / fovStatCount:F1}/{encFocusMaxMs:F1}ms pkts {(double)focusPktsSum / fovStatCount:F0}/{(double)periphPktsSum / fovStatCount:F0}"
+                        : string.Empty;
+                    EmitLog(
+                        $"        debug host: max(ms) game {maxGameMs:F1} drv {maxDriverMs:F1} wait {maxHandoffMs:F1} " +
+                        $"cap {maxCaptureMs:F1} conv {maxConvertMs:F1} enc {maxEncodeMs:F1} send {maxSendMs:F1} " +
+                        $"gap {maxFrameGapMs:F1} | noFrame {windowNoFrame} | poseSub {poseSubMean:F1}/{poseSubMaxMs:F1}ms poseAge {poseAgeMean:F1}/{poseAgeMaxMs:F1}ms size {meanFrameKb:F0}KB{fovText}");
+                    EmitLog(
+                        $"        debug net : pacer qMax {pacerDiag.QueueDepthMax} acqStalls {pacerDiag.AcquireStallCount} " +
+                        $"({pacerDiag.AcquireWaitMaxMs:F1}ms) pacerSendMax {pacerDiag.FrameSendMaxMs:F1}ms " +
+                        $"paceWait {pacerDiag.SubmitToSentMeanMs:F1}/{pacerDiag.SubmitToSentMaxMs:F1}ms " +
+                        $"paceOver {pacerDiag.PacingOverrunCount} | fb({fbDiag.Count}) " +
+                        $"qDelay {fbDiag.QDelayMeanMs:F1}/{fbDiag.QDelayMaxMs:F1}ms minRtt {fbDiag.MinRttMs:F1} pcWork {fbDiag.SmoothedPcWorkMs:F1} " +
+                        $"pace {fbDiag.PaceScale:F2}(fl {fbDiag.PaceFloor:F2}) fec {fbDiag.FecGroupSize} loss {fbDiag.LossFrames}" +
+                        $"(rep {fbDiag.FecRepaired},burst {fbDiag.MaxBurstLoss}) cRep {fbDiag.ClientRepeats} " +
+                        $"rxSpan {fbDiag.RxSpanMeanMs:F1}ms gap {fbDiag.PktGapMaxMs:F1}ms abrCut {fbDiag.AbrCuts} " +
+                        $"phaseErr {fbDiag.PhaseErrMs:+0.00;-0.00;0.00}ms#{fbDiag.PhaseSeq} mot {fbDiag.MotionScale:F2}");
+                }
+                maxGameMs = maxDriverMs = maxHandoffMs = maxCaptureMs = 0;
+                maxConvertMs = maxEncodeMs = maxSendMs = maxFrameGapMs = 0;
+                poseAgeSumMs = poseAgeMaxMs = 0;
+                poseSubSumMs = poseSubMaxMs = 0;
+                encFocusSumMs = encFocusMaxMs = 0;
+                totalEncodedBytes = focusPktsSum = periphPktsSum = 0;
+                poseAgeCount = fovStatCount = 0;
+
+                TelemetryUpdated?.Invoke(new HostTelemetrySnapshot(
+                    fps, meanMbps, streamer.ActiveBitrateMbps, streamer.ConfiguredBitrateMbps,
+                    capMs, convMs, encMs, sMs, gMs, dMs, hMs, frames, skippedDelta,
+                    fwdMean, fwdMax, fwdCount / sinceReport, rejected,
+                    head.HasValue, head?.PoseId ?? 0,
+                    head?.PositionX ?? 0f, head?.PositionY ?? 0f, head?.PositionZ ?? 0f,
+                    streamer.TrackingDatagramsSeen, streamer.TrackingDatagramsRejected,
+                    idle, elapsedSec, streamer.UsesGpuEncode, options.Source == FrameSource.Vr,
+                    streamer.FoveatedPeriphWidth, streamer.FoveatedPeriphHeight,
+                    streamer.FoveatedFocusWidth, streamer.FoveatedFocusHeight));
+
+                lastReport = now;
+                lastFrames = frames;
+                lastNoFrame = noFrame;
+            }
+
+            if (options.Source == FrameSource.Vr)
+            {
+                if (stats is null) Thread.Yield();
+            }
+            else if (stats is not null)
+            {
+                var liveIntervalMs = 1000.0 / Math.Max(1, streamer.TargetFps);
+                FramePacer.WaitUntil(FramePacer.Deadline(startedFrame, liveIntervalMs));
+            }
+            else
+            {
+                Thread.Sleep(1);
+            }
+        }
+        }
+        finally
+        {
+            vrMonitorCts.Cancel();
+            try { vrMonitorTask?.Wait(500); } catch { }
+        }
+    }
+
+    private static IEnumerable<IPAddress> LocalAddresses()
+    {
+        yield return IPAddress.Loopback;
+        foreach (var address in Dns.GetHostAddresses(Dns.GetHostName()))
+        {
+            if (address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address))
+                yield return address;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Stop();
+    }
+}

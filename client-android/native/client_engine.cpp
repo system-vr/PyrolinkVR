@@ -1,0 +1,3261 @@
+// PyrolinkVR client engine implementation. See client_engine.h for the design.
+#include "client_engine.h"
+#include "clock.h"
+#include "log.h"
+#include "pyrolinkvr_generated.h"
+
+#include <flatbuffers/flatbuffers.h>
+#include <android/log.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sodium.h>
+#include <sys/resource.h>
+
+#include <chrono>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+#define LOG_TAG "PyrolinkClient"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace pyrolinkvr {
+namespace {
+
+double NowMs() { return SteadyNowMs(); }
+int64_t NowNs() { return SteadyNowNs(); }
+
+} // namespace
+
+void ClientEngine::Start(const std::string& host_ip, int port, void* application_vm,
+                         void* application_activity, int req_height, int req_refresh_hz) {
+    StartLobby(host_ip, port, application_vm, application_activity, req_height, req_refresh_hz, true);
+}
+
+void ClientEngine::StartLobby(const std::string& host_ip, int port, void* application_vm,
+                              void* application_activity, int req_height, int req_refresh_hz,
+                              bool auto_connect) {
+    if (session_active_.load()) return;
+    application_vm_ = application_vm;
+    application_activity_ = application_activity;
+    req_height_ = req_height;
+    req_refresh_hz_ = req_refresh_hz;
+    stop_requested_.store(false);
+    lobby_.InitSession(host_ip, port, req_height, req_refresh_hz, floor_target_cm_, !auto_connect);
+    CLOG("StartLobby: host=%s port=%d reqHeight=%d reqHz=%d autoConnect=%d",
+         host_ip.c_str(), port, req_height_, req_refresh_hz_, (int)auto_connect);
+    {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_ = ClientStats{};
+        stats_.state = auto_connect ? "connecting" : "lobby";
+    }
+    rt_frames_decoded_ = 0;
+    rt_frames_presented_ = 0;
+    rt_frames_dropped_ = 0;
+    rt_frames_repeated_ = 0;
+    rt_decode_ms_ = 0.0;
+    rt_fps_ = 0.0;
+    rt_present_fps_ = 0.0;
+    rt_repeat_percent_ = 0.0;
+    if (thread_.joinable()) thread_.join();
+    session_active_.store(true);
+    thread_ = std::thread([this, host_ip, port, auto_connect] {
+        EngineMainLoop(host_ip, port, auto_connect);
+        session_active_.store(false);
+    });
+}
+
+void ClientEngine::ConnectFromLobby(const std::string& host_ip, int port,
+                                    int req_height, int req_refresh_hz, int floor_target_cm) {
+    StopSpeedTest(true);
+    CLOG("ConnectFromLobby: host=%s port=%d reqHeight=%d reqHz=%d floorCm=%d",
+         host_ip.c_str(), port, req_height, req_refresh_hz, floor_target_cm);
+    lobby_.QueueConnect(host_ip, port, req_height, req_refresh_hz, floor_target_cm);
+    {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_.last_error.clear();
+        stats_.state = "connecting";
+    }
+}
+
+void ClientEngine::RecenterLobby() {
+    lobby_.RequestRecenter();
+}
+
+void ClientEngine::UpdateLobbyPixels(const uint8_t* rgba, size_t byte_len) {
+    vortex_.UpdatePanelPixels(rgba, byte_len);
+}
+
+ClientEngine::LobbyInputState ClientEngine::GetLobbyInput() const {
+    return lobby_.GetInput();
+}
+
+void ClientEngine::StartSpeedTest(const std::string& host_ip, int port, int duration_ms, int max_mbps) {
+    SetState("speedtest");
+    speed_test_.Start(host_ip, port, duration_ms, max_mbps, stop_requested_);
+}
+
+void ClientEngine::StopSpeedTest(bool exit_ui_mode) {
+    const bool exited_from_active = speed_test_.Stop(exit_ui_mode);
+    if (exited_from_active && !stop_requested_.load()) {
+        std::lock_guard<std::mutex> slk(stats_mutex_);
+        if (stats_.state == "speedtest") stats_.state = "lobby";
+    }
+}
+
+ClientEngine::SpeedTestStats ClientEngine::GetSpeedTestStats() const {
+    return speed_test_.GetStats();
+}
+
+void ClientEngine::SetState(const std::string& state) {
+    std::lock_guard<std::mutex> lk(stats_mutex_);
+    stats_.state = state;
+}
+
+void ClientEngine::SetError(const std::string& error) {
+    CLOG("error: %s", error.c_str());
+    std::lock_guard<std::mutex> lk(stats_mutex_);
+    stats_.state = "error";
+    stats_.last_error = error;
+}
+
+void ClientEngine::ReportSessionFailure(const std::string& reason) {
+    if (session_return_to_lobby_ && !stop_requested_.load() && !xr_.session_lost()) {
+        CLOG("session ending, returning to lobby: %s", reason.c_str());
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_.state = "returning";
+        stats_.last_error = reason;
+        return;
+    }
+    SetError(reason);
+}
+
+void ClientEngine::CleanupStreamSessionResources() {
+    std::lock_guard<std::mutex> lk(lifecycle_mutex_);
+    running_.store(false);
+    ready_cv_.notify_all();
+    presenter_.AbortDrawWaits();
+    decode_worker_.Stop();
+    if (rx_thread_.joinable()) rx_thread_.join();
+    vortex_sfx_active_.store(false, std::memory_order_release);
+    presenter_.SetWhiteFade(0.0f);
+    presenter_.Shutdown();
+    mic_.Stop();
+    audio_.Stop();
+    for (int v = 0; v < 4; v++) {
+        if (decoders_[v]) { pyrowave_decoder_destroy(decoders_[v]); decoders_[v] = nullptr; }
+    }
+    if (codec_device_) { pyrowave_device_destroy(codec_device_); codec_device_ = nullptr; }
+    if (sock_ >= 0) { close(sock_); sock_ = -1; }
+}
+
+void ClientEngine::Stop() {
+    CLOG("Stop requested");
+    stop_requested_.store(true);
+    StopSpeedTest(true);
+    running_.store(false);
+    ready_cv_.notify_all();
+    presenter_.AbortDrawWaits();
+    decode_worker_.Stop();
+    if (rx_thread_.joinable()) rx_thread_.join();
+    if (thread_.joinable()) thread_.join();
+    CleanupStreamSessionResources();
+    vortex_.Shutdown();
+    xr_.Shutdown();
+    session_active_.store(false);
+    SetState("idle");
+}
+
+ClientStats ClientEngine::GetStats() const {
+    std::lock_guard<std::mutex> lk(stats_mutex_);
+    return stats_;
+}
+
+void ClientEngine::ResetStreamSessionState() {
+    for (auto& s : slots_) {
+        s.frame_index = UINT32_MAX;
+        s.seq_order = 0;
+        s.first_pkt_ms = 0.0;
+        s.first_focus_pkt_ms = 0.0;
+        s.first_periph_pkt_ms = 0.0;
+        s.last_pkt_ms = 0.0;
+        s.focus_ready_ms = 0.0;
+        s.max_pkt_gap_ms = 0.0;
+        s.fec_repairs = 0;
+        s.completed = false;
+        s.staged.frame_index = UINT32_MAX;
+        s.staged.ready_ms = 0.0;
+        for (int k = 0; k < 4; k++) {
+            s.staged.view_bytes[k] = 0;
+            s.view_copied[k] = false;
+            s.views[k].Reset(UINT32_MAX, 0);
+        }
+    }
+    next_slot_seq_ = 0;
+    decoded_frame_ = UINT32_MAX;
+    {
+        std::lock_guard<std::mutex> lk(ready_mutex_);
+        ready_queue_.clear();
+        ready_pool_.clear();
+    }
+    have_decoded_frame_ = false;
+    last_video_ms_.store(0.0);
+    rx_last_any_ms_.store(0.0);
+    rx_datagrams_.store(0);
+    rx_rejected_.store(0);
+    rx_completed_skips_.store(0);
+    rx_retired_skips_.store(0);
+    rx_audio_pkts_.store(0);
+    rx_ctrl_pkts_.store(0);
+    rx_last_frame_idx_.store(0);
+    video_peer_known_.store(false);
+    next_pose_id_ = 1;
+    for (auto& slot : pose_ring_) slot.pose_id = 0;
+    pose_history_count_ = 0;
+    oldest_pose_id_ = 0;
+    newest_pose_id_ = 0;
+    displayed_pose_id_ = 0;
+    logged_pose_match_ = false;
+    pose_matches_ = 0;
+    pose_fallbacks_ = 0;
+    last_sent_pose_id_ = 0;
+    space_generation_ = 0;
+    hud_.ResetSession();
+    prev_both_sticks_ = false;
+    feedback_.ResetSession();
+    fec_repairs_total_.store(0);
+    last_wake_ms_ = 0.0;
+    last_wake_ns_ = 0;
+    display_deadline_ms_ = 0.0;
+    natural_wake_slack_ms_ = 0.0;
+    mid_pose_wake_ms_ = 0.0;
+    sub_poses_sent_ = 0;
+    predecoded_hits_ = 0;
+    inline_decode_hits_ = 0;
+    for (auto& b : arr_hist_) b = 0;
+    near_miss_repeats_ = 0;
+    last_repeat_wake_ms_ = -1.0;
+    lead_sum_ms_ = 0.0;
+    lead_count_ = 0;
+    hud_lead_ema_ms_ = -1.0;
+    hud_rx_span_ema_ms_ = 0.0;
+    slack_sum_ms_ = 0.0;
+    slack_min_ms_ = 1e9;
+    slack_max_ms_ = 0.0;
+    slack_rem_sum_ms_ = 0.0;
+    slack_count_ = 0;
+    prev_wake_ms_ = 0.0;
+    pose_rtt_min_ms_ = 1e9;
+    lead_min_ms_ = 1e9;
+    lead_max_ms_ = -1e9;
+    repeat_decoding_ = 0;
+    repeat_no_frame_ = 0;
+    repeat_in_flight_age_sum_ms_ = 0.0;
+    repeat_in_flight_age_max_ms_ = 0.0;
+    wait_period_min_ms_ = 1e9;
+    wait_period_max_ms_ = 0.0;
+    wait_ms_max_ = 0.0;
+    present_ms_max_ = 0.0;
+    gpu_decode_max_ms_ = 0.0;
+    gpu_decode_sum_ms_ = 0.0;
+    gpu_draw_max_ms_ = 0.0;
+    gpu_draw_sum_ms_ = 0.0;
+    gpu_stat_count_ = 0;
+    decode_wall_sum_ms_ = 0.0;
+    decode_wall_max_ms_ = 0.0;
+    rx_span_sum_ms_ = 0.0;
+    rx_span_max_ms_ = 0.0;
+    rx_focus_sum_ms_ = 0.0;
+    rx_focus_max_ms_ = 0.0;
+    rx_pkt_gap_max_ms_ = 0.0;
+    last_diag_log_ms_ = 0.0;
+    last_trace_log_ms_ = 0.0;
+    dec_q_sum_ms_ = 0.0;
+    dec_q_max_ms_ = 0.0;
+    stage_count_ = 0;
+    pred_sum_ms_ = 0.0;
+    pred_max_ms_ = 0.0;
+    pred_count_ = 0;
+    predecoded_focus_hits_ = 0;
+    pending_focus_.valid = false;
+    pending_focus_.frame_index = UINT32_MAX;
+    pending_periph0_.valid = false;
+    pending_periph0_.frame_index = UINT32_MAX;
+    fec_repairs_reported_ = 0;
+    evicted_incomplete_reported_ = 0;
+    evict_focus_reported_ = 0;
+    evict_periph_reported_ = 0;
+    evict_expired_reported_ = 0;
+    skipped_newer_reported_ = 0;
+    skipped_gap_reported_ = 0;
+    mailbox_overwritten_reported_ = 0;
+    last_log_seq_ = 0;
+    debug_log_.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(exit_mutex_);
+        exit_error_.clear();
+    }
+    smoothed_rtt_ms_ = 45.0;
+    jitter_ctrl_.Reset();
+    ready_keep_depth_.store(1, std::memory_order_relaxed);
+    frames_superseded_.store(0);
+    evict_missing_focus_.store(0);
+    evict_missing_periph_.store(0);
+    evict_expired_.store(0);
+    frames_skipped_newer_.store(0);
+    frames_skipped_gap_.store(0);
+    current_repeat_run_ = 0;
+    max_repeat_run_ = 0;
+    pose_rtt_sum_ms_ = 0.0;
+    pose_rtt_max_ms_ = 0.0;
+    pose_rtt_count_ = 0;
+    last_ping_ms_ = 0.0;
+    ping_seq_ = 0;
+    ping_rtt_ms_.store(0.0, std::memory_order_relaxed);
+    ping_min_rtt_ms_.store(0.0, std::memory_order_relaxed);
+    device_profile_sent_ = false;
+    {
+        std::lock_guard<std::mutex> hlk(haptic_mutex_);
+        pending_haptics_[0] = {};
+        pending_haptics_[1] = {};
+    }
+}
+
+void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_port, bool auto_connect) {
+    std::string error;
+    if (!xr_.CreateInstanceAndSystem(application_vm_, application_activity_, error)) {
+        SetError("XrInstance: " + error); return;
+    }
+    CLOG("XrInstance + system ok");
+    if (!xr_.CreateVulkanDevice(error)) {
+        SetError("XrVulkanDevice: " + error); xr_.Shutdown(); return;
+    }
+    CLOG("XrVulkanDevice ok");
+    if (!xr_.InitSession(error)) {
+        SetError("XrSession: " + error); xr_.Shutdown(); return;
+    }
+    CLOG("XrSession init ok");
+    if (req_refresh_hz_ > 0) {
+        xr_.RequestRefreshRate(float(req_refresh_hz_));
+    }
+
+    {
+        std::string vortex_err;
+        vortex_.SetQueueMutex(&presenter_.queue_mutex());
+        xr_.SetQueueMutex(&presenter_.queue_mutex());
+        if (!vortex_.Init(xr_.vk_physical(), xr_.vk_device(), xr_.queue_family(),
+                          xr_.queue(), (VkFormat)xr_.swapchain_format(),
+                          xr_.has_foveation_fdm(), vortex_err)) {
+            CLOG("vortex: bridge renderer disabled (%s)", vortex_err.c_str());
+        }
+    }
+
+    lobby_.ResetBackdropClock();
+    bool first_auto = auto_connect;
+
+    while (!stop_requested_.load()) {
+        bool do_connect = false;
+        std::string host = initial_host;
+        int port = initial_port;
+        if (first_auto) {
+            first_auto = false;
+            do_connect = true;
+            connect_from_lobby_ = false;
+        } else {
+            LobbyPresenter::ConnectRequest req{};
+            if (lobby_.TryConsumePendingConnect(req)) {
+                do_connect = true;
+                connect_from_lobby_ = true;
+                host = req.host;
+                port = req.port;
+                req_height_ = req.height;
+                req_refresh_hz_ = req.hz;
+                floor_target_cm_ = req.floor_cm;
+            }
+        }
+
+        if (do_connect) {
+            xr_.set_floor_target_cm(floor_target_cm_);
+            if (req_refresh_hz_ > 0) {
+                xr_.RequestRefreshRate(float(req_refresh_hz_));
+            }
+            bool xr_lost = false;
+            RunConnectSession(host, port, !auto_connect, xr_lost);
+            CleanupStreamSessionResources();
+            xr_.EndFrame(false);
+            if (stop_requested_.load() || xr_lost || xr_.session_lost() || auto_connect) {
+                break;
+            }
+            if (!vortex_.is_ready()) {
+                std::string vortex_err;
+                if (!vortex_.Init(xr_.vk_physical(), xr_.vk_device(), xr_.queue_family(),
+                                  xr_.queue(), (VkFormat)xr_.swapchain_format(),
+                                  xr_.has_foveation_fdm(), vortex_err)) {
+                    CLOG("vortex: bridge renderer re-init failed (%s)", vortex_err.c_str());
+                    SetError("vortex re-init failed: " + vortex_err);
+                    break;
+                }
+                CLOG("vortex: re-initialized for in-VR lobby return");
+            }
+            vortex_yaw_inited_ = false;
+            // Return cleanly inside VR back to the setup panel with the disconnect reason visible.
+            lobby_.EnterLobby();
+            SetState("lobby");
+            continue;
+        }
+
+        const bool speed_test_mode = speed_test_.ui_active();
+        const double speed_test_start = speed_test_.vortex_start_ms();
+        auto render_vortex = [this](float white_fade, bool lobby_backdrop,
+                                    const VortexRenderer::OverlayQuad* e0, uint32_t c0,
+                                    const VortexRenderer::OverlayQuad* e1, uint32_t c1,
+                                    double custom_start, float custom_intensity) {
+            return RenderVortexFrame(white_fade, lobby_backdrop, e0, c0, e1, c1,
+                                     custom_start, custom_intensity);
+        };
+        if (!lobby_.RenderFrame(xr_, vortex_.is_ready(), speed_test_mode, speed_test_start, render_vortex)) {
+            if (xr_.session_lost()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    StopSpeedTest(true);
+    lobby_.ExitLobby();
+    vortex_.Shutdown();
+    xr_.Shutdown();
+    audio_.Stop();
+    if (!stop_requested_.load() && GetStats().state != "error") {
+        SetState("idle");
+    }
+}
+
+bool ClientEngine::OpenSessionSocket() {
+    // --- handshake socket (also receives video) ---
+    sock_ = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock_ < 0) { ReportSessionFailure("socket() failed"); return false; }
+    int rcvbuf = 32 << 20;
+    setsockopt(sock_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    int ip_tos = 0xB8;
+    setsockopt(sock_, IPPROTO_IP, IP_TOS, &ip_tos, sizeof(ip_tos));
+    int so_prio = 6;
+    setsockopt(sock_, SOL_SOCKET, SO_PRIORITY, &so_prio, sizeof(so_prio));
+    int sndbuf = 1 << 20;
+    setsockopt(sock_, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = INADDR_ANY;
+    local.sin_port = 0;
+    if (bind(sock_, (sockaddr*)&local, sizeof(local)) < 0) {
+        ReportSessionFailure("bind() failed"); return false;
+    }
+
+    vortex_start_ms_ = NowMs();
+    vortex_yaw_inited_ = false;
+    vortex_yaw_inv_[0] = vortex_yaw_inv_[1] = vortex_yaw_inv_[2] = 0.0f;
+    vortex_yaw_inv_[3] = 1.0f;
+    vortex_audio_.Reset();
+    transition_phase_ = TransitionPhase::Connecting;
+    transition_phase_start_ms_ = vortex_start_ms_;
+    last_vortex_audio_ms_ = 0.0;
+    vortex_sfx_active_.store(true, std::memory_order_release);
+    SetState("connecting");
+    PumpVortexAudio();
+    return true;
+}
+
+bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool& out_xr_lost) {
+    auto capture_optics = [&]() -> HandshakeOptics {
+        HandshakeOptics opt{};
+        if (!xr_.have_pose || std::fabs(xr_.eye_fov[0].angleRight) <= 0.01f) return opt;
+        opt.fov0[0] = xr_.eye_fov[0].angleLeft;
+        opt.fov0[1] = xr_.eye_fov[0].angleRight;
+        opt.fov0[2] = xr_.eye_fov[0].angleUp;
+        opt.fov0[3] = xr_.eye_fov[0].angleDown;
+        opt.fov1[0] = xr_.eye_fov[1].angleLeft;
+        opt.fov1[1] = xr_.eye_fov[1].angleRight;
+        opt.fov1[2] = xr_.eye_fov[1].angleUp;
+        opt.fov1[3] = xr_.eye_fov[1].angleDown;
+        auto norm_q = [](const XrQuaternionf& q) -> XrQuaternionf {
+            const float n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+            return (n > 1e-6f) ? XrQuaternionf{q.x / n, q.y / n, q.z / n, q.w / n}
+                               : XrQuaternionf{0.0f, 0.0f, 0.0f, 1.0f};
+        };
+        const XrQuaternionf head = norm_q(xr_.head_pose.orientation);
+        const XrQuaternionf head_inv{-head.x, -head.y, -head.z, head.w};
+        for (int e = 0; e < 2; ++e) {
+            const XrQuaternionf eye_q = norm_q(xr_.eye_view(e).orientation);
+            const XrQuaternionf rel = norm_q({
+                head_inv.w * eye_q.x + head_inv.x * eye_q.w + head_inv.y * eye_q.z - head_inv.z * eye_q.y,
+                head_inv.w * eye_q.y - head_inv.x * eye_q.z + head_inv.y * eye_q.w + head_inv.z * eye_q.x,
+                head_inv.w * eye_q.z + head_inv.x * eye_q.y - head_inv.y * eye_q.x + head_inv.z * eye_q.w,
+                head_inv.w * eye_q.w - head_inv.x * eye_q.x - head_inv.y * eye_q.y - head_inv.z * eye_q.z,
+            });
+            float* dst = (e == 0) ? opt.rel_rot0 : opt.rel_rot1;
+            dst[0] = rel.w; dst[1] = rel.x; dst[2] = rel.y; dst[3] = rel.z;
+        }
+        if (xr_.eyes_positioned) {
+            const XrVector3f p0 = xr_.eye_position[0];
+            const XrVector3f p1 = xr_.eye_position[1];
+            const float dx = p1.x - p0.x, dy = p1.y - p0.y, dz = p1.z - p0.z;
+            const float sep = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (sep >= 0.005f && sep <= 0.2f) opt.ipd_meters = sep;
+        }
+        opt.refresh_hz = xr_.refresh_hz() > 1.0f ? xr_.refresh_hz() : float(req_refresh_hz_);
+        opt.valid = true;
+        return opt;
+    };
+
+    // Briefly pump OpenXR frames so session transitions to FOCUSED, applies any requested
+    // refresh rate, and populates eye_fov + eye_views before the initial ClientHello.
+    HandshakeOptics optics{};
+    uint32_t vortex_ok = 0, vortex_no_render = 0, vortex_fail = 0, vortex_not_ready = 0;
+    auto pump_vortex_step = [&](bool sleep_if_not_ready) -> bool {
+        PumpVortexAudio();
+        bool should_render = false;
+        if (xr_.WaitForFrame(should_render)) {
+            if (!should_render) {
+                vortex_no_render++;
+                xr_.EndFrame(false);
+            } else if (!vortex_.is_ready() || !RenderVortexFrame()) {
+                vortex_fail++;
+                xr_.EndFrame(false);
+            } else {
+                vortex_ok++;
+            }
+            return true;
+        }
+        vortex_not_ready++;
+        if (sleep_if_not_ready) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+
+    const double probe_deadline = NowMs() + 1800.0;
+    double first_pose_ms = 0.0;
+    while (NowMs() < probe_deadline && !stop_requested_.load()) {
+        if (pump_vortex_step(true)) {
+            optics = capture_optics();
+            if (optics.valid) {
+                if (first_pose_ms <= 0.0) first_pose_ms = NowMs();
+                const bool hz_ready = req_refresh_hz_ <= 0 ||
+                    (xr_.refresh_hz() > 1.0f && std::fabs(xr_.refresh_hz() - float(req_refresh_hz_)) < 2.0f);
+                if (xr_.eyes_positioned && (hz_ready || NowMs() - first_pose_ms >= 250.0)) break;
+                if (NowMs() - first_pose_ms >= 400.0) break;
+            }
+        }
+    }
+    if (stop_requested_.load()) { out_xr_lost = xr_.session_lost(); return false; }
+    CLOG("hello optics: valid=%d ipd=%.4f hz=%.1f fovL=(%.3f,%.3f,%.3f,%.3f) rotL=(%.4f,%.4f,%.4f,%.4f)",
+         (int)optics.valid, optics.ipd_meters, optics.refresh_hz,
+         optics.fov0[0], optics.fov0[1], optics.fov0[2], optics.fov0[3],
+         optics.rel_rot0[0], optics.rel_rot0[1], optics.rel_rot0[2], optics.rel_rot0[3]);
+
+    sockaddr_in host{};
+    host.sin_family = AF_INET;
+    host.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, host_ip.c_str(), &host.sin_addr);
+    peer_ = host;
+
+    auto family_to_wire = [](const std::string& fam) -> uint8_t {
+        using CF = PyrolinkVR::Protocol::ControllerFamily;
+        if (fam == "Quest1") return uint8_t(CF::Quest1);
+        if (fam == "Quest2") return uint8_t(CF::Quest2);
+        if (fam == "Quest3") return uint8_t(CF::Quest3);
+        if (fam == "Quest3S") return uint8_t(CF::Quest3S);
+        if (fam == "QuestPro") return uint8_t(CF::QuestPro);
+        if (fam == "PlayForDreamMR") return uint8_t(CF::PlayForDreamMR);
+        if (fam == "PicoNeo3") return uint8_t(CF::Pico3);
+        if (fam == "Pico4") return uint8_t(CF::Pico4);
+        if (fam == "Pico4Ultra") return uint8_t(CF::Pico4Ultra);
+        if (fam == "ViveFocus") return uint8_t(CF::ViveFocus);
+        return uint8_t(CF::Generic);
+    };
+
+    auto build_device_profile = [&]() -> HandshakeDeviceProfile {
+        xr_.RefreshActiveInteractionProfile();
+        const auto& tr = xr_.device_traits();
+        HandshakeDeviceProfile p{};
+        p.family = family_to_wire(tr.controller_family);
+        p.prefer_stage_space = tr.prefer_stage_space;
+        auto copy_str = [](char* dst, size_t n, const std::string& src) {
+            std::memset(dst, 0, n);
+            if (!src.empty() && n > 1) {
+                const size_t k = std::min(n - 1, src.size());
+                std::memcpy(dst, src.data(), k);
+            }
+        };
+        copy_str(p.manufacturer, sizeof(p.manufacturer), tr.manufacturer);
+        copy_str(p.model, sizeof(p.model), tr.model);
+        copy_str(p.device, sizeof(p.device), tr.device);
+        copy_str(p.runtime_name, sizeof(p.runtime_name), tr.runtime_name);
+        copy_str(p.interaction_profile, sizeof(p.interaction_profile), tr.active_interaction_profile);
+        return p;
+    };
+
+    own_keys_ = GenerateKeyPair();
+    uint8_t hello[kHandshakeSize + kHandshakeOpticsExtra + kHandshakeDeviceExtra];
+    size_t hello_len = kHandshakeSize;
+    HandshakeDeviceProfile dev_profile = build_device_profile();
+    auto rebuild_hello = [&]() {
+        dev_profile = build_device_profile();
+        if (optics.valid) {
+            WriteHandshakeWithOpticsAndDevice(
+                hello, own_keys_.public_key.data(), req_refresh_hz_, req_height_, optics, dev_profile);
+            hello_len = sizeof(hello);
+        } else {
+            WriteHandshakeWithDevice(
+                hello, own_keys_.public_key.data(), req_refresh_hz_, req_height_, dev_profile);
+            hello_len = kHandshakeSize + kHandshakeDeviceExtra;
+        }
+    };
+    rebuild_hello();
+    CLOG("hello device: family=%s mf=%s model=%s dev=%s rt=%s interaction=%s",
+         xr_.device_traits().controller_family.c_str(),
+         dev_profile.manufacturer, dev_profile.model, dev_profile.device,
+         dev_profile.runtime_name, dev_profile.interaction_profile);
+
+    uint8_t peer_public[kKeySize];
+    bool got_reply = false;
+    const double deadline = NowMs() + 45000.0;
+    double last_send_ms = 0.0;
+    while (NowMs() < deadline && !got_reply && !stop_requested_.load()) {
+        PumpVortexAudio();
+        const double now = NowMs();
+        if (now - last_send_ms >= 250.0) {
+            sendto(sock_, hello, hello_len, 0, (sockaddr*)&host, sizeof(host));
+            last_send_ms = now;
+        }
+        // Keep pumping OpenXR frames non-blockingly while waiting (e.g. while PC restarts SteamVR)
+        // so the headset display stays responsive and we can upgrade optics if they just arrived.
+        if (pump_vortex_step(true)) {
+            if (!optics.valid || (!xr_.eyes_positioned && optics.ipd_meters <= 0.0f)) {
+                const HandshakeOptics updated = capture_optics();
+                if (updated.valid && (!optics.valid || updated.ipd_meters > 0.0f)) {
+                    optics = updated;
+                    rebuild_hello();
+                }
+            }
+        }
+        uint8_t buf[256];
+        for (;;) {
+            sockaddr_in from{};
+            socklen_t fromlen = sizeof(from);
+            const ssize_t n = recvfrom(sock_, buf, sizeof(buf), MSG_DONTWAIT, (sockaddr*)&from, &fromlen);
+            if (n <= 0) break;
+            uint8_t role;
+            int w, h;
+            uint8_t layout = kLayoutMono;
+            uint8_t fx = 35, fy = 35, pp = 30, fm = 100;
+            bool c444 = false;
+            uint8_t extra_flags = 0;
+            if (ReadHandshake(buf, (size_t)n, role, peer_public, w, h, layout, &fx, &fy, &pp, &fm, &c444, &extra_flags) && role == kRoleHostReply) {
+                canvas_width_ = w;
+                canvas_height_ = h;
+                layout_ = layout;
+                focus_x_pct_ = fx;
+                focus_y_pct_ = fy;
+                periph_pct_ = pp;
+                focus_mult_pct_ = fm;
+                chroma444_ = c444;
+                // Bit 4 (0x10) marks extended sharpness bits present; legacy hosts default to compositor filter on.
+                if ((extra_flags & 0x10u) != 0) {
+                    compositor_filter_ = (extra_flags & 0x04u) != 0;
+                    client_luma_sharpen_ = (extra_flags & 0x08u) != 0;
+                } else {
+                    compositor_filter_ = true;
+                    client_luma_sharpen_ = true;
+                }
+                last_sharp_seq_ = 0;
+                got_reply = true;
+                break;
+            }
+        }
+    }
+    if (stop_requested_.load()) { out_xr_lost = xr_.session_lost(); return false; }
+    if (!got_reply) {
+        ReportSessionFailure("no handshake reply from " + host_ip + " (firewall? streamer running --host?)");
+        return false;
+    }
+    // The codec requires even extents for 4:2:0.
+    canvas_width_ &= ~1;
+    canvas_height_ &= ~1;
+    CLOG("handshake ok, canvas %dx%d, layout %s", canvas_width_, canvas_height_,
+         layout_ == kLayoutFoveated ? "foveated streaming stereo"
+         : (layout_ == kLayoutSideBySide ? "side-by-side stereo" : "mono (both eyes same image)"));
+
+    if (!DeriveKeys(own_keys_.private_key.data(), peer_public, own_keys_.public_key.data(),
+                    kSessionId, /*role_is_client=*/true, keys_)) {
+        ReportSessionFailure("key derivation failed"); return false;
+    }
+    // Zero the private key as soon as the session keys exist.
+    sodium_memzero(own_keys_.private_key.data(), own_keys_.private_key.size());
+    CLOG("vortex: handshake frames ok=%u no_render=%u fail=%u not_ready=%u",
+         vortex_ok, vortex_no_render, vortex_fail, vortex_not_ready);
+    return true;
+}
+
+bool ClientEngine::InitStreamingPipeline() {
+    std::string error;
+    auto pump_once = [&]() {
+        PumpVortexAudio();
+        bool should_render = false;
+        if (xr_.WaitForFrame(should_render)) {
+            if (!should_render || !vortex_.is_ready() || !RenderVortexFrame()) {
+                xr_.EndFrame(false);
+            }
+        }
+    };
+
+    pump_once();
+    const double t_codec0 = NowMs();
+    if (!InitCodec(error)) { ReportSessionFailure("InitCodec: " + error); return false; }
+    const double codec_ms = NowMs() - t_codec0;
+    CLOG("InitCodec ok");
+    pump_once();
+
+    const bool fragment = false;
+    const Presenter::Layout pres_layout =
+        layout_ == kLayoutFoveated ? Presenter::Layout::Foveated
+        : (layout_ == kLayoutSideBySide ? Presenter::Layout::SideBySide : Presenter::Layout::Mono);
+    presenter_.set_layout(pres_layout);
+    presenter_.set_chroma444(chroma444_);
+    presenter_.SetLumaSharpen(client_luma_sharpen_);
+    xr_.SetCompositionLayerFilter(compositor_filter_, /*quality=*/true);
+    CLOG("sharpness: compositor_filter=%s client_luma_sharpen=%s",
+         compositor_filter_ ? "on" : "off",
+         client_luma_sharpen_ ? "on" : "off");
+    presenter_.set_foveation_fdm(xr_.has_foveation_fdm());
+    presenter_.set_direct_fdm(xr_.has_nonsub_fdm());
+    if (layout_ == kLayoutFoveated) {
+        presenter_.set_foveated_extents(periph_w_, periph_h_, focus_w_, focus_h_);
+    }
+    const double t_pres0 = NowMs();
+    if (!presenter_.Init(xr_.vk_instance(), xr_.vk_physical(), xr_.vk_device(),
+                         xr_.queue_family(), xr_.queue(),
+                         (VkFormat)xr_.swapchain_format(),
+                         (uint32_t)canvas_width_, (uint32_t)canvas_height_, fragment, error)) {
+        ReportSessionFailure("Presenter: " + error); return false;
+    }
+    const double pres_ms = NowMs() - t_pres0;
+    CLOG("Presenter init ok (%s)",
+         layout_ == kLayoutFoveated ? "foveated" : (layout_ == kLayoutSideBySide ? "stereo" : "mono"));
+    pump_once();
+
+    const int warm_views = (layout_ == kLayoutFoveated) ? 4 : 1;
+    const double t_warm0 = NowMs();
+    VkCommandBuffer warm_cmd = VK_NULL_HANDLE;
+    if (presenter_.BeginDecodeRecording(0, warm_cmd, 0)) {
+        presenter_.RecordBeforeDecode(warm_cmd);
+        pyrowave_gpu_buffers bufs[4];
+        const pyrowave_gpu_buffers* ptrs[4];
+        for (int v = 0; v < warm_views; v++) {
+            bufs[v] = presenter_.slot_buffers(0, v);
+            ptrs[v] = &bufs[v];
+        }
+        pyrowave_device_set_command_buffer(codec_device_, warm_cmd);
+        const pyrowave_result wr = pyrowave_decoder_warmup(decoders_, ptrs, (size_t)warm_views);
+        pyrowave_device_set_command_buffer(codec_device_, VK_NULL_HANDLE);
+        presenter_.RecordAfterDecode(warm_cmd);
+        // Submit warmup asynchronously on queue_ so OpenXR WaitForFrame/EndFrame never stalls
+        // for ~450 ms waiting on shader warmup while the transition vortex is playing.
+        presenter_.SubmitDecodeRecording();
+        CLOG("decoder warmup queued (%d views, res=%d)", warm_views, (int)wr);
+    }
+    const double warm_ms = NowMs() - t_warm0;
+    CLOG("vortex: post-handshake codec=%.0fms pres=%.0fms warm=%.0fms", codec_ms, pres_ms, warm_ms);
+
+    tracking_.Init(sock_, peer_, keys_);
+    CLOG("tracking uplink ready");
+    return true;
+}
+
+bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool return_to_lobby, bool& out_xr_lost) {
+    out_xr_lost = false;
+    session_return_to_lobby_ = return_to_lobby;
+    ResetStreamSessionState();
+
+    if (!OpenSessionSocket()) { session_return_to_lobby_ = false; return false; }
+    if (!ProbeAndHandshake(host_ip, port, out_xr_lost)) { session_return_to_lobby_ = false; return false; }
+    if (!InitStreamingPipeline()) { session_return_to_lobby_ = false; return false; }
+
+    running_.store(true);
+    SetState("streaming");
+    CLOG("streaming");
+    mic_.Start();
+
+    const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
+    DecodeWorker::HostOps worker_ops{};
+    worker_ops.register_thread = [this](uint32_t tid) { xr_.RegisterWorkerThread(tid); };
+    worker_ops.pick_ready_frame = [this, required_views](double wait_ms, uint32_t skip_focus_frame,
+                                                         uint32_t& out_frame, DecodeWorker::ReadyMeta& out_meta,
+                                                         bool& out_skipped) {
+        return PickReadyFrame(wait_ms, required_views, skip_focus_frame,
+                              out_frame, out_meta, out_skipped);
+    };
+    worker_ops.pick_pending_focus = [this, required_views](uint32_t& out_frame, double& out_focus_ready) {
+        return (layout_ == kLayoutFoveated && required_views == 4)
+            ? PickPendingFocus(out_frame, out_focus_ready)
+            : false;
+    };
+    worker_ops.pick_pending_periph0 = [this, required_views](uint32_t expected_frame) {
+        return (layout_ == kLayoutFoveated && required_views == 4)
+            ? PickPendingPeriph0(expected_frame)
+            : false;
+    };
+    worker_ops.needs_foveated_resize = [this, required_views](uint16_t& pw, uint16_t& ph,
+                                                              uint16_t& fw, uint16_t& fh,
+                                                              bool& focus_444) {
+        return NeedsFoveatedResize(required_views, pw, ph, fw, fh, focus_444);
+    };
+    worker_ops.resize_foveated_views = [this](uint16_t pw, uint16_t ph, uint16_t fw, uint16_t fh,
+                                              bool focus_444) {
+        std::string resize_err;
+        if (pw > 0 && ph > 0 && (pw != periph_w_ || ph != periph_h_)) {
+            if (!ResizeFoveatedPair(0, pw, ph, resize_err)) {
+                CLOG("foveated periph resize to %ux%u failed: %s", pw, ph, resize_err.c_str());
+                return false;
+            }
+        }
+        const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+        const bool focus_chroma_changed = (focus_444 != cur_444);
+        if (fw > 0 && fh > 0 && (fw != focus_w_ || fh != focus_h_ || focus_chroma_changed)) {
+            if (focus_chroma_changed) {
+                chroma444_.store(focus_444, std::memory_order_relaxed);
+                presenter_.set_chroma444(focus_444);
+            }
+            if (!ResizeFoveatedPair(2, fw, fh, resize_err, /*force_recreate=*/focus_chroma_changed)) {
+                if (focus_chroma_changed) {
+                    chroma444_.store(cur_444, std::memory_order_relaxed);
+                    presenter_.set_chroma444(cur_444);
+                }
+                CLOG("foveated focus resize to %ux%u (%s) failed: %s",
+                     fw, fh, focus_444 ? "4:4:4" : "4:2:0", resize_err.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+    worker_ops.push_and_record_decode = [this, required_views](uint32_t frame_index, VkCommandBuffer cmd,
+                                                               int plane_slot, int start_view, int view_count,
+                                                               double& out_push, double& out_rec,
+                                                               bool& out_has_focus, float out_focus[2][4]) {
+        return PushAndRecordDecode(frame_index, cmd, plane_slot, required_views, start_view, view_count,
+                                   out_push, out_rec, out_has_focus, out_focus);
+    };
+    worker_ops.record_frame_arrival = [this](uint32_t frame_index, uint64_t& out_pose_id) {
+        RecordFrameArrivalTiming(frame_index, out_pose_id);
+    };
+    worker_ops.on_decode_failed = [this](uint32_t frame_index) {
+        decoded_frame_ = frame_index;
+    };
+
+    if (rx_thread_.joinable()) rx_thread_.join();
+    decode_worker_.Start(presenter_, std::move(worker_ops),
+                         1 - presenter_.active_decode_slot(),
+                         transition_phase_ != TransitionPhase::Connecting);
+    rx_thread_ = std::thread([this] { ReceiveLoop(); });
+
+    while (!stop_requested_.load() && running_.load()) {
+        if (!StreamOnce()) break;
+    }
+    running_.store(false);
+    ready_cv_.notify_all();
+    presenter_.AbortDrawWaits();
+    decode_worker_.Stop();
+    if (rx_thread_.joinable()) rx_thread_.join();
+    CLOG("streaming loop exited");
+
+    out_xr_lost = xr_.session_lost();
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lk(exit_mutex_);
+        err = exit_error_;
+        exit_error_.clear();
+    }
+    if (!err.empty()) {
+        ReportSessionFailure(err);
+    } else if (!stop_requested_.load() && !out_xr_lost) {
+        ReportSessionFailure("disconnected: session ended");
+    }
+    session_return_to_lobby_ = false;
+    return true;
+}
+
+bool ClientEngine::InitCodec(std::string& error) {
+    // Enable FP16 arithmetic across CDF53v2 iDWT and wavelet dequant on Adreno GPUs (~5% faster, verified 0 bands dropped).
+    setenv("PYROWAVE_PRECISION", "0", 1);
+
+    // Share the OpenXR-created Vulkan device rather than creating a separate one. The
+    // create-info pointers must stay valid for the codec device's lifetime (members).
+    codec_queue_.queue = xr_.queue();
+    codec_queue_.familyIndex = xr_.queue_family();
+    codec_queue_.index = 0;
+
+    codec_info_ = {};
+    codec_info_.GetInstanceProcAddr = &vkGetInstanceProcAddr;
+    codec_info_.instance = xr_.vk_instance();
+    codec_info_.physical_device = xr_.vk_physical();
+    codec_info_.device = xr_.vk_device();
+    codec_info_.instance_create_info = xr_.vk_instance_create_info();
+    codec_info_.device_create_info = xr_.vk_device_create_info();
+    codec_info_.queue_info = &codec_queue_;
+    codec_info_.queue_info_count = 1;
+    codec_info_.userdata = &presenter_;
+    codec_info_.queue_lock_callback = [](void* u) { static_cast<Presenter*>(u)->LockQueue(); };
+    codec_info_.queue_unlock_callback = [](void* u) { static_cast<Presenter*>(u)->UnlockQueue(); };
+
+    pyrowave_result r = pyrowave_create_device(&codec_info_, &codec_device_);
+    if (r != PYROWAVE_SUCCESS) {
+        error = "codec device create failed (" + std::to_string((int)r) + ")"; return false;
+    }
+
+    const bool fragment = false;
+    use_dual_chroma_ = !fragment && Presenter::DeviceSupportsDualChroma(xr_.vk_physical());
+    CLOG("codec device ok, fragment path: %s, cdf53v2: %s",
+         fragment ? "yes" : "no", use_dual_chroma_ ? "mode 4 (quad-packed + dual RG8)" : "mode 3 (quad-packed)");
+
+    if (layout_ == kLayoutFoveated) {
+        const uint32_t eye_w = (uint32_t)(canvas_width_ / 2) & ~1u;
+        const uint32_t eye_h = (uint32_t)canvas_height_ & ~1u;
+        const double periph_scale = std::clamp(double(periph_pct_) / 100.0, 0.10, 1.00);
+        const double focus_x = std::clamp(double(focus_x_pct_) / 100.0, 0.10, 0.90);
+        const double focus_y = std::clamp(double(focus_y_pct_) / 100.0, 0.10, 0.90);
+        const double focus_mult = std::clamp(double(focus_mult_pct_) / 100.0, 0.25, 2.00);
+        periph_w_ = std::max(2u, ((uint32_t)std::lround(eye_w * periph_scale)) & ~1u);
+        periph_h_ = std::max(2u, ((uint32_t)std::lround(eye_h * periph_scale)) & ~1u);
+        focus_w_ = std::max(2u, ((uint32_t)std::lround(eye_w * focus_x * focus_mult)) & ~1u);
+        focus_h_ = std::max(2u, ((uint32_t)std::lround(eye_h * focus_y * focus_mult)) & ~1u);
+        CLOG("foveated decoders: periph %ux%u (%.0f%%) + focus %ux%u (%.0f%%x%.0f%% @ %.2fx)",
+             periph_w_, periph_h_, periph_scale * 100.0, focus_w_, focus_h_,
+             focus_x * 100.0, focus_y * 100.0, focus_mult);
+        for (int v = 0; v < 4; v++) {
+            const uint32_t vw = (v < 2) ? periph_w_ : focus_w_;
+            const uint32_t vh = (v < 2) ? periph_h_ : focus_h_;
+            if (!CreateFoveatedDecoder(v, vw, vh, error)) return false;
+        }
+    } else {
+        const int v2_mode = (use_dual_chroma_ && !chroma444_) ? 4 : 3;
+        const int fallback_mode = (use_dual_chroma_ && !chroma444_) ? 2 : 1;
+        pyrowave_decoder_create_info di{};
+        di.device = codec_device_;
+        di.width = canvas_width_;
+        di.height = canvas_height_;
+        di.chroma = chroma444_ ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
+        di.fragment_path = false;
+        di.wavelet = PYROWAVE_WAVELET_CDF53;
+        r = pyrowave_decoder_create(&di, &decoders_[0]);
+        if (r != PYROWAVE_SUCCESS) { error = "decoder create failed"; return false; }
+        if (pyrowave_decoder_set_cdf53v2(decoders_[0], v2_mode) != PYROWAVE_SUCCESS) {
+            if (pyrowave_decoder_set_cdf53v2(decoders_[0], fallback_mode) == PYROWAVE_SUCCESS) {
+                CLOG("decoder: set_cdf53v2(%d) unavailable, fell back to mode %d", v2_mode, fallback_mode);
+            } else if (fallback_mode != 1 && pyrowave_decoder_set_cdf53v2(decoders_[0], 1) == PYROWAVE_SUCCESS) {
+                CLOG("decoder: fell back to mode 1");
+            } else {
+                error = "decoder set_cdf53v2(" + std::to_string(v2_mode) + ") failed"; return false;
+            }
+        }
+        bitstream_.reserve((size_t)canvas_width_ * canvas_height_ * 3);
+        decode_views_[0].reserve((size_t)canvas_width_ * canvas_height_ * 3);
+    }
+    return true;
+}
+
+bool ClientEngine::CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::string& error) {
+    if (decoders_[v]) {
+        pyrowave_decoder_destroy(decoders_[v]);
+        decoders_[v] = nullptr;
+    }
+    const bool view_444 = chroma444_ && v >= 2;
+    const int v2_mode = (use_dual_chroma_ && !view_444) ? 4 : 3;
+    const int fallback_mode = (use_dual_chroma_ && !view_444) ? 2 : 1;
+    pyrowave_decoder_create_info di{};
+    di.device = codec_device_;
+    di.width = (int)w;
+    di.height = (int)h;
+    di.chroma = view_444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
+    di.fragment_path = false;
+    di.wavelet = PYROWAVE_WAVELET_CDF53;
+    const pyrowave_result r = pyrowave_decoder_create(&di, &decoders_[v]);
+    if (r != PYROWAVE_SUCCESS) {
+        error = "foveated decoder create failed (" + std::to_string((int)r) + ")";
+        return false;
+    }
+    if (pyrowave_decoder_set_cdf53v2(decoders_[v], v2_mode) != PYROWAVE_SUCCESS) {
+        if (pyrowave_decoder_set_cdf53v2(decoders_[v], fallback_mode) == PYROWAVE_SUCCESS) {
+            CLOG("foveated decoder %d: set_cdf53v2(%d) unavailable, fell back to mode %d", v, v2_mode, fallback_mode);
+        } else if (fallback_mode != 1 && pyrowave_decoder_set_cdf53v2(decoders_[v], 1) == PYROWAVE_SUCCESS) {
+            CLOG("foveated decoder %d: fell back to mode 1", v);
+        } else {
+            error = "foveated decoder set_cdf53v2(" + std::to_string(v2_mode) + ") failed";
+            return false;
+        }
+    }
+    decode_views_[v].reserve((size_t)w * h * 3);
+    return true;
+}
+
+bool ClientEngine::ResizeFoveatedPair(int start_view, uint32_t new_w, uint32_t new_h, std::string& error,
+                                      bool force_recreate) {
+    if (start_view != 0 && start_view != 2) {
+        error = "invalid foveated view pair start index";
+        return false;
+    }
+    uint32_t& cur_w = (start_view == 0) ? periph_w_ : focus_w_;
+    uint32_t& cur_h = (start_view == 0) ? periph_h_ : focus_h_;
+    const char* kind = (start_view == 0) ? "periph" : "focus";
+    if (!force_recreate && new_w == cur_w && new_h == cur_h) return true;
+    if (!presenter_.ResizeFoveatedViews(start_view, new_w, new_h, force_recreate)) {
+        error = std::string("presenter ") + kind + " resize failed";
+        return false;
+    }
+    for (int v = start_view; v < start_view + 2; v++) {
+        if (!CreateFoveatedDecoder(v, new_w, new_h, error)) return false;
+    }
+    cur_w = new_w;
+    cur_h = new_h;
+    CLOG("foveated: resized %s decoders+planes -> %ux%u%s", kind, cur_w, cur_h,
+         start_view == 2 ? (chroma444_.load(std::memory_order_relaxed) ? " (4:4:4)" : " (4:2:0)") : "");
+    return true;
+}
+
+void ClientEngine::RetireIncompleteAssemblerSlot(AssemblerSlot& slot, int required_views, bool expired) {
+    if (slot.frame_index == UINT32_MAX || slot.completed) return;
+    retired_frames_.Add(slot.frame_index);
+    bool was_incomplete = false;
+    uint16_t max_run = 0;
+    for (int k = 0; k < required_views; k++) {
+        if (!slot.views[k].IsComplete()) {
+            was_incomplete = true;
+            max_run = std::max(max_run, slot.views[k].MaxMissingRun());
+        }
+    }
+    if (was_incomplete) {
+        frames_superseded_++;
+        if (expired) {
+            evict_expired_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (required_views == 4) {
+            if (!slot.view_copied[2] && !slot.views[2].IsComplete() ||
+                !slot.view_copied[3] && !slot.views[3].IsComplete()) {
+                evict_missing_focus_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (!slot.view_copied[0] && !slot.views[0].IsComplete() ||
+                !slot.view_copied[1] && !slot.views[1].IsComplete()) {
+                evict_missing_periph_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        feedback_.RecordBurstLossRun(max_run);
+    }
+    slot.frame_index = UINT32_MAX;
+    slot.completed = false;
+    slot.focus_staged = false;
+    slot.periph0_staged = false;
+}
+
+void ClientEngine::ReceiveLoop() {
+    if (setpriority(PRIO_PROCESS, 0, -4) != 0) {
+        CLOG("rx: setpriority(-4) failed: %s (%d)", std::strerror(errno), errno);
+    }
+    CLOG("crypto: libsodium aes256gcm_hw=%d", crypto_aead_aes256gcm_is_available());
+    xr_.RegisterWorkerThread((uint32_t)gettid());
+    const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
+    constexpr int kRxBatch = 32;
+    constexpr size_t kDatagramBufSize = kDatagramHeaderSize + kMaxPayloadSize + kTagSize;
+    std::vector<uint8_t> rx_slab((size_t)kRxBatch * kDatagramBufSize);
+    sockaddr_in rx_addrs[kRxBatch]{};
+    iovec rx_iov[kRxBatch]{};
+    mmsghdr rx_msgs[kRxBatch]{};
+    for (int b = 0; b < kRxBatch; b++) {
+        rx_iov[b].iov_base = rx_slab.data() + (size_t)b * kDatagramBufSize;
+        rx_iov[b].iov_len = kDatagramBufSize;
+        rx_msgs[b].msg_hdr.msg_name = &rx_addrs[b];
+        rx_msgs[b].msg_hdr.msg_namelen = sizeof(sockaddr_in);
+        rx_msgs[b].msg_hdr.msg_iov = &rx_iov[b];
+        rx_msgs[b].msg_hdr.msg_iovlen = 1;
+    }
+
+    while (!stop_requested_.load() && running_.load()) {
+        pollfd pfd{sock_, POLLIN, 0};
+        if (poll(&pfd, 1, 20) <= 0) continue;
+
+        for (int drained = 0; drained < 2048; ) {
+            if (stop_requested_.load() || !running_.load()) return;
+
+            for (int b = 0; b < kRxBatch; b++) {
+                rx_msgs[b].msg_hdr.msg_namelen = sizeof(sockaddr_in);
+            }
+            const int got = recvmmsg(sock_, rx_msgs, kRxBatch, MSG_DONTWAIT, nullptr);
+            if (got <= 0) break;
+            drained += got;
+
+            for (int m = 0; m < got; m++) {
+                if (stop_requested_.load() || !running_.load()) return;
+                const ssize_t n = (ssize_t)rx_msgs[m].msg_len;
+                if (n <= 0) continue;
+                rx_last_any_ms_.store(NowMs(), std::memory_order_relaxed);
+                const uint8_t* buffer = rx_slab.data() + (size_t)m * kDatagramBufSize;
+                const sockaddr_in& from = rx_addrs[m];
+
+            DatagramHeader header;
+            if (!DatagramHeader::TryRead(buffer, (size_t)n, header)) { rx_rejected_++; continue; }
+            if (header.channel == Channel::Control) {
+                rx_ctrl_pkts_.fetch_add(1, std::memory_order_relaxed);
+                const size_t payload_len = (size_t)n - kDatagramHeaderSize;
+                uint8_t plaintext[kMaxPayloadSize + 16];
+                size_t plaintext_len = 0;
+                if (OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
+                                 plaintext, plaintext_len)) {
+                    if (plaintext_len >= 3 && memcmp(plaintext, "BYE", 3) == 0) {
+                        CLOG("received BYE from streamer; exiting session");
+                        {
+                            std::lock_guard<std::mutex> lk(exit_mutex_);
+                            exit_error_ = "disconnected: SteamVR / streamer closed";
+                        }
+                        running_.store(false);
+                        return;
+                    }
+                    if (plaintext_len >= 6 && memcmp(plaintext, "HUDO", 4) == 0) {
+                        hud_.OnRemoteHudPacket(plaintext, plaintext_len, presenter_);
+                    } else if (plaintext_len >= 6 && memcmp(plaintext, "LOGL", 4) == 0) {
+                        ApplyRemoteLogLevel(plaintext[4] != 0, plaintext[5]);
+                    } else if (plaintext_len >= 6 && memcmp(plaintext, "SHRP", 4) == 0) {
+                        ApplyRemoteSharpnessOptions(plaintext[4], plaintext[5]);
+                    } else if (plaintext_len >= 72 && memcmp(plaintext, "STAT", 4) == 0) {
+                        hud_.OnRemoteStatPacket(plaintext, plaintext_len, presenter_);
+                        ApplyRemoteLogLevel((plaintext[18] & (1u << 4)) != 0, plaintext[23]);
+                    } else if (plaintext_len > 4 && memcmp(plaintext, "PLCM", 4) == 0) {
+                        const uint8_t* fb = plaintext + 4;
+                        const size_t fb_len = plaintext_len - 4;
+                        flatbuffers::Verifier v(fb, fb_len);
+                        if (v.VerifyBuffer<PyrolinkVR::Protocol::ControlMessage>(nullptr)) {
+                            const auto* msg = flatbuffers::GetRoot<PyrolinkVR::Protocol::ControlMessage>(fb);
+                            if (msg && msg->payload_type() == PyrolinkVR::Protocol::ControlPayload::HapticPulse) {
+                                if (const auto* hp = msg->payload_as_HapticPulse()) {
+                                    const int hand =
+                                        (hp->hand() == PyrolinkVR::Protocol::TrackingSource::RightController) ? 1 :
+                                        (hp->hand() == PyrolinkVR::Protocol::TrackingSource::LeftController ? 0 : -1);
+                                    if (hand >= 0) {
+                                        std::lock_guard<std::mutex> hlk(haptic_mutex_);
+                                        pending_haptics_[hand] = {
+                                            true, hp->duration_s(), hp->frequency_hz(), hp->amplitude()
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (header.channel == Channel::Ping) {
+                const size_t payload_len = (size_t)n - kDatagramHeaderSize;
+                uint8_t plaintext[64 + 16];
+                size_t plaintext_len = 0;
+                if (payload_len <= sizeof(plaintext) &&
+                    OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
+                                 plaintext, plaintext_len) &&
+                    plaintext_len >= 8) {
+                    uint64_t sent_us = 0;
+                    std::memcpy(&sent_us, plaintext, 8);
+                    const uint64_t now_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    if (now_us >= sent_us) {
+                        const double rtt = double(now_us - sent_us) * 0.001;
+                        if (rtt >= 0.0 && rtt < 500.0) {
+                            const double prev = ping_rtt_ms_.load(std::memory_order_relaxed);
+                            const double ema = (prev <= 0.0) ? rtt : (prev * 0.75 + rtt * 0.25);
+                            ping_rtt_ms_.store(ema, std::memory_order_relaxed);
+                            const double cur_min = ping_min_rtt_ms_.load(std::memory_order_relaxed);
+                            const double next_min = (cur_min <= 0.0 || rtt < cur_min)
+                                ? rtt
+                                : (cur_min + std::min(0.03, (rtt - cur_min) * 0.01));
+                            ping_min_rtt_ms_.store(next_min, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (header.channel == Channel::Audio) {
+                rx_audio_pkts_.fetch_add(1, std::memory_order_relaxed);
+                const size_t payload_len = (size_t)n - kDatagramHeaderSize;
+                uint8_t plaintext[kMaxPayloadSize];
+                size_t plaintext_len = 0;
+                if (OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
+                                 plaintext, plaintext_len) &&
+                    plaintext_len > 8) {
+                    const uint32_t sample_rate =
+                        uint32_t(plaintext[0]) | (uint32_t(plaintext[1]) << 8) |
+                        (uint32_t(plaintext[2]) << 16) | (uint32_t(plaintext[3]) << 24);
+                    const int channels = int(uint16_t(plaintext[4]) | (uint16_t(plaintext[5]) << 8));
+                    if (channels > 0 && !vortex_sfx_active_.load(std::memory_order_acquire)) {
+                        const size_t frame_bytes = (size_t)channels * sizeof(int16_t);
+                        const size_t frame_count = (plaintext_len - 8) / frame_bytes;
+                        audio_.PushPcm(reinterpret_cast<const int16_t*>(plaintext + 8),
+                                       frame_count, (int)sample_rate, channels);
+                    }
+                } else {
+                    rx_rejected_++;
+                }
+                continue;
+            }
+            if (header.channel != Channel::Video) continue;
+
+            if (!video_peer_known_.load() || from.sin_port != peer_.sin_port ||
+                from.sin_addr.s_addr != peer_.sin_addr.s_addr) {
+                std::lock_guard<std::mutex> lk(ready_mutex_);
+                peer_ = from;
+                tracking_.Init(sock_, peer_, keys_);
+                video_peer_known_.store(true);
+                char addr[INET_ADDRSTRLEN] = {};
+                inet_ntop(AF_INET, &from.sin_addr, addr, sizeof(addr));
+                CLOG("tracking: streamer video endpoint %s:%u (poses go here, not the handshake port)",
+                     addr, (unsigned)ntohs(from.sin_port));
+            }
+
+            const size_t payload_len = (size_t)n - kDatagramHeaderSize;
+            const int v = (layout_ == kLayoutFoveated) ? (header.view_index & 3) : 0;
+            const bool is_parity = (header.flags & kFlagParity) != 0;
+            const uint16_t view_fec_group = (header.flags & kFlagFecBurst) != 0
+                ? FrameAssembler::kBurstFecGroupSize
+                : FrameAssembler::kFecGroupSize;
+            int slot_idx = -1;
+            for (int s = 0; s < kAssemblerSlots; s++) {
+                if (slots_[s].frame_index == header.frame_index) {
+                    slot_idx = s;
+                    break;
+                }
+            }
+            if (slot_idx >= 0 && (slots_[slot_idx].completed || slots_[slot_idx].view_copied[v])) {
+                rx_completed_skips_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (slot_idx < 0 && retired_frames_.Contains(header.frame_index)) {
+                rx_retired_skips_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            rx_last_frame_idx_.store(header.frame_index, std::memory_order_relaxed);
+
+            size_t plaintext_len = 0;
+            uint8_t stack_plaintext[kMaxPayloadSize];
+            uint8_t* direct_dst = nullptr;
+            if (slot_idx >= 0 && slots_[slot_idx].views[v].fragment_count() > 0 && payload_len >= kTagSize) {
+                direct_dst = slots_[slot_idx].views[v].PrepareDirectSlot(
+                    is_parity, header.fragment_index, payload_len - kTagSize);
+            }
+            if (!OpenDatagramRawAad(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
+                                    direct_dst ? direct_dst : stack_plaintext, plaintext_len)) {
+                rx_rejected_++;
+                continue;
+            }
+            rx_datagrams_++;
+            const double pkt_now_ms = NowMs();
+            last_video_ms_.store(pkt_now_ms);
+            const double rx_period_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
+            for (int s = 0; s < kAssemblerSlots; s++) {
+                if (slots_[s].frame_index != UINT32_MAX && !slots_[s].completed &&
+                    IsAssemblerSlotExpired(slots_[s].first_pkt_ms, pkt_now_ms, rx_period_ms)) {
+                    const bool is_target = (s == slot_idx);
+                    RetireIncompleteAssemblerSlot(slots_[s], required_views, /*expired=*/true);
+                    if (is_target) {
+                        slot_idx = -1;
+                    }
+                }
+            }
+            if (slot_idx < 0 && retired_frames_.Contains(header.frame_index)) {
+                rx_retired_skips_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+
+            if (slot_idx < 0) {
+                // Pick any completed/empty slot first, else evict the oldest incomplete slot.
+                int best = 0;
+                for (int s = 0; s < kAssemblerSlots; s++) {
+                    if (slots_[s].frame_index == UINT32_MAX || slots_[s].completed) {
+                        best = s;
+                        break;
+                    }
+                    if (slots_[s].seq_order < slots_[best].seq_order) {
+                        best = s;
+                    }
+                }
+                if (slots_[best].frame_index != UINT32_MAX && !slots_[best].completed) {
+                    RetireIncompleteAssemblerSlot(slots_[best], required_views, /*expired=*/false);
+                }
+                for (int k = 0; k < required_views; k++) {
+                    slots_[best].views[k].Reset(
+                        header.frame_index,
+                        (k == v) ? header.fragment_count : 0,
+                        (k == v) ? view_fec_group : FrameAssembler::kFecGroupSize);
+                    slots_[best].view_copied[k] = false;
+                    slots_[best].staged.view_bytes[k] = 0;
+                }
+                slots_[best].frame_index = header.frame_index;
+                slots_[best].seq_order = ++next_slot_seq_;
+                slots_[best].first_pkt_ms = pkt_now_ms;
+                slots_[best].first_focus_pkt_ms = (layout_ == kLayoutFoveated && v >= 2) ? pkt_now_ms : 0.0;
+                slots_[best].first_periph_pkt_ms = (layout_ == kLayoutFoveated && v < 2) ? pkt_now_ms : 0.0;
+                slots_[best].last_pkt_ms = pkt_now_ms;
+                slots_[best].focus_ready_ms = 0.0;
+                slots_[best].max_pkt_gap_ms = 0.0;
+                slots_[best].fec_repairs = 0;
+                slots_[best].completed = false;
+                slots_[best].focus_staged = false;
+                slots_[best].periph0_staged = false;
+                slot_idx = best;
+            } else {
+                if (layout_ == kLayoutFoveated) {
+                    if (v >= 2 && slots_[slot_idx].first_focus_pkt_ms <= 0.0) {
+                        slots_[slot_idx].first_focus_pkt_ms = pkt_now_ms;
+                    } else if (v < 2 && slots_[slot_idx].first_periph_pkt_ms <= 0.0) {
+                        slots_[slot_idx].first_periph_pkt_ms = pkt_now_ms;
+                    }
+                }
+                if (slots_[slot_idx].last_pkt_ms > 0.0 && pkt_now_ms > slots_[slot_idx].last_pkt_ms) {
+                    const double pkt_gap = pkt_now_ms - slots_[slot_idx].last_pkt_ms;
+                    if (pkt_gap > slots_[slot_idx].max_pkt_gap_ms) {
+                        slots_[slot_idx].max_pkt_gap_ms = pkt_gap;
+                    }
+                }
+                slots_[slot_idx].last_pkt_ms = pkt_now_ms;
+                if (slots_[slot_idx].views[v].fragment_count() == 0) {
+                    slots_[slot_idx].views[v].Reset(header.frame_index, header.fragment_count, view_fec_group);
+                    slots_[slot_idx].view_copied[v] = false;
+                    slots_[slot_idx].staged.view_bytes[v] = 0;
+                }
+            }
+
+            AssemblerSlot& slot = slots_[slot_idx];
+            bool all_complete_before = true;
+            for (int k = 0; k < required_views; k++) {
+                if (!slot.view_copied[k] && !slot.views[k].IsComplete()) { all_complete_before = false; break; }
+            }
+            const uint32_t repairs_before = slot.views[v].fec_repairs();
+            if (direct_dst) {
+                if (is_parity) slot.views[v].CommitDirectParity(header.fragment_index, plaintext_len);
+                else slot.views[v].CommitDirectData(header.fragment_index, plaintext_len);
+            } else {
+                if (is_parity) slot.views[v].AddParity(header.fragment_index, stack_plaintext, plaintext_len);
+                else slot.views[v].Add(header.fragment_index, stack_plaintext, plaintext_len);
+            }
+            const uint32_t repairs_after = slot.views[v].fec_repairs();
+            if (repairs_after > repairs_before) {
+                const uint32_t delta = repairs_after - repairs_before;
+                slot.fec_repairs += delta;
+                fec_repairs_total_ += delta;
+            }
+            auto extract_view = [&](int view_idx) {
+                if (!slot.views[view_idx].TakeContiguous(slot.staged.views[view_idx], slot.staged.view_bytes[view_idx])) {
+                    const size_t total = slot.views[view_idx].ReceivedBytes();
+                    slot.staged.views[view_idx].resize(total);
+                    slot.views[view_idx].CopyTo(slot.staged.views[view_idx].data());
+                    slot.staged.view_bytes[view_idx] = total;
+                }
+                slot.view_copied[view_idx] = true;
+            };
+            if (!slot.view_copied[v] && slot.views[v].IsComplete()) {
+                extract_view(v);
+            }
+            bool all_complete_after = true;
+            for (int k = 0; k < required_views; k++) {
+                if (!slot.view_copied[k] && !slot.views[k].IsComplete()) { all_complete_after = false; break; }
+            }
+            // Overlapped foveated transit -> decode: stage completed focus views [2,3] immediately
+            // while peripheral views [0,1] are still arriving over Wi-Fi.
+            if (!all_complete_after && layout_ == kLayoutFoveated && required_views == 4 &&
+                !slot.focus_staged && slot.view_copied[2] && slot.view_copied[3] &&
+                slot.staged.view_bytes[2] >= (size_t)kFoveatedViewHeaderSize &&
+                slot.staged.view_bytes[3] >= (size_t)kFoveatedViewHeaderSize) {
+                auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
+                const uint16_t fw2 = read_u16(slot.staged.views[2].data() + 8);
+                const uint16_t raw_fh2 = read_u16(slot.staged.views[2].data() + 10);
+                const uint16_t fw3 = read_u16(slot.staged.views[3].data() + 8);
+                const uint16_t raw_fh3 = read_u16(slot.staged.views[3].data() + 10);
+                const uint16_t fh2 = raw_fh2 & kCodedHeightMask;
+                const uint16_t fh3 = raw_fh3 & kCodedHeightMask;
+                const bool f444_2 = (raw_fh2 & kCodedHeightChroma444Flag) != 0;
+                const bool f444_3 = (raw_fh3 & kCodedHeightChroma444Flag) != 0;
+                const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+                if (fw2 == focus_w_ && fh2 == focus_h_ && fw3 == focus_w_ && fh3 == focus_h_ &&
+                    f444_2 == cur_444 && f444_3 == cur_444) {
+                    slot.focus_staged = true;
+                    const double now_focus_ms = NowMs();
+                    slot.focus_ready_ms = now_focus_ms;
+                    {
+                        std::lock_guard<std::mutex> lk(ready_mutex_);
+                        pending_focus_.frame_index = slot.frame_index;
+                        pending_focus_.focus_ready_ms = now_focus_ms;
+                        for (int f = 0; f < 2; ++f) {
+                            const size_t n = slot.staged.view_bytes[2 + f];
+                            pending_focus_.views[f].resize(n);
+                            std::memcpy(pending_focus_.views[f].data(), slot.staged.views[2 + f].data(), n);
+                            pending_focus_.view_bytes[f] = n;
+                        }
+                        pending_focus_.valid = true;
+                    }
+                    ready_cv_.notify_one();
+                    decode_worker_.NotifyReadyFrame();
+                }
+            }
+            // Overlapped Stage 1b: stage periph L (view 0) at its arrival frontier while periph R (view 1) is in flight.
+            if (!all_complete_after && layout_ == kLayoutFoveated && required_views == 4 &&
+                slot.focus_staged && !slot.periph0_staged && slot.view_copied[0] && !slot.view_copied[1] &&
+                slot.staged.view_bytes[0] >= (size_t)kFoveatedViewHeaderSize) {
+                auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
+                const uint16_t pw0 = read_u16(slot.staged.views[0].data() + 8);
+                const uint16_t ph0 = read_u16(slot.staged.views[0].data() + 10) & kCodedHeightMask;
+                if (pw0 == periph_w_ && ph0 == periph_h_) {
+                    slot.periph0_staged = true;
+                    {
+                        std::lock_guard<std::mutex> lk(ready_mutex_);
+                        pending_periph0_.frame_index = slot.frame_index;
+                        const size_t n = slot.staged.view_bytes[0];
+                        pending_periph0_.view.resize(n);
+                        std::memcpy(pending_periph0_.view.data(), slot.staged.views[0].data(), n);
+                        pending_periph0_.view_bytes = n;
+                        pending_periph0_.valid = true;
+                    }
+                    ready_cv_.notify_one();
+                    decode_worker_.NotifyReadyFrame();
+                }
+            }
+            if (!all_complete_before && all_complete_after) {
+                slot.completed = true;
+                slot.focus_staged = false;
+                slot.periph0_staged = false;
+    slot.periph0_staged = false;
+                retired_frames_.Add(slot.frame_index);
+                for (int k = 0; k < required_views; k++) {
+                    if (!slot.view_copied[k]) {
+                        extract_view(k);
+                    }
+                }
+                ReadyFrame rf = std::move(slot.staged);
+                rf.frame_index = slot.frame_index;
+                rf.ready_ms = NowMs();
+                if (layout_ == kLayoutFoveated && slot.focus_ready_ms > 0.0 &&
+                    slot.first_focus_pkt_ms > 0.0 && slot.first_periph_pkt_ms > 0.0 &&
+                    rf.ready_ms >= slot.first_periph_pkt_ms &&
+                    slot.focus_ready_ms >= slot.first_focus_pkt_ms) {
+                    // Interval union of focus TX burst and peripheral TX burst avoids counting
+                    // PC peripheral GPU encode idle gap between focus finish and periph start.
+                    const double a1 = slot.first_focus_pkt_ms;
+                    const double b1 = slot.focus_ready_ms;
+                    const double a2 = slot.first_periph_pkt_ms;
+                    const double b2 = rf.ready_ms;
+                    rf.rx_span_ms = (a2 > b1 || a1 > b2)
+                        ? ((b1 - a1) + (b2 - a2))
+                        : (std::max(b1, b2) - std::min(a1, a2));
+                } else {
+                    rf.rx_span_ms = (slot.first_pkt_ms > 0.0 && rf.ready_ms >= slot.first_pkt_ms)
+                        ? (rf.ready_ms - slot.first_pkt_ms) : 0.0;
+                }
+                rf.rx_focus_ms = (slot.focus_ready_ms > 0.0 && slot.first_pkt_ms > 0.0 && slot.focus_ready_ms >= slot.first_pkt_ms)
+                    ? (slot.focus_ready_ms - slot.first_pkt_ms) : rf.rx_span_ms;
+                rf.pkt_gap_max_ms = slot.max_pkt_gap_ms;
+                rf.fec_repairs = slot.fec_repairs;
+                size_t sum_bytes = 0;
+                for (int k = 0; k < required_views; k++) sum_bytes += rf.view_bytes[k];
+                rf.frame_kb = uint32_t((sum_bytes + 512) / 1024);
+                for (int k = 0; k < required_views; k++) {
+                    slot.staged.view_bytes[k] = 0;
+                    slot.view_copied[k] = false;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(ready_mutex_);
+                    if (!ready_pool_.empty()) {
+                        slot.staged = std::move(ready_pool_.front());
+                        ready_pool_.pop_front();
+                        for (int k = 0; k < required_views; k++) slot.staged.view_bytes[k] = 0;
+                    }
+                    // FIFO depth=2 absorbs VSync/capture phase drift between un-genlocked PC and headset
+                    // while capping queued decode latency to at most ~1 frame period.
+                    while (ready_queue_.size() >= 2) {
+                        ReadyFrame evicted = std::move(ready_queue_.front());
+                        ready_queue_.pop_front();
+                        if (ready_pool_.size() < 4) ready_pool_.push_back(std::move(evicted));
+                        frames_skipped_newer_++;
+                    }
+                    ready_queue_.push_back(std::move(rf));
+                    if (pending_focus_.valid && pending_focus_.frame_index == rf.frame_index) {
+                        pending_focus_.valid = false;
+                    }
+                    if (pending_periph0_.valid && pending_periph0_.frame_index == rf.frame_index) {
+                        pending_periph0_.valid = false;
+                    }
+                }
+                ready_cv_.notify_one();
+                decode_worker_.NotifyReadyFrame();
+            }
+            }
+        }
+    }
+}
+
+bool ClientEngine::HasReadyFrame() {
+    {
+        std::lock_guard<std::mutex> lk(ready_mutex_);
+        if (!ready_queue_.empty()) return true;
+    }
+    return decode_worker_.HasDecodedFrame();
+}
+
+bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t skip_focus_frame_index,
+                                  uint32_t& out_frame_index, DecodeWorker::ReadyMeta& out_meta,
+                                  bool& out_had_skipped) {
+    out_frame_index = UINT32_MAX;
+    out_meta = {};
+    out_had_skipped = false;
+
+    std::unique_lock<std::mutex> lk(ready_mutex_);
+    auto drop_already_decoded = [&]() {
+        while (!ready_queue_.empty() && ready_queue_.front().frame_index == decoded_frame_) {
+            ReadyFrame stale = std::move(ready_queue_.front());
+            ready_queue_.pop_front();
+            if (ready_pool_.size() < 4) ready_pool_.push_back(std::move(stale));
+        }
+    };
+    auto have_desired = [&]() {
+        drop_already_decoded();
+        return !ready_queue_.empty();
+    };
+    auto have_focus_work = [&]() {
+        return (pending_focus_.valid &&
+                pending_focus_.frame_index != decoded_frame_ &&
+                pending_focus_.frame_index != skip_focus_frame_index) ||
+               (pending_periph0_.valid &&
+                pending_periph0_.frame_index == skip_focus_frame_index &&
+                pending_periph0_.frame_index != decoded_frame_);
+    };
+
+    if (wait_ms > 0.1 && !have_desired() && !have_focus_work()) {
+        const auto wait_us = (int64_t)(wait_ms * 1000.0);
+        ready_cv_.wait_for(lk, std::chrono::microseconds(wait_us), [&] {
+            return have_desired() || have_focus_work() || stop_requested_.load() || !running_.load();
+        });
+    }
+    drop_already_decoded();
+    const size_t max_keep = size_t(std::clamp(ready_keep_depth_.load(std::memory_order_relaxed), 1, 2));
+    while (ready_queue_.size() > max_keep) {
+        ReadyFrame older = std::move(ready_queue_.front());
+        ready_queue_.pop_front();
+        if (ready_pool_.size() < 4) ready_pool_.push_back(std::move(older));
+        frames_skipped_newer_++;
+        out_had_skipped = true;
+    }
+    if (ready_queue_.empty()) return false;
+
+    ReadyFrame front = std::move(ready_queue_.front());
+    ready_queue_.pop_front();
+    out_frame_index = front.frame_index;
+    out_meta.ready_ms = front.ready_ms;
+    out_meta.rx_span_ms = front.rx_span_ms;
+    out_meta.rx_focus_ms = front.rx_focus_ms;
+    out_meta.pkt_gap_max_ms = front.pkt_gap_max_ms;
+    out_meta.fec_repairs = front.fec_repairs;
+    out_meta.frame_kb = front.frame_kb;
+    for (int v = 0; v < required_views; v++) {
+        decode_views_[v].swap(front.views[v]);
+        decode_view_bytes_[v] = front.view_bytes[v];
+    }
+    if (ready_pool_.size() < 4) ready_pool_.push_back(std::move(front));
+    return true;
+}
+
+bool ClientEngine::PickPendingFocus(uint32_t& out_frame_index, double& out_focus_ready_ms) {
+    out_frame_index = UINT32_MAX;
+    out_focus_ready_ms = 0.0;
+    std::lock_guard<std::mutex> lk(ready_mutex_);
+    if (!pending_focus_.valid || pending_focus_.frame_index == decoded_frame_) {
+        return false;
+    }
+    out_frame_index = pending_focus_.frame_index;
+    out_focus_ready_ms = pending_focus_.focus_ready_ms;
+    for (int f = 0; f < 2; ++f) {
+        focus_decode_views_[f].swap(pending_focus_.views[f]);
+        focus_decode_view_bytes_[f] = pending_focus_.view_bytes[f];
+        pending_focus_.view_bytes[f] = 0;
+    }
+    pending_focus_.valid = false;
+    return true;
+}
+
+bool ClientEngine::PickPendingPeriph0(uint32_t expected_frame_index) {
+    std::lock_guard<std::mutex> lk(ready_mutex_);
+    if (!pending_periph0_.valid || pending_periph0_.frame_index != expected_frame_index ||
+        pending_periph0_.frame_index == decoded_frame_) {
+        return false;
+    }
+    periph0_decode_view_.swap(pending_periph0_.view);
+    periph0_decode_view_bytes_ = pending_periph0_.view_bytes;
+    pending_periph0_.view_bytes = 0;
+    pending_periph0_.valid = false;
+    return true;
+}
+
+bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uint16_t& out_ph,
+                                       uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444) const {
+    out_pw = 0; out_ph = 0; out_fw = 0; out_fh = 0;
+    const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+    out_focus_444 = cur_444;
+    if (layout_ != kLayoutFoveated || required_views != 4) return false;
+    auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
+    bool need = false;
+    for (int start_v : {0, 2}) {
+        if (decode_view_bytes_[start_v] < (size_t)kFoveatedViewHeaderSize ||
+            decode_view_bytes_[start_v + 1] < (size_t)kFoveatedViewHeaderSize) {
+            continue;
+        }
+        const uint16_t cw0 = read_u16(decode_views_[start_v].data() + 8);
+        const uint16_t raw_ch0 = read_u16(decode_views_[start_v].data() + 10);
+        const uint16_t cw1 = read_u16(decode_views_[start_v + 1].data() + 8);
+        const uint16_t raw_ch1 = read_u16(decode_views_[start_v + 1].data() + 10);
+        const uint16_t ch0 = raw_ch0 & kCodedHeightMask;
+        const uint16_t ch1 = raw_ch1 & kCodedHeightMask;
+        const uint32_t cur_w = (start_v == 0) ? periph_w_ : focus_w_;
+        const uint32_t cur_h = (start_v == 0) ? periph_h_ : focus_h_;
+        if (start_v == 0) {
+            if (cw0 >= 2 && ch0 >= 2 && cw0 == cw1 && ch0 == ch1 && (cw0 != cur_w || ch0 != cur_h)) {
+                out_pw = cw0; out_ph = ch0;
+                need = true;
+            }
+        } else {
+            const bool want_444_0 = (raw_ch0 & kCodedHeightChroma444Flag) != 0;
+            const bool want_444_1 = (raw_ch1 & kCodedHeightChroma444Flag) != 0;
+            if (cw0 >= 2 && ch0 >= 2 && cw0 == cw1 && ch0 == ch1 && want_444_0 == want_444_1 &&
+                (cw0 != cur_w || ch0 != cur_h || want_444_0 != cur_444)) {
+                out_fw = cw0; out_fh = ch0; out_focus_444 = want_444_0;
+                need = true;
+            }
+        }
+    }
+    return need;
+}
+
+bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd, int plane_slot,
+                                       int required_views, int start_view, int view_count,
+                                       double& out_push_ms, double& out_rec_ms,
+                                       bool& out_has_focus, float out_focus[2][4]) {
+    out_has_focus = false;
+    const int sv = std::max(0, start_view);
+    const int ev = (view_count < 0) ? required_views : std::min(required_views, sv + view_count);
+    const int n_views = ev - sv;
+    if (n_views <= 0) return false;
+    const bool use_focus_staging = (layout_ == kLayoutFoveated && sv == 2 && n_views == 2);
+    const bool use_periph0_staging = (layout_ == kLayoutFoveated && sv == 0 && n_views == 1);
+
+    const double push_start = NowMs();
+    for (int v = sv; v < ev; v++) {
+        const uint8_t* ptr = use_focus_staging
+            ? focus_decode_views_[v - 2].data()
+            : (use_periph0_staging ? periph0_decode_view_.data() : decode_views_[v].data());
+        size_t len = use_focus_staging
+            ? focus_decode_view_bytes_[v - 2]
+            : (use_periph0_staging ? periph0_decode_view_bytes_ : decode_view_bytes_[v]);
+        if (layout_ == kLayoutFoveated) {
+            if (len < (size_t)kFoveatedViewHeaderSize) return false;
+            const uint16_t off_x = uint16_t(ptr[0] | (ptr[1] << 8));
+            const uint16_t off_y = uint16_t(ptr[2] | (ptr[3] << 8));
+            const uint16_t vw = uint16_t(ptr[4] | (ptr[5] << 8));
+            const uint16_t vh = uint16_t(ptr[6] | (ptr[7] << 8));
+            if (v >= 2 && canvas_width_ > 0 && canvas_height_ > 0) {
+                const float eye_w = float(canvas_width_ / 2);
+                const float eye_h = float(canvas_height_);
+                const int eye_idx = v - 2;
+                out_focus[eye_idx][0] = float(off_x) / eye_w;
+                out_focus[eye_idx][1] = float(off_y) / eye_h;
+                out_focus[eye_idx][2] = float(vw) / eye_w;
+                out_focus[eye_idx][3] = float(vh) / eye_h;
+                out_has_focus = true;
+            }
+            ptr += kFoveatedViewHeaderSize;
+            len -= kFoveatedViewHeaderSize;
+        }
+        pyrowave_decoder_clear(decoders_[v]);
+        const pyrowave_result pushed = pyrowave_decoder_push_packet(decoders_[v], ptr, len);
+        if (pushed != PYROWAVE_SUCCESS ||
+            !pyrowave_decoder_decode_is_ready(decoders_[v], /*allow_partial_frame=*/true)) {
+            CLOG("view %d push/ready failed (%d) for frame %u (%zu bytes)", v, (int)pushed, frame_index, len);
+            return false;
+        }
+    }
+    out_push_ms = NowMs() - push_start;
+
+    const double decode_start = NowMs();
+    static thread_local bool logged_first_worker_decode = false;
+    const bool log_first = !logged_first_worker_decode;
+    if (log_first) CLOG("first frame: starting decode (%d views)", n_views);
+    presenter_.WriteDecodeStart(cmd);
+    presenter_.RecordBeforeDecode(cmd, sv, n_views);
+
+    pyrowave_device_set_command_buffer(codec_device_, cmd);
+    pyrowave_result decoded = PYROWAVE_SUCCESS;
+    if (n_views > 1) {
+        pyrowave_gpu_buffers bufs[4];
+        const pyrowave_gpu_buffers* ptrs[4];
+        for (int i = 0; i < n_views; i++) {
+            bufs[i] = presenter_.slot_buffers(plane_slot, sv + i);
+            ptrs[i] = &bufs[i];
+        }
+        if (log_first) CLOG("first frame: decoding %d views (batched)", n_views);
+        decoded = pyrowave_decoder_decode_gpu_buffers_batch(&decoders_[sv], ptrs, (size_t)n_views);
+    } else {
+        if (log_first) CLOG("first frame: decoding view %d", sv);
+        decoded = pyrowave_decoder_decode_gpu_buffer(decoders_[sv], nullptr, nullptr, &presenter_.slot_buffers(plane_slot, sv));
+    }
+    pyrowave_device_set_command_buffer(codec_device_, VK_NULL_HANDLE);
+    if (log_first) {
+        CLOG("first frame: decode submitted (res=%d)", (int)decoded);
+        logged_first_worker_decode = true;
+    }
+    if (decoded != PYROWAVE_SUCCESS) {
+        CLOG("decode_gpu_buffer failed (%d); dropping frame %u", (int)decoded, frame_index);
+        return false;
+    }
+    presenter_.RecordAfterDecode(cmd, sv, n_views);
+    presenter_.WriteDecodeEnd(cmd);
+    out_rec_ms = NowMs() - decode_start;
+    return true;
+}
+
+void ClientEngine::ApplyRemoteLogLevel(bool debug, uint8_t seq) {
+    if (seq == 0 || seq == last_log_seq_) return;
+    last_log_seq_ = seq;
+    if (debug_log_.exchange(debug, std::memory_order_relaxed) != debug) {
+        CLOG("log level: %s (streamer)", debug ? "Debug" : "Info");
+    }
+}
+
+void ClientEngine::ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {
+    if (seq == 0 || seq == last_sharp_seq_) return;
+    last_sharp_seq_ = seq;
+    const bool comp = (flags & 0x01u) != 0;
+    const bool luma = (flags & 0x02u) != 0;
+    const bool quality = (flags & 0x04u) != 0;
+    compositor_filter_ = comp;
+    client_luma_sharpen_ = luma;
+    xr_.SetCompositionLayerFilter(comp, quality);
+    presenter_.SetLumaSharpen(luma);
+    CLOG("sharpness (live): compositor_filter=%s(%s) client_luma_sharpen=%s",
+         comp ? "on" : "off", quality ? "quality" : "normal", luma ? "on" : "off");
+}
+
+void ClientEngine::RecordFrameArrivalTiming(uint32_t frame_index, uint64_t& out_pose_id) {
+    const uint64_t unpacked_pose =
+        (frame_index & 0x80000000u) != 0 ? 0ULL : uint64_t(frame_index & 0x00FFFFFFu);
+    const uint64_t prev_pose =
+        (decoded_frame_ == UINT32_MAX || (decoded_frame_ & 0x80000000u) != 0)
+            ? 0ULL : uint64_t(decoded_frame_ & 0x00FFFFFFu);
+    // 3x-rate tracking poses (wakeup + two sub-period samples) advance pose_id by 3 per display period.
+    if (prev_pose != 0 && unpacked_pose > prev_pose + 4) {
+        frames_skipped_gap_.fetch_add((unpacked_pose - prev_pose - 3) / 3, std::memory_order_relaxed);
+    }
+    out_pose_id = unpacked_pose;
+    decoded_frame_ = frame_index;
+}
+
+void ClientEngine::SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_views[2],
+                                    const XrFovf eye_fov[2], const XrVector3f& linear_velocity,
+                                    const XrVector3f& angular_velocity, bool have_velocity,
+                                    bool eyes_positioned, XrTime display_time,
+                                    bool have_gaze, const XrPosef& gaze_pose) {
+    // Latency-matched forward prediction relative to display_time (already at wake + S), stripping
+    // any temporary +k*period OpenXR compositor buffer inflation so ATW never overshoots.
+    const double frame_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
+    const double s_cur = xr_.wake_slack_ms();
+    const double excess_slack_ms = (natural_wake_slack_ms_ > 0.0 && s_cur >= natural_wake_slack_ms_ + frame_ms * 0.72)
+        ? (std::floor(((s_cur - natural_wake_slack_ms_) / frame_ms) + 0.28) * frame_ms)
+        : 0.0;
+    const double lead_margin_ms = std::clamp(frame_ms * 0.55, 4.5, 9.0);
+    const double pred_ms = std::clamp(smoothed_rtt_ms_ - excess_slack_ms - lead_margin_ms, 0.0, 75.0);
+    pred_sum_ms_ += pred_ms;
+    if (pred_ms > pred_max_ms_) pred_max_ms_ = pred_ms;
+    pred_count_++;
+    const float pred_s = have_velocity ? float(pred_ms * 0.001) : 0.0f;
+    XrQuaternionf dq{0.0f, 0.0f, 0.0f, 1.0f};
+    bool apply_pred = false;
+    if (pred_s > 0.0005f) {
+        const float wx = angular_velocity.x;
+        const float wy = angular_velocity.y;
+        const float wz = angular_velocity.z;
+        const float wmag = std::sqrt(wx * wx + wy * wy + wz * wz);
+        if (wmag > 0.02f) {
+            // Soft-saturate angular prediction at 0.28 rad (~16 deg) so rapid boxing head reversals
+            // (300-600 deg/s) don't overshoot and snap back on sudden deceleration.
+            const float raw_angle = wmag * pred_s;
+            const float angle = 0.28f * std::tanh(raw_angle / 0.28f);
+            const float half = 0.5f * angle;
+            const float s = std::sin(half) / wmag;
+            dq = {wx * s, wy * s, wz * s, std::cos(half)};
+            apply_pred = true;
+        }
+    }
+    auto qmul_l = [](const XrQuaternionf& a, const XrQuaternionf& b) -> XrQuaternionf {
+        return {
+            a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        };
+    };
+    auto qrot_v = [](const XrQuaternionf& q, const XrVector3f& v) -> XrVector3f {
+        const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+        const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+        const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+        return {
+            v.x + q.w * tx + (q.y * tz - q.z * ty),
+            v.y + q.w * ty + (q.z * tx - q.x * tz),
+            v.z + q.w * tz + (q.x * ty - q.y * tx),
+        };
+    };
+
+    const float lin_pred_s = have_velocity ? std::min(pred_s * 0.65f, 0.032f) : 0.0f;
+    XrVector3f head_dp{0.0f, 0.0f, 0.0f};
+    if (lin_pred_s > 0.0005f) {
+        head_dp = {
+            linear_velocity.x * lin_pred_s,
+            linear_velocity.y * lin_pred_s,
+            linear_velocity.z * lin_pred_s,
+        };
+        const float dmag = std::sqrt(head_dp.x * head_dp.x + head_dp.y * head_dp.y + head_dp.z * head_dp.z);
+        if (dmag > 0.06f) {
+            const float clamp_s = 0.06f / dmag;
+            head_dp.x *= clamp_s;
+            head_dp.y *= clamp_s;
+            head_dp.z *= clamp_s;
+        }
+    }
+
+    const XrPosef head_pred = {
+        apply_pred ? qmul_l(dq, head_pose.orientation) : head_pose.orientation,
+        {
+            head_pose.position.x + head_dp.x,
+            head_pose.position.y + head_dp.y,
+            head_pose.position.z + head_dp.z,
+        }
+    };
+    XrPosef eyes_pred[2] = {eye_views[0], eye_views[1]};
+    if (apply_pred) {
+        for (int e = 0; e < 2; e++) {
+            eyes_pred[e].orientation = qmul_l(dq, eyes_pred[e].orientation);
+            if (eyes_positioned) {
+                const XrVector3f rel{
+                    eyes_pred[e].position.x - head_pose.position.x,
+                    eyes_pred[e].position.y - head_pose.position.y,
+                    eyes_pred[e].position.z - head_pose.position.z,
+                };
+                const XrVector3f rot_rel = qrot_v(dq, rel);
+                eyes_pred[e].position = {
+                    head_pred.position.x + rot_rel.x,
+                    head_pred.position.y + rot_rel.y,
+                    head_pred.position.z + rot_rel.z,
+                };
+            }
+        }
+    } else if (lin_pred_s > 0.0005f) {
+        for (int e = 0; e < 2; e++) {
+            eyes_pred[e].position.x += head_dp.x;
+            eyes_pred[e].position.y += head_dp.y;
+            eyes_pred[e].position.z += head_dp.z;
+        }
+    }
+
+    const float floor_off = xr_.floor_height_offset();
+    HeadSample sample;
+    sample.position[0] = head_pred.position.x;
+    sample.position[1] = head_pred.position.y + floor_off;
+    sample.position[2] = head_pred.position.z;
+    sample.orientation[0] = head_pred.orientation.x;
+    sample.orientation[1] = head_pred.orientation.y;
+    sample.orientation[2] = head_pred.orientation.z;
+    sample.orientation[3] = head_pred.orientation.w;
+    sample.linear_velocity[0] = linear_velocity.x;
+    sample.linear_velocity[1] = linear_velocity.y;
+    sample.linear_velocity[2] = linear_velocity.z;
+    sample.angular_velocity[0] = angular_velocity.x;
+    sample.angular_velocity[1] = angular_velocity.y;
+    sample.angular_velocity[2] = angular_velocity.z;
+    sample.fov_left = eye_fov[0].angleLeft;
+    sample.fov_right = eye_fov[0].angleRight;
+    sample.fov_up = eye_fov[0].angleUp;
+    sample.fov_down = eye_fov[0].angleDown;
+    sample.fov2_left = eye_fov[1].angleLeft;
+    sample.fov2_right = eye_fov[1].angleRight;
+    sample.fov2_up = eye_fov[1].angleUp;
+    sample.fov2_down = eye_fov[1].angleDown;
+    sample.eye_left_pos[0] = eyes_pred[0].position.x;
+    sample.eye_left_pos[1] = eyes_pred[0].position.y + floor_off;
+    sample.eye_left_pos[2] = eyes_pred[0].position.z;
+    sample.eye_right_pos[0] = eyes_pred[1].position.x;
+    sample.eye_right_pos[1] = eyes_pred[1].position.y + floor_off;
+    sample.eye_right_pos[2] = eyes_pred[1].position.z;
+    sample.eye_left_rot[0] = eyes_pred[0].orientation.x;
+    sample.eye_left_rot[1] = eyes_pred[0].orientation.y;
+    sample.eye_left_rot[2] = eyes_pred[0].orientation.z;
+    sample.eye_left_rot[3] = eyes_pred[0].orientation.w;
+    sample.eye_right_rot[0] = eyes_pred[1].orientation.x;
+    sample.eye_right_rot[1] = eyes_pred[1].orientation.y;
+    sample.eye_right_rot[2] = eyes_pred[1].orientation.z;
+    sample.eye_right_rot[3] = eyes_pred[1].orientation.w;
+    sample.eyes_valid = eyes_positioned;
+    sample.refresh_hz = xr_.refresh_hz();
+    sample.device_time_us = display_time / 1000;
+    sample.pose_id = next_pose_id_++;
+    last_sent_pose_id_ = sample.pose_id;
+    sample.valid = true;
+
+    RenderedPose& asked = pose_ring_[sample.pose_id % kPoseRingSize];
+    asked.pose_id = sample.pose_id;
+    asked.sent_ms = NowMs();
+    for (int e = 0; e < 2; e++) {
+        asked.views[e] = eyes_pred[e];
+        asked.fov[e] = eye_fov[e];
+    }
+    if (pose_history_count_ < kPoseRingSize) pose_history_count_++;
+    newest_pose_id_ = sample.pose_id;
+    oldest_pose_id_ = (newest_pose_id_ >= kPoseRingSize) ? (newest_pose_id_ - kPoseRingSize + 1) :
+                      (oldest_pose_id_ == 0 ? sample.pose_id : oldest_pose_id_);
+
+    // SteamVR already extrapolates DriverPose_t controllers by ~1.8-2.0 display periods using
+    // linear/angular velocity; only pre-extrapolate the remaining non-SteamVR latency here.
+    const double steamvr_pred_ms = frame_ms * 1.80;
+    const float ctrl_pred_s = have_velocity
+        ? float(std::clamp((pred_ms - steamvr_pred_ms) * 0.001, 0.0, 0.020))
+        : 0.0f;
+    auto predict_ctrl_quat = [&](const float q_arr[4], const float w_arr[3], float out[4]) {
+        if (ctrl_pred_s > 0.0005f) {
+            const float wx = w_arr[0], wy = w_arr[1], wz = w_arr[2];
+            const float wmag = std::sqrt(wx * wx + wy * wy + wz * wz);
+            if (wmag > 0.02f) {
+                const float angle = std::min(0.35f, wmag * ctrl_pred_s);
+                const float half = 0.5f * angle;
+                const float s = std::sin(half) / wmag;
+                const XrQuaternionf cdq{wx * s, wy * s, wz * s, std::cos(half)};
+                const XrQuaternionf cq{q_arr[0], q_arr[1], q_arr[2], q_arr[3]};
+                const XrQuaternionf res = qmul_l(cdq, cq);
+                out[0] = res.x; out[1] = res.y; out[2] = res.z; out[3] = res.w;
+                return;
+            }
+        }
+        for (int i = 0; i < 4; i++) out[i] = q_arr[i];
+    };
+
+    ControllerSample hands[2];
+    for (int h = 0; h < 2; h++) {
+        const auto& src = xr_.hand(h);
+        auto& dst = hands[h];
+        float cdp[3]{0.0f, 0.0f, 0.0f};
+        if (src.active && ctrl_pred_s > 0.0005f) {
+            for (int i = 0; i < 3; i++) cdp[i] = src.linear_velocity[i] * ctrl_pred_s;
+            const float cmag = std::sqrt(cdp[0] * cdp[0] + cdp[1] * cdp[1] + cdp[2] * cdp[2]);
+            if (cmag > 0.06f) {
+                const float cs = 0.06f / cmag;
+                for (int i = 0; i < 3; i++) cdp[i] *= cs;
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            dst.grip_position[i] = src.grip_position[i] + cdp[i];
+            dst.aim_position[i] = src.aim_position[i] + cdp[i];
+            dst.linear_velocity[i] = src.linear_velocity[i];
+            dst.angular_velocity[i] = src.angular_velocity[i];
+        }
+        if (src.active) {
+            predict_ctrl_quat(src.grip_orientation, src.angular_velocity, dst.grip_orientation);
+            predict_ctrl_quat(src.aim_orientation, src.angular_velocity, dst.aim_orientation);
+        } else {
+            for (int i = 0; i < 4; i++) {
+                dst.grip_orientation[i] = src.grip_orientation[i];
+                dst.aim_orientation[i] = src.aim_orientation[i];
+            }
+        }
+        dst.buttons = src.buttons;
+        dst.trigger = src.trigger;
+        dst.grip = src.squeeze;
+        dst.thumbstick_x = src.thumbstick_x;
+        dst.thumbstick_y = src.thumbstick_y;
+        dst.active = src.active;
+    }
+    const bool both_sticks =
+        xr_.hand(0).active && (xr_.hand(0).buttons & kThumbstickClick) != 0 &&
+        xr_.hand(1).active && (xr_.hand(1).buttons & kThumbstickClick) != 0;
+    if (both_sticks && !prev_both_sticks_) {
+        hud_.ToggleLocal(presenter_);
+    }
+    prev_both_sticks_ = both_sticks;
+
+    GazeSample gaze;
+    if (have_gaze) {
+        gaze.position[0] = gaze_pose.position.x;
+        gaze.position[1] = gaze_pose.position.y;
+        gaze.position[2] = gaze_pose.position.z;
+        gaze.orientation[0] = gaze_pose.orientation.x;
+        gaze.orientation[1] = gaze_pose.orientation.y;
+        gaze.orientation[2] = gaze_pose.orientation.z;
+        gaze.orientation[3] = gaze_pose.orientation.w;
+        gaze.valid = true;
+    }
+    tracking_.Send(sample, &hands[0], &hands[1], have_gaze ? &gaze : nullptr);
+    if (xr_.face_eye().AnyValid()) {
+        FaceEyeSample fe = xr_.face_eye();
+        fe.pose_id = sample.pose_id;
+        tracking_.SendFaceEye(fe);
+    }
+
+    if (!logged_tracking_) {
+        logged_tracking_ = true;
+        const float dx = sample.eye_right_pos[0] - sample.eye_left_pos[0];
+        const float dy = sample.eye_right_pos[1] - sample.eye_left_pos[1];
+        const float dz = sample.eye_right_pos[2] - sample.eye_left_pos[2];
+        const float baseline = std::sqrt(dx * dx + dy * dy + dz * dz);
+        CLOG("tracking: first pose sent (id=%llu, velocity=%s, fov L%.3f R%.3f U%.3f D%.3f)",
+             (unsigned long long)sample.pose_id, have_velocity ? "valid" : "ZERO",
+             sample.fov_left, sample.fov_right, sample.fov_up, sample.fov_down);
+        CLOG("tracking: eyes %s, L(%.4f,%.4f,%.4f) R(%.4f,%.4f,%.4f) baseline %.4f m",
+             sample.eyes_valid ? "positioned" : "NOT positioned (PC keeps its nominal IPD)",
+             sample.eye_left_pos[0], sample.eye_left_pos[1], sample.eye_left_pos[2],
+             sample.eye_right_pos[0], sample.eye_right_pos[1], sample.eye_right_pos[2],
+             baseline);
+    }
+}
+
+void ClientEngine::FlushPendingHaptics() {
+    PendingHaptic local[2]{};
+    {
+        std::lock_guard<std::mutex> hlk(haptic_mutex_);
+        for (int h = 0; h < 2; ++h) {
+            if (pending_haptics_[h].pending) {
+                local[h] = pending_haptics_[h];
+                pending_haptics_[h].pending = false;
+            }
+        }
+    }
+    for (int h = 0; h < 2; ++h) {
+        if (local[h].pending) {
+            xr_.ApplyHaptic(h, local[h].duration_s, local[h].frequency_hz, local[h].amplitude);
+        }
+    }
+}
+
+void ClientEngine::FlushMicAudio() {
+    if (sock_ < 0 || !video_peer_known_.load() || !mic_.is_running()) return;
+    int16_t pcm[AudioCapturer::kChunkFrames];
+    for (int iter = 0; iter < 4; ++iter) {
+        const size_t n = mic_.PopFrames(pcm, AudioCapturer::kChunkFrames);
+        if (n == 0) break;
+        const size_t plain_len = 8 + n * sizeof(int16_t);
+        uint8_t plain[8 + AudioCapturer::kChunkFrames * sizeof(int16_t)];
+        const uint32_t sr = AudioCapturer::kSampleRate;
+        const uint16_t ch = AudioCapturer::kChannels;
+        const uint16_t flags = 0x0001u;
+        plain[0] = uint8_t(sr);
+        plain[1] = uint8_t(sr >> 8);
+        plain[2] = uint8_t(sr >> 16);
+        plain[3] = uint8_t(sr >> 24);
+        plain[4] = uint8_t(ch);
+        plain[5] = uint8_t(ch >> 8);
+        plain[6] = uint8_t(flags);
+        plain[7] = uint8_t(flags >> 8);
+        std::memcpy(plain + 8, pcm, n * sizeof(int16_t));
+
+        DatagramHeader hdr{};
+        hdr.version = kProtocolVersion;
+        hdr.channel = Channel::Audio;
+        hdr.flags = 0;
+        hdr.session_id = kSessionId;
+        hdr.sequence = mic_tx_seq_++;
+        hdr.frame_index = mic_frame_index_++;
+        uint8_t dgram[kDatagramHeaderSize + sizeof(plain) + kTagSize];
+        hdr.WriteTo(dgram);
+        ProtectDatagram(keys_, hdr, plain, plain_len, dgram + kDatagramHeaderSize);
+        sendto(sock_, dgram, kDatagramHeaderSize + plain_len + kTagSize, 0,
+               (const sockaddr*)&peer_, sizeof(peer_));
+    }
+}
+
+void ClientEngine::SendDeviceProfileControl() {
+    if (sock_ < 0 || !video_peer_known_.load() || device_profile_sent_) return;
+    xr_.RefreshActiveInteractionProfile();
+    const auto& tr = xr_.device_traits();
+    auto map_family = [](const std::string& fam) {
+        using CF = PyrolinkVR::Protocol::ControllerFamily;
+        if (fam == "Quest1") return CF::Quest1;
+        if (fam == "Quest2") return CF::Quest2;
+        if (fam == "Quest3") return CF::Quest3;
+        if (fam == "Quest3S") return CF::Quest3S;
+        if (fam == "QuestPro") return CF::QuestPro;
+        if (fam == "PlayForDreamMR") return CF::PlayForDreamMR;
+        if (fam == "PicoNeo3") return CF::Pico3;
+        if (fam == "Pico4") return CF::Pico4;
+        if (fam == "Pico4Ultra") return CF::Pico4Ultra;
+        if (fam == "ViveFocus") return CF::ViveFocus;
+        return CF::Generic;
+    };
+    flatbuffers::FlatBufferBuilder b(512);
+    auto dp = PyrolinkVR::Protocol::CreateDeviceProfileDirect(
+        b,
+        map_family(tr.controller_family),
+        tr.prefer_stage_space,
+        tr.manufacturer.c_str(),
+        tr.model.c_str(),
+        tr.device.c_str(),
+        tr.runtime_name.c_str(),
+        tr.active_interaction_profile.c_str());
+    auto msg = PyrolinkVR::Protocol::CreateControlMessage(
+        b, PyrolinkVR::Protocol::ControlPayload::DeviceProfile, dp.Union());
+    b.Finish(msg);
+    const size_t fb_size = b.GetSize();
+    if (4 + fb_size > kMaxPayloadSize) return;
+
+    std::vector<uint8_t> plain(4 + fb_size);
+    std::memcpy(plain.data(), "PLCM", 4);
+    std::memcpy(plain.data() + 4, b.GetBufferPointer(), fb_size);
+
+    DatagramHeader hdr{};
+    hdr.version = kProtocolVersion;
+    hdr.channel = Channel::Control;
+    hdr.flags = 0;
+    hdr.session_id = kSessionId;
+    hdr.sequence = control_tx_seq_++;
+    hdr.frame_index = hdr.sequence;
+    std::vector<uint8_t> dgram(kDatagramHeaderSize + plain.size() + kTagSize);
+    hdr.WriteTo(dgram.data());
+    ProtectDatagram(keys_, hdr, plain.data(), plain.size(), dgram.data() + kDatagramHeaderSize);
+    sendto(sock_, dgram.data(), dgram.size(), 0, (const sockaddr*)&peer_, sizeof(peer_));
+    device_profile_sent_ = true;
+}
+
+void ClientEngine::MaybeSendMidPose() {
+    if (!video_peer_known_.load() || last_wake_ms_ <= 0.0) return;
+    if (mid_pose_wake_ms_ != last_wake_ms_) {
+        mid_pose_wake_ms_ = last_wake_ms_;
+        sub_poses_sent_ = 0;
+    }
+    if (sub_poses_sent_ >= 2) return;
+    sub_poses_sent_++;
+    const int64_t elapsed_ns = std::max<int64_t>(0, NowNs() - last_wake_ns_);
+    XrSessionManager::TrackedPoseSnapshot snap{};
+    if (xr_.SamplePoseAtElapsedNs(elapsed_ns, snap) && snap.have_pose) {
+        SendPoseSnapshot(snap.head_pose, snap.eye_views, snap.eye_fov,
+                         snap.linear_velocity, snap.angular_velocity,
+                         snap.have_velocity, snap.eyes_positioned, snap.display_time,
+                         snap.have_gaze ? snap.have_gaze : xr_.have_gaze,
+                         snap.have_gaze ? snap.gaze_pose : xr_.gaze_pose);
+    }
+}
+
+void ClientEngine::PumpVortexAudio(bool force_step) {
+    if (!vortex_sfx_active_.load(std::memory_order_relaxed)) return;
+    VortexAudioSynth::Phase synth_phase = VortexAudioSynth::Phase::Done;
+    switch (transition_phase_) {
+        case TransitionPhase::Connecting: synth_phase = VortexAudioSynth::Phase::Connecting; break;
+        case TransitionPhase::FlashIn:    synth_phase = VortexAudioSynth::Phase::FlashIn; break;
+        case TransitionPhase::FlashOut:   synth_phase = VortexAudioSynth::Phase::FlashOut; break;
+        case TransitionPhase::Streaming:  return;
+    }
+    const double now = NowMs();
+    double dt_ms = 0.0;
+    if (last_vortex_audio_ms_ <= 0.0) {
+        dt_ms = 42.0;
+        last_vortex_audio_ms_ = now;
+    } else {
+        const double elapsed = now - last_vortex_audio_ms_;
+        if (!force_step && elapsed < 16.0) return;
+        dt_ms = force_step ? std::clamp(elapsed, 12.0, 48.0) : std::min(48.0, elapsed);
+        last_vortex_audio_ms_ = now;
+    }
+    vortex_audio_.GenerateStep(synth_phase, dt_ms, [&](const int16_t* pcm, size_t frames) {
+        audio_.PushPcm(pcm, frames, AudioPlayer::kDefaultSampleRate, AudioPlayer::kDefaultChannels);
+    });
+}
+
+bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
+                                     const VortexRenderer::OverlayQuad* eye0_overlays, uint32_t eye0_count,
+                                     const VortexRenderer::OverlayQuad* eye1_overlays, uint32_t eye1_count,
+                                     double custom_start_ms, float custom_intensity) {
+    if (!vortex_.is_ready() || xr_.eye_count() == 0) return false;
+    if (!vortex_.BeginFrame()) return false;
+
+    auto qmul = [](const float a[4], const float b[4], float out[4]) {
+        out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+        out[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+        out[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+        out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    };
+    auto qrot = [](const float q[4], const float v[3], float out[3]) {
+        const float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+        const float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+        const float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+        out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+        out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+        out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+    };
+
+    if (!vortex_yaw_inited_ && xr_.have_pose) {
+        const float hq[4] = {
+            xr_.head_pose.orientation.x, xr_.head_pose.orientation.y,
+            xr_.head_pose.orientation.z, xr_.head_pose.orientation.w
+        };
+        const float fwd[3] = {0.0f, 0.0f, -1.0f};
+        float wf[3]{};
+        qrot(hq, fwd, wf);
+        const float xz = std::sqrt(wf[0] * wf[0] + wf[2] * wf[2]);
+        if (xz > 1e-4f) {
+            const float yaw = std::atan2(-wf[0], -wf[2]);
+            const float half = -0.5f * yaw;
+            vortex_yaw_inv_[0] = 0.0f;
+            vortex_yaw_inv_[1] = std::sin(half);
+            vortex_yaw_inv_[2] = 0.0f;
+            vortex_yaw_inv_[3] = std::cos(half);
+            vortex_yaw_inited_ = true;
+        }
+    }
+
+    const double start_ms = custom_start_ms >= 0.0 ? custom_start_ms : vortex_start_ms_;
+    const float time_sec = lobby_backdrop
+        ? (float)((NowMs() - start_ms) * 0.00035)
+        : (float)((NowMs() - start_ms) * 0.001);
+    const float intensity = lobby_backdrop
+        ? 0.28f
+        : (custom_intensity >= 0.0f ? custom_intensity : std::clamp(time_sec / 0.35f, 0.0f, 1.0f));
+
+    for (uint32_t eye = 0; eye < xr_.eye_count(); eye++) {
+        uint32_t image_index = 0;
+        if (!xr_.AcquireEye(eye, image_index)) {
+            vortex_.Cancel();
+            return false;
+        }
+        const XrFovf& f = xr_.eye_fov[eye];
+        const float tan_l = tanf(f.angleLeft);
+        const float tan_r = tanf(f.angleRight);
+        const float tan_u = tanf(f.angleUp);
+        const float tan_d = tanf(f.angleDown);
+        const float span_x = (tan_r - tan_l) > 0.01f ? (tan_r - tan_l) : 1.0f;
+        const float span_y = (tan_u - tan_d) > 0.01f ? (tan_u - tan_d) : 1.0f;
+
+        const float rc_eye[3] = {0.5f * (tan_r + tan_l), 0.5f * (tan_u + tan_d), -1.0f};
+        const float rx_eye[3] = {0.5f * span_x, 0.0f, 0.0f};
+        const float ry_eye[3] = {0.0f, -0.5f * span_y, 0.0f};
+
+        float q_eye[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float ep_local[3] = {eye == 0 ? -0.032f : 0.032f, 0.0f, 0.0f};
+        if (xr_.have_pose) {
+            const XrPosef& ep = xr_.eye_view(eye);
+            const float qe[4] = {ep.orientation.x, ep.orientation.y, ep.orientation.z, ep.orientation.w};
+            qmul(vortex_yaw_inv_, qe, q_eye);
+            const float dp[3] = {
+                ep.position.x - xr_.head_pose.position.x,
+                ep.position.y - xr_.head_pose.position.y,
+                ep.position.z - xr_.head_pose.position.z,
+            };
+            qrot(vortex_yaw_inv_, dp, ep_local);
+        }
+
+        VortexRenderer::PushConstants pc{};
+        qrot(q_eye, rc_eye, pc.basis_c);
+        qrot(q_eye, rx_eye, pc.basis_rx);
+        qrot(q_eye, ry_eye, pc.basis_ry);
+        pc.basis_c[3] = time_sec;
+        pc.basis_rx[3] = intensity;
+        pc.eye_offset[0] = ep_local[0];
+        pc.eye_offset[1] = ep_local[1];
+        pc.eye_offset[2] = ep_local[2];
+        pc.eye_offset[3] = std::clamp(white_fade, 0.0f, 1.0f);
+
+        const VortexRenderer::OverlayQuad* ov = (eye == 0) ? eye0_overlays : eye1_overlays;
+        const uint32_t ov_count = (eye == 0) ? eye0_count : eye1_count;
+        if (!vortex_.RecordEye(eye, xr_.eye_image(eye, image_index),
+                               xr_.eye_width(eye), xr_.eye_height(eye),
+                               xr_.eye_foveation_image(eye, image_index), pc, ov, ov_count)) {
+            vortex_.Cancel();
+            return false;
+        }
+    }
+
+    if (!vortex_.EndAndSubmit()) return false;
+    xr_.EndFrame(true);
+    return true;
+}
+
+HudRuntimeInputs ClientEngine::BuildHudInputs() const {
+    HudRuntimeInputs in{};
+    in.first_frame_ms = first_frame_ms_;
+    in.window_decoded = window_decoded_;
+    in.window_presented = window_presented_;
+    in.rt_fps = rt_fps_;
+    in.rt_present_fps = rt_present_fps_;
+    in.rt_repeat_percent = rt_repeat_percent_;
+    in.rt_frames_dropped = rt_frames_dropped_;
+    in.rt_decode_ms = rt_decode_ms_;
+    in.xr_refresh_hz = xr_.refresh_hz();
+    in.have_gaze = xr_.have_gaze;
+    in.layout_foveated = (layout_ == kLayoutFoveated);
+    in.chroma444 = chroma444_;
+    in.wifi_freq_mhz = wifi_freq_mhz_.load(std::memory_order_relaxed);
+    in.wifi_link_mbps = wifi_link_mbps_.load(std::memory_order_relaxed);
+    in.ping_rtt_ms = ping_rtt_ms_.load(std::memory_order_relaxed);
+    in.ping_min_rtt_ms = ping_min_rtt_ms_.load(std::memory_order_relaxed);
+    in.pose_rtt_mean_ms = pose_rtt_count_ > 0
+        ? (pose_rtt_sum_ms_ / double(pose_rtt_count_))
+        : (have_decoded_frame_ ? smoothed_rtt_ms_ : 0.0);
+    in.lead_mean_ms = lead_count_ > 0 ? (lead_sum_ms_ / double(lead_count_)) : hud_lead_ema_ms_;
+    in.rx_span_mean_ms = stage_count_ > 0 ? (rx_span_sum_ms_ / double(stage_count_)) : hud_rx_span_ema_ms_;
+    return in;
+}
+
+void ClientEngine::RunPreDecodeWindow(int required_views) {
+    (void)required_views;
+    // Decode runs continuously on DecodeWorker; use the idle pre-wait interval for 3x-rate
+    // (~240 Hz @ 80 Hz) tracking pose sampling, periodic HUD rasterization, and rare foveated
+    // resize barriers so PC VSync always latches a <2 ms fresh pose regardless of phase offset.
+    decode_worker_.ServicePendingResize(presenter_, stop_requested_);
+    if (!have_decoded_frame_ || last_wake_ms_ <= 0.0 || !xr_.IsRunning() || xr_.session_lost() ||
+        !running_.load() || stop_requested_.load()) {
+        return;
+    }
+
+    const double interval_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
+    const bool hud_due = hud_.IsDue(NowMs());
+    const double pre_cutoff = last_wake_ms_ + std::max(2.0, interval_ms - (hud_due ? 2.2 : 1.6));
+    auto sleep_until = [&](double target_ms) {
+        const double bounded = std::min(target_ms, pre_cutoff);
+        while (NowMs() < bounded && !stop_requested_.load() && running_.load()) {
+            if (decode_worker_.has_resize_pending()) {
+                decode_worker_.ServicePendingResize(presenter_, stop_requested_);
+                return;
+            }
+            const double remain = bounded - NowMs();
+            if (remain <= 0.15) break;
+            const int sleep_us = int(std::min(remain, 1.2) * 1000.0);
+            if (sleep_us > 100) {
+                std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+            }
+        }
+    };
+
+    sleep_until(last_wake_ms_ + interval_ms * 0.34);
+    if (NowMs() >= last_wake_ms_ + interval_ms * 0.28) {
+        MaybeSendMidPose();
+    }
+    if (hud_.visible()) {
+        hud_.RefreshIfDue(NowMs(), BuildHudInputs(), presenter_);
+    }
+    sleep_until(last_wake_ms_ + interval_ms * 0.68);
+    if (NowMs() >= last_wake_ms_ + interval_ms * 0.60 && NowMs() <= pre_cutoff + 0.3) {
+        MaybeSendMidPose();
+    }
+    decode_worker_.ServicePendingResize(presenter_, stop_requested_);
+}
+
+void ClientEngine::SendSessionPingsAndFeedback() {
+    if (!xr_.have_pose || !video_peer_known_.load()) return;
+
+    const XrPosef eye_views[2] = {xr_.eye_view(0), xr_.eye_view(1)};
+    SendPoseSnapshot(xr_.head_pose, eye_views, xr_.eye_fov,
+                     xr_.linear_velocity, xr_.angular_velocity,
+                     xr_.have_velocity, xr_.eyes_positioned, xr_.predicted_display_time,
+                     xr_.have_gaze, xr_.gaze_pose);
+
+    // Send 10 Hz link feedback on Channel::Feedback so PC ABR & Adaptive FEC react within one RTT.
+    const double fb_now = NowMs();
+    feedback_.MaybeSend(fb_now, sock_, peer_, keys_, xr_.refresh_hz(),
+                        (uint32_t)last_sent_pose_id_,
+                        frames_superseded_.load(), rt_frames_dropped_, fec_repairs_total_.load(),
+                        float(presenter_.gpu_decode_ms()),
+                        float(ping_min_rtt_ms_.load(std::memory_order_relaxed)));
+
+    // Send 2 Hz lightweight Ping probe to measure true Wi-Fi round-trip time for Networking latency.
+    if (last_ping_ms_ <= 0.0 || fb_now - last_ping_ms_ >= 500.0) {
+        if (sock_ >= 0) {
+            last_ping_ms_ = fb_now;
+            const uint64_t now_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            uint8_t ping_plain[8];
+            std::memcpy(ping_plain, &now_us, 8);
+            DatagramHeader ph;
+            ph.version = kProtocolVersion;
+            ph.channel = Channel::Ping;
+            ph.flags = 0;
+            ph.session_id = kSessionId;
+            ph.sequence = ping_seq_++;
+            ph.frame_index = 0;
+            ph.fragment_index = 0;
+            ph.fragment_count = 1;
+            ph.view_index = 0;
+            uint8_t ping_dgram[kDatagramHeaderSize + sizeof(ping_plain) + kTagSize];
+            ph.WriteTo(ping_dgram);
+            ProtectDatagram(keys_, ph, ping_plain, sizeof(ping_plain), ping_dgram + kDatagramHeaderSize);
+            sendto(sock_, ping_dgram, sizeof(ping_dgram), MSG_DONTWAIT, (const sockaddr*)&peer_, sizeof(peer_));
+        }
+    }
+}
+
+bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_frame, uint32_t& out_frame_index,
+                                           double& out_picked_ready_ms, bool& out_had_skipped,
+                                           double& out_push_ms, double& out_prep_ms, double& out_decode_ms,
+                                           VkCommandBuffer& out_cmd) {
+    out_new_frame = false;
+    out_frame_index = 0;
+    out_picked_ready_ms = 0.0;
+    out_had_skipped = false;
+    out_push_ms = 0.0;
+    out_prep_ms = 0.0;
+    out_decode_ms = 0.0;
+    out_cmd = VK_NULL_HANDLE;
+
+    const uint64_t worker_failed = decode_worker_.ConsumeFailedCount();
+    if (worker_failed > 0) {
+        rt_frames_dropped_ += worker_failed;
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_.frames_dropped = rt_frames_dropped_;
+    }
+
+    const double min_vortex_ms = connect_from_lobby_ ? 1400.0 : 3800.0;
+    constexpr double kFlashInMs = 260.0;
+    if (transition_phase_ == TransitionPhase::Connecting) {
+        if (HasReadyFrame() && (NowMs() - vortex_start_ms_) >= min_vortex_ms) {
+            transition_phase_ = TransitionPhase::FlashIn;
+            transition_phase_start_ms_ = NowMs();
+            PumpVortexAudio(true);
+            decode_worker_.SetDecodeEnabled(true);
+            CLOG("transition: first stream frame locked -> braindance white flash");
+        }
+        if (!vortex_.is_ready() || !RenderVortexFrame(0.0f)) {
+            xr_.EndFrame(false);
+        }
+        return false;
+    }
+    if (transition_phase_ == TransitionPhase::FlashIn) {
+        const double elapsed = NowMs() - transition_phase_start_ms_;
+        if (elapsed < kFlashInMs) {
+            const float u = std::clamp(float(elapsed / kFlashInMs), 0.0f, 1.0f);
+            const float fade = u * u * (3.0f - 2.0f * u);
+            PumpVortexAudio();
+            if (!vortex_.is_ready() || !RenderVortexFrame(fade)) {
+                xr_.EndFrame(false);
+            }
+            return false;
+        }
+    }
+
+    DecodeWorker::DecodedFrame df{};
+    bool repeat_in_flight = false;
+    double repeat_in_flight_age_ms = 0.0;
+    bool consume_waited = false;
+    const double last_vid = last_video_ms_.load();
+    const double wait_period_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
+    const double post_gpu_ms = (presenter_.gpu_decode_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
+        ? (presenter_.gpu_decode_ms() * 0.75 + presenter_.gpu_draw_ms())
+        : wait_period_ms * 0.30;
+    const double s_cur = xr_.wake_slack_ms();
+    const double s_ref = (natural_wake_slack_ms_ > 0.0)
+        ? ((s_cur > 0.0) ? std::min(s_cur, natural_wake_slack_ms_) : natural_wake_slack_ms_)
+        : s_cur;
+    const uint32_t rx_last = rx_last_frame_idx_.load(std::memory_order_relaxed);
+    const bool has_ready_queued = HasReadyFrame();
+    const double vid_age_ms = (last_vid > 0.0) ? std::max(0.0, NowMs() - last_vid) : -1.0;
+    const bool wait_eligible = IsPostWakeGraceEligible(
+        has_ready_queued, vid_age_ms, wait_period_ms,
+        decoded_frame_ == UINT32_MAX || rx_last != decoded_frame_, current_repeat_run_);
+    double spare_ms = 0.0;
+    const double grace_wait_ms = ComputePostWakeGraceMs(
+        wait_period_ms, s_ref, post_gpu_ms, wait_eligible, &spare_ms);
+    const double slack_headroom = std::clamp(wait_period_ms * 0.08, 0.6, 1.1);
+    double picked_decode_wall_ms = 0.0;
+    double picked_decode_done_ms = 0.0;
+    double picked_rx_span_ms = 0.0;
+    double picked_pkt_gap_max_ms = 0.0;
+    bool planned_hold = false;
+    if (decode_worker_.TryConsume(df, presenter_, grace_wait_ms,
+                                  &repeat_in_flight, &repeat_in_flight_age_ms,
+                                  /*allow_near_miss_wait=*/wait_eligible, &consume_waited,
+                                  slack_headroom, wait_period_ms, &planned_hold)) {
+        natural_wake_slack_ms_ = UpdateNaturalWakeSlackMs(
+            natural_wake_slack_ms_, s_cur, wait_period_ms, consume_waited);
+        out_new_frame = true;
+        predecoded_hits_++;
+        if (consume_waited) grace_wait_hits_++;
+        if (df.predecoded_focus) predecoded_focus_hits_++;
+        picked_decode_wall_ms = df.decode_wall_ms;
+        picked_decode_done_ms = df.decode_done_ms;
+        picked_rx_span_ms = df.rx_span_ms;
+        picked_pkt_gap_max_ms = df.pkt_gap_max_ms;
+        hud_rx_span_ema_ms_ = (hud_rx_span_ema_ms_ <= 0.0)
+            ? df.rx_span_ms
+            : (hud_rx_span_ema_ms_ * 0.90 + df.rx_span_ms * 0.10);
+        decode_wall_sum_ms_ += df.decode_wall_ms;
+        if (df.decode_wall_ms > decode_wall_max_ms_) decode_wall_max_ms_ = df.decode_wall_ms;
+        rx_span_sum_ms_ += df.rx_span_ms;
+        if (df.rx_span_ms > rx_span_max_ms_) rx_span_max_ms_ = df.rx_span_ms;
+        rx_focus_sum_ms_ += df.rx_focus_ms;
+        if (df.rx_focus_ms > rx_focus_max_ms_) rx_focus_max_ms_ = df.rx_focus_ms;
+        if (df.pkt_gap_max_ms > rx_pkt_gap_max_ms_) rx_pkt_gap_max_ms_ = df.pkt_gap_max_ms;
+        dec_q_sum_ms_ += df.dec_q_ms;
+        if (df.dec_q_ms > dec_q_max_ms_) dec_q_max_ms_ = df.dec_q_ms;
+        stage_count_++;
+        if (df.rx_span_ms > 14.0 && debug_log_.load(std::memory_order_relaxed)) {
+            const double dnow = NowMs();
+            if (dnow - last_diag_log_ms_ >= 1000.0) {
+                last_diag_log_ms_ = dnow;
+                CLOG("[diag slow-rx] frame=%u pose=%llu rx_foc=%.2f rx_tot=%.2f pkt_gap=%.2fms fec=%u size=%uKB pre_foc=%d dec_q=%.2fms",
+                     df.frame_index, (unsigned long long)df.pose_id,
+                     df.rx_focus_ms, df.rx_span_ms, df.pkt_gap_max_ms,
+                     df.fec_repairs, df.frame_kb, df.predecoded_focus ? 1 : 0, df.dec_q_ms);
+            }
+        }
+        out_frame_index = df.frame_index;
+        displayed_pose_id_ = df.pose_id;
+        out_picked_ready_ms = df.ready_ms;
+        out_push_ms = df.push_ms;
+        out_prep_ms = df.prep_ms;
+        out_decode_ms = df.rec_ms;
+        out_had_skipped = df.had_skipped;
+        rt_frames_decoded_++;
+        rt_decode_ms_ = df.rec_ms;
+        {
+            std::lock_guard<std::mutex> lk(stats_mutex_);
+            stats_.frames_decoded = rt_frames_decoded_;
+            stats_.decode_ms = rt_decode_ms_;
+        }
+        presenter_.SetActiveFrame(df.plane_slot, df.has_focus_rects ? df.focus_rects : nullptr);
+        const double begin_start = NowMs();
+        out_cmd = presenter_.Begin(/*preserve_decode_timing=*/true);
+        out_prep_ms += (NowMs() - begin_start);
+        if (out_cmd == VK_NULL_HANDLE) { xr_.EndFrame(false); return false; }
+        presenter_.WriteDrawStart(out_cmd);
+        current_repeat_run_ = 0;
+    } else {
+        if (!have_decoded_frame_) {
+            static bool logged_waiting_frame = false;
+            if (!logged_waiting_frame) {
+                logged_waiting_frame = true;
+                CLOG("StreamOnce: waiting for first complete frame (datagrams=%llu)",
+                     (unsigned long long)rx_datagrams_.load());
+            }
+            const float hold_fade = (transition_phase_ == TransitionPhase::FlashIn) ? 1.0f : 0.0f;
+            if (!vortex_.is_ready() || !RenderVortexFrame(hold_fade)) {
+                xr_.EndFrame(false);
+            }
+            return false;
+        }
+        rt_frames_repeated_++;
+        natural_wake_slack_ms_ = UpdateNaturalWakeSlackMs(
+            natural_wake_slack_ms_, s_cur, wait_period_ms, consume_waited);
+        if (!planned_hold) {
+            if (repeat_in_flight) {
+                repeat_decoding_++;
+                repeat_in_flight_age_sum_ms_ += repeat_in_flight_age_ms;
+                if (repeat_in_flight_age_ms > repeat_in_flight_age_max_ms_)
+                    repeat_in_flight_age_max_ms_ = repeat_in_flight_age_ms;
+            } else {
+                repeat_no_frame_++;
+            }
+            if (wait_eligible) {
+                jitter_ctrl_.OnBurstRepeat(wait_period_ms);
+                const bool j_en = jitter_ctrl_.ConsumeJustEnabled();
+                ready_keep_depth_.store(jitter_ctrl_.target_extra_depth + 1, std::memory_order_relaxed);
+                decode_worker_.SetTargetQueueDepth(jitter_ctrl_.target_extra_depth + 1, j_en);
+            }
+            if (debug_log_.load(std::memory_order_relaxed)) {
+                const double dnow = NowMs();
+                if (dnow - last_diag_log_ms_ >= 1000.0) {
+                    last_diag_log_ms_ = dnow;
+                    const double last_vid_ts = last_vid > 0.0 ? last_vid : last_video_ms_.load();
+                    const double pkt_age_ms = last_vid_ts > 0.0 ? (dnow - last_vid_ts) : -1.0;
+                    const double wake_age_ms = last_wake_ms_ > 0.0 ? (dnow - last_wake_ms_) : -1.0;
+                    CLOG("[diag repeat] kind=%s in_flight=%.2fms wake_age=%.2fms last_pkt_age=%.2fms rx_last=%u dec_last=%u grace=%.2fms spare=%.2fms",
+                         repeat_in_flight ? "in_flight" : "no_frame",
+                         repeat_in_flight_age_ms, wake_age_ms, pkt_age_ms,
+                         rx_last_frame_idx_.load(std::memory_order_relaxed), decoded_frame_.load(std::memory_order_relaxed),
+                         grace_wait_ms, spare_ms);
+                }
+            }
+            last_repeat_wake_ms_ = last_wake_ms_;
+            feedback_.RecordRepeat(repeat_in_flight);
+        }
+        {
+            std::lock_guard<std::mutex> lk(stats_mutex_);
+            stats_.frames_repeated = rt_frames_repeated_;
+        }
+        current_repeat_run_++;
+        if (current_repeat_run_ > max_repeat_run_) max_repeat_run_ = current_repeat_run_;
+        const double prep_start = NowMs();
+        out_cmd = presenter_.Begin(/*preserve_decode_timing=*/false);
+        out_prep_ms = NowMs() - prep_start;
+        if (out_cmd == VK_NULL_HANDLE) { xr_.EndFrame(false); return false; }
+        presenter_.WriteDrawStart(out_cmd);
+    }
+
+    if (out_new_frame) {
+        const double period_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
+        const double anchor_ms = UnwrapDisplayWakeAnchorMs(
+            display_deadline_ms_, s_cur, natural_wake_slack_ms_, period_ms, last_wake_ms_);
+        const double done_ts = picked_decode_done_ms > 0.0 ? picked_decode_done_ms : out_picked_ready_ms;
+        const bool has_lead = (done_ts > 0.0 && anchor_ms > 0.0);
+        double rep_delta = -1.0;
+        if (has_lead && last_repeat_wake_ms_ > 0.0) {
+            rep_delta = done_ts - last_repeat_wake_ms_;
+            if (rep_delta >= 0.0 && rep_delta <= 3.0) near_miss_repeats_++;
+            last_repeat_wake_ms_ = -1.0;
+        }
+        const bool pre_wake_ready = (!consume_waited && rep_delta < 0.0);
+        const double signed_lead_ms = has_lead
+            ? UnwrapFrameLeadMs(anchor_ms - done_ts, period_ms, rep_delta, pre_wake_ready)
+            : 0.0;
+        if (has_lead) {
+            const double off = -signed_lead_ms;
+            if (off <= -5.0) arr_hist_[0]++;
+            else if (off <= -1.8) arr_hist_[1]++;
+            else if (off <= 0.0) arr_hist_[2]++;
+            else if (off <= 1.0) arr_hist_[3]++;
+            else arr_hist_[4]++;
+        }
+        double delivery_rtt = 0.0;
+        bool has_rtt = false;
+        if (displayed_pose_id_ != 0) {
+            const RenderedPose& rp = pose_ring_[displayed_pose_id_ % kPoseRingSize];
+            if (rp.pose_id == displayed_pose_id_ && rp.sent_ms > 0.0) {
+                const double rtt = NowMs() - rp.sent_ms;
+                pose_rtt_sum_ms_ += rtt;
+                if (rtt < pose_rtt_min_ms_) pose_rtt_min_ms_ = rtt;
+                if (rtt > pose_rtt_max_ms_) pose_rtt_max_ms_ = rtt;
+                pose_rtt_count_++;
+                // Feed ABR the arrival RTT (excluding local client display-wait lead) so VSync
+                // alignment shifts are never misread as Wi-Fi queue congestion.
+                delivery_rtt = (out_picked_ready_ms > rp.sent_ms) ? (out_picked_ready_ms - rp.sent_ms) : rtt;
+                has_rtt = true;
+                smoothed_rtt_ms_ = smoothed_rtt_ms_ * 0.90 + std::clamp(rtt, 15.0, 140.0) * 0.10;
+            }
+        }
+        // signed_lead_ms already measures DecodeWorker GPU-submit completion relative to the
+        // crystal-locked wakeup anchor; add only any GPU duration exceeding safe compositor slack.
+        (void)picked_decode_wall_ms;
+        const double gpu_total_ms = presenter_.gpu_decode_ms() + presenter_.gpu_draw_ms();
+        const double wake_slack_ref_ms = (natural_wake_slack_ms_ > 0.0) ? natural_wake_slack_ms_ : xr_.wake_slack_ms();
+        const double compositor_pad_ms = std::max(2.0, period_ms * 0.25);
+        const double gpu_spill_ms = (wake_slack_ref_ms > 0.0 && gpu_total_ms > 0.0)
+            ? std::max(0.0, gpu_total_ms + compositor_pad_ms - wake_slack_ref_ms)
+            : 0.0;
+        jitter_ctrl_.OnNewFrame(picked_pkt_gap_max_ms, period_ms, has_lead ? signed_lead_ms : 0.0);
+        audio_.NotifyPacketGapMs(picked_pkt_gap_max_ms);
+        const bool j_en = jitter_ctrl_.ConsumeJustEnabled();
+        ready_keep_depth_.store(jitter_ctrl_.target_extra_depth + 1, std::memory_order_relaxed);
+        decode_worker_.SetTargetQueueDepth(jitter_ctrl_.target_extra_depth + 1, j_en);
+        feedback_.RecordNewFrame(signed_lead_ms, has_lead, delivery_rtt, has_rtt, out_had_skipped,
+                                 gpu_spill_ms, period_ms, spare_ms,
+                                 picked_rx_span_ms, picked_pkt_gap_max_ms,
+                                 jitter_ctrl_.target_extra_depth,
+                                 jitter_ctrl_.target_extra_depth > 0 && decode_worker_.is_single_queue_buffered());
+        if (has_lead) {
+            lead_sum_ms_ += signed_lead_ms;
+            if (signed_lead_ms < lead_min_ms_) lead_min_ms_ = signed_lead_ms;
+            if (signed_lead_ms > lead_max_ms_) lead_max_ms_ = signed_lead_ms;
+            lead_count_++;
+            hud_lead_ema_ms_ = (hud_lead_ema_ms_ < -500.0 || hud_lead_ema_ms_ == -1.0)
+                ? signed_lead_ms
+                : (hud_lead_ema_ms_ * 0.90 + signed_lead_ms * 0.10);
+        }
+        if (debug_log_.load(std::memory_order_relaxed)) {
+            const bool trace_anchor = (rt_frames_decoded_ == 1 || rt_frames_decoded_ % 360 == 0);
+            const bool trace_anomaly = (picked_rx_span_ms > period_ms * 1.2 ||
+                                        picked_pkt_gap_max_ms >= period_ms * 0.65 ||
+                                        picked_decode_wall_ms > 4.0 ||
+                                        (has_lead && signed_lead_ms < 0.0));
+            const double tnow = NowMs();
+            if (trace_anchor || (trace_anomaly && (tnow - last_trace_log_ms_) >= 250.0)) {
+                last_trace_log_ms_ = tnow;
+                CLOG("[diag cl-trace] wire=%u pose=%llu rx=%.2f gap=%.2f decW=%.2f gpu=%.2f/%.2f lead=%.2f rtt=%.1f buf=%d",
+                     out_frame_index, (unsigned long long)displayed_pose_id_,
+                     picked_rx_span_ms, picked_pkt_gap_max_ms, picked_decode_wall_ms,
+                     presenter_.gpu_decode_ms(), presenter_.gpu_draw_ms(),
+                     has_lead ? signed_lead_ms : 0.0, delivery_rtt, jitter_ctrl_.target_extra_depth);
+            }
+        }
+    }
+
+    if (hud_.visible()) {
+        // Pre-wakeup handles periodic 250 ms rasterization; only fall back here when toggled
+        // or before the first decoded frame enters the pre-wakeup window.
+        if (hud_.last_update_ms() == 0.0) {
+            hud_.RefreshIfDue(NowMs(), BuildHudInputs(), presenter_);
+        }
+        presenter_.RecordHudUpload(out_cmd);
+    }
+    return true;
+}
+
+void ClientEngine::ApplyEyeOpticsAndTransition() {
+    if (xr_.have_pose) {
+        const XrQuaternionf qh = xr_.head_pose.orientation;
+        const XrVector3f ph = xr_.head_pose.position;
+        const XrQuaternionf inv_qh = {-qh.x, -qh.y, -qh.z, qh.w};
+        auto qmul = [](const XrQuaternionf& a, const XrQuaternionf& b) -> XrQuaternionf {
+            return {
+                a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+            };
+        };
+        auto qrot = [](const XrQuaternionf& q, const XrVector3f& v, float out[3]) {
+            const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+            const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+            const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+            out[0] = v.x + q.w * tx + (q.y * tz - q.z * ty);
+            out[1] = v.y + q.w * ty + (q.z * tx - q.x * tz);
+            out[2] = v.z + q.w * tz + (q.x * ty - q.y * tx);
+        };
+        for (uint32_t eye = 0; eye < xr_.eye_count() && eye < 2; eye++) {
+            const XrPosef ep = xr_.eye_view(eye);
+            XrQuaternionf qe = ep.orientation;
+            if (qh.x * qe.x + qh.y * qe.y + qh.z * qe.z + qh.w * qe.w < 0.0f) {
+                qe.x = -qe.x; qe.y = -qe.y; qe.z = -qe.z; qe.w = -qe.w;
+            }
+            const XrQuaternionf rel = qmul(inv_qh, qe);
+            const XrVector3f dp{ep.position.x - ph.x, ep.position.y - ph.y, ep.position.z - ph.z};
+            Presenter::EyeOptics opt;
+            opt.rel_quat[0] = rel.x;
+            opt.rel_quat[1] = rel.y;
+            opt.rel_quat[2] = rel.z;
+            opt.rel_quat[3] = rel.w;
+            qrot(inv_qh, dp, opt.head_offset);
+            opt.fov[0] = xr_.eye_fov[eye].angleLeft;
+            opt.fov[1] = xr_.eye_fov[eye].angleRight;
+            opt.fov[2] = xr_.eye_fov[eye].angleUp;
+            opt.fov[3] = xr_.eye_fov[eye].angleDown;
+            presenter_.SetEyeOptics(eye, opt);
+        }
+    }
+
+    if (transition_phase_ == TransitionPhase::FlashIn) {
+        transition_phase_ = TransitionPhase::FlashOut;
+        transition_phase_start_ms_ = NowMs();
+        // Reset pre-stream vortex slack baseline so live streaming measures its own OpenXR slack.
+        natural_wake_slack_ms_ = 0.0;
+        presenter_.SetWhiteFade(1.0f);
+        PumpVortexAudio(true);
+        CLOG("transition: white flash peak -> revealing VR stream");
+    } else if (transition_phase_ == TransitionPhase::FlashOut) {
+        const double elapsed = NowMs() - transition_phase_start_ms_;
+        if (elapsed >= 640.0) {
+            presenter_.SetWhiteFade(0.0f);
+            transition_phase_ = TransitionPhase::Streaming;
+            vortex_sfx_active_.store(false, std::memory_order_release);
+            CLOG("transition: live VR stream revealed");
+        } else {
+            const float u = std::clamp(float(elapsed / 640.0), 0.0f, 1.0f);
+            const float fade = std::pow(1.0f - u, 1.6f);
+            presenter_.SetWhiteFade(fade);
+            PumpVortexAudio();
+        }
+    }
+
+    if (vortex_.is_ready()) {
+        vortex_.WaitIdle();
+        vortex_.Shutdown(/*device_wide_idle=*/false);
+    }
+}
+
+bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
+                                         double& out_acquire_ms, double& out_rec_eye_ms,
+                                         double& out_submit_ms, double& out_endframe_ms) {
+    uint32_t eye0_index = 0;
+    out_acquire_ms = 0.0;
+    out_rec_eye_ms = 0.0;
+    out_submit_ms = 0.0;
+    out_endframe_ms = 0.0;
+    const bool use_two_layer = (layout_ == kLayoutFoveated && xr_.supports_focus_layer() &&
+                                presenter_.focus_w() >= 2 && presenter_.focus_h() >= 2 &&
+                                presenter_.focus_region(0)[2] > 0.01f && presenter_.focus_region(0)[3] > 0.01f);
+    for (uint32_t eye = 0; eye < xr_.eye_count(); eye++) {
+        uint32_t image_index = 0;
+        const double acq_start = NowMs();
+        if (!xr_.AcquireEye(eye, image_index)) {
+            presenter_.Cancel();
+            xr_.EndFrame(false);
+            return false;
+        }
+        out_acquire_ms += NowMs() - acq_start;
+        if (eye == 0) eye0_index = image_index;
+        const double rec_start = NowMs();
+        if (!presenter_.RecordEye(cmd, xr_.eye_image(eye, image_index),
+                                  xr_.eye_width(eye), xr_.eye_height(eye), eye,
+                                  xr_.eye_foveation_image(eye, image_index),
+                                  /*periph_only=*/use_two_layer)) {
+            CLOG("RecordEye failed for eye %u; skipping frame", eye);
+            presenter_.Cancel();
+            xr_.EndFrame(false);
+            return false;
+        }
+        out_rec_eye_ms += NowMs() - rec_start;
+        if (use_two_layer) {
+            uint32_t focus_index = 0;
+            const double facq_start = NowMs();
+            if (xr_.AcquireFocusEye(eye, focus_index)) {
+                out_acquire_ms += NowMs() - facq_start;
+                const uint32_t fw = std::min(presenter_.focus_w(), xr_.focus_eye_width(eye));
+                const uint32_t fh = std::min(presenter_.focus_h(), xr_.focus_eye_height(eye));
+                const double frec_start = NowMs();
+                if (presenter_.RecordFocusEye(cmd, xr_.focus_eye_image(eye, focus_index),
+                                              xr_.focus_eye_width(eye), xr_.focus_eye_height(eye),
+                                              fw, fh, eye)) {
+                    xr_.SetFocusLayerFrame(eye, fw, fh, presenter_.focus_region(eye));
+                }
+                out_rec_eye_ms += NowMs() - frec_start;
+            }
+        }
+    }
+    presenter_.WriteDrawEnd(cmd);
+    if (rt_frames_decoded_ == 1) CLOG("first frame: submitting cmd");
+    const double submit_start = NowMs();
+    if (!presenter_.SubmitAndWait()) { xr_.EndFrame(false); return false; }
+    out_submit_ms = NowMs() - submit_start;
+    if (rt_frames_decoded_ == 1) CLOG("first frame: submitted, calling xrEndFrame");
+    if (new_frame) have_decoded_frame_ = true;
+
+    // Diagnostic plane readback disabled in steady state: WaitForPending + 4x vkQueueWaitIdle
+    // copying ~13 MB of Y planes caused periodic multi-ms hitches every 300 frames.
+
+    if (new_frame && (rt_frames_decoded_ == 30 || rt_frames_decoded_ == 200)) {
+        uint8_t rgba[4] = {0, 0, 0, 0};
+        // A readback needs the draw finished, unlike the layer submission.
+        if (presenter_.WaitForPending() &&
+            presenter_.ProbeEye(xr_.eye_image(0, eye0_index), xr_.eye_width(0), xr_.eye_height(0), rgba)) {
+            CLOG("probe eye0 centre after decoded frame %llu: R=%u G=%u B=%u A=%u",
+                 (unsigned long long)rt_frames_decoded_, rgba[0], rgba[1], rgba[2], rgba[3]);
+        }
+    }
+
+    // A recenter moves the tracking space: every pose we recorded is now in the old space,
+    // and presenting a frame at one of them would place the view a metre off. Drop them and
+    // let the next frames rebuild the history in the new space.
+    if (xr_.space_generation() != space_generation_) {
+        space_generation_ = xr_.space_generation();
+        for (auto& slot : pose_ring_) slot.pose_id = 0;
+        pose_history_count_ = 0;
+        oldest_pose_id_ = 0;
+        newest_pose_id_ = 0;
+        displayed_pose_id_ = 0;
+        CLOG("tracking space moved; pose history cleared (%llu)",
+             (unsigned long long)space_generation_);
+    }
+
+    // Present this image at the pose it was rendered for. SteamVR sampled that pose when it
+    // started the frame; by now the head has moved, and submitting the live pose would apply
+    // that motion a second time on top of the motion already baked into the image. The runtime
+    // reprojects from the rendered pose to the display time itself.
+    if (displayed_pose_id_ != 0) {
+        const RenderedPose& found = pose_ring_[displayed_pose_id_ % kPoseRingSize];
+        if (found.pose_id == displayed_pose_id_) {
+            pose_matches_++;
+            xr_.SetLayerPose(found.views, found.fov);
+            if (!logged_pose_match_) {
+                logged_pose_match_ = true;
+                CLOG("present: frame pose %llu matched (history %zu); layer submitted at the "
+                     "rendered pose, runtime reprojects the rest",
+                     (unsigned long long)displayed_pose_id_, pose_history_count_);
+                // The actual per-eye poses handed to the runtime. If these are symmetric
+                // about the head and the image still will not fuse, the fault is downstream
+                // of the layer; if they are not, it is here. Logged once, not per frame.
+                const auto& v = found.views;
+                CLOG("present: layer eye0 pos(%.4f,%.4f,%.4f) eye1 pos(%.4f,%.4f,%.4f)",
+                     v[0].position.x, v[0].position.y, v[0].position.z,
+                     v[1].position.x, v[1].position.y, v[1].position.z);
+                CLOG("present: layer eye0 rot(%.4f,%.4f,%.4f,%.4f) eye1 rot(%.4f,%.4f,%.4f,%.4f)",
+                     v[0].orientation.x, v[0].orientation.y, v[0].orientation.z, v[0].orientation.w,
+                     v[1].orientation.x, v[1].orientation.y, v[1].orientation.z, v[1].orientation.w);
+                CLOG("present: head sent to PC pos(%.4f,%.4f,%.4f) rot(%.4f,%.4f,%.4f,%.4f)",
+                     xr_.head_pose.position.x, xr_.head_pose.position.y, xr_.head_pose.position.z,
+                     xr_.head_pose.orientation.x, xr_.head_pose.orientation.y,
+                     xr_.head_pose.orientation.z, xr_.head_pose.orientation.w);
+            }
+        } else {
+            pose_fallbacks_++;
+            if (!logged_pose_match_) {
+                logged_pose_match_ = true;
+                CLOG("present: frame pose %llu NOT in history (%zu entries); falling back to the "
+                     "live pose -- expect doubled head motion",
+                     (unsigned long long)displayed_pose_id_, pose_history_count_);
+            }
+        }
+    }
+
+    // The layers must be submitted only after the GPU work that filled them has completed.
+    const double endframe_start = NowMs();
+    if (!xr_.EndFrame(true)) {
+        endframe_failures_++;
+        if (endframe_failures_ == 1 || endframe_failures_ % 100 == 0)
+            CLOG("xrEndFrame failed (%llu total this session)", (unsigned long long)endframe_failures_);
+        return false;
+    }
+    out_endframe_ms = NowMs() - endframe_start;
+    if (!logged_layer_) {
+        logged_layer_ = true;
+        CLOG("presenting layer: %ux%u eye image %p, layerCount=1 (first successful endFrame)",
+             xr_.eye_width(0), xr_.eye_height(0), (void*)xr_.eye_image(0, 0));
+    }
+    return true;
+}
+
+void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, double frame_start,
+                                          double decode_ms, double push_ms, double prep_ms,
+                                          double acquire_ms, double rec_eye_ms,
+                                          double submit_ms, double endframe_ms) {
+    rt_frames_presented_++;
+    const double total_ms = NowMs() - frame_start;
+    const double present_ms = total_ms;
+    const double s_ms = xr_.wake_slack_ms();
+    if (should_render && s_ms >= 0.0 && last_wake_ms_ > 0.0) {
+        const double post_wake_cpu_ms = NowMs() - last_wake_ms_;
+        slack_sum_ms_ += s_ms;
+        if (s_ms < slack_min_ms_) slack_min_ms_ = s_ms;
+        if (s_ms > slack_max_ms_) slack_max_ms_ = s_ms;
+        slack_rem_sum_ms_ += (s_ms - post_wake_cpu_ms);
+        slack_count_++;
+    }
+
+    // Two rates, and conflating them hid a stalled stream: "stream fps" is how fast NEW
+    // frames arrive from the PC, "present fps" is the display-rate loop. A static desktop
+    // legitimately shows a low stream fps and a full present fps.
+    // A rolling window, not a cumulative average: a long idle period must not permanently
+    // drag the reported rate down once the desktop starts moving again.
+    const double now = NowMs();
+    if (first_frame_ms_ < 0.0) first_frame_ms_ = now;
+    // Only count a NEW frame here. This used to increment unconditionally, which made
+    // "stream fps" a copy of the display rate: it read a healthy 80 fps while half the
+    // frames were repeats, and hid the fact that the PC was not keeping up.
+    if (new_frame) window_decoded_++;
+    window_presented_++;
+    if (!new_frame) window_repeated_++;
+    const double interval_ms = xr_.refresh_hz() > 0.0f ? 1000.0 / double(xr_.refresh_hz()) : 0.0;
+    const double wait_ms = xr_.wait_ms();
+    if (wait_ms > wait_ms_max_) wait_ms_max_ = wait_ms;
+    if (present_ms > present_ms_max_) present_ms_max_ = present_ms;
+    const double cur_gpu_dec = presenter_.gpu_decode_ms();
+    const double cur_gpu_draw = presenter_.gpu_draw_ms();
+    if (cur_gpu_dec > gpu_decode_max_ms_) gpu_decode_max_ms_ = cur_gpu_dec;
+    if (cur_gpu_draw > gpu_draw_max_ms_) gpu_draw_max_ms_ = cur_gpu_draw;
+    if (cur_gpu_dec > 0.0 || cur_gpu_draw > 0.0) {
+        gpu_decode_sum_ms_ += cur_gpu_dec;
+        gpu_draw_sum_ms_ += cur_gpu_draw;
+        gpu_stat_count_++;
+    }
+    const double window_ms = now - first_frame_ms_;
+    if (window_ms >= 2000.0) {
+        rt_fps_ = (double)window_decoded_ * 1000.0 / window_ms;
+        rt_present_fps_ = (double)window_presented_ * 1000.0 / window_ms;
+        // The reprojection rate: how often a display period had no new frame from the PC.
+        // This is the number that says whether the stream is keeping up, and it is far more
+        // useful than a raw repeat count, which grows forever and cannot be compared.
+        rt_repeat_percent_ = window_presented_ > 0
+            ? 100.0 * double(window_repeated_) / double(window_presented_) : 0.0;
+        first_frame_ms_ = now;
+        window_decoded_ = 0;
+        window_presented_ = 0;
+        window_repeated_ = 0;
+    }
+
+    const uint64_t datagrams = rx_datagrams_.load();
+    const uint64_t rejected = rx_rejected_.load();
+    const uint64_t tracking_sent = tracking_.sent();
+    const uint64_t tracking_failed = tracking_.failed();
+    {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_.frames_presented = rt_frames_presented_;
+        stats_.present_ms = present_ms;
+        stats_.frame_cost_ms = total_ms;
+        stats_.interval_ms = interval_ms;
+        stats_.wait_ms = wait_ms;
+        stats_.fps = rt_fps_;
+        stats_.present_fps = rt_present_fps_;
+        stats_.repeat_percent = rt_repeat_percent_;
+        stats_.datagrams = datagrams;
+        stats_.rejected = rejected;
+        stats_.tracking_sent = tracking_sent;
+        stats_.tracking_failed = tracking_failed;
+    }
+
+    if (rt_frames_presented_ <= 10 || rt_frames_presented_ % 180 == 0) {
+        CLOG("present %llu: decode %.1f ms cost %.1f ms | stream %.1f fps, present %.1f fps | "
+             "repeated %llu (%.0f%%) | wait %.1f ms shouldRender=%d views=0x%x | tracking %llu sent %llu failed",
+             (unsigned long long)rt_frames_presented_, decode_ms, total_ms,
+             rt_fps_, rt_present_fps_, (unsigned long long)rt_frames_repeated_,
+             rt_repeat_percent_,
+             wait_ms, should_render ? 1 : 0, (unsigned)xr_.view_state_flags(),
+             (unsigned long long)tracking_sent, (unsigned long long)tracking_failed);
+        // Stage breakdown for this side, with the display period as the budget. "stream" is
+        // how fast new frames arrive; if it is below the display rate the shortfall is upstream
+        // (PC or network), and the PC's own stage line says which. "reproj" is the share of
+        // display periods that had to reuse the previous frame.
+        // gpu_decode/gpu_draw are the real GPU cost of each stage, from timestamp queries.
+        // The wall-clock "decode" only covers recording the commands, so it reads near zero
+        // even when the decode is the bottleneck; these two are the numbers to trust.
+        CLOG("  stages: decode %.1f  present %.1f  wait %.1f ms | period %.1f ms (%.0f Hz) | "
+             "stream %.1f / display %.1f fps | reproj %.0f%%",
+             decode_ms, present_ms, wait_ms, interval_ms,
+             double(xr_.refresh_hz()), rt_fps_, rt_present_fps_, rt_repeat_percent_);
+        CLOG("  cpu: push %.2f  prep %.2f  rec_dec %.2f  acq %.2f  rec_eye %.2f  sub %.2f  end %.2f ms",
+             push_ms, prep_ms, decode_ms, acquire_ms, rec_eye_ms, submit_ms, endframe_ms);
+        CLOG("  gpu: decode %.2f  draw %.2f ms | new frames %llu, repeats %llu, dropped %llu | dgram %llu rej %llu audio %llu(ur %llu,buf %dms)",
+             presenter_.gpu_decode_ms(), presenter_.gpu_draw_ms(),
+             (unsigned long long)rt_frames_decoded_,
+             (unsigned long long)rt_frames_repeated_,
+             (unsigned long long)rt_frames_dropped_,
+             (unsigned long long)datagrams,
+             (unsigned long long)rejected,
+             (unsigned long long)rx_audio_pkts_.load(std::memory_order_relaxed),
+             (unsigned long long)audio_.underruns(),
+             audio_.adaptive_target_ms());
+        // Pose round-trip. This is the only line that shows whether presented frames are
+        // shown at the pose they were rendered for or at the live pose, which is the
+        // difference between correct reprojection and doubled head motion. The one-shot
+        // log in the present path reports the first frame, which is exactly the frame that
+        // can never have a pose yet, so it always says "falling back" and says nothing.
+        CLOG("  pose: matched %llu, fell back %llu (of %llu presented) | history %zu, last id %llu",
+             (unsigned long long)pose_matches_, (unsigned long long)pose_fallbacks_,
+             (unsigned long long)pose_matches_ + (unsigned long long)pose_fallbacks_,
+             pose_history_count_, (unsigned long long)displayed_pose_id_);
+        // The two id sequences, side by side. Until these agree numerically the lookup cannot
+        // hit, and "0 matched" is a design fault rather than a timing miss -- which is the
+        // distinction that took measuring instead of reasoning to settle.
+        CLOG("  pose ids: sent %llu | wire %llu | history range %llu..%llu",
+             (unsigned long long)last_sent_pose_id_, (unsigned long long)displayed_pose_id_,
+             (unsigned long long)oldest_pose_id_,
+             (unsigned long long)newest_pose_id_);
+        const double rtt_mean = pose_rtt_count_ > 0 ? pose_rtt_sum_ms_ / double(pose_rtt_count_) : 0.0;
+        const double lead_mean = lead_count_ > 0 ? lead_sum_ms_ / double(lead_count_) : 0.0;
+        CLOG("  cadence: rtt mean %.1f max %.1f ms | lead %.1f/%.1f ms | predec %llu | newer-skipped %llu | gap-skipped %llu | superseded %llu | max repeat streak %u",
+             rtt_mean, pose_rtt_max_ms_, lead_mean, feedback_.target_lead_ms(), (unsigned long long)predecoded_hits_,
+             (unsigned long long)frames_skipped_newer_.load(),
+             (unsigned long long)frames_skipped_gap_.load(std::memory_order_relaxed),
+             (unsigned long long)frames_superseded_.load(), max_repeat_run_);
+        const double s_mean = slack_count_ > 0 ? slack_sum_ms_ / double(slack_count_) : -1.0;
+        const double s_min = slack_count_ > 0 ? slack_min_ms_ : -1.0;
+        const double s_max = slack_count_ > 0 ? slack_max_ms_ : -1.0;
+        const double s_rem = slack_count_ > 0 ? slack_rem_sum_ms_ / double(slack_count_) : -1.0;
+        CLOG("  timing: slack S=%.2f/%.2f/%.2f ms (rem %.2f) | inline %llu | arr(<-5/-1.8/0/+1/>+1)=%llu/%llu/%llu/%llu/%llu | near-miss-rep %llu",
+             s_min, s_mean, s_max, s_rem,
+             (unsigned long long)inline_decode_hits_,
+             (unsigned long long)arr_hist_[0], (unsigned long long)arr_hist_[1],
+             (unsigned long long)arr_hist_[2], (unsigned long long)arr_hist_[3],
+             (unsigned long long)arr_hist_[4], (unsigned long long)near_miss_repeats_);
+        const uint64_t evicted_now = frames_superseded_.load();
+        const uint64_t evict_foc_now = evict_missing_focus_.load(std::memory_order_relaxed);
+        const uint64_t evict_per_now = evict_missing_periph_.load(std::memory_order_relaxed);
+        const uint64_t evict_exp_now = evict_expired_.load(std::memory_order_relaxed);
+        const uint64_t newer_now = frames_skipped_newer_.load();
+        const uint64_t fec_now = fec_repairs_total_.load(std::memory_order_relaxed);
+        const uint64_t gap_now = frames_skipped_gap_.load(std::memory_order_relaxed);
+        const uint64_t mbox_ovr_now = decode_worker_.mailbox_overwritten();
+        if (debug_log_.load(std::memory_order_relaxed)) {
+            const double wp_min = wait_period_min_ms_ < 1e8 ? wait_period_min_ms_ : 0.0;
+            const double r_min = pose_rtt_min_ms_ < 1e8 ? pose_rtt_min_ms_ : 0.0;
+            const double l_min = lead_count_ > 0 ? lead_min_ms_ : 0.0;
+            const double l_max = lead_count_ > 0 ? lead_max_ms_ : 0.0;
+            const double pred_mean = pred_count_ > 0 ? pred_sum_ms_ / double(pred_count_) : 0.0;
+            const double rx_span_mean = stage_count_ > 0 ? rx_span_sum_ms_ / double(stage_count_) : 0.0;
+            const double rx_focus_mean = stage_count_ > 0 ? rx_focus_sum_ms_ / double(stage_count_) : 0.0;
+            const double dec_q_mean = stage_count_ > 0 ? dec_q_sum_ms_ / double(stage_count_) : 0.0;
+            const double dec_wall_mean = stage_count_ > 0 ? decode_wall_sum_ms_ / double(stage_count_) : 0.0;
+            const double gpu_dec_mean = gpu_stat_count_ > 0 ? gpu_decode_sum_ms_ / double(gpu_stat_count_) : 0.0;
+            const double gpu_draw_mean = gpu_stat_count_ > 0 ? gpu_draw_sum_ms_ / double(gpu_stat_count_) : 0.0;
+            const double rep_age_mean = repeat_decoding_ > 0
+                ? repeat_in_flight_age_sum_ms_ / double(repeat_decoding_) : 0.0;
+            const double gpu_dec_eff = gpu_dec_mean > 0.0 ? gpu_dec_mean : cur_gpu_dec;
+            const double decode_spill = (lead_count_ > 0) ? std::max(0.0, gpu_dec_eff - lead_mean) : 0.0;
+            const double hud_lat_est = rtt_mean > 0.0 ? (rtt_mean + decode_spill) : 0.0;
+            CLOG("  debug xr/dec: wait_period %.2f/%.2f ms wait_max %.2f present_max %.2f | rx_foc %.2f/%.2f rx_span %.2f/%.2f pkt_gap_max %.2f dec_q %.2f/%.2f dec_wall %.2f/%.2f gpu_dec %.2f/%.2f gpu_draw %.2f/%.2f ms | rtt %.1f/%.1f/%.1f hud %.1f ping %.1f pred %.1f/%.1f | lead %.1f/%.1f/%.1f (tgt %.1f) phase_err %.2f/%.2f",
+                 wp_min, wait_period_max_ms_, wait_ms_max_, present_ms_max_,
+                 rx_focus_mean, rx_focus_max_ms_, rx_span_mean, rx_span_max_ms_, rx_pkt_gap_max_ms_,
+                 dec_q_mean, dec_q_max_ms_,
+                 dec_wall_mean, decode_wall_max_ms_,
+                 gpu_dec_mean, gpu_decode_max_ms_, gpu_draw_mean, gpu_draw_max_ms_,
+                 r_min, rtt_mean, pose_rtt_max_ms_, hud_lat_est, ping_rtt_ms_.load(std::memory_order_relaxed),
+                 pred_mean, pred_max_ms_, l_min, lead_mean, l_max, feedback_.target_lead_ms(),
+                 feedback_.last_raw_phase_err_ms(), feedback_.last_adj_phase_err_ms());
+            CLOG("  debug repeats/drops: rep_dec=%llu (in_flight %.2f/%.2f ms) rep_nofrm=%llu grace_hits=%llu pre_focus=%llu mbox_ovr=%llu buf=%d | win evicted_inc=%llu(foc=%llu,per=%llu,exp=%llu) newer=%llu fec_rep=%llu gap=%llu",
+                 (unsigned long long)repeat_decoding_, rep_age_mean, repeat_in_flight_age_max_ms_,
+                 (unsigned long long)repeat_no_frame_,
+                 (unsigned long long)grace_wait_hits_,
+                 (unsigned long long)predecoded_focus_hits_,
+                 (unsigned long long)(mbox_ovr_now - mailbox_overwritten_reported_),
+                 jitter_ctrl_.target_extra_depth,
+                 (unsigned long long)(evicted_now - evicted_incomplete_reported_),
+                 (unsigned long long)(evict_foc_now - evict_focus_reported_),
+                 (unsigned long long)(evict_per_now - evict_periph_reported_),
+                 (unsigned long long)(evict_exp_now - evict_expired_reported_),
+                 (unsigned long long)(newer_now - skipped_newer_reported_),
+                 (unsigned long long)(fec_now - fec_repairs_reported_),
+                 (unsigned long long)(gap_now - skipped_gap_reported_));
+        }
+        evicted_incomplete_reported_ = evicted_now;
+        evict_focus_reported_ = evict_foc_now;
+        evict_periph_reported_ = evict_per_now;
+        evict_expired_reported_ = evict_exp_now;
+        skipped_newer_reported_ = newer_now;
+        fec_repairs_reported_ = fec_now;
+        skipped_gap_reported_ = gap_now;
+        mailbox_overwritten_reported_ = mbox_ovr_now;
+        pose_rtt_sum_ms_ = 0.0;
+        pose_rtt_min_ms_ = 1e9;
+        pose_rtt_max_ms_ = 0.0;
+        pose_rtt_count_ = 0;
+        lead_sum_ms_ = 0.0;
+        lead_min_ms_ = 1e9;
+        lead_max_ms_ = -1e9;
+        lead_count_ = 0;
+        predecoded_hits_ = 0;
+        inline_decode_hits_ = 0;
+        repeat_decoding_ = 0;
+        repeat_no_frame_ = 0;
+        repeat_in_flight_age_sum_ms_ = 0.0;
+        repeat_in_flight_age_max_ms_ = 0.0;
+        wait_period_min_ms_ = 1e9;
+        wait_period_max_ms_ = 0.0;
+        wait_ms_max_ = 0.0;
+        present_ms_max_ = 0.0;
+        gpu_decode_max_ms_ = 0.0;
+        gpu_decode_sum_ms_ = 0.0;
+        gpu_draw_max_ms_ = 0.0;
+        gpu_draw_sum_ms_ = 0.0;
+        gpu_stat_count_ = 0;
+        decode_wall_sum_ms_ = 0.0;
+        decode_wall_max_ms_ = 0.0;
+        rx_span_sum_ms_ = 0.0;
+        rx_span_max_ms_ = 0.0;
+        rx_focus_sum_ms_ = 0.0;
+        rx_focus_max_ms_ = 0.0;
+        rx_pkt_gap_max_ms_ = 0.0;
+        dec_q_sum_ms_ = 0.0;
+        dec_q_max_ms_ = 0.0;
+        stage_count_ = 0;
+        pred_sum_ms_ = 0.0;
+        pred_max_ms_ = 0.0;
+        pred_count_ = 0;
+        for (auto& b : arr_hist_) b = 0;
+        near_miss_repeats_ = 0;
+        grace_wait_hits_ = 0;
+        predecoded_focus_hits_ = 0;
+        slack_sum_ms_ = 0.0;
+        slack_min_ms_ = 1e9;
+        slack_max_ms_ = 0.0;
+        slack_rem_sum_ms_ = 0.0;
+        slack_count_ = 0;
+        max_repeat_run_ = 0;
+    }
+}
+
+bool ClientEngine::StreamOnce() {
+    const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
+
+    RunPreDecodeWindow(required_views);
+
+    // --- one OpenXR frame, every display period ---
+    const double frame_start = NowMs();
+    bool should_render = false;
+    if (!xr_.WaitForFrame(should_render)) {
+        // Pause timing while the OpenXR session is stopped/idle so resuming later starts cleanly.
+        last_wake_ms_ = 0.0;
+        prev_wake_ms_ = 0.0;
+        last_wake_ns_ = 0;
+        display_deadline_ms_ = 0.0;
+        if (xr_.session_lost()) return false;
+        // The session is not running yet. Without a pause this would spin the CPU
+        // while waiting for the runtime to advance the session state.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return true;
+    }
+    const double wait_wake_ms = NowMs();
+    if (prev_wake_ms_ > 0.0) {
+        const double wp = wait_wake_ms - prev_wake_ms_;
+        if (wp < wait_period_min_ms_) wait_period_min_ms_ = wp;
+        if (wp > wait_period_max_ms_) wait_period_max_ms_ = wp;
+    }
+    prev_wake_ms_ = wait_wake_ms;
+    last_wake_ms_ = wait_wake_ms;
+    last_wake_ns_ = NowNs();
+    display_deadline_ms_ = xr_.predicted_display_steady_ms();
+    if (natural_wake_slack_ms_ <= 0.0 && xr_.wake_slack_ms() > 0.0 &&
+        (transition_phase_ == TransitionPhase::FlashOut || transition_phase_ == TransitionPhase::Streaming)) {
+        natural_wake_slack_ms_ = xr_.wake_slack_ms();
+    }
+    if (transition_phase_ != TransitionPhase::Streaming) {
+        PumpVortexAudio();
+    }
+    FlushPendingHaptics();
+    if (video_peer_known_.load()) {
+        SendDeviceProfileControl();
+        FlushMicAudio();
+    }
+    SendSessionPingsAndFeedback();
+
+    if (!should_render) {
+        static bool logged_no_render = false;
+        if (!logged_no_render) { logged_no_render = true; CLOG("StreamOnce: should_render=false"); }
+        // End the frame so the runtime keeps advancing the session, but do NOT consume the
+        // assembled frame: on a static desktop it may be the only one available, and marking
+        // it decoded here would leave nothing to present once rendering resumes.
+        xr_.EndFrame(false);
+        return true;
+    }
+
+    if (!running_.load()) {
+        xr_.EndFrame(false);
+        return false;
+    }
+    const double last_vid = last_video_ms_.load();
+    if (last_vid > 0.0 && (NowMs() - last_vid) > 4000.0) {
+        const double now_to = NowMs();
+        const double last_any = rx_last_any_ms_.load(std::memory_order_relaxed);
+        const double any_ago_ms = last_any > 0.0 ? (now_to - last_any) : -1.0;
+        CLOG("video stream timed out (>4 s); exiting session (vid_dgram=%llu rej=%llu audio=%llu ctrl=%llu comp_skip=%llu ret_skip=%llu last_wire=%u any_ago=%.0fms)",
+             (unsigned long long)rx_datagrams_.load(),
+             (unsigned long long)rx_rejected_.load(),
+             (unsigned long long)rx_audio_pkts_.load(std::memory_order_relaxed),
+             (unsigned long long)rx_ctrl_pkts_.load(std::memory_order_relaxed),
+             (unsigned long long)rx_completed_skips_.load(std::memory_order_relaxed),
+             (unsigned long long)rx_retired_skips_.load(std::memory_order_relaxed),
+             (unsigned)rx_last_frame_idx_.load(std::memory_order_relaxed),
+             any_ago_ms);
+        {
+            std::lock_guard<std::mutex> lk(exit_mutex_);
+            exit_error_ = "disconnected: stream ended";
+        }
+        xr_.EndFrame(false);
+        return false;
+    }
+
+    // --- consume pre-decoded frame or decode a freshly completed one ---
+    bool new_frame = false;
+    uint32_t frame_index = 0;
+    double picked_ready_ms = 0.0;
+    bool had_skipped = false;
+    double push_ms = 0.0;
+    double prep_ms = 0.0;
+    double decode_ms = 0.0;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (!TryAcquireOrDecodeFrame(required_views, new_frame, frame_index, picked_ready_ms, had_skipped,
+                                 push_ms, prep_ms, decode_ms, cmd)) {
+        return true;
+    }
+
+    ApplyEyeOpticsAndTransition();
+
+    double acquire_ms = 0.0, rec_eye_ms = 0.0, submit_ms = 0.0, endframe_ms = 0.0;
+    if (!SubmitAndPresentFrame(cmd, new_frame, acquire_ms, rec_eye_ms, submit_ms, endframe_ms)) {
+        return true;
+    }
+
+    RecordFrameStatsAndLog(new_frame, should_render, frame_start, decode_ms, push_ms, prep_ms,
+                           acquire_ms, rec_eye_ms, submit_ms, endframe_ms);
+    return true;
+}
+
+} // namespace pyrolinkvr

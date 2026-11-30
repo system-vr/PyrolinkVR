@@ -1,0 +1,265 @@
+diff --git a/pyrowave.h b/pyrowave.h
+index aa13ddc..61baecf 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -544,6 +544,13 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+                                                const pyrowave_scaled_encode_info *scaling_info,
+                                                const pyrowave_rate_control *rate_control);
+ 
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
++                                         const pyrowave_gpu_sync_operation *acquire,
++                                         const pyrowave_scaled_encode_info *scaling_infos,
++                                         const pyrowave_rate_control *rate_controls,
++                                         size_t count);
++
+ // A command buffer must not be set on pyrowave_device.
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder, const pyrowave_cpu_buffer *buffers,
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index d1f2a11..211f909 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -1477,6 +1477,242 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+ 	return pyrowave_encoder_record_and_submit_encode(encoder, cmd, release, buffers, rate_control);
+ }
+ 
++pyrowave_result
++pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
++                                         const pyrowave_gpu_sync_operation *acquire,
++                                         const pyrowave_scaled_encode_info *scaling_infos,
++                                         const pyrowave_rate_control *rate_controls,
++                                         size_t count)
++{
++	if (!encoders || !scaling_infos || !rate_controls || count == 0 || count > 8)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	Util::set_thread_logging_interface(&null_logger);
++	auto *pyro_device = encoders[0] ? encoders[0]->pyro_device : nullptr;
++	auto *device = encoders[0] ? encoders[0]->device : nullptr;
++	if (!pyro_device || !device || pyro_device->cmd)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k] || encoders[k]->pyro_device != pyro_device)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		if (scaling_infos[k].intermediate_plane_format != VK_FORMAT_R8_UNORM &&
++		    scaling_infos[k].intermediate_plane_format != VK_FORMAT_R16_UNORM)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		if (format_ycbcr_num_planes(scaling_infos[k].view.view_format) != 1)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		if ((rate_controls[k].maximum_bitstream_size & ~VkDeviceSize(3u)) == 0 ||
++		    (rate_controls[k].maximum_bitstream_size & ~VkDeviceSize(3u)) > UINT32_MAX)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	}
++
++	device->next_frame_context();
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		if (!enc->scaler_planes[0])
++		{
++			auto info = ImageCreateInfo::immutable_2d_image(
++				enc->width, enc->height, scaling_infos[k].intermediate_plane_format);
++			info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++			info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++			enc->scaler_planes[0] = device->create_image(info);
++			if (enc->chroma == ChromaSubsampling::Chroma420)
++			{
++				info.width /= 2;
++				info.height /= 2;
++			}
++			enc->scaler_planes[1] = device->create_image(info);
++			enc->scaler_planes[2] = device->create_image(info);
++		}
++		for (auto &plane : enc->scaler_planes)
++			if (!plane)
++				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++	}
++
++	EncodeRingSlot *slots[8] = {};
++	VkDeviceSize meta_bytes_arr[8] = {};
++	VkDeviceSize target_bytes_arr[8] = {};
++	VkDeviceSize bitstream_bytes_arr[8] = {};
++	const ImageView *cached_inputs[8] = {};
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		if (enc->ring_count >= pyrowave_encoder_opaque::EncodeRingDepth)
++		{
++			LOGW("Encode ring full (%d frames in flight); retiring oldest unconsumed frame.\n",
++			     enc->ring_count);
++			pyrowave_encoder_acquire_read_slot(enc, true);
++		}
++
++		const int slot_idx = (enc->ring_head + enc->ring_count) % pyrowave_encoder_opaque::EncodeRingDepth;
++		auto &slot = enc->encode_ring[slot_idx];
++		if (slot.fence)
++		{
++			slot.fence->wait();
++			slot.fence.reset();
++		}
++
++		const VkDeviceSize meta_bytes = enc->encoder.get_meta_required_size();
++		if (!slot.meta_host || slot.meta_capacity < meta_bytes)
++		{
++			BufferCreateInfo bufinfo = {};
++			bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++			                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
++			                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++			bufinfo.size = meta_bytes;
++			bufinfo.domain = BufferDomain::CachedHost;
++			slot.meta_host = device->create_buffer(bufinfo);
++			if (!slot.meta_host)
++				return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++			bufinfo.domain = BufferDomain::Device;
++			slot.meta_gpu = device->create_buffer(bufinfo);
++			if (!slot.meta_gpu)
++			{
++				slot.meta_host.reset();
++				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++			}
++			slot.meta_capacity = meta_bytes;
++		}
++
++		const VkDeviceSize target_bitstream_size = rate_controls[k].maximum_bitstream_size & ~VkDeviceSize(3u);
++		const VkDeviceSize bitstream_bytes = target_bitstream_size + meta_bytes;
++		if (!slot.bitstream_host || slot.bitstream_capacity < bitstream_bytes)
++		{
++			const VkDeviceSize alloc_bytes = bitstream_bytes + (bitstream_bytes >> 2);
++			BufferCreateInfo bufinfo = {};
++			bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++			                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
++			                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++			bufinfo.size = alloc_bytes;
++			bufinfo.domain = BufferDomain::CachedHost;
++			slot.bitstream_host = device->create_buffer(bufinfo);
++			if (!slot.bitstream_host)
++				return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++			bufinfo.domain = BufferDomain::Device;
++			slot.bitstream_gpu = device->create_buffer(bufinfo);
++			if (!slot.bitstream_gpu)
++			{
++				slot.bitstream_host.reset();
++				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++			}
++			slot.bitstream_capacity = alloc_bytes;
++		}
++		slot.bitstream_size = bitstream_bytes;
++
++		cached_inputs[k] = wrap_view_cached(enc, scaling_infos[k].view, VK_IMAGE_USAGE_SAMPLED_BIT);
++		if (!cached_inputs[k])
++			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++
++		slots[k] = &slot;
++		meta_bytes_arr[k] = meta_bytes;
++		target_bytes_arr[k] = target_bitstream_size;
++		bitstream_bytes_arr[k] = bitstream_bytes;
++	}
++
++	pyrowave_device_wait_semaphore(device, pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	auto cmd = device->request_command_buffer(pyro_device->queue_type);
++
++	if (acquire && acquire->num_images > 0)
++	{
++		for (size_t i = 0; i < acquire->num_images; i++)
++		{
++			cmd->acquire_image_barrier(*acquire->images[i].image->img,
++			                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++			                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++			                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
++			                           acquire->images[i].queue_family_index);
++		}
++	}
++
++	cmd->begin_barrier_batch();
++	for (size_t k = 0; k < count; k++)
++	{
++		for (int i = 0; i < 3; i++)
++		{
++			cmd->image_barrier(*encoders[k]->scaler_planes[i], VK_IMAGE_LAYOUT_UNDEFINED,
++			                   VK_IMAGE_LAYOUT_GENERAL,
++			                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++			                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		}
++	}
++	cmd->end_barrier_batch();
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		VideoScaler::RescaleInfo info = {};
++		info.input_color_space = scaling_infos[k].input_color_space;
++		info.output_color_space = scaling_infos[k].output_color_space;
++		info.crop_rect = scaling_infos[k].crop_rect;
++		info.skip_dither = scaling_infos[k].skip_dither;
++		info.force_linear_filtering = scaling_infos[k].force_linear_filtering;
++		info.input = cached_inputs[k];
++		for (int i = 0; i < 3; i++)
++			info.output_planes[i] = &enc->scaler_planes[i]->get_view();
++		info.num_output_planes = 3;
++		enc->scaler.set_ycbcr_chroma_midpoint(scaling_infos[k].ycbcr_chroma_midpoint);
++		enc->scaler.rescale(*cmd, info);
++	}
++
++	cmd->begin_barrier_batch();
++	for (size_t k = 0; k < count; k++)
++	{
++		for (int i = 0; i < 3; i++)
++		{
++			cmd->image_barrier(*encoders[k]->scaler_planes[i],
++			                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++			                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		}
++	}
++	cmd->end_barrier_batch();
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		auto *slot = slots[k];
++		ViewBuffers buffers = {};
++		for (int i = 0; i < 3; i++)
++			buffers.planes[i] = &enc->scaler_planes[i]->get_view();
++
++		Encoder::BitstreamBuffers bitstream_buffers = {};
++		bitstream_buffers.meta.buffer = slot->meta_gpu.get();
++		bitstream_buffers.meta.size = meta_bytes_arr[k];
++		bitstream_buffers.bitstream.buffer = slot->bitstream_gpu.get();
++		bitstream_buffers.bitstream.size = bitstream_bytes_arr[k];
++		bitstream_buffers.target_size = target_bytes_arr[k];
++
++		if (!enc->encoder.encode(*cmd, buffers, bitstream_buffers))
++		{
++			device->submit_discard(cmd);
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		}
++	}
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *slot = slots[k];
++		cmd->copy_buffer(*slot->meta_host, 0, *slot->meta_gpu, 0, meta_bytes_arr[k]);
++		cmd->copy_buffer(*slot->bitstream_host, 0, *slot->bitstream_gpu, 0, bitstream_bytes_arr[k]);
++	}
++
++	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++	             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
++
++	Fence batch_fence;
++	device->submit(cmd, &batch_fence);
++	for (size_t k = 0; k < count; k++)
++	{
++		slots[k]->fence = batch_fence;
++		encoders[k]->ring_count++;
++	}
++	return PYROWAVE_SUCCESS;
++}
++
+ pyrowave_result
+ pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder, const pyrowave_cpu_buffer *buffers,
+ 										const pyrowave_rate_control *rate_control)

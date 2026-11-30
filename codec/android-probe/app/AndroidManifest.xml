@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.pyrolinkvr.probe"
+    android:versionCode="93"
+            android:versionName="0.93">
+
+    <!-- minSdk 29: AHardwareBuffer/NDK support and a Vulkan 1.2 driver. The headsets ship
+         substantially newer than this; the floor is only here so the APK is not needlessly
+         restricted if it is also run on a phone. -->
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+        <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- Not required: the app reports honestly if Vulkan is missing rather than being
+         filtered out of the store. On these headsets it is always present. -->
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="false" />
+
+    <application
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="PyrolinkVR probe"
+        android:hasCode="true"
+        android:debuggable="true"
+        android:extractNativeLibs="true">
+
+        <activity
+            android:name=".ProbeActivity"
+                    android:icon="@mipmap/ic_launcher"
+                    android:roundIcon="@mipmap/ic_launcher_round"
+            android:exported="true"
+            android:label="PyrolinkVR probe"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

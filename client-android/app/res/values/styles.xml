@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themes for the setup screen and the VR activity.
+
+     Why these exist: both activities used the platform theme
+     @android:style/Theme.Black.NoTitleBar.Fullscreen, whose windowBackground is the system
+     default. Before the app's first frame the launcher therefore showed whatever that theme
+     supplied: the raw launcher icon upscaled from a small density bucket, on a light
+     background that matched nothing in the app. That is the "low res on a light background"
+     splash. It was never drawn by us, so substituting our artwork could not fix it; the theme
+     has to supply the artwork instead.
+
+     PyrolinkVR.Splash sets windowBackground to a layer-list using the app's own dark colour
+     (#0E1117, the setup screen background) with the themed logo mark centred, so the
+     pre-first-frame window is already the app's own artwork. -->
+<resources>
+
+    <style name="PyrolinkVR.Splash" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <item name="android:windowBackground">@drawable/splash_background</item>
+        <!-- Keep the system bars dark so nothing bright flashes at the edges. -->
+        <item name="android:statusBarColor">#060A12</item>
+        <item name="android:navigationBarColor">#060A12</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="PyrolinkVR.Vr" parent="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <item name="android:windowBackground">@android:color/black</item>
+    </style>
+
+</resources>

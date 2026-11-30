@@ -1,0 +1,500 @@
+// PyrolinkVR client transport implementation. See transport.h for the wire contract.
+#include "transport.h"
+
+#include <sodium.h>
+#include <cstring>
+#include <algorithm>
+
+namespace pyrolinkvr {
+namespace {
+
+// Little-endian loads/stores: the wire is LE regardless of host endianness.
+uint16_t LoadU16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+uint32_t LoadU32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+void StoreU16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+void StoreU32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+void StoreF32(uint8_t* p, float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    StoreU32(p, bits);
+}
+
+// HKDF-SHA256 via libsodium's native implementation (RFC 5869). extract takes salt+ikm,
+// expand takes the info ("ctx") and prk. This must match the BCL HKDF.DeriveKey the PC
+// uses: DeriveKey(SHA256, ikm=shared, okm, salt=transcript, info=KeyInfo).
+void HkdfSha256(const uint8_t* ikm, size_t ikm_len, const uint8_t* salt, size_t salt_len,
+                const uint8_t* info, size_t info_len, uint8_t* okm, size_t okm_len) {
+    uint8_t prk[crypto_kdf_hkdf_sha256_KEYBYTES];
+    crypto_kdf_hkdf_sha256_extract(prk, salt, salt_len, ikm, ikm_len);
+    crypto_kdf_hkdf_sha256_expand(okm, okm_len, (const char*)info, info_len, prk);
+    sodium_memzero(prk, sizeof(prk));
+}
+
+// nonce = prefix(4) || channel(1) || zero(3) || sequence(4 LE). Matches BuildNonce.
+void BuildNonce(const uint8_t* prefix, const DatagramHeader& h, uint8_t* nonce) {
+    memcpy(nonce, prefix, kNoncePrefixSize);
+    nonce[4] = (uint8_t)h.channel;
+    nonce[5] = 0; nonce[6] = 0; nonce[7] = 0;
+    StoreU32(nonce + 8, h.sequence);
+}
+
+bool g_sodium_ready = false;
+void EnsureSodium() {
+    if (!g_sodium_ready) {
+        if (sodium_init() < 0) { /* already initialised or fatal; init is idempotent */ }
+        g_sodium_ready = true;
+    }
+}
+
+} // namespace
+
+// ---- DatagramHeader ----
+
+bool DatagramHeader::TryRead(const uint8_t* data, size_t len, DatagramHeader& out) {
+    if (len < kDatagramHeaderSize) return false;
+    if (data[0] != kDatagramMagic) return false;
+    if (data[1] != kDatagramVersion) return false;
+    uint8_t flags = data[3];
+    if ((flags & kReservedMask) != 0) return false;
+
+    uint16_t packed = LoadU16(data + 18);
+    out.version = data[1];
+    out.channel = (Channel)data[2];
+    out.flags = flags;
+    out.session_id = LoadU32(data + 4);
+    out.sequence = LoadU32(data + 8);
+    out.frame_index = LoadU32(data + 12);
+    out.fragment_index = LoadU16(data + 16);
+    out.fragment_count = (uint16_t)(packed & 0x0FFF);
+    out.view_index = (uint8_t)(packed >> 12);
+
+    if (out.IsFragment() && (out.fragment_count == 0 || out.fragment_index >= out.fragment_count))
+        return false;
+    return true;
+}
+
+void DatagramHeader::WriteTo(uint8_t* d) const {
+    d[0] = kDatagramMagic;
+    d[1] = version;
+    d[2] = (uint8_t)channel;
+    d[3] = flags;
+    StoreU32(d + 4, session_id);
+    StoreU32(d + 8, sequence);
+    StoreU32(d + 12, frame_index);
+    StoreU16(d + 16, fragment_index);
+    StoreU16(d + 18, (uint16_t)(fragment_count | ((uint16_t)view_index << 12)));
+}
+
+// ---- Key generation and derivation ----
+
+KeyPair GenerateKeyPair() {
+    EnsureSodium();
+    KeyPair kp;
+    randombytes_buf(kp.private_key.data(), kKeySize);
+    crypto_scalarmult_base(kp.public_key.data(), kp.private_key.data());
+    return kp;
+}
+
+bool DeriveKeys(const uint8_t* own_private, const uint8_t* peer_public,
+                const uint8_t* own_public, uint32_t session_id, bool role_is_client,
+                SessionKeys& out) {
+    EnsureSodium();
+    uint8_t shared[kKeySize];
+    if (crypto_scalarmult(shared, own_private, peer_public) != 0) return false;
+    // Reject the all-zero shared secret (low-order peer key), per RFC 7748 §6.1.
+    if (sodium_is_zero(shared, kKeySize)) { sodium_memzero(shared, kKeySize); return false; }
+
+    // Transcript: the two public keys sorted lexicographically, then session id and
+    // protocol version (both LE). Matches SessionCrypto.DeriveKeys.
+    uint8_t transcript[2 * kKeySize + 8];
+    bool own_first = memcmp(own_public, peer_public, kKeySize) < 0;
+    memcpy(transcript, own_first ? own_public : peer_public, kKeySize);
+    memcpy(transcript + kKeySize, own_first ? peer_public : own_public, kKeySize);
+    StoreU32(transcript + 2 * kKeySize, session_id);
+    StoreU32(transcript + 2 * kKeySize + 4, kProtocolVersion);
+
+    static const uint8_t kInfo[] = "PyrolinkVR v1 session keys";
+    constexpr size_t kOkmLen = 2 * kKeySize + 2 * kNoncePrefixSize; // 72
+    uint8_t okm[kOkmLen];
+        // HKDF.DeriveKey(hash, ikm=shared, okm, salt=transcript, info=KeyInfo).
+    HkdfSha256(shared, kKeySize, transcript, sizeof(transcript), kInfo, sizeof(kInfo) - 1,
+               okm, kOkmLen);
+    sodium_memzero(shared, kKeySize);
+
+    // First half (key+prefix) is the streamer's send; second half is the client's send.
+    const uint8_t* send = role_is_client ? okm + kKeySize + kNoncePrefixSize : okm;
+    const uint8_t* recv = role_is_client ? okm : okm + kKeySize + kNoncePrefixSize;
+    memcpy(out.send_key.data(), send, kKeySize);
+    memcpy(out.send_nonce_prefix.data(), send + kKeySize, kNoncePrefixSize);
+    memcpy(out.recv_key.data(), recv, kKeySize);
+    memcpy(out.recv_nonce_prefix.data(), recv + kKeySize, kNoncePrefixSize);
+    sodium_memzero(okm, kOkmLen);
+    return true;
+}
+
+// ---- AEAD ----
+
+bool OpenDatagramRawAad(const SessionKeys& keys, const uint8_t* raw_aad20,
+                        const DatagramHeader& header, const uint8_t* ciphertext,
+                        size_t ciphertext_len, uint8_t* plaintext, size_t& plaintext_len) {
+    plaintext_len = 0;
+    if (ciphertext_len < kTagSize) return false;
+    size_t payload_len = ciphertext_len - kTagSize;
+
+    uint8_t nonce[kNonceSize];
+    BuildNonce(keys.recv_nonce_prefix.data(), header, nonce);
+
+    // libsodium's combined mode expects ciphertext||tag, which is exactly the wire layout.
+    unsigned long long mlen = 0;
+    if (crypto_aead_aes256gcm_decrypt(plaintext, &mlen, nullptr,
+                                      ciphertext, ciphertext_len, raw_aad20, kDatagramHeaderSize,
+                                      nonce, keys.recv_key.data()) != 0) {
+        sodium_memzero(plaintext, payload_len);
+        return false;
+    }
+    plaintext_len = (size_t)mlen;
+    return true;
+}
+
+bool OpenDatagram(const SessionKeys& keys, const DatagramHeader& header,
+                  const uint8_t* ciphertext, size_t ciphertext_len,
+                  uint8_t* plaintext, size_t& plaintext_len) {
+    uint8_t aad[kDatagramHeaderSize];
+    header.WriteTo(aad);
+    return OpenDatagramRawAad(keys, aad, header, ciphertext, ciphertext_len, plaintext, plaintext_len);
+}
+
+void ProtectDatagram(const SessionKeys& keys, const DatagramHeader& header,
+                     const uint8_t* plaintext, size_t plaintext_len, uint8_t* dest) {
+    uint8_t nonce[kNonceSize];
+    BuildNonce(keys.send_nonce_prefix.data(), header, nonce);
+    uint8_t aad[kDatagramHeaderSize];
+    header.WriteTo(aad);
+    unsigned long long clen = 0;
+    crypto_aead_aes256gcm_encrypt(dest, &clen, plaintext, plaintext_len,
+                                  aad, kDatagramHeaderSize, nullptr, nonce, keys.send_key.data());
+}
+
+// ---- Handshake ----
+
+void WriteHandshake(uint8_t* d, uint8_t role, const uint8_t* public_key, int width, int height,
+                    uint8_t layout) {
+    d[0] = kHandshakeMagic;
+    d[1] = kHandshakeVersion;
+    d[2] = role;
+    memcpy(d + 3, public_key, kKeySize);
+    StoreU32(d + 3 + kKeySize, (uint32_t)width);
+    StoreU32(d + 3 + kKeySize + 4, (uint32_t)height);
+    d[3 + kKeySize + 8] = layout;
+}
+
+void WriteHandshakeWithOptics(uint8_t* d, const uint8_t* public_key,
+                              int req_refresh_hz, int req_height,
+                              const HandshakeOptics& optics) {
+    WriteHandshake(d, kRoleClientHello, public_key, req_refresh_hz, req_height, kLayoutMono);
+    uint8_t* ext = d + kHandshakeSize;
+    StoreU32(ext, kClientOpticsMagic);
+    ext += 4;
+    for (int i = 0; i < 4; ++i) { StoreF32(ext, optics.fov0[i]); ext += 4; }
+    for (int i = 0; i < 4; ++i) { StoreF32(ext, optics.fov1[i]); ext += 4; }
+    for (int i = 0; i < 4; ++i) { StoreF32(ext, optics.rel_rot0[i]); ext += 4; }
+    for (int i = 0; i < 4; ++i) { StoreF32(ext, optics.rel_rot1[i]); ext += 4; }
+    StoreF32(ext, optics.ipd_meters); ext += 4;
+    StoreF32(ext, optics.refresh_hz);
+}
+
+namespace {
+void WriteFixedCString(uint8_t* dst, size_t dst_len, const char* src) {
+    std::memset(dst, 0, dst_len);
+    if (!src || dst_len <= 1) return;
+    const size_t n = std::min(dst_len - 1, std::strlen(src));
+    std::memcpy(dst, src, n);
+}
+
+void WriteDeviceBlock(uint8_t* dst, const HandshakeDeviceProfile& p) {
+    StoreU32(dst, kClientDeviceMagic);
+    dst[4] = p.family;
+    dst[5] = p.prefer_stage_space ? 1 : 0;
+    dst[6] = 0;
+    dst[7] = 0;
+    WriteFixedCString(dst + 8, 32, p.manufacturer);
+    WriteFixedCString(dst + 40, 48, p.model);
+    WriteFixedCString(dst + 88, 32, p.device);
+    WriteFixedCString(dst + 120, 48, p.runtime_name);
+    WriteFixedCString(dst + 168, 48, p.interaction_profile);
+}
+} // namespace
+
+void WriteHandshakeWithDevice(uint8_t* d, const uint8_t* public_key,
+                              int req_refresh_hz, int req_height,
+                              const HandshakeDeviceProfile& profile) {
+    WriteHandshake(d, kRoleClientHello, public_key, req_refresh_hz, req_height, kLayoutMono);
+    WriteDeviceBlock(d + kHandshakeSize, profile);
+}
+
+void WriteHandshakeWithOpticsAndDevice(uint8_t* d, const uint8_t* public_key,
+                                       int req_refresh_hz, int req_height,
+                                       const HandshakeOptics& optics,
+                                       const HandshakeDeviceProfile& profile) {
+    WriteHandshakeWithOptics(d, public_key, req_refresh_hz, req_height, optics);
+    WriteDeviceBlock(d + kHandshakeSize + kHandshakeOpticsExtra, profile);
+}
+
+bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
+                   uint8_t* public_key, int& width, int& height, uint8_t& layout,
+                   uint8_t* focus_x_pct, uint8_t* focus_y_pct, uint8_t* periph_pct,
+                   uint8_t* focus_mult_pct, bool* chroma444, uint8_t* extra_flags) {
+    if (len != kHandshakeSize && len != kHandshakeSize + 1 &&
+        len != kHandshakeSize + 4 && len != kHandshakeSize + kHandshakeFoveatedExtra) return false;
+    if (data[0] != kHandshakeMagic || data[1] != kHandshakeVersion) return false;
+    role = data[2];
+    if (role != kRoleClientHello && role != kRoleHostReply) return false;
+    memcpy(public_key, data + 3, kKeySize);
+    width = (int)LoadU32(data + 3 + kKeySize);
+    height = (int)LoadU32(data + 3 + kKeySize + 4);
+    layout = data[3 + kKeySize + 8];
+    uint8_t fx = 35, fy = 35, pp = 30, fm = 100;
+    uint8_t flags = 0;
+    if (len == kHandshakeSize + 1) {
+        flags = data[kHandshakeSize];
+    } else if (len >= kHandshakeSize + 4) {
+        if (layout != kLayoutFoveated) return false;
+        fx = data[kHandshakeSize];
+        fy = data[kHandshakeSize + 1];
+        pp = data[kHandshakeSize + 2];
+        fm = data[kHandshakeSize + 3];
+        if (len == kHandshakeSize + kHandshakeFoveatedExtra) {
+            flags = data[kHandshakeSize + 4];
+        }
+    }
+    if (focus_x_pct) *focus_x_pct = fx;
+    if (focus_y_pct) *focus_y_pct = fy;
+    if (periph_pct) *periph_pct = pp;
+    if (focus_mult_pct) *focus_mult_pct = fm;
+    if (chroma444) *chroma444 = (flags & 0x01u) != 0;
+    if (extra_flags) *extra_flags = flags;
+    // An unknown layout would render something wrong whichever way it was guessed.
+    return layout == kLayoutMono || layout == kLayoutSideBySide || layout == kLayoutFoveated;
+}
+
+// ---- FrameAssembler ----
+
+void FrameAssembler::Reset(uint32_t frame_index, uint16_t fragment_count, uint16_t fec_group_size) {
+    frame_index_ = frame_index;
+    fragment_count_ = fragment_count;
+    fec_group_size_ = (fec_group_size >= 2) ? fec_group_size : kFecGroupSize;
+    slot_stride_ = kSafePayloadSize;
+    contiguous_ = true;
+    received_count_ = 0;
+    received_bytes_ = 0;
+    fec_repairs_ = 0;
+    parity_count_ = (fragment_count >= 2)
+        ? (uint16_t)((fragment_count + fec_group_size_ - 1) / fec_group_size_)
+        : 0;
+    if (fragment_count == 0) return;
+    if (have_.size() < fragment_count) {
+        have_.resize(fragment_count);
+        frag_lens_.resize(fragment_count);
+    }
+    const size_t min_slab = (size_t)fragment_count * kMaxPayloadSize;
+    if (slab_.size() < min_slab) {
+        slab_.resize(min_slab);
+    }
+    memset(have_.data(), 0, fragment_count);
+    if (parity_count_ > 0) {
+        if (have_parity_.size() < parity_count_) {
+            have_parity_.resize(parity_count_);
+            parity_lens_.resize(parity_count_);
+            parity_xor_lens_.resize(parity_count_);
+            parity_slab_.resize((size_t)parity_count_ * kMaxPayloadSize);
+        }
+        memset(have_parity_.data(), 0, parity_count_);
+    }
+}
+
+void FrameAssembler::BreakContiguity() {
+    if (!contiguous_) return;
+    const size_t old_stride = (size_t)slot_stride_;
+    if (old_stride != (size_t)kMaxPayloadSize && fragment_count_ > 1) {
+        if (slab_.size() < (size_t)fragment_count_ * kMaxPayloadSize) {
+            slab_.resize((size_t)fragment_count_ * kMaxPayloadSize);
+        }
+        for (int i = (int)fragment_count_ - 1; i > 0; --i) {
+            if (have_[i]) {
+                memmove(slab_.data() + (size_t)i * kMaxPayloadSize,
+                        slab_.data() + (size_t)i * old_stride,
+                        frag_lens_[i]);
+            }
+        }
+    }
+    contiguous_ = false;
+}
+
+void FrameAssembler::TryRepairGroup(uint16_t g) {
+    if (g >= parity_count_ || !have_parity_[g]) return;
+    const uint16_t start = g * fec_group_size_;
+    const uint16_t end = (uint16_t)std::min<uint32_t>(fragment_count_, (uint32_t)start + fec_group_size_);
+    int missing = -1;
+    for (uint16_t i = start; i < end; i++) {
+        if (!have_[i]) {
+            if (missing >= 0) return;
+            missing = (int)i;
+        }
+    }
+    if (missing < 0) return;
+
+    uint16_t m_len = parity_xor_lens_[g];
+    for (uint16_t i = start; i < end; i++) {
+        if ((int)i != missing) m_len ^= frag_lens_[i];
+    }
+    if (m_len == 0 || m_len > parity_lens_[g] || m_len > kMaxPayloadSize) return;
+
+    const bool is_non_last = ((uint16_t)missing + 1 < fragment_count_);
+    if (contiguous_ && ((is_non_last && m_len != slot_stride_) || m_len > slot_stride_)) {
+        BreakContiguity();
+    }
+
+    const size_t stride = SlotStride();
+    uint8_t* dst = slab_.data() + (size_t)missing * stride;
+    const uint8_t* par = parity_slab_.data() + (size_t)g * kMaxPayloadSize;
+    memcpy(dst, par, m_len);
+    for (uint16_t i = start; i < end; i++) {
+        if ((int)i == missing) continue;
+        const uint8_t* src = slab_.data() + (size_t)i * stride;
+        const size_t xlen = std::min<size_t>(m_len, frag_lens_[i]);
+        size_t b = 0;
+        for (; b + 8 <= xlen; b += 8) {
+            uint64_t dv, sv;
+            memcpy(&dv, dst + b, 8);
+            memcpy(&sv, src + b, 8);
+            dv ^= sv;
+            memcpy(dst + b, &dv, 8);
+        }
+        for (; b < xlen; b++) dst[b] ^= src[b];
+    }
+    frag_lens_[missing] = m_len;
+    have_[missing] = 1;
+    received_count_++;
+    received_bytes_ += m_len;
+    fec_repairs_++;
+}
+
+uint8_t* FrameAssembler::PrepareDirectSlot(bool is_parity, uint16_t index, size_t payload_capacity) const {
+    if (is_parity) {
+        if (index >= parity_count_ || have_parity_[index] || payload_capacity > (size_t)kMaxPayloadSize) {
+            return nullptr;
+        }
+        return const_cast<uint8_t*>(parity_slab_.data()) + (size_t)index * kMaxPayloadSize;
+    }
+    if (index >= fragment_count_ || have_[index] || payload_capacity > (size_t)kMaxPayloadSize) {
+        return nullptr;
+    }
+    auto* self = const_cast<FrameAssembler*>(this);
+    if (contiguous_) {
+        const bool is_non_last = (index + 1 < fragment_count_);
+        if (received_count_ == 0 && is_non_last && payload_capacity > 0 && payload_capacity <= (size_t)kMaxPayloadSize) {
+            self->slot_stride_ = (uint16_t)payload_capacity;
+        } else if ((is_non_last && payload_capacity != (size_t)slot_stride_) || payload_capacity > (size_t)slot_stride_) {
+            self->BreakContiguity();
+        }
+    }
+    return const_cast<uint8_t*>(slab_.data()) + (size_t)index * SlotStride();
+}
+
+void FrameAssembler::CommitDirectData(uint16_t fragment_index, size_t len) {
+    if (fragment_index >= fragment_count_ || have_[fragment_index]) return;
+    const size_t copy_len = len > kMaxPayloadSize ? (size_t)kMaxPayloadSize : len;
+    frag_lens_[fragment_index] = (uint16_t)copy_len;
+    have_[fragment_index] = 1;
+    received_count_++;
+    received_bytes_ += copy_len;
+    TryRepairGroup(fragment_index / fec_group_size_);
+}
+
+void FrameAssembler::CommitDirectParity(uint16_t group_index, size_t len) {
+    if (group_index >= parity_count_ || have_parity_[group_index] || len < 2) return;
+    uint8_t* slot = parity_slab_.data() + (size_t)group_index * kMaxPayloadSize;
+    const uint16_t xor_len = LoadU16(slot);
+    const size_t payload_len = len - 2;
+    const size_t copy_len = payload_len > kMaxPayloadSize ? (size_t)kMaxPayloadSize : payload_len;
+    // Shift left by 2 bytes in-place inside parity_slab_ so payload starts at offset 0.
+    memmove(slot, slot + 2, copy_len);
+    parity_xor_lens_[group_index] = xor_len;
+    parity_lens_[group_index] = (uint16_t)copy_len;
+    have_parity_[group_index] = 1;
+    TryRepairGroup(group_index);
+}
+
+void FrameAssembler::Add(uint16_t fragment_index, const uint8_t* data, size_t len) {
+    if (fragment_index >= fragment_count_ || have_[fragment_index]) return;
+    const size_t copy_len = len > kMaxPayloadSize ? (size_t)kMaxPayloadSize : len;
+    const bool is_non_last = (fragment_index + 1 < fragment_count_);
+    if (contiguous_) {
+        if (received_count_ == 0 && is_non_last && copy_len > 0) {
+            slot_stride_ = (uint16_t)copy_len;
+        } else if ((is_non_last && copy_len != (size_t)slot_stride_) || copy_len > (size_t)slot_stride_) {
+            BreakContiguity();
+        }
+    }
+    memcpy(slab_.data() + (size_t)fragment_index * SlotStride(), data, copy_len);
+    CommitDirectData(fragment_index, copy_len);
+}
+
+void FrameAssembler::AddParity(uint16_t group_index, const uint8_t* data, size_t len) {
+    if (group_index >= parity_count_ || have_parity_[group_index] || len < 2) return;
+    const uint16_t xor_len = LoadU16(data);
+    const size_t payload_len = len - 2;
+    const size_t copy_len = payload_len > kMaxPayloadSize ? (size_t)kMaxPayloadSize : payload_len;
+    memcpy(parity_slab_.data() + (size_t)group_index * kMaxPayloadSize, data + 2, copy_len);
+    parity_xor_lens_[group_index] = xor_len;
+    parity_lens_[group_index] = (uint16_t)copy_len;
+    have_parity_[group_index] = 1;
+    TryRepairGroup(group_index);
+}
+
+bool FrameAssembler::IsComplete() const {
+    return fragment_count_ > 0 && received_count_ == fragment_count_;
+}
+
+uint16_t FrameAssembler::MaxMissingRun() const {
+    if (fragment_count_ == 0 || IsComplete()) return 0;
+    uint16_t best = 0;
+    uint16_t cur = 0;
+    for (uint16_t i = 0; i < fragment_count_; ++i) {
+        if (!have_[i]) {
+            if (++cur > best) best = cur;
+        } else {
+            cur = 0;
+        }
+    }
+    return best;
+}
+
+bool FrameAssembler::CopyTo(uint8_t* out) const {
+    if (!IsComplete()) return false;
+    const size_t stride = SlotStride();
+    size_t offset = 0;
+    const uint8_t* base = slab_.data();
+    for (uint16_t i = 0; i < fragment_count_; i++) {
+        const size_t len = frag_lens_[i];
+        memcpy(out + offset, base + (size_t)i * stride, len);
+        offset += len;
+    }
+    return true;
+}
+
+bool FrameAssembler::TakeContiguous(std::vector<uint8_t>& out_slab, size_t& out_bytes) {
+    if (!IsComplete() || !contiguous_) return false;
+    out_bytes = received_bytes_;
+    slab_.swap(out_slab);
+    fragment_count_ = 0;
+    received_count_ = 0;
+    received_bytes_ = 0;
+    return true;
+}
+
+} // namespace pyrolinkvr

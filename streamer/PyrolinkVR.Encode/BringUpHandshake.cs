@@ -1,0 +1,692 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
+using PyrolinkVR.Protocol;
+using PyrolinkVR.Transport;
+
+namespace PyrolinkVR.Encode;
+
+/// <summary>
+/// Headset display optics attached to an extended <see cref="BringUpHandshake.RoleClientHello"/>.
+/// </summary>
+public readonly record struct ClientOpticsHint(
+    float[] FovLeft,
+    float[] FovRight,
+    float[] RelRotLeft,
+    float[] RelRotRight,
+    float IpdMeters,
+    float RefreshHz);
+
+/// <summary>
+/// Headset identity and OpenXR interaction profile attached to <see cref="BringUpHandshake.RoleClientHello"/>.
+/// </summary>
+public readonly record struct ClientDeviceHint(
+    ControllerFamily Family,
+    bool PreferStageSpace,
+    string Manufacturer,
+    string Model,
+    string Device,
+    string RuntimeName,
+    string InteractionProfile);
+
+/// <summary>
+/// A deliberately minimal key exchange so the streamer and viewer can find each other
+/// without any manually copied key material.
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>This is not the production pairing flow and it is not authenticated.</b> It is an
+/// unauthenticated X25519 exchange: a man in the middle on the same LAN could substitute
+/// both public keys. That is acceptable for bring-up testing on a trusted network and is
+/// exactly what the real flow (discovery → user approval → authenticated handshake)
+/// replaces. It is called out here, and in the docs, so it cannot be mistaken for
+/// finished security work.
+/// </para>
+/// <para>
+/// The transport trick worth keeping: the client's video arrives on the <em>source port of
+/// its handshake datagram</em>. That removes port negotiation entirely — the client picks
+/// an ephemeral port, and the streamer replies and streams to it. No configured ports, no
+/// second socket on the client.
+/// </para>
+/// </remarks>
+public static class BringUpHandshake
+{
+    /// <summary>Handshake magic; distinct from discovery's 0xA6 and a datagram's 0xA7.</summary>
+    public const byte Magic = 0xB7;
+
+    public const byte Version = 1;
+
+    /// <summary>Default UDP port the streamer listens on for handshakes.</summary>
+    public const int DefaultPort = 40221;
+
+    /// <summary>
+    /// Magic + version + role + 32-byte public key + canvas width and height + layout.
+    /// </summary>
+    /// <remarks>
+    /// The layout byte was added for stereo. It is explicit rather than inferred from the
+    /// canvas aspect: a 3840x1920 desktop is also 2:1, and guessing would show a mirrored
+    /// desktop as two bogus eyes.
+    /// </remarks>
+    public const int Size = 1 + 1 + 1 + SessionCrypto.KeySize + 4 + 4 + 1;
+
+    /// <summary>Extra bytes appended for <see cref="LayoutFoveated"/>: focusX%, focusY%, periph%, focusMult%, chroma444.</summary>
+    public const int FoveatedStreamingExtraSize = 5;
+
+    /// <summary>Magic marker (<c>'OPT1'</c> LE) and size for optional headset optics trailing <see cref="RoleClientHello"/>.</summary>
+    public const int ClientOpticsMagic = 0x3154504F;
+    public const int ClientOpticsExtraSize = 76;
+
+    /// <summary>Magic marker (<c>'DEV1'</c> LE) and size for optional headset device profile trailing <see cref="RoleClientHello"/>.</summary>
+    public const int ClientDeviceMagic = 0x31564544;
+    public const int ClientDeviceExtraSize = 216;
+
+    public const byte RoleClientHello = 1;
+    public const byte RoleHostReply = 2;
+
+    /// <summary>One image for both eyes (desktop mirror).</summary>
+    public const byte LayoutMono = 0;
+
+    /// <summary>Left eye in the left half, right eye in the right half.</summary>
+    public const byte LayoutSideBySide = 1;
+
+    /// <summary>Four coded views per frame: peripheral left/right + focus left/right.</summary>
+    public const byte LayoutFoveated = 2;
+
+    /// <summary>Writes one handshake datagram into <paramref name="destination"/>.</summary>
+        /// <remarks>
+        /// The reply carries the streamer's canvas extent. Without it the viewer has to guess,
+        /// and a guess that disagrees with the streamer creates a decoder at the wrong extent —
+        /// which fails to decode and looks exactly like a transport fault.
+        /// </remarks>
+        public static void Write(Span<byte> destination, byte role, ReadOnlySpan<byte> publicKey,
+            int width = 0, int height = 0, byte layout = LayoutMono,
+            byte focusXPct = 35, byte focusYPct = 35, byte periphPct = 30, byte focusMultPct = 100,
+            bool chroma444 = false,
+            bool compositorFilter = true, bool clientLumaSharpen = true)
+        {
+            byte extraFlags = (byte)(
+                (chroma444 ? 0x01 : 0) |
+                (compositorFilter ? 0x04 : 0) |
+                (clientLumaSharpen ? 0x08 : 0) |
+                0x10);
+            var need = layout == LayoutFoveated && destination.Length >= Size + FoveatedStreamingExtraSize
+                ? Size + FoveatedStreamingExtraSize
+                : (destination.Length >= Size + 1 ? Size + 1 : Size);
+            if (destination.Length < need)
+                throw new ArgumentException($"need {need} bytes, got {destination.Length}", nameof(destination));
+            if (publicKey.Length != SessionCrypto.KeySize)
+                throw new ArgumentException("public key must be 32 bytes", nameof(publicKey));
+
+            destination[0] = Magic;
+            destination[1] = Version;
+            destination[2] = role;
+            publicKey.CopyTo(destination[3..]);
+            BinaryPrimitives.WriteInt32LittleEndian(destination[(3 + SessionCrypto.KeySize)..], width);
+            BinaryPrimitives.WriteInt32LittleEndian(destination[(3 + SessionCrypto.KeySize + 4)..], height);
+            destination[3 + SessionCrypto.KeySize + 8] = layout;
+            if (layout == LayoutFoveated && destination.Length >= Size + FoveatedStreamingExtraSize)
+            {
+                destination[Size] = focusXPct;
+                destination[Size + 1] = focusYPct;
+                destination[Size + 2] = periphPct;
+                destination[Size + 3] = focusMultPct;
+                destination[Size + 4] = extraFlags;
+            }
+            else if (destination.Length >= Size + 1)
+            {
+                destination[Size] = extraFlags;
+            }
+        }
+
+        /// <summary>Writes a <see cref="RoleClientHello"/> datagram with live headset optics appended.</summary>
+        public static void WriteClientHelloWithOptics(Span<byte> destination, ReadOnlySpan<byte> publicKey,
+            int reqRefreshHz, int reqHeight, in ClientOpticsHint optics)
+        {
+            if (destination.Length < Size + ClientOpticsExtraSize)
+                throw new ArgumentException($"need {Size + ClientOpticsExtraSize} bytes, got {destination.Length}", nameof(destination));
+            if (optics.FovLeft.Length != 4 || optics.FovRight.Length != 4 ||
+                optics.RelRotLeft.Length != 4 || optics.RelRotRight.Length != 4)
+                throw new ArgumentException("optics arrays must have length 4", nameof(optics));
+
+            Write(destination, RoleClientHello, publicKey, reqRefreshHz, reqHeight, LayoutMono);
+            var ext = destination[Size..];
+            BinaryPrimitives.WriteInt32LittleEndian(ext, ClientOpticsMagic);
+            int offset = 4;
+            for (int i = 0; i < 4; i++) { BinaryPrimitives.WriteSingleLittleEndian(ext[offset..], optics.FovLeft[i]); offset += 4; }
+            for (int i = 0; i < 4; i++) { BinaryPrimitives.WriteSingleLittleEndian(ext[offset..], optics.FovRight[i]); offset += 4; }
+            for (int i = 0; i < 4; i++) { BinaryPrimitives.WriteSingleLittleEndian(ext[offset..], optics.RelRotLeft[i]); offset += 4; }
+            for (int i = 0; i < 4; i++) { BinaryPrimitives.WriteSingleLittleEndian(ext[offset..], optics.RelRotRight[i]); offset += 4; }
+            BinaryPrimitives.WriteSingleLittleEndian(ext[offset..], optics.IpdMeters); offset += 4;
+            BinaryPrimitives.WriteSingleLittleEndian(ext[offset..], optics.RefreshHz);
+        }
+
+        /// <summary>Writes a <see cref="RoleClientHello"/> datagram with live headset optics and device profile appended.</summary>
+        public static void WriteClientHelloWithOpticsAndDevice(Span<byte> destination, ReadOnlySpan<byte> publicKey,
+            int reqRefreshHz, int reqHeight, in ClientOpticsHint optics, in ClientDeviceHint device)
+        {
+            if (destination.Length < Size + ClientOpticsExtraSize + ClientDeviceExtraSize)
+                throw new ArgumentException($"need {Size + ClientOpticsExtraSize + ClientDeviceExtraSize} bytes, got {destination.Length}", nameof(destination));
+            WriteClientHelloWithOptics(destination, publicKey, reqRefreshHz, reqHeight, optics);
+            WriteDeviceBlock(destination[(Size + ClientOpticsExtraSize)..], device);
+        }
+
+        private static void WriteDeviceBlock(Span<byte> dst, in ClientDeviceHint device)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(dst, ClientDeviceMagic);
+            dst[4] = (byte)device.Family;
+            dst[5] = device.PreferStageSpace ? (byte)1 : (byte)0;
+            dst[6] = 0;
+            dst[7] = 0;
+            WriteUtf8Fixed(dst.Slice(8, 32), device.Manufacturer);
+            WriteUtf8Fixed(dst.Slice(40, 48), device.Model);
+            WriteUtf8Fixed(dst.Slice(88, 32), device.Device);
+            WriteUtf8Fixed(dst.Slice(120, 48), device.RuntimeName);
+            WriteUtf8Fixed(dst.Slice(168, 48), device.InteractionProfile);
+        }
+
+        private static void WriteUtf8Fixed(Span<byte> dst, string? value)
+        {
+            dst.Clear();
+            if (string.IsNullOrEmpty(value)) return;
+            var utf8 = System.Text.Encoding.UTF8.GetBytes(value);
+            var n = Math.Min(dst.Length - 1, utf8.Length);
+            utf8.AsSpan(0, n).CopyTo(dst);
+        }
+
+        private static string ReadUtf8Fixed(ReadOnlySpan<byte> src)
+        {
+            var nul = src.IndexOf((byte)0);
+            var slice = nul >= 0 ? src[..nul] : src;
+            return System.Text.Encoding.UTF8.GetString(slice);
+        }
+
+        /// <summary>
+        /// Parses a handshake datagram. Returns false for anything malformed, rather than
+        /// throwing: this reads attacker-controlled input.
+        /// </summary>
+        public static bool TryRead(
+            ReadOnlySpan<byte> datagram, out byte role, out byte[] publicKey, out int width, out int height,
+            out byte layout) =>
+            TryRead(datagram, out role, out publicKey, out width, out height, out layout, out _, out _, out _, out _, out _, out _);
+
+        public static bool TryRead(
+            ReadOnlySpan<byte> datagram, out byte role, out byte[] publicKey, out int width, out int height,
+            out byte layout, out byte focusXPct, out byte focusYPct, out byte periphPct, out byte focusMultPct) =>
+            TryRead(datagram, out role, out publicKey, out width, out height, out layout,
+                out focusXPct, out focusYPct, out periphPct, out focusMultPct, out _, out _);
+
+        /// <summary>
+        /// Parses a handshake datagram including optional foveated streaming split percentages and chroma flag.
+        /// </summary>
+        public static bool TryRead(
+            ReadOnlySpan<byte> datagram, out byte role, out byte[] publicKey, out int width, out int height,
+            out byte layout, out byte focusXPct, out byte focusYPct, out byte periphPct, out byte focusMultPct,
+            out bool chroma444) =>
+            TryRead(datagram, out role, out publicKey, out width, out height, out layout,
+                out focusXPct, out focusYPct, out periphPct, out focusMultPct, out chroma444, out _);
+
+        /// <summary>
+        /// Parses a handshake datagram including optional foveated streaming splits, chroma flag, and client headset optics.
+        /// </summary>
+        public static bool TryRead(
+            ReadOnlySpan<byte> datagram, out byte role, out byte[] publicKey, out int width, out int height,
+            out byte layout, out byte focusXPct, out byte focusYPct, out byte periphPct, out byte focusMultPct,
+            out bool chroma444, out ClientOpticsHint? clientOptics) =>
+            TryRead(datagram, out role, out publicKey, out width, out height, out layout,
+                out focusXPct, out focusYPct, out periphPct, out focusMultPct, out chroma444, out clientOptics, out _);
+
+        /// <summary>
+        /// Parses a handshake datagram including optional foveated streaming splits, chroma flag, client optics, and device profile.
+        /// </summary>
+        public static bool TryRead(
+            ReadOnlySpan<byte> datagram, out byte role, out byte[] publicKey, out int width, out int height,
+            out byte layout, out byte focusXPct, out byte focusYPct, out byte periphPct, out byte focusMultPct,
+            out bool chroma444, out ClientOpticsHint? clientOptics, out ClientDeviceHint? clientDevice)
+        {
+            role = 0;
+            publicKey = [];
+            width = 0;
+            height = 0;
+            layout = LayoutMono;
+            focusXPct = 35;
+            focusYPct = 35;
+            periphPct = 30;
+            focusMultPct = 100;
+            chroma444 = false;
+            clientOptics = null;
+            clientDevice = null;
+            if (datagram.Length != Size && datagram.Length != Size + 1 &&
+                datagram.Length != Size + 4 && datagram.Length != Size + FoveatedStreamingExtraSize &&
+                datagram.Length != Size + ClientOpticsExtraSize &&
+                datagram.Length != Size + ClientDeviceExtraSize &&
+                datagram.Length != Size + ClientOpticsExtraSize + ClientDeviceExtraSize)
+                return false;
+            if (datagram[0] != Magic || datagram[1] != Version) return false;
+
+            role = datagram[2];
+            if (role != RoleClientHello && role != RoleHostReply) return false;
+
+            publicKey = datagram.Slice(3, SessionCrypto.KeySize).ToArray();
+            width = BinaryPrimitives.ReadInt32LittleEndian(datagram[(3 + SessionCrypto.KeySize)..]);
+            height = BinaryPrimitives.ReadInt32LittleEndian(datagram[(3 + SessionCrypto.KeySize + 4)..]);
+            layout = datagram[3 + SessionCrypto.KeySize + 8];
+            if (datagram.Length == Size + 1)
+            {
+                chroma444 = (datagram[Size] & 0x01) != 0;
+            }
+            else if (datagram.Length == Size + 4 || datagram.Length == Size + FoveatedStreamingExtraSize)
+            {
+                if (layout != LayoutFoveated) return false;
+                focusXPct = datagram[Size];
+                focusYPct = datagram[Size + 1];
+                periphPct = datagram[Size + 2];
+                focusMultPct = datagram[Size + 3];
+                if (datagram.Length == Size + FoveatedStreamingExtraSize)
+                    chroma444 = (datagram[Size + 4] & 0x01) != 0;
+            }
+            else if (datagram.Length == Size + ClientOpticsExtraSize ||
+                     datagram.Length == Size + ClientDeviceExtraSize ||
+                     datagram.Length == Size + ClientOpticsExtraSize + ClientDeviceExtraSize)
+            {
+                if (role != RoleClientHello) return false;
+                int cursor = Size;
+                if (datagram.Length == Size + ClientOpticsExtraSize ||
+                    datagram.Length == Size + ClientOpticsExtraSize + ClientDeviceExtraSize)
+                {
+                    var ext = datagram.Slice(cursor, ClientOpticsExtraSize);
+                    cursor += ClientOpticsExtraSize;
+                    if (BinaryPrimitives.ReadInt32LittleEndian(ext) != ClientOpticsMagic) return false;
+                    var fov0 = new float[4];
+                    var fov1 = new float[4];
+                    var rl = new float[4];
+                    var rr = new float[4];
+                    int off = 4;
+                    for (int i = 0; i < 4; i++) { fov0[i] = BinaryPrimitives.ReadSingleLittleEndian(ext[off..]); off += 4; }
+                    for (int i = 0; i < 4; i++) { fov1[i] = BinaryPrimitives.ReadSingleLittleEndian(ext[off..]); off += 4; }
+                    for (int i = 0; i < 4; i++) { rl[i] = BinaryPrimitives.ReadSingleLittleEndian(ext[off..]); off += 4; }
+                    for (int i = 0; i < 4; i++) { rr[i] = BinaryPrimitives.ReadSingleLittleEndian(ext[off..]); off += 4; }
+                    var ipd = BinaryPrimitives.ReadSingleLittleEndian(ext[off..]); off += 4;
+                    var hz = BinaryPrimitives.ReadSingleLittleEndian(ext[off..]);
+                    for (int i = 0; i < 4; i++)
+                    {
+                        if (!float.IsFinite(fov0[i]) || !float.IsFinite(fov1[i]) ||
+                            !float.IsFinite(rl[i]) || !float.IsFinite(rr[i]))
+                            return false;
+                    }
+                    if (!float.IsFinite(ipd) || !float.IsFinite(hz)) return false;
+                    if (fov0[1] <= fov0[0] || fov0[2] <= fov0[3] || MathF.Abs(fov0[1]) <= 0.01f) return false;
+                    float n0 = rl[0] * rl[0] + rl[1] * rl[1] + rl[2] * rl[2] + rl[3] * rl[3];
+                    float n1 = rr[0] * rr[0] + rr[1] * rr[1] + rr[2] * rr[2] + rr[3] * rr[3];
+                    if (n0 < 0.25f || n1 < 0.25f) return false;
+                    clientOptics = new ClientOpticsHint(fov0, fov1, rl, rr, ipd, hz);
+                }
+                if (cursor < datagram.Length)
+                {
+                    var dev = datagram.Slice(cursor, ClientDeviceExtraSize);
+                    if (BinaryPrimitives.ReadInt32LittleEndian(dev) != ClientDeviceMagic) return false;
+                    var rawFamily = dev[4];
+                    var family = Enum.IsDefined(typeof(ControllerFamily), rawFamily)
+                        ? (ControllerFamily)rawFamily
+                        : ControllerFamily.Generic;
+                    clientDevice = new ClientDeviceHint(
+                        family,
+                        dev[5] != 0,
+                        ReadUtf8Fixed(dev.Slice(8, 32)),
+                        ReadUtf8Fixed(dev.Slice(40, 48)),
+                        ReadUtf8Fixed(dev.Slice(88, 32)),
+                        ReadUtf8Fixed(dev.Slice(120, 48)),
+                        ReadUtf8Fixed(dev.Slice(168, 48)));
+                }
+            }
+            // An unknown layout must not be silently treated as stereo or mono: either guess
+            // renders something wrong. Refuse the session instead.
+            return layout == LayoutMono || layout == LayoutSideBySide || layout == LayoutFoveated;
+        }
+}
+
+/// <summary>
+/// Streamer-side handshake: waits for one client, remembers where to send video.
+/// </summary>
+/// <remarks>
+/// One client at a time, deliberately. The full pairing flow tracks approved devices by
+/// identity and supports reconnection; a bring-up handshake attaches one viewer at a time.
+/// </remarks>
+public sealed class BringUpHandshakeHost : IDisposable
+{
+    private readonly UdpClient _socket;
+        private readonly X25519KeyPair _ownKeys;
+        private readonly int _canvasWidth;
+        private readonly int _canvasHeight;
+        private readonly byte _layout;
+        private readonly byte _focusXPct;
+        private readonly byte _focusYPct;
+        private readonly byte _periphPct;
+        private readonly byte _focusMultPct;
+        private readonly bool _chroma444;
+        private readonly UdpSpeedTestHost _speedTestHost = new();
+        private bool _disposed;
+
+        /// <summary>
+        /// How long a hello from an already-accepted (endpoint, key) pair is treated as a
+        /// retransmit rather than a new client.
+        /// </summary>
+        /// <remarks>
+        /// The viewer resends its hello every ~500 ms until it reads a reply. If the host thread
+        /// is delayed past that interval, a retransmit is still queued when the host next polls,
+        /// and without this window it would be reported as a brand-new client carrying the
+        /// previous client's key — which the reconnect path would then treat as a fresh session.
+        /// </remarks>
+        private const long DuplicateHelloWindowMs = 2_000;
+
+        private IPEndPoint? _lastAcceptedClient;
+        private byte[]? _lastAcceptedKey;
+        private long _lastAcceptedAtMs;
+
+        private BringUpHandshakeHost(UdpClient socket, int port, X25519KeyPair ownKeys, int canvasWidth, int canvasHeight,
+            byte layout, byte focusXPct, byte focusYPct, byte periphPct, byte focusMultPct, bool chroma444)
+        {
+            _socket = socket;
+            Port = port;
+            _ownKeys = ownKeys;
+            _canvasWidth = canvasWidth;
+            _canvasHeight = canvasHeight;
+            _layout = layout;
+            _focusXPct = focusXPct;
+            _focusYPct = focusYPct;
+            _periphPct = periphPct;
+            _focusMultPct = focusMultPct;
+            _chroma444 = chroma444;
+        }
+
+        /// <summary>Sets an optional log callback for standby LAN speed test runs.</summary>
+        public void SetSpeedTestLogger(Action<string>? log) => _speedTestHost.SetLogger(log);
+
+        public int Port { get; }
+
+        /// <summary>
+        /// This streamer's keypair. Generated once at creation, so the key it advertises in the
+        /// reply is the same key it later derives with — a mismatch here is silently fatal.
+        /// </summary>
+        public X25519KeyPair OwnKeys => _ownKeys;
+
+    /// <summary>Binds the handshake port on all interfaces.</summary>
+    public static BringUpHandshakeHost Create(int port = BringUpHandshake.DefaultPort, int canvasWidth = 0, int canvasHeight = 0,
+        byte layout = BringUpHandshake.LayoutMono, byte focusXPct = 35, byte focusYPct = 35, byte periphPct = 30, byte focusMultPct = 100, bool chroma444 = false)
+    {
+        var socket = new UdpClient(port) { EnableBroadcast = false };
+        return new BringUpHandshakeHost(socket, ((IPEndPoint)socket.Client.LocalEndPoint!).Port, SessionCrypto.GenerateKeyPair(),
+            canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct, chroma444);
+    }
+
+        /// <summary>Binds the handshake port on a specific address.</summary>
+        public static BringUpHandshakeHost Create(IPAddress bindAddress, int port = BringUpHandshake.DefaultPort, int canvasWidth = 0, int canvasHeight = 0,
+            byte layout = BringUpHandshake.LayoutMono, byte focusXPct = 35, byte focusYPct = 35, byte periphPct = 30, byte focusMultPct = 100, bool chroma444 = false)
+        {
+            var socket = new UdpClient(new IPEndPoint(bindAddress, port)) { EnableBroadcast = false };
+                        return new BringUpHandshakeHost(socket, ((IPEndPoint)socket.Client.LocalEndPoint!).Port, SessionCrypto.GenerateKeyPair(),
+                            canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct, chroma444);
+        }
+
+    /// <summary>
+    /// Blocks until a client says hello, then answers. Returns the client's endpoint and
+    /// its public key.
+    /// </summary>
+    /// <param name="timeoutMs">How long to wait; throws <see cref="TimeoutException"/> after it.</param>
+    /// <param name="log">Optional progress callback, for "waiting for client…" output.</param>
+    public (IPEndPoint Client, byte[] ClientPublicKey) WaitForClient(
+        int timeoutMs = 120_000,
+        Action<string>? log = null)
+    {
+        var (client, key, _, _) = WaitForClientHello(timeoutMs, log);
+        SendHostReply(client, _canvasWidth, _canvasHeight, _layout,
+            _focusXPct, _focusYPct, _periphPct, _focusMultPct, _chroma444, log);
+        return (client, key);
+    }
+
+    /// <summary>
+    /// Waits for <see cref="BringUpHandshake.RoleClientHello"/> without replying yet,
+    /// returning the client endpoint, public key, and any requested width/height/refresh hints.
+    /// </summary>
+    public (IPEndPoint Client, byte[] ClientPublicKey, int ReqWidth, int ReqHeight) WaitForClientHello(
+        int timeoutMs = 120_000,
+        Action<string>? log = null)
+    {
+        var (client, key, reqW, reqH, _) = WaitForClientHelloWithOptics(timeoutMs, log);
+        return (client, key, reqW, reqH);
+    }
+
+    public (IPEndPoint Client, byte[] ClientPublicKey, int ReqWidth, int ReqHeight, ClientOpticsHint? Optics)
+        WaitForClientHelloWithOptics(int timeoutMs = 120_000, Action<string>? log = null)
+    {
+        var (client, key, reqW, reqH, optics, _) = WaitForClientHelloWithHints(timeoutMs, log);
+        return (client, key, reqW, reqH, optics);
+    }
+
+    public (IPEndPoint Client, byte[] ClientPublicKey, int ReqWidth, int ReqHeight, ClientOpticsHint? Optics, ClientDeviceHint? Device)
+        WaitForClientHelloWithHints(int timeoutMs = 120_000, Action<string>? log = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        log?.Invoke($"waiting for a viewer on UDP {Port}");
+
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (!_socket.Client.Poll(200_000, SelectMode.SelectRead)) continue;
+
+            IPEndPoint remote = new(IPAddress.Any, 0);
+            var datagram = _socket.Receive(ref remote);
+            if (_speedTestHost.TryHandlePacket(datagram, remote)) continue;
+            if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
+                    out _, out _, out _, out _, out _, out var optics, out var device)) continue;
+            if (role != BringUpHandshake.RoleClientHello) continue;
+            if (IsDuplicateHello(remote, publicKey)) continue;
+
+            _speedTestHost.StopActive();
+            RememberAcceptedHello(remote, publicKey);
+            return (remote, publicKey, reqW, reqH, optics, device);
+        }
+
+        throw new TimeoutException($"no viewer connected within {timeoutMs} ms on UDP {Port}");
+    }
+
+    /// <summary>
+    /// Non-blocking poll for an incoming <see cref="BringUpHandshake.RoleClientHello"/> on the
+    /// listening handshake socket. Returns true when a valid hello is ready to handle.
+    /// </summary>
+    public bool TryPollClientHello(
+        out IPEndPoint client,
+        out byte[] clientPublicKey,
+        out int reqWidth,
+        out int reqHeight) =>
+        TryPollClientHello(out client, out clientPublicKey, out reqWidth, out reqHeight, out _, out _);
+
+    public bool TryPollClientHello(
+        out IPEndPoint client,
+        out byte[] clientPublicKey,
+        out int reqWidth,
+        out int reqHeight,
+        out ClientOpticsHint? optics) =>
+        TryPollClientHello(out client, out clientPublicKey, out reqWidth, out reqHeight, out optics, out _);
+
+    public bool TryPollClientHello(
+        out IPEndPoint client,
+        out byte[] clientPublicKey,
+        out int reqWidth,
+        out int reqHeight,
+        out ClientOpticsHint? optics,
+        out ClientDeviceHint? device)
+    {
+        client = null!;
+        clientPublicKey = Array.Empty<byte>();
+        reqWidth = 0;
+        reqHeight = 0;
+        optics = null;
+        device = null;
+        if (_disposed || !_socket.Client.Poll(0, SelectMode.SelectRead))
+            return false;
+
+        IPEndPoint remote = new(IPAddress.Any, 0);
+        var datagram = _socket.Receive(ref remote);
+        if (_speedTestHost.TryHandlePacket(datagram, remote))
+            return false;
+        if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
+                out _, out _, out _, out _, out _, out optics, out device))
+            return false;
+        if (role != BringUpHandshake.RoleClientHello)
+            return false;
+        if (IsDuplicateHello(remote, publicKey))
+            return false;
+
+        _speedTestHost.StopActive();
+        RememberAcceptedHello(remote, publicKey);
+        client = remote;
+        clientPublicKey = publicKey;
+        reqWidth = reqW;
+        reqHeight = reqH;
+        return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="remote"/> + <paramref name="publicKey"/> is the pair accepted
+    /// within the last <see cref="DuplicateHelloWindowMs"/> — i.e. a retransmit of a hello the
+    /// host has already answered, not a new client.
+    /// </summary>
+    private bool IsDuplicateHello(IPEndPoint remote, byte[] publicKey)
+    {
+        if (_lastAcceptedClient is null || _lastAcceptedKey is null) return false;
+        if (Environment.TickCount64 - _lastAcceptedAtMs > DuplicateHelloWindowMs) return false;
+        return _lastAcceptedClient.Equals(remote) && _lastAcceptedKey.AsSpan().SequenceEqual(publicKey);
+    }
+
+    private void RememberAcceptedHello(IPEndPoint remote, byte[] publicKey)
+    {
+        _lastAcceptedClient = remote;
+        _lastAcceptedKey = publicKey;
+        _lastAcceptedAtMs = Environment.TickCount64;
+    }
+
+    /// <summary>Sends <see cref="BringUpHandshake.RoleHostReply"/> to <paramref name="remote"/>.</summary>
+    public void SendHostReply(
+        IPEndPoint remote, int canvasWidth, int canvasHeight, byte layout,
+        byte focusXPct, byte focusYPct, byte periphPct, byte focusMultPct, bool chroma444,
+        Action<string>? log = null,
+        bool compositorFilter = true, bool clientLumaSharpen = true)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var replyLen = layout == BringUpHandshake.LayoutFoveated
+            ? BringUpHandshake.Size + BringUpHandshake.FoveatedStreamingExtraSize
+            : BringUpHandshake.Size + 1;
+        var reply = new byte[replyLen];
+        BringUpHandshake.Write(reply, BringUpHandshake.RoleHostReply, _ownKeys.PublicKey,
+            canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct,
+            chroma444, compositorFilter, clientLumaSharpen);
+        _socket.Send(reply, reply.Length, remote);
+        log?.Invoke($"viewer connected from {remote}");
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _speedTestHost.Dispose();
+        _socket.Dispose();
+    }
+}
+
+/// <summary>
+/// Viewer-side handshake: announces itself and learns the streamer's public key.
+/// </summary>
+public sealed class BringUpHandshakeClient : IDisposable
+{
+    private readonly UdpClient _socket;
+    private bool _disposed;
+
+    private BringUpHandshakeClient(UdpClient socket, int port)
+    {
+        _socket = socket;
+        Port = port;
+    }
+
+    /// <summary>
+    /// Binds an ephemeral local port. The same socket then receives video, because the
+    /// streamer replies and streams to this port.
+    /// </summary>
+    public static BringUpHandshakeClient Create()
+    {
+        var socket = new UdpClient(0) { EnableBroadcast = false };
+        socket.Client.ReceiveBufferSize = 8 << 20;
+        return new BringUpHandshakeClient(socket, ((IPEndPoint)socket.Client.LocalEndPoint!).Port);
+    }
+
+    public int Port { get; }
+
+    /// <summary>The socket that will receive video once the handshake completes.</summary>
+    public UdpClient Socket => _socket;
+
+    /// <summary>
+    /// Says hello to <paramref name="host"/> until it answers, then returns its public key.
+    /// </summary>
+    public byte[] Connect(IPEndPoint host, int timeoutMs = 20_000, Action<string>? log = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        var own = SessionCrypto.GenerateKeyPair();
+        var hello = new byte[BringUpHandshake.Size];
+        BringUpHandshake.Write(hello, BringUpHandshake.RoleClientHello, own.PublicKey);
+
+        var deadline = Environment.TickCount64 + timeoutMs;
+        log?.Invoke($"saying hello to {host}, local port {Port}");
+
+        while (Environment.TickCount64 < deadline)
+        {
+            _socket.Send(hello, hello.Length, host);
+
+            // Wait briefly for a reply between retries, so a streamer that is still starting
+            // up is handled without the caller retrying by hand.
+            var retryDeadline = Environment.TickCount64 + 500;
+            while (Environment.TickCount64 < retryDeadline)
+            {
+                if (!_socket.Client.Poll(50_000, SelectMode.SelectRead)) continue;
+
+                IPEndPoint remote = new(IPAddress.Any, 0);
+                var datagram = _socket.Receive(ref remote);
+                if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var width, out var height, out var layout)) continue;
+                if (role != BringUpHandshake.RoleHostReply) continue;
+
+                log?.Invoke($"streamer answered from {remote}, canvas {width}x{height}" +
+                    (layout == BringUpHandshake.LayoutSideBySide ? " (side-by-side stereo)" : " (mono)"));
+                _ownKeys = own;
+                CanvasWidth = width;
+                CanvasHeight = height;
+                Layout = layout;
+                return publicKey;
+            }
+        }
+
+        throw new TimeoutException($"the streamer at {host} did not answer within {timeoutMs} ms");
+    }
+
+    /// <summary>The streamer's canvas width, as announced in its reply.</summary>
+    public int CanvasWidth { get; private set; }
+
+    /// <summary>The streamer's canvas height, as announced in its reply.</summary>
+    public int CanvasHeight { get; private set; }
+
+    /// <summary>
+    /// How the canvas carries the two eyes, as announced in the reply. The PC viewer shows the
+    /// whole canvas either way; a stereo-aware viewer uses this to split it.
+    /// </summary>
+    public byte Layout { get; private set; } = BringUpHandshake.LayoutMono;
+
+    /// <summary>The viewer's own keypair, set once <see cref="Connect"/> succeeds.</summary>
+    public X25519KeyPair OwnKeys =>
+        _ownKeys ?? throw new InvalidOperationException("Connect must succeed before OwnKeys is available");
+    private X25519KeyPair? _ownKeys;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _socket.Dispose();
+    }
+}

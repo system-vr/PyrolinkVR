@@ -1,0 +1,445 @@
+package com.pyrolinkvr.client
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.net.wifi.WifiManager
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+
+/**
+ * The immersive VR entry point. Opens directly into an OpenXR in-VR setup lobby so
+ * connecting to a PC never triggers a 2D-to-VR OS transition spinner. Also supports
+ * direct [EXTRA_AUTO_CONNECT] launches for automated adb testing.
+ */
+class VrActivity : Activity() {
+
+    companion object {
+        const val PREFS = "pyrolinkvr"
+        const val KEY_HOST = "host"
+        const val KEY_RES_HEIGHT = "res_height"
+        const val KEY_REFRESH_HZ = "refresh_hz"
+        const val KEY_FLOOR_CM = "floor_cm"
+        const val DEFAULT_HOST = ""
+
+        const val EXTRA_HOST = "host"
+        const val EXTRA_RES_HEIGHT = "res_height"
+        const val EXTRA_REFRESH_HZ = "refresh_hz"
+        const val EXTRA_FLOOR_CM = "floor_cm"
+        const val EXTRA_AUTO_CONNECT = "auto_connect"
+    }
+
+    private data class LaunchConfig(
+        val host: String,
+        val resHeight: Int,
+        val refreshHz: Int,
+        val floorCm: Int,
+        val autoConnect: Boolean
+    )
+
+    private fun readLaunchConfig(): LaunchConfig {
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val host = intent?.getStringExtra(EXTRA_HOST)?.takeIf { it.isNotEmpty() }
+            ?: prefs.getString(KEY_HOST, DEFAULT_HOST)
+            ?: DEFAULT_HOST
+        val reqHeight = if (intent?.hasExtra(EXTRA_RES_HEIGHT) == true) {
+            intent.getIntExtra(EXTRA_RES_HEIGHT, 0)
+        } else {
+            prefs.getInt(KEY_RES_HEIGHT, 0)
+        }
+        val reqHz = if (intent?.hasExtra(EXTRA_REFRESH_HZ) == true) {
+            intent.getIntExtra(EXTRA_REFRESH_HZ, 0)
+        } else {
+            prefs.getInt(KEY_REFRESH_HZ, 0)
+        }
+        val floorCm = if (intent?.hasExtra(EXTRA_FLOOR_CM) == true) {
+            intent.getIntExtra(EXTRA_FLOOR_CM, 0)
+        } else {
+            prefs.getInt(KEY_FLOOR_CM, 0)
+        }
+        val autoConnect = intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) == true
+        return LaunchConfig(host, reqHeight, reqHz, floorCm, autoConnect)
+    }
+
+    private lateinit var status: TextView
+    private var lobbyUi: VrLobbyUi? = null
+    private var speedTestUi: VrSpeedTestUi? = null
+    private var inSpeedTestUi = false
+    private val speedTestStatsArr = FloatArray(12)
+    private val handler = Handler(Looper.getMainLooper())
+    private var started = false
+    private var autoConnectMode = false
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private var discoveryScanner: DiscoveryScanner? = null
+    private val lobbyInput = FloatArray(8)
+    private var lastClickSeq = 0
+    private var pollTick = 0
+    private var wasInLobby = false
+
+    private val pollLoop = object : Runnable {
+        @Suppress("DEPRECATION")
+        override fun run() {
+            NativeBridge.pollLobbyInput(lobbyInput)
+            val hoverU = lobbyInput[0]
+            val hoverV = lobbyInput[1]
+            val clickSeq = lobbyInput[2].toInt()
+            val clickU = lobbyInput[3]
+            val clickV = lobbyInput[4]
+            val inLobby = lobbyInput[7] > 0.5f
+
+            val ui = lobbyUi
+            if (inLobby && ui != null) {
+                val enteredLobby = !wasInLobby
+                if (enteredLobby) {
+                    wasInLobby = true
+                    if (!inSpeedTestUi) startDiscovery()
+                    val lastErr = NativeBridge.lastError()
+                    val summary = NativeBridge.stats()
+                    when {
+                        lastErr.isNotEmpty() -> ui.setStatus(lastErr, isError = true)
+                        summary.startsWith("ERROR", ignoreCase = true) ->
+                            ui.setStatus(summary.removePrefix("ERROR: ").trim(), isError = true)
+                        else -> ui.setStatus(
+                            "SYSTEM READY // Point controller and pull Trigger to connect",
+                            isError = false
+                        )
+                    }
+                }
+                if (inSpeedTestUi) {
+                    val stUi = speedTestUi
+                    if (stUi != null) {
+                        val spdErr = NativeBridge.pollSpeedTestStats(speedTestStatsArr)
+                        stUi.updateStats(speedTestStatsArr, spdErr)
+                        stUi.updateHover(hoverU, hoverV)
+                        if (clickSeq != lastClickSeq) {
+                            lastClickSeq = clickSeq
+                            stUi.handleClick(clickU, clickV)
+                        }
+                        if (inSpeedTestUi && stUi.renderIfDirty()) {
+                            NativeBridge.updateLobbyPixels(stUi.bitmap)
+                        }
+                    }
+                } else {
+                    ui.updateHover(hoverU, hoverV)
+                    if (clickSeq != lastClickSeq) {
+                        lastClickSeq = clickSeq
+                        ui.handleClick(clickU, clickV)
+                    }
+                    if (!inSpeedTestUi && (ui.renderIfDirty() || enteredLobby)) {
+                        NativeBridge.updateLobbyPixels(ui.bitmap)
+                    }
+                }
+            } else if (wasInLobby) {
+                wasInLobby = false
+                if (inSpeedTestUi) {
+                    inSpeedTestUi = false
+                    NativeBridge.stopSpeedTest(exitUiMode = true)
+                }
+                stopDiscovery()
+            }
+
+            if ((pollTick++ % 30) == 0) {
+                runCatching {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    val info = wm?.connectionInfo
+                    if (info != null) {
+                        NativeBridge.nativeSetWifiStats(info.frequency, info.linkSpeed)
+                    }
+                }
+                val summary = NativeBridge.stats()
+                status.text = summary
+                val returningToLobby = !autoConnectMode && summary.startsWith("returning", ignoreCase = true)
+                val terminalState = !returningToLobby && (
+                    summary.startsWith("ERROR", ignoreCase = true) ||
+                    summary == "idle" ||
+                    (autoConnectMode && summary.startsWith("disconnected", ignoreCase = true))
+                )
+                if (terminalState && (autoConnectMode || !inLobby)) {
+                    handler.removeCallbacks(this)
+                    if (started) {
+                        started = false
+                        NativeBridge.stop()
+                    }
+                    finish()
+                    return
+                }
+            }
+
+            handler.postDelayed(this, 16)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 101)
+        }
+
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0"
+        } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+            "0.0"
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(0x20, 0x00, 0x40))
+            gravity = Gravity.CENTER
+            val pad = (16 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        status = TextView(this).apply {
+            setTextColor(Color.parseColor("#d0ffd0"))
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            text = "starting immersive VR session..."
+        }
+        root.addView(status)
+        setContentView(root)
+
+        val cfg = readLaunchConfig()
+        autoConnectMode = cfg.autoConnect
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val isYvr = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".lowercase().let {
+            it.contains("yvr") || it.contains("pfd") || it.contains("dream")
+        }
+
+        lobbyUi = VrLobbyUi(
+            context = this,
+            version = version,
+            initialHost = cfg.host,
+            initialResHeight = cfg.resHeight,
+            initialRefreshHz = cfg.refreshHz,
+            initialFloorCm = cfg.floorCm,
+            onConnect = { host, resH, hz, floorCm ->
+                prefs.edit()
+                    .putString(KEY_HOST, host)
+                    .putInt(KEY_RES_HEIGHT, resH)
+                    .putInt(KEY_REFRESH_HZ, hz)
+                    .putInt(KEY_FLOOR_CM, floorCm)
+                    .commit()
+                NativeBridge.log(this, "in-VR connecting to $host (res=$resH hz=$hz floorCm=$floorCm)")
+                lobbyUi?.setStatus("CONNECTING TO $host...", isError = false)
+                lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
+                NativeBridge.connectFromLobby(host, resH, hz, floorCm)
+            },
+            onOptionChanged = { resH, hz, floorCm ->
+                prefs.edit()
+                    .putInt(KEY_RES_HEIGHT, resH)
+                    .putInt(KEY_REFRESH_HZ, hz)
+                    .putInt(KEY_FLOOR_CM, floorCm)
+                    .apply()
+                NativeBridge.nativeSetFloorConfig(floorCm, isYvr)
+            },
+            onRecenter = {
+                NativeBridge.recenterLobby()
+            },
+            onExportLog = {
+                NativeBridge.exportLog(this)
+                lobbyUi?.setStatus("Log copied to Downloads and clipboard.", isError = false)
+            },
+            onSpeedTest = { host ->
+                startSpeedTestInVortex(host)
+            },
+            onExit = {
+                finish()
+            }
+        ).also { ui ->
+            ui.renderIfDirty()
+        }
+
+        NativeBridge.log(
+            this,
+            "VrActivity: starting OpenXR ${if (autoConnectMode) "auto-connect" else "in-VR lobby"} " +
+                "for ${cfg.host} (reqHeight=${cfg.resHeight}, reqHz=${cfg.refreshHz}, floorCm=${cfg.floorCm})"
+        )
+        acquireLowLatencyWifiLock()
+        started = NativeBridge.startLobby(
+            this,
+            cfg.host,
+            this,
+            cfg.resHeight,
+            cfg.refreshHz,
+            cfg.floorCm,
+            autoConnect = autoConnectMode
+        )
+        if (!started) {
+            NativeBridge.log(this, "VrActivity: engine failed to start")
+            finish()
+            return
+        }
+        lobbyUi?.let { NativeBridge.updateLobbyPixels(it.bitmap) }
+        handler.post(pollLoop)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!autoConnectMode && !inSpeedTestUi) {
+            startDiscovery()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopDiscovery()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handler.removeCallbacks(pollLoop)
+        stopDiscovery()
+        releaseWifiLock()
+        if (isFinishing && started) {
+            NativeBridge.log(this, "VrActivity destroyed; stopping engine")
+            NativeBridge.stop()
+        }
+        if (isFinishing) {
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) setIntent(intent)
+        val cfg = readLaunchConfig()
+        autoConnectMode = cfg.autoConnect
+        NativeBridge.log(this, "VrActivity onNewIntent (autoConnect=${cfg.autoConnect}); restarting session")
+        restartSession(cfg)
+    }
+
+    private fun restartSession(cfg: LaunchConfig) {
+        try {
+            NativeBridge.stop()
+        } catch (t: Throwable) {
+            NativeBridge.log(this, "VrActivity: stop before restart failed: $t")
+        }
+        lastClickSeq = 0
+        wasInLobby = false
+        inSpeedTestUi = false
+        started = NativeBridge.startLobby(
+            this,
+            cfg.host,
+            this,
+            cfg.resHeight,
+            cfg.refreshHz,
+            cfg.floorCm,
+            autoConnect = cfg.autoConnect
+        )
+        if (!started) {
+            NativeBridge.log(this, "VrActivity: engine failed to restart")
+            return
+        }
+        lobbyUi?.let {
+            it.renderIfDirty()
+            NativeBridge.updateLobbyPixels(it.bitmap)
+        }
+        handler.removeCallbacks(pollLoop)
+        handler.post(pollLoop)
+    }
+
+    private fun startSpeedTestInVortex(host: String) {
+        val target = host.trim().ifEmpty { lobbyUi?.hostIp ?: DEFAULT_HOST }
+        if (target.isEmpty()) {
+            lobbyUi?.let { ui ->
+                ui.setStatus("SPEED TEST // Enter or discover a host first", isError = true)
+                if (ui.renderIfDirty()) {
+                    NativeBridge.updateLobbyPixels(ui.bitmap)
+                }
+            }
+            return
+        }
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_HOST, target).apply()
+        val stUi = speedTestUi ?: VrSpeedTestUi(
+            hostIp = target,
+            onRunAgain = { againHost -> startSpeedTestInVortex(againHost) },
+            onBack = { exitSpeedTestToLobby() }
+        ).also { speedTestUi = it }
+        stUi.setHost(target)
+        speedTestStatsArr.fill(0f)
+        speedTestStatsArr[1] = 1f // immediately display measuring state
+        stUi.updateStats(speedTestStatsArr, "")
+        stUi.markDirty()
+        inSpeedTestUi = true
+        stopDiscovery()
+        if (stUi.renderIfDirty()) {
+            NativeBridge.updateLobbyPixels(stUi.bitmap)
+        }
+        NativeBridge.log(this, "starting in-Vortex download speed test against $target")
+        NativeBridge.startSpeedTest(target)
+    }
+
+    private fun exitSpeedTestToLobby() {
+        inSpeedTestUi = false
+        NativeBridge.stopSpeedTest(exitUiMode = true)
+        lobbyUi?.let { ui ->
+            ui.setStatus("SYSTEM READY // Point controller and pull Trigger to connect", isError = false)
+            ui.renderIfDirty()
+            NativeBridge.updateLobbyPixels(ui.bitmap)
+        }
+        startDiscovery()
+    }
+
+    private fun startDiscovery() {
+        if (discoveryScanner != null) return
+        val scanner = DiscoveryScanner(
+            context = this,
+            savedHostProvider = { lobbyUi?.hostIp ?: intent?.getStringExtra(EXTRA_HOST) },
+            onHostDiscovered = { ip, name ->
+                runOnUiThread {
+                    if (lobbyUi?.addDiscoveredHost(ip, name) == true) {
+                        NativeBridge.log(this@VrActivity, "discovered host in VR: $name ($ip)")
+                    }
+                }
+            },
+            onHostExpired = { ip ->
+                runOnUiThread {
+                    lobbyUi?.removeDiscoveredHost(ip)
+                }
+            }
+        )
+        discoveryScanner = scanner
+        scanner.start()
+    }
+
+    private fun stopDiscovery() {
+        discoveryScanner?.stop()
+        discoveryScanner = null
+    }
+
+    private fun acquireLowLatencyWifiLock() {
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "PyrolinkVR:LowLatency")
+                    ?.apply { setReferenceCounted(false) }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+                NativeBridge.log(this, "VrActivity: acquired WIFI_MODE_FULL_LOW_LATENCY lock")
+            }
+        } catch (t: Throwable) {
+            NativeBridge.log(this, "VrActivity: failed to acquire WifiLock: $t")
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+}

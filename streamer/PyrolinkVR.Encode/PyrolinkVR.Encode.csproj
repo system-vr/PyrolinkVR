@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>14</LangVersion>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The encode host composes four lower layers and owns none of them:
+             the codec binding, the view geometry/budget, the wire codec, and capture. -->
+    <ProjectReference Include="..\..\codec\PyrolinkVR.Codec\PyrolinkVR.Codec.csproj" />
+    <ProjectReference Include="..\PyrolinkVR.Video\PyrolinkVR.Video.csproj" />
+    <ProjectReference Include="..\PyrolinkVR.Transport\PyrolinkVR.Transport.csproj" />
+    <ProjectReference Include="..\platform\PyrolinkVR.Platform\PyrolinkVR.Platform.csproj" />
+    <!-- The tracking uplink is a protocol message (PoseFrame), not a transport primitive. -->
+    <ProjectReference Include="..\..\protocol\csharp\PyrolinkVR.Protocol\PyrolinkVR.Protocol.csproj" />
+  </ItemGroup>
+</Project>

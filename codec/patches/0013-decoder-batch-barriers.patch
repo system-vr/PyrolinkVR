@@ -1,0 +1,159 @@
+# Batch dequant setup barriers and per-level iDWT LL barriers across quad views
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 0327e20..d1f2a11 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -2077,8 +2077,19 @@ pyrowave_decoder_decode_gpu_buffers_batch(pyrowave_decoder *decoders,
+ 		{
+ 			for (size_t i = 0; i < count; i++)
+ 			{
+-				if (!decoders[i]->decoder.decode_idwt_validate(*wrapped[i]) ||
+-				    !decoders[i]->decoder.decode_dequant(*cmd))
++				if (!decoders[i]->decoder.decode_idwt_validate(*wrapped[i]))
++				{
++					device->submit_discard(cmd);
++					return PYROWAVE_ERROR_INVALID_ARGUMENT;
++				}
++			}
++			cmd->begin_barrier_batch();
++			for (size_t i = 0; i < count; i++)
++				decoders[i]->decoder.decode_dequant_barriers(*cmd);
++			cmd->end_barrier_batch();
++			for (size_t i = 0; i < count; i++)
++			{
++				if (!decoders[i]->decoder.decode_dequant(*cmd, false))
+ 				{
+ 					device->submit_discard(cmd);
+ 					return PYROWAVE_ERROR_INVALID_ARGUMENT;
+@@ -2098,8 +2109,10 @@ pyrowave_decoder_decode_gpu_buffers_batch(pyrowave_decoder *decoders,
+ 				}
+ 				if (level > 0)
+ 				{
++					cmd->begin_barrier_batch();
+ 					for (size_t i = 0; i < count; i++)
+ 						decoders[i]->decoder.decode_idwt_level_barrier(*cmd, level);
++					cmd->end_barrier_batch();
+ 				}
+ 				else
+ 				{
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+index c3bb52c..9ae9cd7 100644
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -47,7 +47,6 @@ struct Decoder::Impl final : public WaveletBuffers
+ 
+ 	bool decode_packet(const BitstreamHeader *header);
+ 
+-	bool dequant(CommandBuffer &cmd);
+ 	bool idwt(CommandBuffer &cmd, const ViewBuffers &views);
+ 	bool idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views);
+ 	void init_block_meta() override;
+@@ -78,6 +77,8 @@ struct Decoder::Impl final : public WaveletBuffers
+ 	bool idwt_cdf53v2(CommandBuffer &cmd, const ViewBuffers &views);
+ 	bool idwt_cdf53v2_level(CommandBuffer &cmd, const ViewBuffers &views, int input_level);
+ 	bool idwt_cdf97_level(CommandBuffer &cmd, const ViewBuffers &views, int input_level);
++	void dequant_barriers(CommandBuffer &cmd);
++	bool dequant(CommandBuffer &cmd, bool run_barriers = true);
+ 	void idwt_level_ll_barrier(CommandBuffer &cmd, int input_level);
+ 	bool idwt_validate(const ViewBuffers &views) const
+ 	{
+@@ -324,7 +325,34 @@ void Decoder::Impl::init_block_meta()
+ 	payload_data_cpu.reserve(1024 * 1024);
+ }
+ 
+-bool Decoder::Impl::dequant(CommandBuffer &cmd)
++void Decoder::Impl::dequant_barriers(CommandBuffer &cmd)
++{
++	if (!quad_packed || !wavelet_img_low_res)
++	{
++		cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++
++	if (wavelet_img_low_res)
++	{
++		cmd.image_barrier(*wavelet_img_low_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++
++	if (quad_packed && packed_img)
++	{
++		cmd.image_barrier(*packed_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++}
++
++bool Decoder::Impl::dequant(CommandBuffer &cmd, bool run_barriers)
+ {
+ 	DequantizerPushData push = {};
+ 
+@@ -351,28 +379,11 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
+ 	cmd.begin_region("DWT dequant");
+ 	auto start_dequant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 
+-	if (!quad_packed || !wavelet_img_low_res)
+-	{
+-		cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+-		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+-		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+-	}
+-
+-	if (wavelet_img_low_res)
+-	{
+-		cmd.image_barrier(*wavelet_img_low_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+-		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+-		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+-	}
+-
+-	if (quad_packed && packed_img)
++	if (run_barriers)
+ 	{
+-		cmd.image_barrier(*packed_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+-		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+-		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		cmd.begin_barrier_batch();
++		dequant_barriers(cmd);
++		cmd.end_barrier_batch();
+ 	}
+ 
+ 	static const bool gpu_markers = getenv("PYROWAVE_GPU_MARKERS") != nullptr;
+@@ -1291,9 +1302,14 @@ void Decoder::decode_upload(Vulkan::CommandBuffer &cmd)
+ 	}
+ }
+ 
+-bool Decoder::decode_dequant(Vulkan::CommandBuffer &cmd)
++void Decoder::decode_dequant_barriers(Vulkan::CommandBuffer &cmd)
++{
++	impl->dequant_barriers(cmd);
++}
++
++bool Decoder::decode_dequant(Vulkan::CommandBuffer &cmd, bool run_barriers)
+ {
+-	return impl->dequant(cmd);
++	return impl->dequant(cmd, run_barriers);
+ }
+ 
+ bool Decoder::decode_idwt_validate(const ViewBuffers &views) const
+diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
+index 213ba3d..d0b84ee 100644
+--- a/pyrowave_decoder.hpp
++++ b/pyrowave_decoder.hpp
+@@ -45,7 +45,8 @@ public:
+ 	//    pyramid stays hot in GPU L2 cache instead of thrashing across views at every level.
+ 	bool is_fragment_path() const;
+ 	void decode_upload(Vulkan::CommandBuffer &cmd);
+-	bool decode_dequant(Vulkan::CommandBuffer &cmd);
++	void decode_dequant_barriers(Vulkan::CommandBuffer &cmd);
++	bool decode_dequant(Vulkan::CommandBuffer &cmd, bool run_barriers = true);
+ 	bool decode_idwt_validate(const ViewBuffers &views) const;
+ 	bool decode_idwt_level(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, int input_level);
+ 	void decode_idwt_level_barrier(Vulkan::CommandBuffer &cmd, int input_level);

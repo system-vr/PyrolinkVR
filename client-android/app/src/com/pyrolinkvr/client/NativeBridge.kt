@@ -1,0 +1,230 @@
+package com.pyrolinkvr.client
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.provider.MediaStore
+import android.widget.Toast
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Single owner of the native client engine and of the log.
+ *
+ * The engine is process-global (one connection at a time), driven by [VrActivity]. Keeping
+ * the native entry points here rather than on Activity means the JNI signature stays clean.
+ */
+object NativeBridge {
+    external fun nativeStart(hostIp: String, port: Int, reqHeight: Int, reqRefreshHz: Int, activity: Activity)
+    external fun nativeStartLobby(
+        hostIp: String,
+        port: Int,
+        reqHeight: Int,
+        reqRefreshHz: Int,
+        activity: Activity,
+        autoConnect: Boolean
+    )
+    external fun nativeConnectFromLobby(
+        hostIp: String,
+        port: Int,
+        reqHeight: Int,
+        reqRefreshHz: Int,
+        floorTargetCm: Int
+    )
+    external fun nativeRecenterLobby()
+    external fun nativeUpdateLobbyPixels(bitmap: Bitmap)
+    external fun nativePollLobbyInput(outArr: FloatArray)
+    external fun nativeStartSpeedTest(hostIp: String, port: Int, durationMs: Int, maxMbps: Int)
+    external fun nativeStopSpeedTest(exitUiMode: Boolean)
+    external fun nativePollSpeedTestStats(outArr: FloatArray): String
+    external fun nativeSetFloorConfig(floorTargetCm: Int, isYvrDevice: Boolean)
+    external fun nativeSetWifiStats(freqMhz: Int, linkSpeedMbps: Int)
+    external fun nativeStop()
+    external fun nativeStats(): String
+    external fun nativeLastError(): String
+    external fun nativeSetLogPath(path: String)
+
+    private const val TAG = "pyrolinkvr"
+    private const val DEFAULT_PORT = 40221
+
+    @Volatile
+    private var loaded = false
+
+    @Volatile
+    var loadError: String? = null
+        private set
+
+    /** Loads the native library once; a failure is reported instead of killing the process. */
+    fun ensureLoaded(context: Context): Boolean {
+        if (loaded) return true
+        return synchronized(this) {
+            if (loaded) return@synchronized true
+            try {
+                System.loadLibrary("pyrolinkvr-client")
+                loaded = true
+                logFile(context)?.let { nativeSetLogPath(it.absolutePath) }
+                true
+            } catch (t: Throwable) {
+                loadError = "Library failed to load:\n$t"
+                log(context, "library load FAILED: $t")
+                false
+            }
+        }
+    }
+
+    fun start(
+        context: Context,
+        hostIp: String,
+        activity: Activity,
+        reqHeight: Int = 0,
+        reqRefreshHz: Int = 0,
+        floorTargetCm: Int = 0
+    ): Boolean = startLobby(context, hostIp, activity, reqHeight, reqRefreshHz, floorTargetCm, autoConnect = true)
+
+    fun startLobby(
+        context: Context,
+        hostIp: String,
+        activity: Activity,
+        reqHeight: Int = 0,
+        reqRefreshHz: Int = 0,
+        floorTargetCm: Int = 0,
+        autoConnect: Boolean = false
+    ): Boolean {
+        if (!ensureLoaded(context)) return false
+        return try {
+            val id = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".lowercase(Locale.US)
+            val isYvr = id.contains("yvr") || id.contains("pfd") || id.contains("dream")
+            nativeSetFloorConfig(floorTargetCm, isYvr)
+            nativeStartLobby(hostIp, DEFAULT_PORT, reqHeight, reqRefreshHz, activity, autoConnect)
+            true
+        } catch (t: Throwable) {
+            log(context, "nativeStartLobby threw: $t")
+            false
+        }
+    }
+
+    fun connectFromLobby(hostIp: String, reqHeight: Int, reqRefreshHz: Int, floorTargetCm: Int) {
+        if (!loaded) return
+        try {
+            nativeConnectFromLobby(hostIp, DEFAULT_PORT, reqHeight, reqRefreshHz, floorTargetCm)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun recenterLobby() {
+        if (!loaded) return
+        try {
+            nativeRecenterLobby()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun updateLobbyPixels(bitmap: Bitmap) {
+        if (!loaded) return
+        try {
+            nativeUpdateLobbyPixels(bitmap)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun pollLobbyInput(outArr: FloatArray) {
+        if (!loaded) return
+        try {
+            nativePollLobbyInput(outArr)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun startSpeedTest(hostIp: String, port: Int = DEFAULT_PORT, durationMs: Int = 8000, maxMbps: Int = 2000) {
+        if (!loaded) return
+        try {
+            nativeStartSpeedTest(hostIp, port, durationMs, maxMbps)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun stopSpeedTest(exitUiMode: Boolean = true) {
+        if (!loaded) return
+        try {
+            nativeStopSpeedTest(exitUiMode)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun pollSpeedTestStats(outArr: FloatArray): String {
+        if (!loaded) return ""
+        return try {
+            nativePollSpeedTestStats(outArr)
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    fun stop() {
+        if (!loaded) return
+        try {
+            nativeStop()
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    fun stats(): String = if (!loaded) "idle" else runCatching { nativeStats() }.getOrDefault("idle")
+
+    fun lastError(): String = if (!loaded) "" else runCatching { nativeLastError() }.getOrDefault("")
+
+    private fun logFile(context: Context): File? =
+        context.getExternalFilesDir(null)?.let { File(it, "client.log") }
+
+    fun log(context: Context, text: String) {
+        android.util.Log.i(TAG, text)
+        val file = logFile(context) ?: return
+        try {
+            FileOutputStream(file, true).use { fos ->
+                val line = SimpleDateFormat("MM-dd HH:mm:ss ", Locale.US).format(Date()) + text + "\n"
+                fos.write(line.toByteArray(Charsets.UTF_8))
+            }
+        } catch (ignored: Throwable) {
+        }
+    }
+
+    /** Copies the log to Downloads and the clipboard; the only way to retrieve a crash. */
+    fun exportLog(context: Context) {
+        val text = readLog(context) ?: "(log file empty or unreadable)"
+        try {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("PyrolinkVR client log", text))
+        } catch (t: Throwable) {
+            log(context, "clipboard failed: $t")
+        }
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "pyrolinkvr-client.log")
+                put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            }
+            val uri: Uri = context.contentResolver
+                .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)!!
+            context.contentResolver.openOutputStream(uri).use { os: OutputStream? ->
+                os?.write(text.toByteArray(Charsets.UTF_8))
+            }
+            Toast.makeText(context, "Log copied to Downloads and clipboard", Toast.LENGTH_LONG).show()
+        } catch (t: Throwable) {
+            Toast.makeText(context, "Clipboard OK; Downloads export failed: $t", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun readLog(context: Context): String? = try {
+        val file = logFile(context) ?: return null
+        FileInputStream(file).use { it.readBytes().toString(Charsets.UTF_8) }
+    } catch (t: Throwable) {
+        null
+    }
+}

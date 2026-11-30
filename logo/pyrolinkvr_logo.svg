@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 360" fill="none">
+  <defs>
+    <linearGradient id="shell" x1="256" y1="54" x2="256" y2="306" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#41464D"/>
+      <stop offset=".18" stop-color="#1B1F24"/>
+      <stop offset=".72" stop-color="#090B0E"/>
+      <stop offset="1" stop-color="#22262B"/>
+    </linearGradient>
+    <linearGradient id="cushion" x1="256" y1="84" x2="256" y2="296" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#252A30"/>
+      <stop offset=".55" stop-color="#111519"/>
+      <stop offset="1" stop-color="#080A0C"/>
+    </linearGradient>
+    <radialGradient id="lens" cx="0" cy="0" r="1" gradientTransform="matrix(0 52 -52 0 0 0)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#263A4D"/>
+      <stop offset=".72" stop-color="#101D2B"/>
+      <stop offset="1" stop-color="#080D14"/>
+    </radialGradient>
+    <linearGradient id="flame" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#FFF5A6"/>
+      <stop offset=".4" stop-color="#FFB52E"/>
+      <stop offset="1" stop-color="#F0441F"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#FFFFD3"/>
+      <stop offset="1" stop-color="#FFC247"/>
+    </linearGradient>
+    <pattern id="texture" width="7" height="7" patternUnits="userSpaceOnUse">
+      <path d="M0 0 7 7M7 0 0 7" stroke="#A4ABB0" stroke-opacity=".09" stroke-width=".7"/>
+      <circle cx="3.5" cy="3.5" r=".7" fill="#D2D7D8" fill-opacity=".12"/>
+    </pattern>
+    <clipPath id="leftLens"><circle cx="172" cy="184" r="47"/></clipPath>
+    <clipPath id="rightLens"><circle cx="340" cy="184" r="47"/></clipPath>
+    <g id="flameShape">
+      <path d="M-36 32c-10-15-5-29 7-40 8-8 12-15 12-26 13 9 18 20 16 31 8-7 12-16 11-27 17 15 24 31 19 47-5 14-18 23-34 23-12 0-24-3-31-8Z" fill="url(#flame)"/>
+      <path d="M-17 40c-6-9-4-17 3-24 5-5 7-9 7-15 8 7 10 13 8 21 6-4 9-9 9-15 9 10 11 21 5 29-7 9-22 11-32 4Z" fill="url(#core)"/>
+      <path d="M-27 28c-4-8-2-14 4-20" stroke="#FFF4B0" stroke-width="3" stroke-linecap="round" opacity=".8"/>
+    </g>
+  </defs>
+
+  <!-- Single continuous, centered visor shell -->
+  <path d="M256 54
+    C201 54 147 58 112 77
+    C78 96 61 128 61 170
+    V214
+    C61 255 88 281 130 293
+    C166 303 203 294 228 273
+    C241 262 246 250 256 250
+    C266 250 271 262 284 273
+    C309 294 346 303 382 293
+    C424 281 451 255 451 214
+    V170
+    C451 128 434 96 400 77
+    C365 58 311 54 256 54Z"
+    fill="url(#shell)" stroke="#050607" stroke-width="6" stroke-linejoin="round"/>
+
+  <!-- Evenly inset face cushion -->
+  <path d="M256 78
+    C206 78 159 82 128 98
+    C99 113 84 140 84 174
+    V211
+    C84 244 105 266 139 276
+    C169 285 199 278 221 261
+    C237 248 244 236 256 236
+    C268 236 275 248 291 261
+    C313 278 343 285 373 276
+    C407 266 428 244 428 211
+    V174
+    C428 140 413 113 384 98
+    C353 82 306 78 256 78Z"
+    fill="url(#cushion)" stroke="#06080A" stroke-width="4" stroke-linejoin="round"/>
+
+  <!-- Mirrored face fabric -->
+  <path d="M256 86
+    C209 86 164 90 135 104
+    C109 117 96 141 96 174
+    V209
+    C96 237 113 256 144 265
+    C171 273 197 267 217 251
+    C234 238 244 226 256 226
+    C268 226 278 238 295 251
+    C315 267 341 273 368 265
+    C399 256 416 237 416 209
+    V174
+    C416 141 403 117 377 104
+    C348 90 303 86 256 86Z"
+    fill="url(#texture)"/>
+
+  <!-- Matching lens bezels -->
+  <circle cx="172" cy="184" r="57" fill="#080B0E" stroke="#414850" stroke-width="5"/>
+  <circle cx="172" cy="184" r="51" fill="#12171C" stroke="#69727A" stroke-width="2"/>
+  <circle cx="172" cy="184" r="47" fill="url(#lens)" stroke="#8D969B" stroke-width="3"/>
+
+  <circle cx="340" cy="184" r="57" fill="#080B0E" stroke="#414850" stroke-width="5"/>
+  <circle cx="340" cy="184" r="51" fill="#12171C" stroke="#69727A" stroke-width="2"/>
+  <circle cx="340" cy="184" r="47" fill="url(#lens)" stroke="#8D969B" stroke-width="3"/>
+
+  <!-- Matched lens highlights -->
+  <path d="M141 166c7-13 19-20 34-21" stroke="#DDF6FF" stroke-opacity=".5" stroke-width="3" stroke-linecap="round"/>
+  <path d="M309 166c7-13 19-20 34-21" stroke="#DDF6FF" stroke-opacity=".5" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Left flame -->
+  <g clip-path="url(#leftLens)">
+    <use href="#flameShape" x="172" y="184"/>
+  </g>
+
+  <!-- Mirrored right flame -->
+  <g clip-path="url(#rightLens)">
+    <use href="#flameShape" transform="translate(512 0) scale(-1 1)" x="172" y="184"/>
+  </g>
+
+  <!-- Centered top-rim detailing -->
+  <path d="M205 65c29-3 73-3 102 0" stroke="#A3A8AC" stroke-opacity=".7" stroke-width="3" stroke-linecap="round"/>
+  <path d="M225 72h62" stroke="#080A0C" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Mirrored shell highlights -->
+  <path d="M78 159c5-34 25-56 58-68" stroke="#A4A9AD" stroke-opacity=".32" stroke-width="3" stroke-linecap="round"/>
+  <path d="M434 159c-5-34-25-56-58-68" stroke="#A4A9AD" stroke-opacity=".32" stroke-width="3" stroke-linecap="round"/>
+</svg>

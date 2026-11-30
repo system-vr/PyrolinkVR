@@ -1,0 +1,4 @@
+LIBRARY pyrolinkvr_openxr_layer
+
+EXPORTS
+	xrNegotiateLoaderApiLayerInterface

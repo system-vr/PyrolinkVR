@@ -1,0 +1,122 @@
+using System.Globalization;
+
+namespace PyrolinkVR.Encode;
+
+/// <summary>
+/// Tracks the most recently applied live-tunable streamer parameters so UI changes
+/// reliably emit delta commands even when standby session config snapshots are refreshed first.
+/// </summary>
+public sealed class LiveTuningTracker
+{
+    public int LastSentMbps { get; private set; }
+    public double LastSentPeriph { get; private set; }
+    public double LastSentFocusMult { get; private set; }
+    public double LastSentFocusX { get; private set; }
+    public double LastSentFocusY { get; private set; }
+    public string? LastSentAudioOutputId { get; private set; }
+    public string? LastSentMicTargetId { get; private set; }
+
+    public void Reset(HeadsetProfileSettings settings)
+    {
+        LastSentMbps = settings.BitrateMbps;
+        LastSentPeriph = Math.Round(settings.PeripheralMultiplier, 2);
+        LastSentFocusMult = Math.Round(settings.FocusMultiplier, 2);
+        LastSentFocusX = Math.Round(settings.HorizontalFocusSection, 2);
+        LastSentFocusY = Math.Round(settings.VerticalFocusSection, 2);
+        LastSentAudioOutputId = NormalizeId(settings.AudioOutputDeviceId);
+        LastSentMicTargetId = NormalizeId(settings.MicTargetDeviceId);
+    }
+
+    public bool TryCreateBitrateCommand(double sliderValue, out string command)
+    {
+        var mbps = (int)Math.Round(sliderValue);
+        if (mbps == LastSentMbps)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentMbps = mbps;
+        command = $"mbps {mbps}";
+        return true;
+    }
+
+    public bool TryCreatePeripheralCommand(double sliderValue, out string command)
+    {
+        var scale = Math.Round(sliderValue, 2);
+        if (Math.Abs(scale - LastSentPeriph) <= 1e-4)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentPeriph = scale;
+        command = $"periph {scale.ToString("0.00", CultureInfo.InvariantCulture)}";
+        return true;
+    }
+
+    public bool TryCreateFocusMultCommand(double sliderValue, out string command)
+    {
+        var mult = Math.Round(sliderValue, 2);
+        if (Math.Abs(mult - LastSentFocusMult) <= 1e-4)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentFocusMult = mult;
+        command = $"focus-mult {mult.ToString("0.00", CultureInfo.InvariantCulture)}";
+        return true;
+    }
+
+    public bool TryCreateFocusXCommand(double sliderValue, out string command)
+    {
+        var fx = Math.Round(sliderValue, 2);
+        if (Math.Abs(fx - LastSentFocusX) <= 1e-4)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentFocusX = fx;
+        command = $"focus-x {fx.ToString("0.00", CultureInfo.InvariantCulture)}";
+        return true;
+    }
+
+    public bool TryCreateFocusYCommand(double sliderValue, out string command)
+    {
+        var fy = Math.Round(sliderValue, 2);
+        if (Math.Abs(fy - LastSentFocusY) <= 1e-4)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentFocusY = fy;
+        command = $"focus-y {fy.ToString("0.00", CultureInfo.InvariantCulture)}";
+        return true;
+    }
+
+    public bool TryCreateAudioOutputCommand(string? deviceId, out string command)
+    {
+        var normalized = NormalizeId(deviceId);
+        if (string.Equals(normalized, LastSentAudioOutputId, StringComparison.Ordinal))
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentAudioOutputId = normalized;
+        command = $"audio-out {normalized ?? "default"}";
+        return true;
+    }
+
+    public bool TryCreateMicTargetCommand(string? deviceId, out string command)
+    {
+        var normalized = NormalizeId(deviceId);
+        if (string.Equals(normalized, LastSentMicTargetId, StringComparison.Ordinal))
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentMicTargetId = normalized;
+        command = $"mic-sink {normalized ?? "none"}";
+        return true;
+    }
+
+    private static string? NormalizeId(string? id) => string.IsNullOrWhiteSpace(id) ? null : id.Trim();
+}

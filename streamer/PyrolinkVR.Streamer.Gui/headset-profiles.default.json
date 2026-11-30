@@ -1,0 +1,47 @@
+{
+  "Default": {
+    "VrMode": true,
+    "BitrateMbps": 500,
+    "TargetFps": 0,
+    "FoveatedStreaming": true,
+    "Chroma444": false,
+    "HudOverlay": false,
+    "PeripheralMultiplier": 0.5,
+    "FocusMultiplier": 1.0,
+    "HorizontalFocusSection": 0.2,
+    "VerticalFocusSection": 0.2,
+    "AudioOutputDeviceId": null,
+    "MicTargetDeviceId": null,
+    "AutoApprovePairing": false
+  },
+  "PlayForDreamMR": {
+    "VrMode": true,
+    "BitrateMbps": 400,
+    "TargetFps": 0,
+    "FoveatedStreaming": true,
+    "Chroma444": false,
+    "HudOverlay": false,
+    "PeripheralMultiplier": 0.3,
+    "FocusMultiplier": 1.0,
+    "HorizontalFocusSection": 0.2,
+    "VerticalFocusSection": 0.2,
+    "AudioOutputDeviceId": null,
+    "MicTargetDeviceId": null,
+    "AutoApprovePairing": false
+  },
+  "Quest3": {
+    "VrMode": true,
+    "BitrateMbps": 600,
+    "TargetFps": 0,
+    "FoveatedStreaming": true,
+    "Chroma444": false,
+    "HudOverlay": false,
+    "PeripheralMultiplier": 0.5,
+    "FocusMultiplier": 0.7,
+    "HorizontalFocusSection": 0.2,
+    "VerticalFocusSection": 0.2,
+    "AudioOutputDeviceId": null,
+    "MicTargetDeviceId": null,
+    "AutoApprovePairing": false
+  }
+}

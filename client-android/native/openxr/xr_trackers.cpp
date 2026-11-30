@@ -1,0 +1,249 @@
+#include "xr_trackers.h"
+#include "log.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace pyrolinkvr {
+
+void XrTrackerManager::LoadProcs(XrInstance instance, const XrTrackerCaps& caps) {
+    auto load = [&](const char* name, void** fn) {
+        return xrGetInstanceProcAddr(instance, name, reinterpret_cast<PFN_xrVoidFunction*>(fn)) == XR_SUCCESS;
+    };
+    if (caps.supports_fb_eye_social) {
+        load("xrCreateEyeTrackerFB", (void**)&create_eye_tracker_fb_);
+        load("xrDestroyEyeTrackerFB", (void**)&destroy_eye_tracker_fb_);
+        load("xrGetEyeGazesFB", (void**)&get_eye_gazes_fb_);
+    }
+    if (caps.supports_fb_face2) {
+        load("xrCreateFaceTracker2FB", (void**)&create_face_tracker2_fb_);
+        load("xrDestroyFaceTracker2FB", (void**)&destroy_face_tracker2_fb_);
+        load("xrGetFaceExpressionWeights2FB", (void**)&get_face_weights2_fb_);
+    } else if (caps.supports_fb_face1) {
+        load("xrCreateFaceTrackerFB", (void**)&create_face_tracker1_fb_);
+        load("xrDestroyFaceTrackerFB", (void**)&destroy_face_tracker1_fb_);
+        load("xrGetFaceExpressionWeightsFB", (void**)&get_face_weights1_fb_);
+    }
+    if (caps.supports_android_face) {
+        load("xrCreateFaceTrackerANDROID", (void**)&create_face_tracker_android_);
+        load("xrDestroyFaceTrackerANDROID", (void**)&destroy_face_tracker_android_);
+        load("xrGetFaceStateANDROID", (void**)&get_face_state_android_);
+    }
+    if (caps.supports_htc_eye || caps.supports_htc_lip) {
+        load("xrCreateFacialTrackerHTC", (void**)&create_facial_tracker_htc_);
+        load("xrDestroyFacialTrackerHTC", (void**)&destroy_facial_tracker_htc_);
+        load("xrGetFacialExpressionsHTC", (void**)&get_facial_expressions_htc_);
+    }
+}
+
+void XrTrackerManager::CreateTrackers(XrSession session, const XrTrackerCaps& caps) {
+    if (caps.supports_fb_eye_social && create_eye_tracker_fb_) {
+        XrEyeTrackerCreateInfoFB eci{XR_TYPE_EYE_TRACKER_CREATE_INFO_FB};
+        if (create_eye_tracker_fb_(session, &eci, &eye_tracker_fb_) != XR_SUCCESS) {
+            eye_tracker_fb_ = XR_NULL_HANDLE;
+        }
+    }
+    if (caps.supports_fb_face2 && create_face_tracker2_fb_) {
+        XrFaceTrackingDataSource2FB ds = XR_FACE_TRACKING_DATA_SOURCE2_VISUAL_FB;
+        XrFaceTrackerCreateInfo2FB fci{XR_TYPE_FACE_TRACKER_CREATE_INFO2_FB};
+        fci.faceExpressionSet = XR_FACE_EXPRESSION_SET2_DEFAULT_FB;
+        fci.requestedDataSourceCount = 1;
+        fci.requestedDataSources = &ds;
+        if (create_face_tracker2_fb_(session, &fci, &face_tracker2_fb_) != XR_SUCCESS) {
+            face_tracker2_fb_ = XR_NULL_HANDLE;
+        }
+    } else if (caps.supports_fb_face1 && create_face_tracker1_fb_) {
+        XrFaceTrackerCreateInfoFB fci{XR_TYPE_FACE_TRACKER_CREATE_INFO_FB};
+        fci.faceExpressionSet = XR_FACE_EXPRESSION_SET_DEFAULT_FB;
+        if (create_face_tracker1_fb_(session, &fci, &face_tracker1_fb_) != XR_SUCCESS) {
+            face_tracker1_fb_ = XR_NULL_HANDLE;
+        }
+    }
+    if (face_tracker2_fb_ == XR_NULL_HANDLE && face_tracker1_fb_ == XR_NULL_HANDLE &&
+        caps.supports_android_face && create_face_tracker_android_) {
+        XrFaceTrackerCreateInfoANDROID fci{XR_TYPE_FACE_TRACKER_CREATE_INFO_ANDROID};
+        if (create_face_tracker_android_(session, &fci, &face_tracker_android_) != XR_SUCCESS) {
+            face_tracker_android_ = XR_NULL_HANDLE;
+        }
+    }
+    if (face_tracker2_fb_ == XR_NULL_HANDLE && face_tracker1_fb_ == XR_NULL_HANDLE &&
+        face_tracker_android_ == XR_NULL_HANDLE && create_facial_tracker_htc_) {
+        if (caps.supports_htc_eye) {
+            XrFacialTrackerCreateInfoHTC hci{XR_TYPE_FACIAL_TRACKER_CREATE_INFO_HTC};
+            hci.facialTrackingType = XR_FACIAL_TRACKING_TYPE_EYE_DEFAULT_HTC;
+            if (create_facial_tracker_htc_(session, &hci, &htc_eye_tracker_) != XR_SUCCESS) {
+                htc_eye_tracker_ = XR_NULL_HANDLE;
+            }
+        }
+        if (caps.supports_htc_lip) {
+            XrFacialTrackerCreateInfoHTC hci{XR_TYPE_FACIAL_TRACKER_CREATE_INFO_HTC};
+            hci.facialTrackingType = XR_FACIAL_TRACKING_TYPE_LIP_DEFAULT_HTC;
+            if (create_facial_tracker_htc_(session, &hci, &htc_lip_tracker_) != XR_SUCCESS) {
+                htc_lip_tracker_ = XR_NULL_HANDLE;
+            }
+        }
+    }
+}
+
+void XrTrackerManager::Sample(XrSpace view_space, XrTime display_time,
+                              bool& have_gaze, XrPosef& gaze_pose, FaceEyeSample& face_eye) {
+    if (eye_tracker_fb_ != XR_NULL_HANDLE && get_eye_gazes_fb_ && view_space != XR_NULL_HANDLE) {
+        XrEyeGazesInfoFB gi{XR_TYPE_EYE_GAZES_INFO_FB};
+        gi.baseSpace = view_space;
+        gi.time = display_time;
+        XrEyeGazesFB gazes{XR_TYPE_EYE_GAZES_FB};
+        if (get_eye_gazes_fb_(eye_tracker_fb_, &gi, &gazes) == XR_SUCCESS &&
+            gazes.gaze[0].isValid == XR_TRUE && gazes.gaze[1].isValid == XR_TRUE) {
+            face_eye.has_social_eyes = true;
+            const auto& ql = gazes.gaze[XR_EYE_POSITION_LEFT_FB].gazePose.orientation;
+            const auto& qr = gazes.gaze[XR_EYE_POSITION_RIGHT_FB].gazePose.orientation;
+            face_eye.eye_l_rot[0] = ql.x; face_eye.eye_l_rot[1] = ql.y; face_eye.eye_l_rot[2] = ql.z; face_eye.eye_l_rot[3] = ql.w;
+            face_eye.eye_r_rot[0] = qr.x; face_eye.eye_r_rot[1] = qr.y; face_eye.eye_r_rot[2] = qr.z; face_eye.eye_r_rot[3] = qr.w;
+            if (!have_gaze) {
+                const float dot = ql.x * qr.x + ql.y * qr.y + ql.z * qr.z + ql.w * qr.w;
+                const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
+                const float sx = ql.x + sgn * qr.x, sy = ql.y + sgn * qr.y, sz = ql.z + sgn * qr.z, sw = ql.w + sgn * qr.w;
+                const float n = std::sqrt(sx * sx + sy * sy + sz * sz + sw * sw);
+                if (n > 1e-5f) {
+                    gaze_pose.orientation = {sx / n, sy / n, sz / n, sw / n};
+                    gaze_pose.position = {0, 0, 0};
+                    have_gaze = true;
+                    face_eye.has_gaze = true;
+                    face_eye.gaze_rot[0] = sx / n; face_eye.gaze_rot[1] = sy / n; face_eye.gaze_rot[2] = sz / n; face_eye.gaze_rot[3] = sw / n;
+                }
+            }
+        }
+    }
+
+    if (face_tracker2_fb_ != XR_NULL_HANDLE && get_face_weights2_fb_) {
+        float conf[XR_FACE_CONFIDENCE2_COUNT_FB]{};
+        XrFaceExpressionInfo2FB fi{XR_TYPE_FACE_EXPRESSION_INFO2_FB};
+        fi.time = display_time;
+        XrFaceExpressionWeights2FB fw{XR_TYPE_FACE_EXPRESSION_WEIGHTS2_FB};
+        fw.weightCount = XR_FACE_EXPRESSION2_COUNT_FB;
+        fw.weights = face_eye.weights;
+        fw.confidenceCount = XR_FACE_CONFIDENCE2_COUNT_FB;
+        fw.confidences = conf;
+        if (get_face_weights2_fb_(face_tracker2_fb_, &fi, &fw) == XR_SUCCESS && fw.isValid == XR_TRUE) {
+            face_eye.has_face = true;
+        }
+    } else if (face_tracker1_fb_ != XR_NULL_HANDLE && get_face_weights1_fb_) {
+        float conf[XR_FACE_CONFIDENCE_COUNT_FB]{};
+        XrFaceExpressionInfoFB fi{XR_TYPE_FACE_EXPRESSION_INFO_FB};
+        fi.time = display_time;
+        XrFaceExpressionWeightsFB fw{XR_TYPE_FACE_EXPRESSION_WEIGHTS_FB};
+        fw.weightCount = XR_FACE_EXPRESSION_COUNT_FB;
+        fw.weights = face_eye.weights;
+        fw.confidenceCount = XR_FACE_CONFIDENCE_COUNT_FB;
+        fw.confidences = conf;
+        if (get_face_weights1_fb_(face_tracker1_fb_, &fi, &fw) == XR_SUCCESS && fw.status.isValid == XR_TRUE) {
+            face_eye.has_face = true;
+        }
+    } else if (face_tracker_android_ != XR_NULL_HANDLE && get_face_state_android_) {
+        float params[XR_FACE_PARAMETER_COUNT_ANDROID]{};
+        float conf[XR_FACE_REGION_CONFIDENCE_COUNT_ANDROID]{};
+        XrFaceStateGetInfoANDROID fi{XR_TYPE_FACE_STATE_GET_INFO_ANDROID};
+        fi.time = display_time;
+        XrFaceStateANDROID fs{XR_TYPE_FACE_STATE_ANDROID};
+        fs.parametersCapacityInput = XR_FACE_PARAMETER_COUNT_ANDROID;
+        fs.parameters = params;
+        fs.regionConfidencesCapacityInput = XR_FACE_REGION_CONFIDENCE_COUNT_ANDROID;
+        fs.regionConfidences = conf;
+        if (get_face_state_android_(face_tracker_android_, &fi, &fs) == XR_SUCCESS &&
+            fs.isValid == XR_TRUE && fs.faceTrackingState == XR_FACE_TRACKING_STATE_TRACKING_ANDROID) {
+            for (int i = 0; i < 63; i++) face_eye.weights[i] = params[i];
+            face_eye.weights[XR_FACE_EXPRESSION2_TONGUE_OUT_FB] = params[XR_FACE_PARAMETER_INDICES_TONGUE_OUT_ANDROID];
+            face_eye.has_face = true;
+        }
+    } else if ((htc_eye_tracker_ != XR_NULL_HANDLE || htc_lip_tracker_ != XR_NULL_HANDLE) && get_facial_expressions_htc_) {
+        if (htc_eye_tracker_ != XR_NULL_HANDLE) {
+            float eye_w[14]{};
+            XrFacialExpressionsHTC he{XR_TYPE_FACIAL_EXPRESSIONS_HTC};
+            he.sampleTime = display_time;
+            he.expressionCount = 14;
+            he.expressionWeightings = eye_w;
+            if (get_facial_expressions_htc_(htc_eye_tracker_, &he) == XR_SUCCESS && he.isActive == XR_TRUE) {
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_CLOSED_L_FB] = eye_w[XR_EYE_EXPRESSION_LEFT_BLINK_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_CLOSED_R_FB] = eye_w[XR_EYE_EXPRESSION_RIGHT_BLINK_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_UPPER_LID_RAISER_L_FB] = eye_w[XR_EYE_EXPRESSION_LEFT_WIDE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_UPPER_LID_RAISER_R_FB] = eye_w[XR_EYE_EXPRESSION_RIGHT_WIDE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LID_TIGHTENER_L_FB] = eye_w[XR_EYE_EXPRESSION_LEFT_SQUEEZE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LID_TIGHTENER_R_FB] = eye_w[XR_EYE_EXPRESSION_RIGHT_SQUEEZE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_LOOK_DOWN_L_FB] = eye_w[XR_EYE_EXPRESSION_LEFT_DOWN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_LOOK_DOWN_R_FB] = eye_w[XR_EYE_EXPRESSION_RIGHT_DOWN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_LOOK_LEFT_L_FB] = eye_w[XR_EYE_EXPRESSION_LEFT_OUT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_LOOK_LEFT_R_FB] = eye_w[XR_EYE_EXPRESSION_RIGHT_IN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_LOOK_RIGHT_L_FB] = eye_w[XR_EYE_EXPRESSION_LEFT_IN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_LOOK_RIGHT_R_FB] = eye_w[XR_EYE_EXPRESSION_RIGHT_OUT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_LOOK_UP_L_FB] = eye_w[XR_EYE_EXPRESSION_LEFT_UP_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_EYES_LOOK_UP_R_FB] = eye_w[XR_EYE_EXPRESSION_RIGHT_UP_HTC];
+                face_eye.has_face = true;
+            }
+        }
+        if (htc_lip_tracker_ != XR_NULL_HANDLE) {
+            float lip_w[37]{};
+            XrFacialExpressionsHTC hl{XR_TYPE_FACIAL_EXPRESSIONS_HTC};
+            hl.sampleTime = display_time;
+            hl.expressionCount = 37;
+            hl.expressionWeightings = lip_w;
+            if (get_facial_expressions_htc_(htc_lip_tracker_, &hl) == XR_SUCCESS && hl.isActive == XR_TRUE) {
+                face_eye.weights[XR_FACE_EXPRESSION2_JAW_SIDEWAYS_RIGHT_FB] = lip_w[XR_LIP_EXPRESSION_JAW_RIGHT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_JAW_SIDEWAYS_LEFT_FB] = lip_w[XR_LIP_EXPRESSION_JAW_LEFT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_JAW_THRUST_FB] = lip_w[XR_LIP_EXPRESSION_JAW_FORWARD_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_JAW_DROP_FB] = lip_w[XR_LIP_EXPRESSION_JAW_OPEN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIPS_TOWARD_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_APE_SHAPE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_UPPER_LIP_RAISER_R_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_UPPER_RIGHT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_UPPER_LIP_RAISER_L_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_UPPER_LEFT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LOWER_LIP_DEPRESSOR_R_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_LOWER_RIGHT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LOWER_LIP_DEPRESSOR_L_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_LOWER_LEFT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_FUNNELER_LT_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_UPPER_OVERTURN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_FUNNELER_RT_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_UPPER_OVERTURN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_FUNNELER_LB_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_LOWER_OVERTURN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_FUNNELER_RB_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_LOWER_OVERTURN_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_PUCKER_L_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_POUT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_PUCKER_R_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_POUT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_CORNER_PULLER_R_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_RAISER_RIGHT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_CORNER_PULLER_L_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_RAISER_LEFT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_STRETCHER_R_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_STRETCHER_RIGHT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_STRETCHER_L_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_STRETCHER_LEFT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_CHEEK_PUFF_R_FB] = lip_w[XR_LIP_EXPRESSION_CHEEK_PUFF_RIGHT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_CHEEK_PUFF_L_FB] = lip_w[XR_LIP_EXPRESSION_CHEEK_PUFF_LEFT_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_CHEEK_SUCK_L_FB] = lip_w[XR_LIP_EXPRESSION_CHEEK_SUCK_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_CHEEK_SUCK_R_FB] = lip_w[XR_LIP_EXPRESSION_CHEEK_SUCK_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_SUCK_LT_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_UPPER_INSIDE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_SUCK_RT_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_UPPER_INSIDE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_SUCK_LB_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_LOWER_INSIDE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_LIP_SUCK_RB_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_LOWER_INSIDE_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_CHIN_RAISER_T_FB] = lip_w[XR_LIP_EXPRESSION_MOUTH_LOWER_OVERLAY_HTC];
+                face_eye.weights[XR_FACE_EXPRESSION2_TONGUE_OUT_FB] = lip_w[XR_LIP_EXPRESSION_TONGUE_LONGSTEP1_HTC];
+                face_eye.has_face = true;
+            }
+        }
+    }
+
+    if (face_eye.has_face) {
+        face_eye.left_blink = std::clamp(face_eye.weights[XR_FACE_EXPRESSION2_EYES_CLOSED_L_FB], 0.0f, 1.0f);
+        face_eye.right_blink = std::clamp(face_eye.weights[XR_FACE_EXPRESSION2_EYES_CLOSED_R_FB], 0.0f, 1.0f);
+        face_eye.left_open = 1.0f - face_eye.left_blink;
+        face_eye.right_open = 1.0f - face_eye.right_blink;
+        face_eye.has_openness = true;
+    }
+    if (face_eye.AnyValid() && !logged_face_eye_) {
+        logged_face_eye_ = true;
+        CLOG("face/eye active: gaze=%d social_eyes=%d face=%d openness=%d",
+             (int)face_eye.has_gaze, (int)face_eye.has_social_eyes,
+             (int)face_eye.has_face, (int)face_eye.has_openness);
+    }
+}
+
+void XrTrackerManager::Shutdown() {
+    if (eye_tracker_fb_ != XR_NULL_HANDLE && destroy_eye_tracker_fb_) { destroy_eye_tracker_fb_(eye_tracker_fb_); eye_tracker_fb_ = XR_NULL_HANDLE; }
+    if (face_tracker2_fb_ != XR_NULL_HANDLE && destroy_face_tracker2_fb_) { destroy_face_tracker2_fb_(face_tracker2_fb_); face_tracker2_fb_ = XR_NULL_HANDLE; }
+    if (face_tracker1_fb_ != XR_NULL_HANDLE && destroy_face_tracker1_fb_) { destroy_face_tracker1_fb_(face_tracker1_fb_); face_tracker1_fb_ = XR_NULL_HANDLE; }
+    if (face_tracker_android_ != XR_NULL_HANDLE && destroy_face_tracker_android_) { destroy_face_tracker_android_(face_tracker_android_); face_tracker_android_ = XR_NULL_HANDLE; }
+    if (htc_eye_tracker_ != XR_NULL_HANDLE && destroy_facial_tracker_htc_) { destroy_facial_tracker_htc_(htc_eye_tracker_); htc_eye_tracker_ = XR_NULL_HANDLE; }
+    if (htc_lip_tracker_ != XR_NULL_HANDLE && destroy_facial_tracker_htc_) { destroy_facial_tracker_htc_(htc_lip_tracker_); htc_lip_tracker_ = XR_NULL_HANDLE; }
+    logged_face_eye_ = false;
+}
+
+} // namespace pyrolinkvr

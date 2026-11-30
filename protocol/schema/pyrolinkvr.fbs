@@ -1,0 +1,245 @@
+// PyrolinkVR protocol schema v0 — single source of truth for the wire format.
+// Both the streamer (C#) and the client (C++/NDK) are generated from this file;
+// byte-compatibility between the two is enforced by the conformance tests.
+
+namespace PyrolinkVR.Protocol;
+
+// --- Enums -------------------------------------------------------------
+
+enum Channel : ubyte {
+  Control,      // reliable ordered: session setup, settings, codec negotiation
+  Tracking,     // unreliable, latest-wins: headset pose, controller pose, gaze
+  Video,        // unreliable: coded frames (MTU-sized fragments)
+  Feedback,     // unreliable: receiver stats, decode telemetry, ABR hints
+  Audio,        // unreliable: Opus payloads
+  Ping,         // clock sync / RTT probes
+}
+
+enum DeviceKind : ubyte {
+  Unknown,
+  Quest3,
+  Quest3S,
+  PlayForDreamMR,
+}
+
+enum ControllerFamily : ubyte {
+  Generic = 0,
+  Quest1 = 1,
+  Quest2 = 2,
+  Quest3 = 3,
+  Quest3S = 4,
+  QuestPro = 5,
+  PlayForDreamMR = 6,
+  Pico3 = 7,
+  Pico4 = 8,
+  Pico4Ultra = 9,
+  ViveFocus = 10,
+}
+
+enum Codec : ubyte {
+  Pyrowave,
+  H264,
+  H265,
+  AV1,
+}
+
+enum TrackingSource : ubyte {
+  Head,
+  LeftController,
+  RightController,
+  Gaze,
+}
+
+// Controller button bitmask. Values are stable wire constants: the headset sets them and
+// the PC maps them to SteamVR input paths, so renumbering would silently swap buttons.
+enum ControllerButton : uint (bit_flags) {
+  PrimaryClick,      // X on the left, A on the right
+  SecondaryClick,    // Y on the left, B on the right
+  MenuClick,
+  SystemClick,
+  ThumbstickClick,
+  ThumbstickTouch,
+  TriggerTouch,
+  GripTouch,
+  PrimaryTouch,
+  SecondaryTouch,
+  ThumbrestTouch,
+  TriggerClick,      // digital trigger; distinct from the analogue trigger value
+}
+
+// --- Structs (inline, fixed layout) -------------------------------------
+
+struct Vec3f { x:float; y:float; z:float; }
+struct Quatf { x:float; y:float; z:float; w:float; }
+
+// --- Tables -------------------------------------------------------------
+
+// Sent on Control at session start; the responder replies with its own.
+// Session proceeds only where both sides agree.
+table Hello {
+  proto_version:uint;         // protocol major version
+  device:DeviceKind;
+  app_version:string;
+  // Capabilities the sender supports. Negotiation takes the intersection.
+  codecs:[Codec];
+  max_canvas_w:int;           // widest canvas the sender can encode/decode
+  max_canvas_h:int;
+  max_refresh_hz:int;
+  has_eye_tracking:bool;
+  has_audio:bool;
+  has_haptics:bool;
+}
+
+table Settings {
+  // Codec & stream
+  codec:Codec = Pyrowave;
+  canvas_w:int;               // render canvas per eye
+  canvas_h:int;
+  refresh_hz:int;
+  bitrate_kbps:uint;          // ABR ceiling; rate control stays under it
+  chroma_420:bool = true;     // false = 4:4:4
+  // Foveation
+  foveation_enabled:bool;
+  fovea_fraction:float = 0.35;    // high-density area as fraction of canvas (30-40%)
+  peripheral_floor_bpp:float = 0.05;
+  fovea_center_x:float = 0.5;     // fixed-foveation centre, 0..1
+  fovea_center_y:float = 0.5;
+  // Audio
+  audio_sample_rate:int = 48000;
+  audio_channels:int = 2;
+  opus_bitrate_kbps:int = 128;
+}
+
+// One pose sample. Tracking channel carries a stream of PoseFrames;
+// receiver applies the newest complete sample per source (latest-wins).
+table Pose {
+  source:TrackingSource;
+  pos:Vec3f;
+  rot:Quatf;
+  device_time_us:long;        // headset clock
+  pc_recv_time_us:long;       // filled by the PC, for delay modelling
+  // Appended after v0 so existing samples stay byte-compatible: FlatBuffers readers
+  // treat absent trailing fields as their default.
+  // SteamVR extrapolates the pose to the photon time itself, but only if it is given
+  // velocity; without it the view lags head motion by the whole pipeline latency.
+  linear_velocity:Vec3f;      // m/s in the tracking space
+  angular_velocity:Vec3f;     // rad/s
+  // The headset's own optics, as ANGLES in radians (OpenXR's XrFovf convention:
+  // left/down negative). The PC converts to tangents for OpenVR.
+  // These are the LEFT eye's; the right eye's follow below. Real optics are asymmetric
+  // per eye, so mirroring one eye onto both makes the projections inconsistent with the
+  // poses they were rendered from and the depth comes out wrong.
+  fov_left:float;
+  fov_right:float;
+  fov_up:float;
+  fov_down:float;
+  // Right eye's optics. Absent (all zero) means "mirror the left eye", which is what a
+  // sender that only knows one eye should leave them as.
+  fov2_left:float;
+  fov2_right:float;
+  fov2_up:float;
+  fov2_down:float;
+  // Monotonic per-source sample id. The PC stamps the frame it renders for a pose with
+  // this id so the client can present that frame at the pose it was made for and let the
+  // runtime reproject only the small remaining delta.
+  pose_id:ulong;
+    // Each eye's own position in the tracking space, exactly as XrView.pose reports it
+    // (ABSOLUTE, not an offset from the head). The distance between these IS the headset's
+    // stereo baseline, so the PC does not have to assume one.
+    // Absent (all zero, with `eyes_valid` false) means "fall back to the nominal IPD".
+    eye_left_pos:Vec3f;
+    eye_right_pos:Vec3f;
+    // Each eye's own orientation. NOT necessarily the head's: this headset's displays are
+    // physically canted, measured at 8 degrees of relative yaw between the two eyes. Assuming
+    // they match the head renders both views parallel, so the images cannot be fused -- the
+    // projections alone do not carry the canting. Absent means "same as the head".
+    eye_left_rot:Quatf;
+    eye_right_rot:Quatf;
+    eyes_valid:bool;
+    // The headset's actual refresh rate, from xrWaitFrame's predictedDisplayPeriod. SteamVR
+    // must be paced at this, not at a configured guess: the headset may be set to 80 Hz while
+    // the driver assumes 90. Zero means "not reported".
+    refresh_hz:float;
+}
+
+table PoseFrame {
+  poses:[Pose];
+  // Predicted display time this sample was located for (headset clock, microseconds).
+  target_time_us:long;
+  // Controller button/axis state, sent alongside the poses. Poses carry grip and aim;
+  // this carries everything that is not a pose. Kept in the same message so one datagram
+  // describes one instant, rather than poses and buttons arriving separately and being
+  // applied a frame apart.
+  controllers:[ControllerState];
+}
+
+// One controller's non-pose input. `source` selects the hand and matches the Pose of the
+// same source in the same PoseFrame.
+//
+// Buttons are a bitmask rather than a list of tables: it keeps a controller record small
+// enough that a whole PoseFrame with two controllers still fits one datagram, and the
+// uplink is latest-wins so a lost sample must not need retransmission.
+table ControllerState {
+  source:TrackingSource;      // LeftController or RightController
+  buttons:uint;               // ControllerButton bitmask
+  trigger:float;              // 0..1
+  grip:float;                 // 0..1 (squeeze)
+  thumbstick_x:float;         // -1..1
+  thumbstick_y:float;         // -1..1
+  // True when the runtime reported this controller as active this frame. An inactive
+  // controller must not drive a SteamVR device: its last pose would freeze in place.
+  active:bool;
+}
+
+// Per-frame video feedback (Feedback channel, ~every frame): drives ABR and
+// the decode budget guard.
+table VideoFeedback {
+  frame_index:ulong;
+  fragments_received:int;
+  fragments_expected:int;
+  repaired_by_fec:bool;
+  decode_ms:float;            // measured on-device decode duration
+  present_time_us:long;
+}
+
+// Aggregate receiver stats, sent on Feedback at ~10 Hz: the ABR input.
+table LinkStats {
+  loss_percent:float;
+  rtt_ms:float;
+  queueing_delay_ms:float;    // queueing-delay model input
+  send_rate_mbps:float;
+  recv_rate_mbps:float;
+  fresh_frame_percent:float;  // share of display periods presenting a new frame
+  battery_percent:ubyte;
+  link_wifi_gen:ubyte;        // 4=Wi-Fi 4, 5, 6, 7
+}
+
+table DeviceProfile {
+  family:ControllerFamily;
+  prefer_stage_space:bool;
+  manufacturer:string;
+  model:string;
+  device:string;
+  runtime_name:string;
+  interaction_profile:string;
+}
+
+table HapticPulse {
+  hand:TrackingSource;        // LeftController or RightController
+  duration_s:float;
+  frequency_hz:float;
+  amplitude:float;
+}
+
+union ControlPayload {
+  Hello,
+  Settings,
+  DeviceProfile,
+  HapticPulse,
+}
+
+table ControlMessage {
+  payload:ControlPayload;
+}
+
+root_type Hello;

@@ -1,0 +1,291 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: 'Create as a draft release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      prerelease: ${{ steps.ver.outputs.prerelease }}
+      draft: ${{ steps.ver.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check workflow CLI flags
+        # The publish step is the last thing this pipeline does, so a mistyped flag there
+        # is only discovered after every platform has built. Check the flags up front
+        # instead: `gh release create --generate-release-notes` cost a full release run.
+        shell: pwsh
+        run: ./scripts/check-workflow-cli-flags.ps1
+
+      - name: Resolve and validate version
+        id: ver
+        shell: bash
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ -z "$version" ]; then
+            echo "error: VERSION file is empty" >&2
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            base_tag="${tag#v}"
+            base_tag="${base_tag%%-*}"
+            if [ "$base_tag" != "$version" ]; then
+              echo "error: tag '$tag' does not match VERSION '$version'" >&2
+              exit 1
+            fi
+          else
+            tag="v${version}"
+          fi
+          prerelease="false"
+          if [[ "$tag" == *-* ]]; then
+            prerelease="true"
+          fi
+          draft="true"
+          # Tag pushes default to a draft release so notes and assets can be
+          # reviewed before publishing; workflow_dispatch honors the input.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.draft }}" = "false" ]; then
+            draft="false"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: verify-tag
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build SteamVR driver and OpenXR layer
+        shell: pwsh
+        run: ./scripts/build-driver.ps1
+
+      - name: Build native codec
+        shell: pwsh
+        run: ./scripts/build-codec.ps1
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install -y innosetup --no-progress
+
+      - name: Build Windows installer and portable zip
+        shell: pwsh
+        run: |
+          # The installer defaults to the 'test' channel; a public release must
+          # not ship that self-identification.
+          ./scripts/build-installer.ps1 -Channel release
+          # Rebuild the payload so the portable zip stages its own window-mode
+          # / portable-channel settings instead of reusing the installer's.
+          ./scripts/build-portable.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/PyrolinkVR-*-setup.exe
+            dist/PyrolinkVR-*-win-x64-portable.zip
+          if-no-files-found: error
+
+  linux:
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native codec & Linux packaging dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build g++ libx11-dev libxext-dev libpipewire-0.3-dev dpkg-dev
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build SteamVR Linux driver (glibc 2.31 compatible)
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work ubuntu:20.04 bash -lc '
+            export DEBIAN_FRONTEND=noninteractive &&
+            apt-get update -qq &&
+            apt-get install -y -qq g++ libvulkan-dev >/dev/null &&
+            bash scripts/build-driver.sh
+          '
+
+      - name: Build .deb, rootless (.run), and portable Linux packages
+        # `bash <script>` rather than `./<script>`: a .sh committed from Windows is
+        # recorded as mode 100644 and cannot be executed directly (exit 126). The
+        # scripts locate themselves via BASH_SOURCE, so the working directory is
+        # irrelevant.
+        run: |
+          bash scripts/build-deb.sh --skip-driver
+          bash scripts/build-linux-installer.sh --skip-codec --skip-driver
+          bash scripts/build-linux-portable.sh --skip-codec --skip-driver
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/pyrolinkvr_*.deb
+            dist/pyrolinkvr-*-linux-x64.run
+            dist/pyrolinkvr-*-linux-x64-portable.tar.gz
+            dist/pyrolinkvr-*-linux-x64-portable.zip
+          if-no-files-found: error
+
+  android:
+    needs: verify-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build unzip zip python3 curl
+
+      - name: Ensure debug-signing keystore exists
+        # build-client.sh signs with the debug keystore at
+        # codec/android-probe/debug.keystore and dies if it is missing. Use the
+        # one in the tree when present (keeps the sideload-upgrade signature
+        # stable across builds); regenerate a local one otherwise so a fresh
+        # checkout still builds. Debug-signed by design; not a release key.
+        run: |
+          ks="$PWD/codec/android-probe/debug.keystore"
+          if [ ! -f "$ks" ]; then
+            echo "::warning::debug keystore not in tree; generating a local one (APKs will not be signature-compatible with other builds)"
+            keytool -genkeypair -v \
+              -keystore "$ks" -alias pyrolinkvr-debug \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass pyrolinkvr -keypass pyrolinkvr \
+              -dname "CN=PyrolinkVR Debug, O=PyrolinkVR, C=SE"
+          fi
+
+      - name: Install Kotlin compiler
+        run: |
+          curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.1.10/kotlin-compiler-2.1.10.zip -o /tmp/kotlinc.zip
+          echo "c6e9e2636889828e19c8811d5ab890862538c89dc2a3101956dfee3c2a8ba6b1  /tmp/kotlinc.zip" | sha256sum -c -
+          sudo mkdir -p /opt/kotlin
+          sudo unzip -q /tmp/kotlinc.zip -d /opt/kotlin
+          echo "KOTLIN_HOME=/opt/kotlin/kotlinc" >> "$GITHUB_ENV"
+
+      - name: Build libsodium for android-arm64
+        # libsodium's own Android build drives configure, which is what generates
+        # src/libsodium/include/sodium/version.h. Compiling the sources directly with
+        # NDK clang cannot work: version.c includes version.h, and that file only exists
+        # after configure runs. dist-build/android-armv8-a.sh produces the same minimal
+        # armv8-a+crypto static library the client links against.
+        run: |
+          ndk_root="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          export ANDROID_NDK_HOME="$ndk_root"
+          curl -fsSL --retry 3 https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz -o /tmp/libsodium.tar.gz
+          echo "ebb65ef6ca439333c2bb41a0c1990587288da07f6c7fd07cb3a18cc18d30ce19  /tmp/libsodium.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/libsodium.tar.gz -C /tmp
+          cd /tmp/libsodium-1.0.20
+          ./dist-build/android-armv8-a.sh
+          out="$GITHUB_WORKSPACE/client-android/third_party/sodium-arm64"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp -r libsodium-android-armv8-a+crypto/include "$out/include"
+          mkdir -p "$out/lib"
+          cp libsodium-android-armv8-a+crypto/lib/libsodium.a "$out/lib/libsodium.a"
+
+      - name: Provision OpenXR Android loader
+        env:
+          OPENXR_LOADER_SO_B64: ${{ secrets.OPENXR_LOADER_SO_B64 }}
+          YVR_OPENXR_SDK_URL: ${{ secrets.YVR_OPENXR_SDK_URL }}
+        run: |
+          dest="$PWD/client-android/third_party/openxr/lib/arm64-v8a"
+          mkdir -p "$dest"
+          if [ -n "$OPENXR_LOADER_SO_B64" ]; then
+            echo "$OPENXR_LOADER_SO_B64" | base64 -d > "$dest/libopenxr_loader.so"
+          elif [ -n "$YVR_OPENXR_SDK_URL" ]; then
+            curl -fsSL --retry 3 "$YVR_OPENXR_SDK_URL" -o /tmp/yvr-sdk.zip
+            unzip -q -o /tmp/yvr-sdk.zip '*arm64-v8a/libopenxr_loader.so' -d /tmp/yvr-sdk
+            found="$(find /tmp/yvr-sdk -name 'libopenxr_loader.so' | head -n1)"
+            [ -n "$found" ] || { echo "::error::libopenxr_loader.so not found in YVR_OPENXR_SDK_URL" >&2; exit 1; }
+            cp "$found" "$dest/libopenxr_loader.so"
+          else
+            echo "::warning::OPENXR_LOADER_SO_B64 / YVR_OPENXR_SDK_URL secret not set; falling back to Khronos OpenXR loader 1.1.63 (Quest works; Play For Dream MR requires the YVR loader)."
+            curl -fsSL --retry 3 https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.63/openxr_loader_for_android-1.1.63.aar -o /tmp/openxr.aar
+            echo "622419d2f6741c3443a3beb4779af0764318edd01830de967f24c741ebcded73  /tmp/openxr.aar" | sha256sum -c -
+            unzip -p /tmp/openxr.aar jni/arm64-v8a/libopenxr_loader.so > "$dest/libopenxr_loader.so"
+          fi
+
+      - name: Build Android client APK
+        run: |
+          bash scripts/build-codec-android.sh
+          bash scripts/build-client.sh
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/pyrolinkvr-*-android.apk
+          if-no-files-found: error
+
+  release:
+    needs: [verify-tag, windows, linux, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.verify-tag.outputs.tag }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.verify-tag.outputs.draft }}
+        run: |
+          # This job deliberately does not check out the repository: it only needs the
+          # downloaded artifacts. `gh` resolves the target repo from GH_REPO or from the
+          # git remotes of the working directory, and neither exists here, so the repo
+          # must be named explicitly or gh dies with "not a git repository".
+          flags=(
+            "$TAG_NAME"
+            release-artifacts/*
+            --repo "$GITHUB_REPOSITORY"
+            --title "PyrolinkVR $VERSION"
+            --generate-notes
+          )
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          if [ "$IS_DRAFT" = "true" ]; then
+            flags+=(--draft)
+          fi
+          gh release create "${flags[@]}"

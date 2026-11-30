@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>14</LangVersion>
+    <AssemblyName>PyrolinkVR</AssemblyName>
+    <RootNamespace>PyrolinkVR.Streamer.Gui</RootNamespace>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+  </PropertyGroup>
+  <!-- The icon and manifest are Windows PE resources; MSBuild ignores them elsewhere. -->
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows'))">
+    <ApplicationIcon>..\..\logo\pyrolinkvr_logo.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.2.3" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.2.3" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.2.3" />
+    <PackageReference Include="Svg.Skia" Version="2.0.0" />
+    <!-- Avalonia.FreeDesktop pulls 0.20.0, which is affected by GHSA-xrw6-gwf8-vvr9
+         (CVE-2026-39959). 0.21.3 is the backport that fixes it. -->
+    <PackageReference Include="Tmds.DBus.Protocol" Version="0.21.3" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="headset-profiles.default.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <AvaloniaResource Include="..\..\logo\pyrolinkvr_logo_128.png" Link="Assets\pyrolinkvr_logo_128.png" />
+    <AvaloniaResource Include="..\..\logo\pyrolinkvr_logo_256.png" Link="Assets\pyrolinkvr_logo_256.png" />
+    <AvaloniaResource Include="..\..\logo\pyrolinkvr_logo_tile_128.png" Link="Assets\pyrolinkvr_logo_tile_128.png" />
+    <AvaloniaResource Include="..\..\logo\pyrolinkvr_logo_tile_256.png" Link="Assets\pyrolinkvr_logo_tile_256.png" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PyrolinkVR.Encode\PyrolinkVR.Encode.csproj" />
+    <ProjectReference Include="..\PyrolinkVR.Video\PyrolinkVR.Video.csproj" />
+    <ProjectReference Include="..\platform\PyrolinkVR.Platform\PyrolinkVR.Platform.csproj" />
+    <ProjectReference Include="..\PyrolinkVR.Transport\PyrolinkVR.Transport.csproj" />
+    <ProjectReference Include="..\..\codec\PyrolinkVR.Codec\PyrolinkVR.Codec.csproj" />
+    <ProjectReference Include="..\..\protocol\csharp\PyrolinkVR.Protocol\PyrolinkVR.Protocol.csproj" />
+  </ItemGroup>
+</Project>

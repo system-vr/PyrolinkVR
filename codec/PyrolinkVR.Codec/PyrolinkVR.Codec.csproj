@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>14</LangVersion>
+    <RootNamespace>PyrolinkVR.Codec</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+    <ItemGroup>
+      <!-- The GPU path's only trustworthy assertions are on what is actually in device
+           memory, so tests need the internal readback rather than a public API nobody
+           else should call. -->
+      <InternalsVisibleTo Include="PyrolinkVR.Codec.Tests" />
+      <InternalsVisibleTo Include="PyrolinkVR.Encode.Tests" />
+    </ItemGroup>
+
+  </Project>

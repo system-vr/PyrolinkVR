@@ -1,0 +1,265 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Declared explicitly so the run does not depend on the repository's default
+# token setting. A fresh repository defaults to read/write, but that default is
+# configurable, and inheriting it makes CI behaviour depend on repo settings
+# rather than on this file. Nothing here writes to the repository.
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    # Windows is the primary target platform: MSVC builds the C++ harness and
+    # the .NET streamer is developed here first.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build & run host C++ native tests
+        shell: pwsh
+        run: ./scripts/run-native-tests.ps1
+
+      - name: Build C++ conformance harness
+        shell: pwsh
+        run: ./scripts/build-conformance.ps1
+
+      - name: Build native codec
+        # Fetches the pinned Granite tree and builds libpyrowave-shared-0.dll so
+        # the codec interop tests exercise the real codec instead of skipping.
+        # A network failure here is reported, not swallowed: without the DLL the
+        # interop tests pass vacuously.
+        shell: pwsh
+        run: ./scripts/build-codec.ps1
+
+      - name: Restore
+        run: dotnet restore PyrolinkVR.sln
+
+      - name: Run all tests
+        # Three groups run here:
+        #  - Protocol conformance: the cross-language tests need the harness
+        #    built above. Without it they log SKIP, so this step only gates the
+        #    wire format when the harness exists.
+        #  - Codec interop: the tests need libpyrowave-shared-0.dll built above.
+        #    Without it they log SKIP, so a codec build failure surfaces in the
+        #    build-codec step, not as a vacuous pass.
+        #  - BandwidthModelTests: asserts the video/transport bandwidth and
+        #    latency arithmetic in code so documentation drift fails the build
+        #    instead of becoming folklore.
+        run: dotnet test PyrolinkVR.sln --no-restore --logger "trx;LogFileName=results.trx"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: '**/TestResults/results.trx'
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native codec & Linux capture dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build g++ gcc pkg-config libx11-dev libxext-dev libpipewire-0.3-dev dpkg-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers dbus pipewire wireplumber python3-dbus python3-gi
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build native codec
+        # Invoked through `bash` rather than as `./scripts/build-codec.sh`: a .sh
+        # committed from Windows is recorded as mode 100644, and executing it
+        # directly fails with "Permission denied" (exit 126). Passing the script to
+        # bash works at any mode, so the workflow does not depend on the exec bit.
+        run: bash scripts/build-codec.sh
+
+      - name: Build Linux SteamVR driver & OpenXR layer
+        run: bash scripts/build-driver.sh
+
+      - name: Verify Linux driver exports
+        run: |
+          nm -D --defined-only streamer/vrbridge/pkg/pyrolinkvr/bin/linux64/driver_pyrolinkvr.so | grep -q "HmdDriverFactory"
+          nm -D --defined-only streamer/vrbridge/pkg/pyrolinkvr/bin/linux64/libpyrolinkvr_openxr_layer.so | grep -q "xrNegotiateLoaderApiLayerInterface"
+
+      - name: Restore
+        run: dotnet restore PyrolinkVR.Linux.slnf
+
+      - name: Build (guard CA1416 platform regressions)
+        run: dotnet build PyrolinkVR.Linux.slnf --no-restore -p:WarningsAsErrors=CA1416
+
+      - name: Run tests
+        # Exclude Windows-only conformance.exe tests and GPU encoder tests requiring
+        # Vulkan subgroup >= 16 (unavailable on container lavapipe).
+        run: >
+          dotnet test PyrolinkVR.Linux.slnf --no-build
+          --filter "FullyQualifiedName!~ProtocolConformanceTests&FullyQualifiedName!~ParsesBytesFromTheHeadsetClientEncoder&FullyQualifiedName!~ParsesControllerPosesAndButtonsFromTheClientEncoder&FullyQualifiedName!~KeepsGripAndAimSeparatelyAndLatestWins&FullyQualifiedName!~GpuEncodeTests&FullyQualifiedName!~CodecInteropTests&FullyQualifiedName!~BenchmarkTests&FullyQualifiedName!~StereoEncodePipelineTests&FullyQualifiedName!~NativePipelineTests&FullyQualifiedName!~CroppedEncodeTests&FullyQualifiedName!~ScaledEncodeTests&FullyQualifiedName!~EncodeLoopbackTests"
+          --logger "trx;LogFileName=results-linux.trx"
+
+      - name: Run automated Linux SteamVR driver harness (Vulkan + zero-copy)
+        run: bash scripts/test-linux-driver.sh
+
+      - name: Run automated Linux Wayland Portal + PipeWire capture harness
+        run: bash scripts/test-linux-portal.sh
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-linux
+          path: '**/TestResults/results-linux.trx'
+
+  schema-freshness:
+    # Fails if the checked-in generated bindings drift from the .fbs, or if a
+    # documentation cross-reference points at a file that does not exist.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check internal doc links
+        shell: pwsh
+        run: ./scripts/check-doc-links.ps1
+
+      - name: Check vendored codec is unmodified
+        # codec/vendor is read-only at the pinned commit; changes belong in
+        # codec/patches/. A modified vendored file destroys the pin's meaning.
+        shell: pwsh
+        run: ./scripts/check-vendor-integrity.ps1
+
+      - name: Check workflow CLI flags
+        # A `run:` block is opaque to YAML validation and to actionlint, so a mistyped
+        # flag is only discovered when the step finally executes. That is how
+        # `gh release create --generate-release-notes` reached the tag pipeline and
+        # failed the publish step of the first release run that ever got that far.
+        shell: pwsh
+        run: ./scripts/check-workflow-cli-flags.ps1
+
+      - name: Regenerate C++ bindings
+        shell: pwsh
+        run: |
+          ./protocol/cpp/thirdparty/flatc/flatc.exe --cpp --scoped-enums -o protocol/cpp/conformance/generated protocol/schema/pyrolinkvr.fbs
+          git diff --exit-code -- protocol/cpp/conformance/generated
+
+      - name: Regenerate C# bindings
+        shell: pwsh
+        run: |
+          ./protocol/cpp/thirdparty/flatc/flatc.exe --csharp -o protocol/csharp/PyrolinkVR.Protocol protocol/schema/pyrolinkvr.fbs
+          git diff --exit-code -- protocol/csharp/PyrolinkVR.Protocol
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Android codec & client build dependencies
+        # Mirrors the provisioning in release.yml's android job: the client build
+        # needs the Kotlin compiler (build-client.sh), the arm64 libsodium static
+        # lib (built here from the pinned 1.0.20 tarball), and an OpenXR Android
+        # loader. The debug-signing keystore is committed at
+        # codec/android-probe/debug.keystore, so no keystore provisioning is needed.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build zip unzip python3 curl
+
+      - name: Ensure debug-signing keystore exists
+        # build-client.sh signs with the debug keystore at
+        # codec/android-probe/debug.keystore and dies if it is missing. Use the
+        # one in the tree when present (keeps the sideload-upgrade signature
+        # stable across builds); regenerate a local one otherwise so a fresh
+        # checkout still builds. Debug-signed by design; not a release key.
+        run: |
+          ks="$PWD/codec/android-probe/debug.keystore"
+          if [ ! -f "$ks" ]; then
+            echo "::warning::debug keystore not in tree; generating a local one (APKs will not be signature-compatible with other builds)"
+            keytool -genkeypair -v \
+              -keystore "$ks" -alias pyrolinkvr-debug \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass pyrolinkvr -keypass pyrolinkvr \
+              -dname "CN=PyrolinkVR Debug, O=PyrolinkVR, C=SE"
+          fi
+
+      - name: Install Kotlin compiler
+        run: |
+          curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.1.10/kotlin-compiler-2.1.10.zip -o /tmp/kotlinc.zip
+          echo "c6e9e2636889828e19c8811d5ab890862538c89dc2a3101956dfee3c2a8ba6b1  /tmp/kotlinc.zip" | sha256sum -c -
+          sudo mkdir -p /opt/kotlin
+          sudo unzip -q /tmp/kotlinc.zip -d /opt/kotlin
+          echo "KOTLIN_HOME=/opt/kotlin/kotlinc" >> "$GITHUB_ENV"
+
+      - name: Build libsodium for android-arm64
+        # libsodium's own Android build drives configure, which is what generates
+        # src/libsodium/include/sodium/version.h. Compiling the sources directly with
+        # NDK clang cannot work: version.c includes version.h, and that file only exists
+        # after configure runs. dist-build/android-armv8-a.sh produces the same minimal
+        # armv8-a+crypto static library the client links against.
+        run: |
+          ndk_root="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1)"
+          export ANDROID_NDK_HOME="$ndk_root"
+          curl -fsSL --retry 3 https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz -o /tmp/libsodium.tar.gz
+          echo "ebb65ef6ca439333c2bb41a0c1990587288da07f6c7fd07cb3a18cc18d30ce19  /tmp/libsodium.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/libsodium.tar.gz -C /tmp
+          cd /tmp/libsodium-1.0.20
+          ./dist-build/android-armv8-a.sh
+          out="$GITHUB_WORKSPACE/client-android/third_party/sodium-arm64"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp -r libsodium-android-armv8-a+crypto/include "$out/include"
+          mkdir -p "$out/lib"
+          cp libsodium-android-armv8-a+crypto/lib/libsodium.a "$out/lib/libsodium.a"
+
+      - name: Provision OpenXR Android loader
+        env:
+          OPENXR_LOADER_SO_B64: ${{ secrets.OPENXR_LOADER_SO_B64 }}
+          YVR_OPENXR_SDK_URL: ${{ secrets.YVR_OPENXR_SDK_URL }}
+        run: |
+          dest="$PWD/client-android/third_party/openxr/lib/arm64-v8a"
+          mkdir -p "$dest"
+          if [ -n "$OPENXR_LOADER_SO_B64" ]; then
+            echo "$OPENXR_LOADER_SO_B64" | base64 -d > "$dest/libopenxr_loader.so"
+          elif [ -n "$YVR_OPENXR_SDK_URL" ]; then
+            curl -fsSL --retry 3 "$YVR_OPENXR_SDK_URL" -o /tmp/yvr-sdk.zip
+            unzip -q -o /tmp/yvr-sdk.zip '*arm64-v8a/libopenxr_loader.so' -d /tmp/yvr-sdk
+            found="$(find /tmp/yvr-sdk -name 'libopenxr_loader.so' | head -n1)"
+            [ -n "$found" ] || { echo "::error::libopenxr_loader.so not found in YVR_OPENXR_SDK_URL" >&2; exit 1; }
+            cp "$found" "$dest/libopenxr_loader.so"
+          else
+            echo "::warning::OPENXR_LOADER_SO_B64 / YVR_OPENXR_SDK_URL secret not set; falling back to Khronos OpenXR loader 1.1.63 (Quest works; Play For Dream MR requires the YVR loader)."
+            curl -fsSL --retry 3 https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.63/openxr_loader_for_android-1.1.63.aar -o /tmp/openxr.aar
+            echo "622419d2f6741c3443a3beb4779af0764318edd01830de967f24c741ebcded73  /tmp/openxr.aar" | sha256sum -c -
+            unzip -p /tmp/openxr.aar jni/arm64-v8a/libopenxr_loader.so > "$dest/libopenxr_loader.so"
+          fi
+
+      - name: Build Android PyroWave codec (arm64)
+        run: bash scripts/build-codec-android.sh
+
+      - name: Build Android VR client APK
+        run: bash scripts/build-client.sh
+
+      - name: Verify APK manifest version matches VERSION
+        # client-android/app/AndroidManifest.xml must carry the same version as the
+        # VERSION file: versionName equal to it, versionCode equal to its minor part
+        # (0.93 -> 93). Keeps the APK artifact version aligned with every other
+        # artifact, whose version comes from VERSION.
+        run: |
+          expected="$(tr -d '[:space:]' < VERSION)"
+          expected_code="${expected#*.}"
+          got_name="$(grep -o 'android:versionName="[^"]*"' client-android/app/AndroidManifest.xml | sed 's/.*="//;s/"$//')"
+          got_code="$(grep -o 'android:versionCode="[^"]*"' client-android/app/AndroidManifest.xml | sed 's/.*="//;s/"$//')"
+          if [ "$got_name" != "$expected" ] || [ "$got_code" != "$expected_code" ]; then
+            echo "error: Android manifest version ($got_name / code $got_code) does not match VERSION ($expected / code $expected_code)" >&2
+            echo "Update client-android/app/AndroidManifest.xml together with VERSION." >&2
+            exit 1
+          fi
+          echo "manifest version OK: $got_name (versionCode $got_code) == VERSION $expected"

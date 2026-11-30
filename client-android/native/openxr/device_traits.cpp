@@ -1,0 +1,187 @@
+#include "device_traits.h"
+
+#include <algorithm>
+#include <cctype>
+
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+namespace pyrolinkvr {
+namespace {
+
+bool ContainsCI(const std::string& haystack, const std::string& needle) {
+    if (needle.empty() || haystack.size() < needle.size()) return false;
+    auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                          [](unsigned char a, unsigned char b) {
+                              return std::tolower(a) == std::tolower(b);
+                          });
+    return it != haystack.end();
+}
+
+#ifdef __ANDROID__
+std::string GetAndroidProp(const char* name) {
+    char buf[PROP_VALUE_MAX + 1] = {};
+    const int len = __system_property_get(name, buf);
+    return len > 0 ? std::string(buf, size_t(len)) : std::string();
+}
+#endif
+
+} // namespace
+
+DeviceTraits DetectDeviceTraits(
+    const std::string& manufacturer,
+    const std::string& model,
+    const std::string& device,
+    const std::string& pico_model,
+    const std::string& runtime_name,
+    const std::string& system_name) {
+    DeviceTraits t;
+    t.manufacturer = manufacturer;
+    t.model = model;
+    t.device = device;
+    t.pico_model = pico_model;
+    t.runtime_name = runtime_name;
+    t.system_name = system_name;
+
+    const bool is_yvr = ContainsCI(manufacturer, "Play For Dream") ||
+                        ContainsCI(model, "PFDM") ||
+                        ContainsCI(runtime_name, "yvr") ||
+                        ContainsCI(runtime_name, "pfd") ||
+                        ContainsCI(runtime_name, "dream") ||
+                        ContainsCI(system_name, "yvr") ||
+                        ContainsCI(system_name, "pfd") ||
+                        ContainsCI(system_name, "dream");
+    if (is_yvr) {
+        t.controller_family = "PlayForDreamMR";
+        if (t.manufacturer.empty()) t.manufacturer = "Play For Dream";
+        if (t.model.empty()) t.model = "Play For Dream MR";
+        t.is_yvr_runtime = true;
+        t.allow_fdm_foveation = false; // PFD MR displays are ±4° canted; Quest-compat FDM alters projection
+        t.swapchain_floor_w = 3840;
+        t.swapchain_floor_h = 3552;
+        t.interaction_profiles = {
+            "/interaction_profiles/yvr/touch_controller",
+            "/interaction_profiles/oculus/touch_controller",
+            "/interaction_profiles/khr/simple_controller",
+        };
+        return t;
+    }
+
+    if (ContainsCI(manufacturer, "Oculus") || ContainsCI(manufacturer, "Meta") ||
+        ContainsCI(runtime_name, "Oculus")) {
+        if (t.manufacturer.empty()) t.manufacturer = "Meta";
+        // Quest hand tracking generates a synthetic simple_controller when enabled, which can fight Touch bindings.
+        t.bind_simple_controller = false;
+        t.allow_fdm_foveation = true;
+        t.interaction_profiles = {
+            "/interaction_profiles/oculus/touch_controller",
+        };
+        if (device == "seacliff" || ContainsCI(model, "Quest Pro")) {
+            t.controller_family = "QuestPro";
+            t.swapchain_floor_w = 1800;
+            t.swapchain_floor_h = 1920;
+        } else if (device == "panther" || ContainsCI(model, "Quest 3S")) {
+            t.controller_family = "Quest3S";
+            t.swapchain_floor_w = 1832;
+            t.swapchain_floor_h = 1920;
+        } else if (device == "eureka" || ContainsCI(model, "Quest 3")) {
+            t.controller_family = "Quest3";
+            t.swapchain_floor_w = 2560;
+            t.swapchain_floor_h = 2688;
+        } else if (device == "hollywood" || ContainsCI(model, "Quest 2")) {
+            t.controller_family = "Quest2";
+            t.swapchain_floor_w = 1832;
+            t.swapchain_floor_h = 1920;
+        } else if (device == "monterey" || ContainsCI(model, "Quest")) {
+            t.controller_family = "Quest1";
+            t.swapchain_floor_w = 1440;
+            t.swapchain_floor_h = 1600;
+        } else {
+            t.controller_family = "Quest3";
+            t.swapchain_floor_w = 2560;
+            t.swapchain_floor_h = 2688;
+        }
+        return t;
+    }
+
+    if (ContainsCI(manufacturer, "Pico") || ContainsCI(manufacturer, "ByteDance") ||
+        ContainsCI(runtime_name, "Pico")) {
+        if (t.manufacturer.empty()) t.manufacturer = "PICO";
+        t.prefer_stage_space = true;
+        t.allow_fdm_foveation = false;
+        if (ContainsCI(pico_model, "Neo 3") || ContainsCI(model, "Neo 3")) {
+            t.controller_family = "PicoNeo3";
+            t.swapchain_floor_w = 1832;
+            t.swapchain_floor_h = 1920;
+            t.interaction_profiles = {
+                "/interaction_profiles/bytedance/pico_neo3_controller",
+                "/interaction_profiles/oculus/touch_controller",
+                "/interaction_profiles/khr/simple_controller",
+            };
+        } else if (ContainsCI(pico_model, "Ultra") || ContainsCI(model, "Ultra")) {
+            t.controller_family = "Pico4Ultra";
+            t.swapchain_floor_w = 2160;
+            t.swapchain_floor_h = 2160;
+            t.interaction_profiles = {
+                "/interaction_profiles/bytedance/pico4_controller",
+                "/interaction_profiles/oculus/touch_controller",
+                "/interaction_profiles/khr/simple_controller",
+            };
+        } else {
+            t.controller_family = "Pico4";
+            t.swapchain_floor_w = 2160;
+            t.swapchain_floor_h = 2160;
+            t.interaction_profiles = {
+                "/interaction_profiles/bytedance/pico4_controller",
+                "/interaction_profiles/bytedance/pico_neo3_controller",
+                "/interaction_profiles/oculus/touch_controller",
+                "/interaction_profiles/khr/simple_controller",
+            };
+        }
+        return t;
+    }
+
+    if (ContainsCI(manufacturer, "HTC") || ContainsCI(runtime_name, "HTC") ||
+        ContainsCI(model, "VIVE Focus") || ContainsCI(model, "VIVE XR")) {
+        if (t.manufacturer.empty()) t.manufacturer = "HTC";
+        t.controller_family = "ViveFocus";
+        t.allow_fdm_foveation = false;
+        t.swapchain_floor_w = ContainsCI(model, "XR Series") ? 1920 : 2448;
+        t.swapchain_floor_h = ContainsCI(model, "XR Series") ? 1920 : 2448;
+        t.interaction_profiles = {
+            "/interaction_profiles/htc/vive_focus3_controller",
+            "/interaction_profiles/oculus/touch_controller",
+            "/interaction_profiles/khr/simple_controller",
+        };
+        return t;
+    }
+
+    t.controller_family = "Generic";
+    t.allow_fdm_foveation = false;
+    t.swapchain_floor_w = 2048;
+    t.swapchain_floor_h = 2048;
+    t.interaction_profiles = {
+        "/interaction_profiles/oculus/touch_controller",
+        "/interaction_profiles/khr/simple_controller",
+    };
+    return t;
+}
+
+DeviceTraits ReadLocalDeviceTraits(
+    const std::string& runtime_name,
+    const std::string& system_name) {
+#ifdef __ANDROID__
+    return DetectDeviceTraits(
+        GetAndroidProp("ro.product.manufacturer"),
+        GetAndroidProp("ro.product.model"),
+        GetAndroidProp("ro.product.device"),
+        GetAndroidProp("pxr.vendorhw.product.model"),
+        runtime_name,
+        system_name);
+#else
+    return DetectDeviceTraits("", "", "", "", runtime_name, system_name);
+#endif
+}
+
+} // namespace pyrolinkvr

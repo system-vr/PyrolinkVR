@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Window background for PyrolinkVR.Splash.
+
+     A layer-list rather than a single bitmap so the dark field fills any aspect ratio (the
+     setup screen is landscape, but the window is created before the activity's orientation is
+     applied) and the logo stays centred and undistorted at a fixed size.
+
+     logo_mark.png lives in drawable-nodpi so the platform does not rescale it per density; it
+          is already rendered at 512px, which is larger than any launcher icon bucket. The same asset
+          is the logo in the setup screen header. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#060A12" />
+        </shape>
+    </item>
+
+    <item
+        android:width="180dp"
+        android:height="180dp"
+        android:gravity="center">
+        <bitmap
+            android:src="@drawable/logo_mark"
+            android:gravity="fill"
+            android:filter="true" />
+    </item>
+
+</layer-list>

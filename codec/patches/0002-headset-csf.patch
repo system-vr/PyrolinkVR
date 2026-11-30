@@ -1,0 +1,40 @@
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -114,11 +114,14 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
+ 	float horiz_midpoint = (band & 1) ? 0.75f : 0.25f;
+ 	float vert_midpoint = (band & 2) ? 0.75f : 0.25f;
+ 
+-	// Normal PC monitors.
+-	constexpr float dpi = 96.0f;
+-	// Compromise between couch gaming and desktop.
+-	constexpr float viewing_distance = 1.0f;
+-	constexpr float cpd_nyquist = 0.34f * viewing_distance * dpi;
++	// VR headset CSF model:
++	// Upstream's 96 dpi @ 1 m monitor model (32.6 cpd) discounted level-0 detail up to 10x-75x.
++	// Apply the VR headset model for real VR view heights (>= 480 px); tiny test crops keep 32.64 cpd.
++	static const float cpd_override = [] { const char *v = getenv("PYROWAVE_CPD_NYQUIST"); return v ? float(atof(v)) : 0.0f; }();
++	const float panel_scale = std::max(1.0f, float(height) / 2208.0f);
++	const float cpd_nyquist = cpd_override > 0.0f ? cpd_override
++	                        : (height >= 480 ? 0.5f * float(height) / 99.0f * panel_scale
++	                                         : 0.34f * 1.0f * 96.0f);
+ 
+ 	float cpd = std::sqrt(horiz_midpoint * horiz_midpoint + vert_midpoint * vert_midpoint) *
+ 	                  cpd_nyquist * std::exp2(-float(level));
+@@ -128,11 +131,15 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
+ 
+ 	float csf = 2.6f * (0.0192f + 0.114f * cpd) * std::exp(-std::pow(0.114f * cpd, 1.1f));
+ 
++	if (height >= 480 && level >= 3)
++		csf *= 6.0f;
++
++	static const float chroma_csf_420 = [] { const char *v = getenv("PYROWAVE_CHROMA_CSF"); return v ? float(atof(v)) : 1.6f; }();
+ 	// Heavily discount chroma quality.
+ 	if (component != 0 && level != DecompositionLevels - 1)
+ 	{
+ 		// Consider chroma a little more important if we're not subsampling.
+ 		if (chroma == ChromaSubsampling::Chroma420)
+-			csf *= 0.6f;
++			csf *= (height >= 480 ? chroma_csf_420 : 0.6f);
+ 	}
+ 
+ 	// Due to filtering, distortion in lower bands will result in more noise power.

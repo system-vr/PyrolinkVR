@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>14</LangVersion>
+    <IsPackable>false</IsPackable>
+    <AssemblyName>pyrolinkvr-viewer</AssemblyName>
+    <RootNamespace>PyrolinkVR.Viewer</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>..\..\logo\pyrolinkvr_logo.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Windows-only by nature: it is a diagnostic window, not a shipped component;
+         the standalone headset client is Android. Keeping it out of the cross-platform projects
+         means nothing else grows a Windows dependency. -->
+    <ProjectReference Include="..\PyrolinkVR.Encode\PyrolinkVR.Encode.csproj" />
+    <ProjectReference Include="..\..\codec\PyrolinkVR.Codec\PyrolinkVR.Codec.csproj" />
+  </ItemGroup>
+</Project>

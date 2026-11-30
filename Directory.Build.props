@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup>
+    <PyrolinkVersion>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)VERSION').Trim())</PyrolinkVersion>
+    <Version>$(PyrolinkVersion)</Version>
+    <AssemblyVersion>$(PyrolinkVersion).0.0</AssemblyVersion>
+    <FileVersion>$(PyrolinkVersion).0.0</FileVersion>
+    <InformationalVersion>$(PyrolinkVersion)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+</Project>

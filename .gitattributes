@@ -1,0 +1,30 @@
+# Shell scripts must keep LF endings: bash rejects CRLF with a syntax error.
+*.sh text eol=lf
+
+# Patches are applied with `git apply`, which matches context bytes. A CRLF patch
+# cannot apply to an LF file (and vice versa), so pin them to LF everywhere.
+*.patch text eol=lf
+
+# The vendored codec sources are patched in place by build-codec.ps1/.sh. Keeping them
+# LF means the patches apply identically on Windows and Linux without the build having
+# to normalise anything. Binaries are excluded explicitly below.
+codec/vendor/** text eol=lf
+codec/vendor/assets/** -text
+codec/vendor/metal/pyrowave.xcodeproj/** -text
+
+# Windows scripts and installer config are edited/run on Windows; pin CRLF so
+# editors and PowerShell round-trip them consistently.
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.iss text eol=crlf
+
+# Binaries that may legitimately live in the tree: never diff or normalise them.
+*.png binary
+*.jpg binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.so binary
+*.keystore binary
+*.zip binary
+

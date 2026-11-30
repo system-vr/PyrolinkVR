@@ -1,0 +1,25 @@
+{
+  "solution": {
+    "path": "PyrolinkVR.sln",
+    "projects": [
+      "codec\\PyrolinkVR.Codec.Bench\\PyrolinkVR.Codec.Bench.csproj",
+      "codec\\PyrolinkVR.Codec.Tests\\PyrolinkVR.Codec.Tests.csproj",
+      "codec\\PyrolinkVR.Codec\\PyrolinkVR.Codec.csproj",
+      "codec\\reference\\PyrolinkVR.Codec.Reference.Tests\\PyrolinkVR.Codec.Reference.Tests.csproj",
+      "codec\\reference\\PyrolinkVR.Codec.Reference\\PyrolinkVR.Codec.Reference.csproj",
+      "protocol\\csharp\\PyrolinkVR.Protocol.Tests\\PyrolinkVR.Protocol.Tests.csproj",
+      "protocol\\csharp\\PyrolinkVR.Protocol\\PyrolinkVR.Protocol.csproj",
+      "streamer\\platform\\PyrolinkVR.Platform.Tests\\PyrolinkVR.Platform.Tests.csproj",
+      "streamer\\platform\\PyrolinkVR.Platform\\PyrolinkVR.Platform.csproj",
+      "streamer\\PyrolinkVR.Encode.Tests\\PyrolinkVR.Encode.Tests.csproj",
+      "streamer\\PyrolinkVR.Encode\\PyrolinkVR.Encode.csproj",
+      "streamer\\PyrolinkVR.NetProbe\\PyrolinkVR.NetProbe.csproj",
+      "streamer\\PyrolinkVR.Streamer\\PyrolinkVR.Streamer.csproj",
+      "streamer\\PyrolinkVR.Streamer.Gui\\PyrolinkVR.Streamer.Gui.csproj",
+      "streamer\\PyrolinkVR.Transport.Tests\\PyrolinkVR.Transport.Tests.csproj",
+      "streamer\\PyrolinkVR.Transport\\PyrolinkVR.Transport.csproj",
+      "streamer\\PyrolinkVR.Video.Tests\\PyrolinkVR.Video.Tests.csproj",
+      "streamer\\PyrolinkVR.Video\\PyrolinkVR.Video.csproj"
+    ]
+  }
+}

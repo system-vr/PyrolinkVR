@@ -1,0 +1,488 @@
+// PyrolinkVR client engine: orchestrates the encrypted UDP transport, codec decoders,
+// Vulkan presenter, audio pipelines, in-VR lobby, HUD, and OpenXR session loop.
+//
+// A background RX thread drains/decrypts UDP datagrams and reassembles frame views, a
+// dedicated decode worker thread consumes complete frames and records GPU decode commands into
+// its own Vulkan command pool, and the OpenXR render thread draws and presents decoded frames.
+// Head/eye poses, velocities, gaze, and headset optics are uploaded on Tracking every display
+// period and mid-period so the PC driver extrapolates accurately for the target display time.
+#pragma once
+
+#include "presenter.h"
+#include "vortex_renderer.h"
+#include "transport.h"
+#include "audio/audio_capturer.h"
+#include "audio/audio_player.h"
+#include "audio/vortex_audio.h"
+#include "decode/decode_worker.h"
+#include "hud/hud_controller.h"
+#include "lobby/lobby_presenter.h"
+#include "net/feedback_sender.h"
+#include "openxr/xr_session.h"
+#include "speedtest/speed_test_worker.h"
+#include "tracking/tracking_uplink.h"
+
+#include <vulkan/vulkan.h>
+#include <pyrowave.h>
+#include <netinet/in.h>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace pyrolinkvr {
+
+struct ClientStats {
+    uint64_t datagrams = 0;
+    uint64_t rejected = 0;
+    uint64_t frames_decoded = 0;
+    uint64_t frames_presented = 0;
+    uint64_t frames_dropped = 0;
+    uint64_t frames_repeated = 0;   // display-rate presents with no new frame from the PC
+    uint64_t tracking_sent = 0;
+    uint64_t tracking_failed = 0;
+    double decode_ms = 0;
+    double present_ms = 0;
+    double frame_cost_ms = 0;
+    // Where the frame's time goes on this side, in the order it happens. The PC logs its own
+    // stages; without these the total cannot be split between the network, the decoder and
+    // the wait for the next display period, which is what a "low FPS" report needs.
+    double assemble_ms = 0;      // reassembling fragments into a complete frame
+    double submit_ms = 0;        // GPU draw + submit + wait for completion
+    double wait_ms = 0;          // xrWaitFrame: blocking until the next display period
+    double interval_ms = 0;      // the headset's display period, so the budget is explicit
+    double repeat_percent = 0;   // presents with no new frame: the reprojection rate
+    double fps = 0;          // rate of NEW frames arriving from the PC
+    double present_fps = 0;  // display-rate loop, independent of stream arrival
+    std::string state = "idle";
+    std::string last_error;
+};
+
+class ClientEngine {
+public:
+    // Begins connecting on a background thread and returns immediately — the handshake
+    // and OpenXR init must never run on the UI thread (a blocked handshake would ANR and
+    // the system would kill the app). Progress and failures are reported via GetStats:
+    // state goes connecting -> streaming, or -> error with last_error set.
+    // application_vm / application_activity are the app's JavaVM and Activity, required
+    // by the Android OpenXR loader.
+    void Start(const std::string& host_ip, int port, void* application_vm,
+               void* application_activity, int req_height = 0, int req_refresh_hz = 0);
+    void StartLobby(const std::string& host_ip, int port, void* application_vm,
+                    void* application_activity, int req_height = 0, int req_refresh_hz = 0,
+                    bool auto_connect = false);
+    void ConnectFromLobby(const std::string& host_ip, int port,
+                          int req_height, int req_refresh_hz, int floor_target_cm);
+    void RecenterLobby();
+    void UpdateLobbyPixels(const uint8_t* rgba, size_t byte_len);
+
+    using LobbyInputState = LobbyPresenter::InputState;
+    LobbyInputState GetLobbyInput() const;
+
+    using SpeedTestStats = SpeedTestWorker::Stats;
+    void StartSpeedTest(const std::string& host_ip, int port, int duration_ms = 8000, int max_mbps = 2000);
+    void StopSpeedTest(bool exit_ui_mode = true);
+    SpeedTestStats GetSpeedTestStats() const;
+
+    void SetFloorTargetCm(int cm) { floor_target_cm_ = cm; xr_.set_floor_target_cm(cm); }
+    void SetYvrDeviceHint(bool is_yvr) { xr_.set_yvr_device_hint(is_yvr); }
+    void SetWifiStats(int freq_mhz, int link_mbps) {
+        wifi_freq_mhz_.store(freq_mhz, std::memory_order_relaxed);
+        wifi_link_mbps_.store(link_mbps, std::memory_order_relaxed);
+    }
+    void Stop();
+    ClientStats GetStats() const;
+    bool IsRunning() const { return session_active_.load(); }
+
+private:
+    void EngineMainLoop(const std::string& initial_host, int initial_port, bool auto_connect);
+    bool RunConnectSession(const std::string& host_ip, int port, bool return_to_lobby, bool& out_xr_lost);
+    bool OpenSessionSocket();
+    bool ProbeAndHandshake(const std::string& host_ip, int port, bool& out_xr_lost);
+    bool InitStreamingPipeline();
+    void ResetStreamSessionState();
+    void CleanupStreamSessionResources();
+    void ReportSessionFailure(const std::string& reason);
+    void ReceiveLoop();
+    bool InitCodec(std::string& error);
+    bool CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::string& error);
+    bool NeedsFoveatedResize(int required_views, uint16_t& out_pw, uint16_t& out_ph,
+                             uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444) const;
+    bool ResizeFoveatedPair(int start_view, uint32_t new_w, uint32_t new_h, std::string& error,
+                            bool force_recreate = false);
+    bool HasReadyFrame();
+    bool PickReadyFrame(double wait_ms, int required_views, uint32_t skip_focus_frame_index,
+                        uint32_t& out_frame_index, DecodeWorker::ReadyMeta& out_meta,
+                        bool& out_had_skipped);
+    bool PickPendingFocus(uint32_t& out_frame_index, double& out_focus_ready_ms);
+    bool PickPendingPeriph0(uint32_t expected_frame_index);
+    void SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_views[2],
+                          const XrFovf eye_fov[2], const XrVector3f& linear_velocity,
+                          const XrVector3f& angular_velocity, bool have_velocity,
+                          bool eyes_positioned, XrTime display_time,
+                          bool have_gaze, const XrPosef& gaze_pose);
+    void MaybeSendMidPose();
+    void SendDeviceProfileControl();
+    void FlushPendingHaptics();
+    void FlushMicAudio();
+    bool PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd, int plane_slot,
+                             int required_views, int start_view, int view_count,
+                             double& out_push_ms, double& out_rec_ms,
+                             bool& out_has_focus, float out_focus[2][4]);
+    void RecordFrameArrivalTiming(uint32_t frame_index, uint64_t& out_pose_id);
+    // One iteration of the streaming loop: check completed frames from the receive thread
+    // and decode/present. Returns false when the loop should exit.
+    bool StreamOnce();
+    HudRuntimeInputs BuildHudInputs() const;
+    void RunPreDecodeWindow(int required_views);
+    void SendSessionPingsAndFeedback();
+    bool TryAcquireOrDecodeFrame(int required_views, bool& out_new_frame, uint32_t& out_frame_index,
+                                 double& out_picked_ready_ms, bool& out_had_skipped,
+                                 double& out_push_ms, double& out_prep_ms, double& out_decode_ms,
+                                 VkCommandBuffer& out_cmd);
+    void ApplyEyeOpticsAndTransition();
+    bool SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame, double& out_acquire_ms,
+                               double& out_rec_eye_ms, double& out_submit_ms, double& out_endframe_ms);
+    void RecordFrameStatsAndLog(bool new_frame, bool should_render, double frame_start,
+                                double decode_ms, double push_ms, double prep_ms,
+                                double acquire_ms, double rec_eye_ms, double submit_ms, double endframe_ms);
+    void SetState(const std::string& state);
+    void SetError(const std::string& error);
+
+    // transport
+    int sock_ = -1;
+    SessionKeys keys_{};
+    KeyPair own_keys_{};
+    int canvas_width_ = 0;
+    int canvas_height_ = 0;
+    int req_height_ = 0;
+    int req_refresh_hz_ = 0;
+    int floor_target_cm_ = 0;
+    // Announced by the streamer, not guessed from the canvas aspect: a 2:1 desktop would
+    // otherwise be shown as two bogus eyes.
+    uint8_t layout_ = kLayoutMono;
+    uint8_t focus_x_pct_ = 35;
+    uint8_t focus_y_pct_ = 35;
+    uint8_t periph_pct_ = 30;
+    uint8_t focus_mult_pct_ = 100;
+    std::atomic<bool> chroma444_{false};
+    static constexpr uint16_t kCodedHeightChroma444Flag = 0x8000u;
+    static constexpr uint16_t kCodedHeightMask = 0x7FFFu;
+    bool compositor_filter_ = true;
+    bool client_luma_sharpen_ = true;
+    uint8_t last_sharp_seq_ = 0;
+    void ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq);
+    static constexpr int kAssemblerSlots = 8;
+    struct ReadyFrame {
+        uint32_t frame_index = UINT32_MAX;
+        double ready_ms = 0.0;
+        double rx_span_ms = 0.0;
+        double rx_focus_ms = 0.0;
+        double pkt_gap_max_ms = 0.0;
+        uint32_t fec_repairs = 0;
+        uint32_t frame_kb = 0;
+        std::vector<uint8_t> views[4];
+        size_t view_bytes[4]{};
+    };
+    struct AssemblerSlot {
+        uint32_t frame_index = UINT32_MAX;
+        FrameAssembler views[4];
+        uint64_t seq_order = 0;
+        double first_pkt_ms = 0.0;
+        double first_focus_pkt_ms = 0.0;
+        double first_periph_pkt_ms = 0.0;
+        double last_pkt_ms = 0.0;
+        double focus_ready_ms = 0.0;
+        double max_pkt_gap_ms = 0.0;
+        uint32_t fec_repairs = 0;
+        bool completed = false;
+        bool focus_staged = false;
+        bool periph0_staged = false;
+        ReadyFrame staged;
+        bool view_copied[4]{};
+    };
+    struct RetiredFrameRing {
+        uint32_t ids[32];
+        int pos = 0;
+        RetiredFrameRing() { for (auto& id : ids) id = UINT32_MAX; }
+        bool Contains(uint32_t frame_index) const {
+            if (frame_index == UINT32_MAX) return false;
+            for (uint32_t id : ids) {
+                if (id == frame_index) return true;
+            }
+            return false;
+        }
+        void Add(uint32_t frame_index) {
+            if (frame_index == UINT32_MAX) return;
+            ids[pos] = frame_index;
+            pos = (pos + 1) & 31;
+        }
+    };
+    AssemblerSlot slots_[kAssemblerSlots];
+    RetiredFrameRing retired_frames_;
+    uint64_t next_slot_seq_ = 0;
+    std::atomic<uint32_t> decoded_frame_{UINT32_MAX};
+    std::mutex ready_mutex_;
+    std::condition_variable ready_cv_;
+    std::deque<ReadyFrame> ready_queue_;
+    // Recycled frame buffers so ReceiveLoop reuses vector capacity without per-frame heap allocs.
+    std::deque<ReadyFrame> ready_pool_;
+    struct PendingFocusFrame {
+        bool valid = false;
+        uint32_t frame_index = UINT32_MAX;
+        double focus_ready_ms = 0.0;
+        std::vector<uint8_t> views[2];
+        size_t view_bytes[2]{};
+    };
+    PendingFocusFrame pending_focus_;
+    struct PendingPeriph0Frame {
+        bool valid = false;
+        uint32_t frame_index = UINT32_MAX;
+        std::vector<uint8_t> view;
+        size_t view_bytes = 0;
+    };
+    PendingPeriph0Frame pending_periph0_;
+    std::vector<uint8_t> focus_decode_views_[2];
+    size_t focus_decode_view_bytes_[2]{};
+    std::vector<uint8_t> periph0_decode_view_;
+    size_t periph0_decode_view_bytes_ = 0;
+    std::vector<uint8_t> decode_views_[4];
+    size_t decode_view_bytes_[4]{};
+    bool have_decoded_frame_ = false;
+    std::atomic<double> last_video_ms_{0.0};
+    std::atomic<double> rx_last_any_ms_{0.0};
+    std::atomic<uint64_t> rx_datagrams_{0};
+    std::atomic<uint64_t> rx_rejected_{0};
+    std::atomic<uint64_t> rx_completed_skips_{0};
+    std::atomic<uint64_t> rx_retired_skips_{0};
+    std::atomic<uint64_t> rx_audio_pkts_{0};
+    std::atomic<uint64_t> rx_ctrl_pkts_{0};
+    std::atomic<uint32_t> rx_last_frame_idx_{0};
+    std::mutex exit_mutex_;
+    std::string exit_error_;
+    bool prev_both_sticks_ = false;
+    std::vector<uint8_t> bitstream_;
+
+    // codec
+    pyrowave_device codec_device_ = nullptr;
+    pyrowave_decoder decoders_[4]{};
+    bool use_dual_chroma_ = false;
+    uint32_t periph_w_ = 0, periph_h_ = 0, focus_w_ = 0, focus_h_ = 0;
+    // The codec shares the OpenXR-created Vulkan device; these create-infos must outlive
+    // the codec device (it keeps pointers into them).
+    pyrowave_device_create_info codec_info_{};
+    pyrowave_device_create_queue_info codec_queue_{};
+
+    bool RenderVortexFrame(float white_fade = 0.0f, bool lobby_backdrop = false,
+                           const VortexRenderer::OverlayQuad* eye0_overlays = nullptr, uint32_t eye0_count = 0,
+                           const VortexRenderer::OverlayQuad* eye1_overlays = nullptr, uint32_t eye1_count = 0,
+                           double custom_start_ms = -1.0, float custom_intensity = -1.0f);
+    void PumpVortexAudio(bool force_step = false);
+
+    Presenter presenter_;
+    VortexRenderer vortex_;
+    VortexAudioSynth vortex_audio_;
+    enum class TransitionPhase : int { Connecting = 0, FlashIn = 1, FlashOut = 2, Streaming = 3 };
+    TransitionPhase transition_phase_ = TransitionPhase::Connecting;
+    double transition_phase_start_ms_ = 0.0;
+    double last_vortex_audio_ms_ = 0.0;
+    std::atomic<bool> vortex_sfx_active_{false};
+    double vortex_start_ms_ = 0.0;
+    bool vortex_yaw_inited_ = false;
+    float vortex_yaw_inv_[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    XrSessionManager xr_;
+    AudioPlayer audio_;
+    AudioCapturer mic_;
+    uint32_t mic_tx_seq_ = 1;
+    uint32_t mic_frame_index_ = 0;
+
+    // Tracking uplink: the PC cannot render the correct view without the head pose, and
+    // SteamVR cannot extrapolate to the photon time without the velocities.
+    TrackingUplink tracking_;
+    sockaddr_in peer_{};
+    // True once the streamer's video endpoint has been learned from an arriving video
+    // datagram. The handshake port is a different socket and discards tracking silently.
+    std::atomic<bool> video_peer_known_{false};
+    bool device_profile_sent_ = false;
+    uint32_t control_tx_seq_ = 1;
+    struct PendingHaptic {
+        bool pending = false;
+        float duration_s = 0.0f;
+        float frequency_hz = 0.0f;
+        float amplitude = 0.0f;
+    };
+    std::mutex haptic_mutex_;
+    PendingHaptic pending_haptics_[2]{};
+    uint64_t next_pose_id_ = 1;
+
+    // Every pose we asked the PC to render for, keyed by the id we sent. The PC stamps each
+    // frame with the pose it was rendered from, and the frame must be presented at THAT pose:
+    // SteamVR samples a pose when it starts a frame, so by the time the image arrives the head
+    // has moved on. Submitting the layer at the current pose instead applies that motion twice
+    // -- once in the image, once in the layer -- which pushes the two eyes apart and makes text
+    // impossible to fuse. The runtime then reprojects only the small remaining delta.
+    struct RenderedPose {
+        uint64_t pose_id = 0;
+        double sent_ms = 0.0;
+        XrPosef views[2]{};
+        XrFovf fov[2]{};
+    };
+    static constexpr size_t kPoseRingSize = 256;
+    RenderedPose pose_ring_[kPoseRingSize]{};
+    size_t pose_history_count_ = 0;
+    uint64_t oldest_pose_id_ = 0;
+    uint64_t newest_pose_id_ = 0;
+    // The pose id of the frame currently in the planes, from the wire frame index.
+    uint64_t displayed_pose_id_ = 0;
+    bool logged_pose_match_ = false;
+    // How often a presented frame was matched to the pose it was rendered from, versus
+    // falling back to the live pose. The fallback is the "jumpy when I turn my head"
+    // symptom, and it is otherwise invisible: the one-shot log below reports the first
+    // frame only, which is exactly the frame that cannot have a pose yet.
+    uint64_t pose_matches_ = 0;
+    uint64_t pose_fallbacks_ = 0;
+    // The last pose id handed to the streamer, printed beside the wire id so the two
+    // sequences can be compared directly rather than inferred.
+    uint64_t last_sent_pose_id_ = 0;
+    // The tracking-space generation the history belongs to. See space_generation().
+    uint64_t space_generation_ = 0;
+
+    // Cadence and age instrumentation: tracks when each pose was requested so we can
+    // measure round-trip age at display, plus frame index gaps, superseded incomplete frames,
+    // and repeat streaks.
+    void RetireIncompleteAssemblerSlot(AssemblerSlot& slot, int required_views, bool expired);
+    std::atomic<uint64_t> frames_superseded_{0};   // incomplete frames abandoned when a newer one arrived
+    std::atomic<uint64_t> evict_missing_focus_{0};
+    std::atomic<uint64_t> evict_missing_periph_{0};
+    std::atomic<uint64_t> evict_expired_{0};
+    std::atomic<uint64_t> frames_skipped_newer_{0}; // complete frames replaced by a newer complete frame in the same period
+    std::atomic<uint64_t> fec_repairs_total_{0};
+    std::atomic<uint64_t> frames_skipped_gap_{0};  // wire frame index jumps > 1 between decoded frames
+    uint32_t current_repeat_run_ = 0;
+    uint32_t max_repeat_run_ = 0;
+    double pose_rtt_sum_ms_ = 0.0;
+    double pose_rtt_min_ms_ = 1e9;
+    double pose_rtt_max_ms_ = 0.0;
+    uint64_t pose_rtt_count_ = 0;
+    double smoothed_rtt_ms_ = 45.0;
+    double last_wake_ms_ = 0.0;
+    double prev_wake_ms_ = 0.0;
+    int64_t last_wake_ns_ = 0;
+    double display_deadline_ms_ = 0.0;
+    double natural_wake_slack_ms_ = 0.0;
+    double mid_pose_wake_ms_ = 0.0;
+    int sub_poses_sent_ = 0;
+    uint64_t predecoded_hits_ = 0;
+    uint64_t inline_decode_hits_ = 0;
+    uint64_t repeat_decoding_ = 0;
+    uint64_t repeat_no_frame_ = 0;
+    double repeat_in_flight_age_sum_ms_ = 0.0;
+    double repeat_in_flight_age_max_ms_ = 0.0;
+    double wait_period_min_ms_ = 1e9;
+    double wait_period_max_ms_ = 0.0;
+    double wait_ms_max_ = 0.0;
+    double present_ms_max_ = 0.0;
+    double gpu_decode_max_ms_ = 0.0;
+    double gpu_decode_sum_ms_ = 0.0;
+    double gpu_draw_max_ms_ = 0.0;
+    double gpu_draw_sum_ms_ = 0.0;
+    uint64_t gpu_stat_count_ = 0;
+    double decode_wall_sum_ms_ = 0.0;
+    double decode_wall_max_ms_ = 0.0;
+    double rx_span_sum_ms_ = 0.0;
+    double rx_span_max_ms_ = 0.0;
+    double rx_focus_sum_ms_ = 0.0;
+    double rx_focus_max_ms_ = 0.0;
+    double rx_pkt_gap_max_ms_ = 0.0;
+    double last_diag_log_ms_ = 0.0;
+    double last_trace_log_ms_ = 0.0;
+    double dec_q_sum_ms_ = 0.0;
+    double dec_q_max_ms_ = 0.0;
+    uint64_t stage_count_ = 0;
+    double pred_sum_ms_ = 0.0;
+    double pred_max_ms_ = 0.0;
+    uint64_t pred_count_ = 0;
+    uint64_t fec_repairs_reported_ = 0;
+    uint64_t evicted_incomplete_reported_ = 0;
+    uint64_t evict_focus_reported_ = 0;
+    uint64_t evict_periph_reported_ = 0;
+    uint64_t evict_expired_reported_ = 0;
+    uint64_t skipped_newer_reported_ = 0;
+    uint64_t skipped_gap_reported_ = 0;
+    uint64_t mailbox_overwritten_reported_ = 0;
+    uint64_t arr_hist_[5]{};
+    uint64_t near_miss_repeats_ = 0;
+    uint64_t grace_wait_hits_ = 0;
+    uint64_t predecoded_focus_hits_ = 0;
+    double last_repeat_wake_ms_ = -1.0;
+    double lead_sum_ms_ = 0.0;
+    double lead_min_ms_ = 1e9;
+    double lead_max_ms_ = -1e9;
+    uint64_t lead_count_ = 0;
+    double hud_lead_ema_ms_ = -1.0;
+    AdaptiveJitterController jitter_ctrl_{};
+    std::atomic<int> ready_keep_depth_{1};
+    double hud_rx_span_ema_ms_ = 0.0;
+    std::mutex lifecycle_mutex_;
+    bool session_return_to_lobby_ = false;
+    double slack_sum_ms_ = 0.0;
+    double slack_min_ms_ = 1e9;
+    double slack_max_ms_ = 0.0;
+    double slack_rem_sum_ms_ = 0.0;
+    uint64_t slack_count_ = 0;
+    double last_ping_ms_ = 0.0;
+    uint32_t ping_seq_ = 0;
+    std::atomic<double> ping_rtt_ms_{0.0};
+    std::atomic<double> ping_min_rtt_ms_{0.0};
+    std::atomic<int> wifi_freq_mhz_{0};
+    std::atomic<int> wifi_link_mbps_{0};
+
+    HudController hud_;
+    LobbyPresenter lobby_;
+    FeedbackSender feedback_;
+    SpeedTestWorker speed_test_;
+    DecodeWorker decode_worker_;
+
+    void* application_vm_ = nullptr;
+    void* application_activity_ = nullptr;
+
+    std::thread thread_;
+    std::thread rx_thread_;
+    std::atomic<bool> session_active_{false};
+    std::atomic<bool> running_{false};
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> debug_log_{false};
+    uint8_t last_log_seq_ = 0;
+    void ApplyRemoteLogLevel(bool debug, uint8_t seq);
+    // Diagnostics: logged once each so the log is self-explanatory without per-frame spam.
+    bool logged_layer_ = false;
+    bool logged_tracking_ = false;
+    // Rolling rate window: counts since first_frame_ms_, reset every ~2 s so an idle period
+    // does not permanently depress the reported rate.
+    double first_frame_ms_ = -1.0;
+    uint64_t window_decoded_ = 0;
+    uint64_t window_presented_ = 0;
+    uint64_t window_repeated_ = 0;
+    uint64_t endframe_failures_ = 0;
+    uint64_t acquire_failures_ = 0;
+    mutable std::mutex stats_mutex_;
+    ClientStats stats_;
+    // Render-thread telemetry mirrors; published into stats_ under stats_mutex_ so
+    // concurrent 60 Hz UI GetStats() snapshots never race render-thread mutations.
+    uint64_t rt_frames_decoded_ = 0;
+    uint64_t rt_frames_presented_ = 0;
+    uint64_t rt_frames_dropped_ = 0;
+    uint64_t rt_frames_repeated_ = 0;
+    double rt_decode_ms_ = 0.0;
+    double rt_fps_ = 0.0;
+    double rt_present_fps_ = 0.0;
+    double rt_repeat_percent_ = 0.0;
+    bool connect_from_lobby_ = false;
+};
+
+} // namespace pyrolinkvr

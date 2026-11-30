@@ -1,0 +1,330 @@
+# Replace single cached buffer pair with a 3-deep FIFO encode ring
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 788904a..37c0282 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -910,20 +910,30 @@ struct CachedViewBuffersEntry
+ 	bool valid = false;
+ };
+ 
++struct EncodeRingSlot
++{
++	Fence fence;
++	BufferHandle meta_host;
++	BufferHandle meta_gpu;
++	VkDeviceSize meta_capacity = 0;
++	BufferHandle bitstream_host;
++	BufferHandle bitstream_gpu;
++	VkDeviceSize bitstream_capacity = 0;
++	VkDeviceSize bitstream_size = 0;
++};
++
+ struct pyrowave_encoder_opaque
+ {
++	static constexpr int EncodeRingDepth = 3;
++
+ 	Device *device = nullptr;
+ 	pyrowave_device pyro_device = nullptr;
+ 	Encoder encoder;
+-	Fence queued_fence;
+-	BufferHandle queued_meta;
+-	BufferHandle queued_bitstream;
+-	BufferHandle cached_meta_host;
+-	BufferHandle cached_meta_gpu;
+-	VkDeviceSize cached_meta_size = 0;
+-	BufferHandle cached_bitstream_host;
+-	BufferHandle cached_bitstream_gpu;
+-	VkDeviceSize cached_bitstream_size = 0;
++	EncodeRingSlot encode_ring[EncodeRingDepth];
++	int ring_head = 0;
++	int ring_count = 0;
++	int last_retired_slot = 0;
++	bool has_last_retired = false;
+ 	ChromaSubsampling chroma = {};
+ 	int width = 0;
+ 	int height = 0;
+@@ -933,6 +943,18 @@ struct pyrowave_encoder_opaque
+ 	VideoScaler scaler;
+ 	CachedScaledView scaled_view_cache[4];
+ 	int scaled_view_next = 0;
++
++	~pyrowave_encoder_opaque()
++	{
++		for (auto &slot : encode_ring)
++		{
++			if (slot.fence)
++			{
++				slot.fence->wait();
++				slot.fence.reset();
++			}
++		}
++	}
+ };
+ 
+ pyrowave_result
+@@ -1089,6 +1111,33 @@ static void pyrowave_device_signal_semaphore(Device *device, CommandBuffer::Type
+ 	}
+ }
+ 
++static EncodeRingSlot *pyrowave_encoder_acquire_read_slot(pyrowave_encoder encoder, bool consume)
++{
++	int slot_idx = -1;
++	if (encoder->ring_count > 0)
++		slot_idx = encoder->ring_head;
++	else if (encoder->has_last_retired)
++		slot_idx = encoder->last_retired_slot;
++	else
++		return nullptr;
++
++	auto &slot = encoder->encode_ring[slot_idx];
++	if (slot.fence)
++	{
++		slot.fence->wait();
++		slot.fence.reset();
++	}
++
++	if (consume && encoder->ring_count > 0)
++	{
++		encoder->last_retired_slot = slot_idx;
++		encoder->has_last_retired = true;
++		encoder->ring_head = (encoder->ring_head + 1) % pyrowave_encoder_opaque::EncodeRingDepth;
++		encoder->ring_count--;
++	}
++	return &slot;
++}
++
+ static pyrowave_result
+ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+                                           CommandBufferHandle &cmd,
+@@ -1098,14 +1147,31 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ {
+ 	auto *device = encoder->device;
+ 
+-	if (encoder->queued_fence)
++	const auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
++	if (target_bitstream_size > UINT32_MAX || target_bitstream_size == 0)
+ 	{
+-		encoder->queued_fence->wait();
+-		encoder->queued_fence.reset();
++		device->submit_discard(cmd);
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	}
++
++	if (encoder->ring_count >= pyrowave_encoder_opaque::EncodeRingDepth)
++	{
++		// Overwrite oldest unconsumed slot after fencing it.
++		LOGW("Encode ring full (%d frames in flight); retiring oldest unconsumed frame.\n",
++		     encoder->ring_count);
++		pyrowave_encoder_acquire_read_slot(encoder, true);
++	}
++
++	const int slot_idx = (encoder->ring_head + encoder->ring_count) % pyrowave_encoder_opaque::EncodeRingDepth;
++	auto &slot = encoder->encode_ring[slot_idx];
++	if (slot.fence)
++	{
++		slot.fence->wait();
++		slot.fence.reset();
+ 	}
+ 
+ 	const VkDeviceSize meta_bytes = encoder->encoder.get_meta_required_size();
+-	if (!encoder->cached_meta_host || encoder->cached_meta_size < meta_bytes)
++	if (!slot.meta_host || slot.meta_capacity < meta_bytes)
+ 	{
+ 		BufferCreateInfo bufinfo = {};
+ 		bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+@@ -1113,33 +1179,25 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ 		                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+ 		bufinfo.size = meta_bytes;
+ 		bufinfo.domain = BufferDomain::CachedHost;
+-		encoder->cached_meta_host = device->create_buffer(bufinfo);
+-		if (!encoder->cached_meta_host)
++		slot.meta_host = device->create_buffer(bufinfo);
++		if (!slot.meta_host)
+ 		{
+ 			device->submit_discard(cmd);
+ 			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+ 		}
+ 		bufinfo.domain = BufferDomain::Device;
+-		encoder->cached_meta_gpu = device->create_buffer(bufinfo);
+-		if (!encoder->cached_meta_gpu)
++		slot.meta_gpu = device->create_buffer(bufinfo);
++		if (!slot.meta_gpu)
+ 		{
+-			encoder->cached_meta_host.reset();
++			slot.meta_host.reset();
+ 			device->submit_discard(cmd);
+ 			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+ 		}
+-		encoder->cached_meta_size = meta_bytes;
+-	}
+-	encoder->queued_meta = encoder->cached_meta_host;
+-
+-	const auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
+-	if (target_bitstream_size > UINT32_MAX || target_bitstream_size == 0)
+-	{
+-		device->submit_discard(cmd);
+-		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		slot.meta_capacity = meta_bytes;
+ 	}
+ 
+ 	const VkDeviceSize bitstream_bytes = target_bitstream_size + meta_bytes;
+-	if (!encoder->cached_bitstream_host || encoder->cached_bitstream_size < bitstream_bytes)
++	if (!slot.bitstream_host || slot.bitstream_capacity < bitstream_bytes)
+ 	{
+ 		const VkDeviceSize alloc_bytes = bitstream_bytes + (bitstream_bytes >> 2);
+ 		BufferCreateInfo bufinfo = {};
+@@ -1148,28 +1206,28 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ 		                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+ 		bufinfo.size = alloc_bytes;
+ 		bufinfo.domain = BufferDomain::CachedHost;
+-		encoder->cached_bitstream_host = device->create_buffer(bufinfo);
+-		if (!encoder->cached_bitstream_host)
++		slot.bitstream_host = device->create_buffer(bufinfo);
++		if (!slot.bitstream_host)
+ 		{
+ 			device->submit_discard(cmd);
+ 			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+ 		}
+ 		bufinfo.domain = BufferDomain::Device;
+-		encoder->cached_bitstream_gpu = device->create_buffer(bufinfo);
+-		if (!encoder->cached_bitstream_gpu)
++		slot.bitstream_gpu = device->create_buffer(bufinfo);
++		if (!slot.bitstream_gpu)
+ 		{
+-			encoder->cached_bitstream_host.reset();
++			slot.bitstream_host.reset();
+ 			device->submit_discard(cmd);
+ 			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+ 		}
+-		encoder->cached_bitstream_size = alloc_bytes;
++		slot.bitstream_capacity = alloc_bytes;
+ 	}
+-	encoder->queued_bitstream = encoder->cached_bitstream_host;
++	slot.bitstream_size = bitstream_bytes;
+ 
+ 	Encoder::BitstreamBuffers bitstream_buffers = {};
+-	bitstream_buffers.meta.buffer = encoder->cached_meta_gpu.get();
++	bitstream_buffers.meta.buffer = slot.meta_gpu.get();
+ 	bitstream_buffers.meta.size = meta_bytes;
+-	bitstream_buffers.bitstream.buffer = encoder->cached_bitstream_gpu.get();
++	bitstream_buffers.bitstream.buffer = slot.bitstream_gpu.get();
+ 	bitstream_buffers.bitstream.size = bitstream_bytes;
+ 	bitstream_buffers.target_size = target_bitstream_size;
+ 
+@@ -1192,8 +1250,8 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ 		}
+ 	}
+ 
+-	cmd->copy_buffer(*encoder->queued_meta, 0, *encoder->cached_meta_gpu, 0, meta_bytes);
+-	cmd->copy_buffer(*encoder->queued_bitstream, 0, *encoder->cached_bitstream_gpu, 0, bitstream_bytes);
++	cmd->copy_buffer(*slot.meta_host, 0, *slot.meta_gpu, 0, meta_bytes);
++	cmd->copy_buffer(*slot.bitstream_host, 0, *slot.bitstream_gpu, 0, bitstream_bytes);
+ 
+ 	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+ 	             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+@@ -1204,8 +1262,9 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ 		device->submit_external(encoder->pyro_device->queue_type);
+ 	}
+ 	else
+-		device->submit(cmd, &encoder->queued_fence);
++		device->submit(cmd, &slot.fence);
+ 
++	encoder->ring_count++;
+ 	pyrowave_device_signal_semaphore(device, encoder->pyro_device->queue_type, release);
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1506,14 +1565,12 @@ pyrowave_encoder_compute_num_packets_with_padding(
+ 		pyrowave_encoder encoder, size_t packet_boundary, size_t padding_size, size_t *num_packets)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, false);
++	if (!slot || !slot->meta_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	// This isn't really a "map". It just returns the persistently mapped pointer.
+-	auto *mapped_meta = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
++	auto *mapped_meta = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
+ 	*num_packets = encoder->encoder.compute_num_packets(mapped_meta, packet_boundary, padding_size);
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1534,14 +1591,12 @@ pyrowave_encoder_compute_num_critical_packets(
+ 	if (bands < 0 || bands > 4)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, false);
++	if (!slot || !slot->meta_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	// This isn't really a "map". It just returns the persistently mapped pointer.
+-	auto *mapped_meta = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
++	auto *mapped_meta = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
+ 	*num_packets = encoder->encoder.compute_num_critical_packets(bands, mapped_meta, packet_boundary, padding_size);
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1552,14 +1607,12 @@ pyrowave_encoder_packetize_with_padding(
+ 		size_t *out_packets, void *bitstream, size_t size)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta || !encoder->queued_bitstream)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, true);
++	if (!slot || !slot->meta_host || !slot->bitstream_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+-	auto *mapped_meta = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
+-	auto *mapped_bitstream = encoder->device->map_host_buffer(*encoder->queued_bitstream, MEMORY_ACCESS_READ_BIT);
++	auto *mapped_meta = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
++	auto *mapped_bitstream = encoder->device->map_host_buffer(*slot->bitstream_host, MEMORY_ACCESS_READ_BIT);
+ 
+ 	*out_packets = encoder->encoder.packetize(
+ 		reinterpret_cast<Encoder::Packet *>(packets), packet_boundary, bitstream,
+@@ -1574,16 +1627,14 @@ pyrowave_encoder_get_mapped_raw_bitstream(
+ 		const void **mapped_metadata, size_t *mapped_metadata_size)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta || !encoder->queued_bitstream)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, true);
++	if (!slot || !slot->meta_host || !slot->bitstream_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+-	*mapped_bitstream = encoder->device->map_host_buffer(*encoder->queued_bitstream, MEMORY_ACCESS_READ_BIT);
+-	*mapped_metadata = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
+-	*mapped_bitstream_size = encoder->queued_bitstream->get_create_info().size;
+-	*mapped_metadata_size = encoder->queued_meta->get_create_info().size;
++	*mapped_bitstream = encoder->device->map_host_buffer(*slot->bitstream_host, MEMORY_ACCESS_READ_BIT);
++	*mapped_metadata = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
++	*mapped_bitstream_size = slot->bitstream_host->get_create_info().size;
++	*mapped_metadata_size = slot->meta_host->get_create_info().size;
+ 
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1607,13 +1658,11 @@ pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
+ 	if (bands < 0 || bands > 4)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, false);
++	if (!slot || !slot->meta_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+-	const void *mapped_metadata = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
++	const void *mapped_metadata = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
+ 	encoder->encoder.compute_block_active_words(bands, words, word_count, mapped_metadata);
+ 	return PYROWAVE_SUCCESS;
+ }

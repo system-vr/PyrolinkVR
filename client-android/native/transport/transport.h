@@ -1,0 +1,233 @@
+// PyrolinkVR client transport: the receive side of the bring-up wire format.
+//
+// This must match the PC's SessionCrypto / DatagramHeader / BringUpHandshake byte for
+// byte. The constants and layout below are transcribed from those sources; the crypto
+// is libsodium (X25519, HKDF-SHA256, AES-256-GCM). A PC-side test vector pins the
+// derivation so a transcription error fails a test rather than the stream.
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <array>
+#include <vector>
+#include <string>
+
+namespace pyrolinkvr {
+
+// ---- Wire constants (DatagramHeader.cs, BringUpHandshake.cs, SessionCrypto.cs) ----
+
+constexpr uint8_t kDatagramMagic = 0xA7;
+constexpr uint8_t kDatagramVersion = 1;
+constexpr int kDatagramHeaderSize = 20;
+constexpr int kSafePayloadSize = 1400;
+constexpr int kMaxPayloadSize = 1440;
+
+constexpr uint8_t kHandshakeMagic = 0xB7;
+constexpr uint8_t kHandshakeVersion = 1;
+constexpr uint8_t kRoleClientHello = 1;
+constexpr uint8_t kRoleHostReply = 2;
+constexpr int kKeySize = 32;
+// magic + version + role + key + width + height + layout. The layout byte tells the client
+// whether the canvas is one image for both eyes or side-by-side stereo; inferring it from the
+// aspect ratio would misread a 2:1 desktop as stereo.
+constexpr int kHandshakeSize = 1 + 1 + 1 + kKeySize + 4 + 4 + 1; // 44
+constexpr int kHandshakeFoveatedExtra = 5; // focusX%, focusY%, periph%, focusMult%, chroma444
+constexpr uint32_t kClientOpticsMagic = 0x3154504Fu; // 'OPT1' little-endian
+constexpr int kHandshakeOpticsExtra = 76;            // magic + fov0(4) + fov1(4) + rel_rot0(4) + rel_rot1(4) + ipd + hz
+constexpr uint32_t kClientDeviceMagic = 0x31564544u; // 'DEV1' little-endian
+constexpr int kHandshakeDeviceExtra = 216;           // magic(4)+family(1)+stage(1)+pad(2)+mf(32)+mdl(48)+dev(32)+rt(48)+ip(48)
+
+constexpr uint8_t kLayoutMono = 0;
+constexpr uint8_t kLayoutSideBySide = 1;
+constexpr uint8_t kLayoutFoveated = 2;
+constexpr int kDefaultHandshakePort = 40221;
+
+struct FoveatedViewHeader {
+    uint16_t offset_x = 0;
+    uint16_t offset_y = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint16_t coded_width = 0;
+    uint16_t coded_height = 0;
+};
+constexpr int kFoveatedViewHeaderSize = 12;
+
+constexpr int kNonceSize = 12;
+constexpr int kNoncePrefixSize = 4;
+constexpr int kTagSize = 16;
+constexpr uint32_t kSessionId = 1;
+constexpr uint8_t kProtocolVersion = 1;
+
+enum class Channel : uint8_t {
+    Control = 0, Tracking = 1, Video = 2, Feedback = 3, Audio = 4, Ping = 5,
+};
+
+constexpr uint8_t kFlagFragment = 1 << 0;
+constexpr uint8_t kFlagLastFragment = 1 << 1;
+constexpr uint8_t kFlagParity = 1 << 2;
+constexpr uint8_t kFlagFecBurst = 1 << 4;
+constexpr uint8_t kReservedMask = 0b11100000;
+
+// ---- Datagram header ----
+
+struct DatagramHeader {
+    uint8_t version = 0;
+    Channel channel = Channel::Control;
+    uint8_t flags = 0;
+    uint32_t session_id = 0;
+    uint32_t sequence = 0;
+    uint32_t frame_index = 0;
+    uint16_t fragment_index = 0;
+    uint16_t fragment_count = 0; // low 12 bits
+    uint8_t view_index = 0;      // top 4 bits of the packed u16
+
+    bool IsFragment() const { return (flags & kFlagFragment) != 0; }
+
+    // Parses without allocating; false for anything that must be dropped silently.
+    static bool TryRead(const uint8_t* data, size_t len, DatagramHeader& out);
+    void WriteTo(uint8_t* dest) const;
+};
+
+// ---- Session keys and crypto ----
+
+struct SessionKeys {
+    std::array<uint8_t, kKeySize> send_key{};
+    std::array<uint8_t, kNoncePrefixSize> send_nonce_prefix{};
+    std::array<uint8_t, kKeySize> recv_key{};
+    std::array<uint8_t, kNoncePrefixSize> recv_nonce_prefix{};
+};
+
+// X25519 keypair. The private key is the caller's to zero when done.
+struct KeyPair {
+    std::array<uint8_t, kKeySize> private_key{};
+    std::array<uint8_t, kKeySize> public_key{};
+};
+
+KeyPair GenerateKeyPair();
+
+// Derives per-direction keys exactly as SessionCrypto.DeriveKeys does. role_is_client
+// selects which okm half is send vs recv (client sends with the second half).
+bool DeriveKeys(const uint8_t* own_private, const uint8_t* peer_public,
+                const uint8_t* own_public, uint32_t session_id, bool role_is_client,
+                SessionKeys& out);
+
+// Opens one datagram payload (ciphertext = payload + 16-byte tag). The 20-byte header is
+// the AAD. Returns false on any tampering/key mismatch/truncation; plaintext is zeroed on
+// failure. plaintext must hold at least ciphertext_len - kTagSize bytes.
+bool OpenDatagram(const SessionKeys& keys, const DatagramHeader& header,
+                  const uint8_t* ciphertext, size_t ciphertext_len,
+                  uint8_t* plaintext, size_t& plaintext_len);
+
+// Zero-serialization variant using the already-received 20-byte wire header as AAD directly.
+bool OpenDatagramRawAad(const SessionKeys& keys, const uint8_t* raw_aad20,
+                        const DatagramHeader& header, const uint8_t* ciphertext,
+                        size_t ciphertext_len, uint8_t* plaintext, size_t& plaintext_len);
+
+// Protects one datagram payload into dest (payload_len + kTagSize bytes). Used by the
+// tracking uplink and by the interop test.
+void ProtectDatagram(const SessionKeys& keys, const DatagramHeader& header,
+                     const uint8_t* plaintext, size_t plaintext_len, uint8_t* dest);
+
+// ---- Handshake ----
+
+struct HandshakeOptics {
+    float fov0[4]{};     // left eye: left, right, up, down (radians)
+    float fov1[4]{};     // right eye: left, right, up, down (radians)
+    float rel_rot0[4]{1.0f, 0.0f, 0.0f, 0.0f}; // w, x, y, z
+    float rel_rot1[4]{1.0f, 0.0f, 0.0f, 0.0f}; // w, x, y, z
+    float ipd_meters = 0.0f;
+    float refresh_hz = 0.0f;
+    bool valid = false;
+};
+
+struct HandshakeDeviceProfile {
+    uint8_t family = 0; // Matches ControllerFamily in pyrolinkvr.fbs
+    bool prefer_stage_space = false;
+    char manufacturer[32]{};
+    char model[48]{};
+    char device[32]{};
+    char runtime_name[48]{};
+    char interaction_profile[48]{};
+};
+
+void WriteHandshake(uint8_t* dest, uint8_t role, const uint8_t* public_key,
+                    int width, int height, uint8_t layout = kLayoutMono);
+void WriteHandshakeWithOptics(uint8_t* dest, const uint8_t* public_key,
+                              int req_refresh_hz, int req_height,
+                              const HandshakeOptics& optics);
+void WriteHandshakeWithDevice(uint8_t* dest, const uint8_t* public_key,
+                              int req_refresh_hz, int req_height,
+                              const HandshakeDeviceProfile& profile);
+void WriteHandshakeWithOpticsAndDevice(uint8_t* dest, const uint8_t* public_key,
+                                       int req_refresh_hz, int req_height,
+                                       const HandshakeOptics& optics,
+                                       const HandshakeDeviceProfile& profile);
+bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
+                   uint8_t* public_key, int& width, int& height, uint8_t& layout,
+                   uint8_t* focus_x_pct = nullptr, uint8_t* focus_y_pct = nullptr,
+                   uint8_t* periph_pct = nullptr, uint8_t* focus_mult_pct = nullptr,
+                   bool* chroma444 = nullptr, uint8_t* extra_flags = nullptr);
+
+// ---- Frame reassembly ----
+
+// Reassembles one view of one frame from fragments. The bring-up streamer sends view 0
+// only; foveated streaming waits on all four. Fragments are placed by index; the view is
+// complete when every slot [0, fragment_count) has arrived.
+class FrameAssembler {
+public:
+    static constexpr uint16_t kFecGroupSize = 10;
+    static constexpr uint16_t kBurstFecGroupSize = 5;
+
+    void Reset(uint32_t frame_index, uint16_t fragment_count, uint16_t fec_group_size = kFecGroupSize);
+    void Add(uint16_t fragment_index, const uint8_t* data, size_t len);
+    void AddParity(uint16_t group_index, const uint8_t* data, size_t len);
+    // Returns the destination slab buffer so AEAD decryption can write directly in-place
+    // without an intermediate stack copy (nullptr if duplicate or out of range).
+    uint8_t* PrepareDirectSlot(bool is_parity, uint16_t index, size_t payload_capacity) const;
+    void CommitDirectData(uint16_t fragment_index, size_t len);
+    void CommitDirectParity(uint16_t group_index, size_t len);
+    bool IsComplete() const;
+    uint16_t MaxMissingRun() const;
+    size_t ReceivedBytes() const { return received_bytes_; }
+    // Copies the reassembled bitstream into out (must hold ReceivedBytes()).
+    bool CopyTo(uint8_t* out) const;
+    // Swaps out the already-contiguous reassembled slab in O(1) with zero memcpy when
+    // all fragments shared a uniform payload stride. Returns false if non-contiguous
+    // (caller should fall back to CopyTo). On true, out_bytes == ReceivedBytes() and
+    // the previous contents of out_slab are recycled as the assembler's reusable slab.
+    bool TakeContiguous(std::vector<uint8_t>& out_slab, size_t& out_bytes);
+    uint32_t frame_index() const { return frame_index_; }
+    uint32_t fec_repairs() const { return fec_repairs_; }
+    uint16_t fec_group_size() const { return fec_group_size_; }
+    // Completeness of the frame in flight, for diagnosing "not ready" drops: a frame with
+    // most bytes but one missing fragment is packet loss, while one that is complete but
+    // still not ready is a streamer-side fault. The client cannot tell them apart otherwise.
+    uint16_t fragment_count() const { return fragment_count_; }
+    uint16_t received_count() const { return received_count_; }
+
+private:
+    void TryRepairGroup(uint16_t group_index);
+    size_t SlotStride() const { return contiguous_ ? (size_t)slot_stride_ : (size_t)kMaxPayloadSize; }
+    void BreakContiguity();
+
+    uint32_t frame_index_ = 0;
+    uint16_t fragment_count_ = 0;
+    uint16_t fec_group_size_ = kFecGroupSize;
+    uint16_t slot_stride_ = kSafePayloadSize;
+    bool contiguous_ = true;
+    uint16_t received_count_ = 0;
+    size_t received_bytes_ = 0;
+    uint32_t fec_repairs_ = 0;
+    // Contiguous reusable slab indexed by fragment_index * kMaxPayloadSize so
+    // ReceiveLoop does zero per-packet or per-frame heap allocations in steady state.
+    std::vector<uint8_t> slab_;
+    std::vector<uint16_t> frag_lens_;
+    std::vector<uint8_t> have_;
+    uint16_t parity_count_ = 0;
+    std::vector<uint8_t> parity_slab_;
+    std::vector<uint16_t> parity_lens_;
+    std::vector<uint16_t> parity_xor_lens_;
+    std::vector<uint8_t> have_parity_;
+};
+
+} // namespace pyrolinkvr

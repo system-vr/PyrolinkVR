@@ -1,0 +1,283 @@
+// Period-modular circular phase math and OpenXR display-slack unwrapping helpers.
+// Shared between the Android OpenXR client and host native unit tests.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+
+namespace pyrolinkvr {
+
+// Updates the learned non-inflated OpenXR wake-to-display slack baseline (S = predictedDisplayTime - wake).
+// Tracks downward rapidly when the runtime sheds extra compositor queue frames, and ignores discrete
+// +k*period compositor buffer jumps (e.g. YVR 19.3 ms -> 31.8 ms) so the baseline never drifts up by +1 frame.
+inline double UpdateNaturalWakeSlackMs(double current_natural_ms, double s_cur_ms,
+                                       double period_ms, bool waited_post_wake) {
+    if (s_cur_ms <= 0.0 || !std::isfinite(s_cur_ms)) {
+        return current_natural_ms;
+    }
+    const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
+    if (current_natural_ms <= 0.0) {
+        return s_cur_ms;
+    }
+    if (s_cur_ms < current_natural_ms) {
+        // Drop rapidly when the runtime sheds a full queued frame (>= ~0.72*period), while
+        // filtering transient sub-period OS late-wake dips so baseline stays representative.
+        const double drop_alpha = ((current_natural_ms - s_cur_ms) >= safe_period * 0.72) ? 0.20 : 0.12;
+        return current_natural_ms * (1.0 - drop_alpha) + s_cur_ms * drop_alpha;
+    }
+    const double diff = s_cur_ms - current_natural_ms;
+    if (!waited_post_wake && diff < safe_period * 0.72) {
+        const double rise_alpha = (diff > 1.5) ? 0.03 : 0.004;
+        return current_natural_ms * (1.0 - rise_alpha) + s_cur_ms * rise_alpha;
+    }
+    return current_natural_ms;
+}
+
+// Computes the crystal-locked nominal OpenXR wakeup anchor from predictedDisplayTime while stripping
+// integer-period (+k * period_ms) compositor queue jumps. Immune to both OS thread wakeup jitter and
+// dynamic OpenXR compositor buffer inflation.
+inline double UnwrapDisplayWakeAnchorMs(double display_deadline_ms, double s_cur_ms,
+                                        double natural_wake_slack_ms, double period_ms,
+                                        double fallback_wake_ms) {
+    if (display_deadline_ms <= 0.0 || s_cur_ms <= 0.0 ||
+        natural_wake_slack_ms <= 0.0 || period_ms <= 0.0) {
+        return fallback_wake_ms;
+    }
+    double extra_periods = 0.0;
+    const double excess = s_cur_ms - natural_wake_slack_ms;
+    if (excess >= period_ms * 0.72) {
+        extra_periods = std::floor((excess / period_ms) + 0.28);
+    }
+    const double unwrapped_deadline = display_deadline_ms - extra_periods * period_ms;
+    return unwrapped_deadline - natural_wake_slack_ms;
+}
+
+// Folds a time delta onto a single display period [-period_ms/2, +period_ms/2) so a frame that
+// narrowly missed wakeup N and was latched on wakeup N+1 reads as slightly late rather than ~1 period early.
+inline double FoldPeriodSignedMs(double delta_ms, double period_ms) {
+    if (period_ms <= 0.0 || !std::isfinite(delta_ms)) {
+        return 0.0;
+    }
+    double wrapped = std::fmod(delta_ms, period_ms);
+    if (wrapped >= 0.5 * period_ms) {
+        wrapped -= period_ms;
+    } else if (wrapped < -0.5 * period_ms) {
+        wrapped += period_ms;
+    }
+    return wrapped;
+}
+
+// Unwraps a wakeup-minus-completion lead (anchor_ms - done_ms) onto [-0.25*period, +0.75*period)
+// so healthy early completions up to 0.75*period before wakeup stay positive instead of folding
+// to negative at +0.5*period, while post-repeat frames arriving just after missed wakeup N read
+// accurately negative. When pre_wake_ready is true (TryConsume found the frame already decoded
+// before xrWaitFrame returned), early leads in [0.75*period, period) are preserved in [0, period)
+// rather than folded negative into [-0.25*period, 0) as fake late arrivals.
+inline double UnwrapFrameLeadMs(double raw_lead_ms, double period_ms,
+                                 double post_repeat_delta_ms = -1.0, bool pre_wake_ready = false) {
+    if (period_ms <= 0.0 || !std::isfinite(raw_lead_ms)) {
+        return 0.0;
+    }
+    if (post_repeat_delta_ms >= 0.0 && std::isfinite(post_repeat_delta_ms) &&
+        post_repeat_delta_ms <= period_ms * 0.40) {
+        return -post_repeat_delta_ms;
+    }
+    const double center = period_ms * 0.25;
+    double unwrapped = center + FoldPeriodSignedMs(raw_lead_ms - center, period_ms);
+    if (pre_wake_ready && unwrapped < 0.0 && raw_lead_ms > period_ms * 0.25) {
+        unwrapped += period_ms;
+    }
+    return unwrapped;
+}
+
+// Computes adaptive pre-wakeup arrival lead target from period, smoothed decode time, circular
+// phase spread, and any active transient RF-burst cushion. In buffered mode
+// (extra_buffer_frames > 0), queue_[0] already holds a full frame period of cushion, so target
+// lead stays tight on clean links and only expands temporarily during sub-period RF retry bursts.
+inline double ComputeTargetLeadMs(double period_ms, double smoothed_decode_ms, double roll_std_ms,
+                                  int extra_buffer_frames = 0, bool recovering_single_queue = false,
+                                  double rf_burst_cushion_ms = 0.0) {
+    const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
+    const double burst_bump = std::clamp(rf_burst_cushion_ms, 0.0, safe_period * 0.16);
+    if (extra_buffer_frames > 0) {
+        const double base_cushion = std::clamp(safe_period * 0.10, 0.9, 1.5) +
+                                    std::clamp(smoothed_decode_ms * 0.5, 0.0, safe_period * 0.10);
+        const double recovery_bump = recovering_single_queue
+            ? std::clamp(safe_period * 0.08, 0.6, 1.2)
+            : 0.0;
+        const double min_lead = std::clamp(safe_period * 0.12, 1.0, 1.8);
+        const double max_lead = std::min(safe_period * 0.40, safe_period * 0.24 + recovery_bump + burst_bump);
+        return std::clamp(
+            base_cushion + 0.35 * std::max(0.0, roll_std_ms) + recovery_bump + burst_bump,
+            min_lead,
+            std::max(min_lead, max_lead));
+    }
+    const double base_cushion = std::clamp(safe_period * 0.14, 1.2, 2.0) +
+                                std::clamp(smoothed_decode_ms, 0.0, safe_period * 0.25);
+    return std::clamp(
+        base_cushion + 2.5 * std::max(0.0, roll_std_ms) + burst_bump,
+        std::max(1.8, safe_period * 0.16),
+        safe_period * 0.46);
+}
+
+// Permits post-wake compositor-slack wait either when packets of a newer frame arrived recently,
+// or on wake 0 of a transient RF pause (current_repeat_run == 0, last packet within 1.28 * period)
+// without stalling repeatedly during PC pauses or half-rate rendering.
+inline bool IsPostWakeGraceEligible(bool has_ready_queued, double vid_age_ms, double wait_period_ms,
+                                    bool rx_differs_from_decoded, uint64_t current_repeat_run) {
+    if (has_ready_queued) return true;
+    if (vid_age_ms < 0.0 || !std::isfinite(vid_age_ms)) return false;
+    const double safe_period = wait_period_ms > 0.0 ? wait_period_ms : 12.5;
+    if (rx_differs_from_decoded && vid_age_ms <= safe_period * 0.72) return true;
+    return current_repeat_run == 0 && vid_age_ms <= safe_period * 1.28;
+}
+
+// Dynamically bounds post-wake frame wait inside remaining OpenXR compositor slack so late
+// Wi-Fi bursts are absorbed without exceeding the compositor buffer guard (+1 period jump).
+inline double ComputePostWakeGraceMs(double wait_period_ms, double s_ref_ms, double post_gpu_ms,
+                                     bool wait_eligible, double* out_spare_ms = nullptr) {
+    const double safe_period = wait_period_ms > 0.0 ? wait_period_ms : 12.5;
+    const double compositor_guard_ms = std::max(4.0, safe_period * 0.65);
+    const double max_grace = std::clamp(safe_period * 0.42, 1.4, 5.5);
+    const double spare_ms = (s_ref_ms > 0.0)
+        ? std::clamp(s_ref_ms - post_gpu_ms - compositor_guard_ms, 0.8, max_grace)
+        : (safe_period * 0.24);
+    if (out_spare_ms) *out_spare_ms = spare_ms;
+    return wait_eligible ? std::clamp(spare_ms, 0.8, max_grace) : 0.4;
+}
+
+// Computes the circular mean in [-period_ms/2, +period_ms/2] and circular standard deviation (ms)
+// of phase samples on the period circle, avoiding antipodal wrap cancellation.
+inline void ComputeCircularMeanAndStdMs(const double* samples, size_t count, double period_ms,
+                                        double& out_mean_ms, double& out_std_ms) {
+    out_mean_ms = 0.0;
+    out_std_ms = 0.0;
+    if (samples == nullptr || count == 0 || period_ms <= 0.0) {
+        return;
+    }
+    constexpr double kTwoPi = 6.28318530717958647692;
+    const double rad_per_ms = kTwoPi / period_ms;
+    double sin_sum = 0.0;
+    double cos_sum = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const double angle = samples[i] * rad_per_ms;
+        sin_sum += std::sin(angle);
+        cos_sum += std::cos(angle);
+    }
+    const double mean_ms = std::atan2(sin_sum, cos_sum) / rad_per_ms;
+    out_mean_ms = mean_ms;
+
+    double var_sum = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const double diff = FoldPeriodSignedMs(samples[i] - mean_ms, period_ms);
+        var_sum += diff * diff;
+    }
+    out_std_ms = std::sqrt(var_sum / double(count));
+}
+
+// Computes the circular median in [-period_ms/2, +period_ms/2) by unfolding samples around
+// the circular mean so isolated Wi-Fi outliers do not pull phase error while still handling
+// +/-period/2 wrap-around seamlessly.
+inline double ComputeCircularMedianMs(const double* samples, size_t count, double period_ms) {
+    if (samples == nullptr || count == 0 || period_ms <= 0.0) {
+        return 0.0;
+    }
+    double ref_ms = 0.0, std_unused = 0.0;
+    ComputeCircularMeanAndStdMs(samples, count, period_ms, ref_ms, std_unused);
+    constexpr size_t kMaxStackSamples = 64;
+    const size_t n = std::min(count, kMaxStackSamples);
+    double offsets[kMaxStackSamples];
+    for (size_t i = 0; i < n; ++i) {
+        offsets[i] = FoldPeriodSignedMs(samples[i] - ref_ms, period_ms);
+    }
+    std::sort(offsets, offsets + n);
+    const double median_off = (n % 2 == 1)
+        ? offsets[n / 2]
+        : 0.5 * (offsets[n / 2 - 1] + offsets[n / 2]);
+    return FoldPeriodSignedMs(ref_ms + median_off, period_ms);
+}
+
+// Expires incomplete network-assembly slots once older than 3 display periods so stalled
+// partial bursts cannot linger in slots_[] and collide during link recovery.
+inline bool IsAssemblerSlotExpired(double first_pkt_ms, double now_ms, double period_ms) {
+    if (first_pkt_ms <= 0.0 || !std::isfinite(first_pkt_ms) || !std::isfinite(now_ms)) return false;
+    const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
+    return (now_ms - first_pkt_ms) > (safe_period * 3.0);
+}
+
+// Self-calibrating 0->1 extra frame jitter-buffer controller. Clean links (ethernet or steady
+// Wi-Fi with small packet gaps) stay at target_extra_depth = 0 for minimum latency; links that
+// experience sub-period RF stalls (>= 0.58 * period packet gaps or burst misses) smoothly step
+// to target_extra_depth = 1 (~1 frame cushion) to drive reprojection toward 0%.
+struct AdaptiveJitterController {
+    int target_extra_depth = 0;
+    double jitter_score = 0.0;
+    uint64_t clean_frames = 0;
+    bool just_enabled = false;
+
+    void Reset() {
+        target_extra_depth = 0;
+        jitter_score = 0.0;
+        clean_frames = 0;
+        just_enabled = false;
+    }
+
+    void OnNewFrame(double pkt_gap_max_ms, double period_ms, double decode_lead_ms) {
+        const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
+        const bool wide_gap = pkt_gap_max_ms >= safe_period * 0.58;
+        const bool severe_gap = pkt_gap_max_ms >= safe_period * 0.72;
+        const bool tight_lead = decode_lead_ms < 0.0;
+
+        if (severe_gap) {
+            jitter_score = std::min(4.0, jitter_score + 1.5);
+            clean_frames = 0;
+        } else if (wide_gap) {
+            jitter_score = std::min(4.0, jitter_score + 1.0);
+            clean_frames = 0;
+        } else if (tight_lead) {
+            jitter_score = std::min(4.0, jitter_score + 0.5);
+            clean_frames = 0;
+        } else {
+            jitter_score = std::max(0.0, jitter_score - 0.03);
+            if (pkt_gap_max_ms < safe_period * 0.45 && decode_lead_ms >= 0.5) {
+                clean_frames++;
+            } else {
+                clean_frames = 0;
+            }
+        }
+
+        if (target_extra_depth == 0 && jitter_score >= 2.0) {
+            target_extra_depth = 1;
+            just_enabled = true;
+            clean_frames = 0;
+        } else if (target_extra_depth == 1) {
+            // Require ~30 s of continuously clean Wi-Fi before releasing back to 0 extra depth.
+            const uint64_t release_frames = uint64_t(std::clamp(30.0 / (safe_period * 0.001), 1500.0, 4500.0));
+            if (clean_frames >= release_frames) {
+                target_extra_depth = 0;
+                jitter_score = 0.0;
+                clean_frames = 0;
+            }
+        }
+    }
+
+    void OnBurstRepeat(double period_ms) {
+        const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
+        (void)safe_period;
+        jitter_score = std::min(4.0, jitter_score + 1.5);
+        clean_frames = 0;
+        if (target_extra_depth == 0 && jitter_score >= 2.0) {
+            target_extra_depth = 1;
+            just_enabled = true;
+        }
+    }
+
+    bool ConsumeJustEnabled() {
+        const bool was = just_enabled;
+        just_enabled = false;
+        return was;
+    }
+};
+
+} // namespace pyrolinkvr

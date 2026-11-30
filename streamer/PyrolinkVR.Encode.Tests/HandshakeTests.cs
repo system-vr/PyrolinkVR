@@ -1,0 +1,467 @@
+using System.Net;
+using System.Net.Sockets;
+using PyrolinkVR.Encode;
+using PyrolinkVR.Protocol;
+using PyrolinkVR.Transport;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace PyrolinkVR.BringUp.Tests;
+
+/// <summary>
+/// Pins the handshake between the streamer and the viewer, over real UDP sockets.
+/// </summary>
+/// <remarks>
+/// <para>
+/// This is the exchange that lets the two tools run as separate processes with no
+/// hand-copied keys, and it had three bugs that each presented as something else:
+/// </para>
+/// <list type="bullet">
+/// <item>The reply advertised a 0x0 canvas, because the host was created before capture was
+/// probed. The viewer then built a zero-sized decoder and reported a streamer problem.</item>
+/// <item>The client discarded the announced size, because a parse call kept its old
+/// signature. Same symptom, different cause.</item>
+/// <item>The host generated a fresh keypair when replying instead of using the one it would
+/// derive with, so the two ends never agreed and every datagram failed authentication.</item>
+/// </list>
+/// <para>
+/// All three are invisible without a test that actually completes a handshake and then
+/// proves the derived keys interoperate, which is what this does.
+/// </para>
+/// </remarks>
+public class HandshakeTests
+{
+    private readonly ITestOutputHelper _output;
+
+    public HandshakeTests(ITestOutputHelper output) => _output = output;
+
+    [Fact]
+    public void Handshake_round_trips_the_public_key_and_canvas()
+    {
+        var publicKey = SessionCrypto.GenerateKeyPair().PublicKey;
+        var datagram = new byte[BringUpHandshake.Size];
+        BringUpHandshake.Write(datagram, BringUpHandshake.RoleHostReply, publicKey, 2292, 960);
+
+        Assert.True(BringUpHandshake.TryRead(datagram, out var role, out var parsed, out var width, out var height, out var layout));
+        Assert.Equal(BringUpHandshake.RoleHostReply, role);
+        Assert.Equal(publicKey, parsed);
+        Assert.Equal(2292, width);
+        Assert.Equal(960, height);
+        // Default is mono: a desktop mirror must not be presented as stereo.
+        Assert.Equal(BringUpHandshake.LayoutMono, layout);
+    }
+
+    [Fact]
+    public void Handshake_carries_the_stereo_layout()
+    {
+        var publicKey = SessionCrypto.GenerateKeyPair().PublicKey;
+        var datagram = new byte[BringUpHandshake.Size];
+        BringUpHandshake.Write(datagram, BringUpHandshake.RoleHostReply, publicKey, 3840, 1920,
+            BringUpHandshake.LayoutSideBySide);
+
+        Assert.True(BringUpHandshake.TryRead(datagram, out _, out _, out var width, out var height, out var layout));
+        Assert.Equal(3840, width);
+        Assert.Equal(1920, height);
+        Assert.Equal(BringUpHandshake.LayoutSideBySide, layout);
+    }
+
+    /// <summary>
+    /// The layout must survive a real UDP exchange, not just a buffer round-trip: it is what
+    /// tells the headset to split the canvas, and losing it silently shows a flat image.
+    /// </summary>
+    [Fact]
+    public async Task Stereo_layout_survives_a_real_udp_handshake()
+    {
+        int port;
+        using (var probe = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            port = ((IPEndPoint)probe.Client.LocalEndPoint!).Port;
+
+        using var host = BringUpHandshakeHost.Create(IPAddress.Loopback, port,
+            canvasWidth: 3840, canvasHeight: 1920, layout: BringUpHandshake.LayoutSideBySide);
+        var hostTask = Task.Run(() => host.WaitForClient(10_000));
+
+        using var viewer = BringUpHandshakeClient.Create();
+        viewer.Connect(new IPEndPoint(IPAddress.Loopback, port), 10_000);
+        _ = await hostTask;
+
+        Assert.Equal(3840, viewer.CanvasWidth);
+        Assert.Equal(1920, viewer.CanvasHeight);
+        Assert.Equal(BringUpHandshake.LayoutSideBySide, viewer.Layout);
+    }
+
+    [Fact]
+    public void Handshake_refuses_an_unknown_layout()
+    {
+        var publicKey = SessionCrypto.GenerateKeyPair().PublicKey;
+        var datagram = new byte[BringUpHandshake.Size];
+        BringUpHandshake.Write(datagram, BringUpHandshake.RoleHostReply, publicKey, 3840, 1920);
+        // Neither mono nor side-by-side: guessing either way renders something wrong, so the
+        // session must be refused rather than silently mis-presented.
+        datagram[^1] = 9;
+        Assert.False(BringUpHandshake.TryRead(datagram, out _, out _, out _, out _, out _));
+    }
+
+    [Fact]
+    public void Malformed_handshakes_are_rejected_not_thrown()
+    {
+        // This parses attacker-controlled input on an open UDP port.
+        Assert.False(BringUpHandshake.TryRead([], out _, out _, out _, out _, out _));
+        Assert.False(BringUpHandshake.TryRead(new byte[BringUpHandshake.Size - 1], out _, out _, out _, out _, out _));
+
+        var wrongMagic = new byte[BringUpHandshake.Size];
+        wrongMagic[0] = 0x00;
+        Assert.False(BringUpHandshake.TryRead(wrongMagic, out _, out _, out _, out _, out _));
+
+        var wrongVersion = new byte[BringUpHandshake.Size];
+        wrongVersion[0] = BringUpHandshake.Magic;
+        wrongVersion[1] = 99;
+        Assert.False(BringUpHandshake.TryRead(wrongVersion, out _, out _, out _, out _, out _));
+
+        var badRole = new byte[BringUpHandshake.Size];
+        badRole[0] = BringUpHandshake.Magic;
+        badRole[1] = BringUpHandshake.Version;
+        badRole[2] = 7;
+        Assert.False(BringUpHandshake.TryRead(badRole, out _, out _, out _, out _, out _));
+    }
+
+    [Fact]
+    public async Task Handshake_over_udp_yields_working_session_keys_and_the_canvas()
+    {
+        // A free port, so a busy default or a parallel test cannot collide.
+        int port;
+        using (var probe = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            port = ((IPEndPoint)probe.Client.LocalEndPoint!).Port;
+
+        using var host = BringUpHandshakeHost.Create(IPAddress.Loopback, port, canvasWidth: 1280, canvasHeight: 720);
+        var hostTask = Task.Run(() => host.WaitForClient(10_000));
+
+        using var viewer = BringUpHandshakeClient.Create();
+        var hostPublicKey = viewer.Connect(new IPEndPoint(IPAddress.Loopback, port), 10_000);
+        var (hostSees, clientPublicKey) = await hostTask;
+
+        _output.WriteLine($"viewer local port {viewer.Port}, host saw {hostSees}");
+        _output.WriteLine($"canvas announced {viewer.CanvasWidth}x{viewer.CanvasHeight}");
+
+        // The announcement the viewer sizes its decoder from.
+        Assert.Equal(1280, viewer.CanvasWidth);
+        Assert.Equal(720, viewer.CanvasHeight);
+
+        // Both sides must end up with the same keys, including the host's OWN keypair --
+        // the bug was the host deriving with a pair it never advertised.
+        Assert.Equal(SessionCrypto.KeySize, viewer.OwnKeys.PublicKey.Length);
+        Assert.Equal(clientPublicKey, viewer.OwnKeys.PublicKey);
+
+        using var hostKeys = SessionCrypto.DeriveKeys(
+            host.OwnKeys.PrivateKey, clientPublicKey, host.OwnKeys.PublicKey, 1, SessionRole.Streamer);
+        using var clientKeys = SessionCrypto.DeriveKeys(
+            viewer.OwnKeys.PrivateKey, hostPublicKey, viewer.OwnKeys.PublicKey, 1, SessionRole.Client);
+
+        Assert.Equal(hostKeys.SendKey, clientKeys.RecvKey);
+
+        // And a datagram sealed by the host must open on the viewer.
+        using var sender = new SecureSession(hostKeys, 1);
+        using var receiver = new SecureSession(clientKeys, 1);
+
+        var payload = "frame"u8.ToArray();
+        var ciphertext = new byte[payload.Length + SessionCrypto.TagSize];
+        var header = new DatagramHeader
+        {
+            Version = SessionCrypto.ProtocolVersion,
+            Channel = PyrolinkVR.Protocol.Channel.Video,
+            SessionId = 1,
+            FragmentCount = 1,
+        };
+        sender.Protect(ref header, payload, ciphertext);
+
+        var opened = new byte[payload.Length];
+        Assert.True(receiver.TryOpen(header, ciphertext, opened, out _),
+            "the viewer could not open the host's datagram; the handshake did not agree on keys");
+        Assert.Equal(payload, opened);
+    }
+
+    [Fact]
+    public void Host_times_out_when_no_viewer_connects()
+    {
+        int port;
+        using (var probe = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            port = ((IPEndPoint)probe.Client.LocalEndPoint!).Port;
+
+        using var host = BringUpHandshakeHost.Create(IPAddress.Loopback, port);
+        var started = Environment.TickCount64;
+        Assert.Throws<TimeoutException>(() => host.WaitForClient(300));
+        Assert.True(Environment.TickCount64 - started >= 200, "the host returned before its timeout elapsed");
+    }
+
+    [Fact]
+    public async Task Host_can_poll_second_client_hello_and_rotate_tracking_codec_without_recreating_host()
+    {
+        using var host = BringUpHandshakeHost.Create(IPAddress.Loopback, 0, 2880, 1440,
+            BringUpHandshake.LayoutFoveated, 35, 35, 100, 100, true);
+        Assert.False(host.TryPollClientHello(out _, out _, out _, out _));
+
+        using var firstViewer = BringUpHandshakeClient.Create();
+        var hostTask = Task.Run(() => host.WaitForClient(10_000));
+        var firstHostPub = firstViewer.Connect(new IPEndPoint(IPAddress.Loopback, host.Port), 10_000);
+        var (firstEndPoint, firstClientPub) = await hostTask;
+
+        using var firstHostKeys = SessionCrypto.DeriveKeys(
+            host.OwnKeys.PrivateKey, firstClientPub, host.OwnKeys.PublicKey, 1, SessionRole.Streamer);
+        using var firstSession = new SecureSession(firstHostKeys, 1);
+        var tracking = new TrackingReceiver(new DatagramCodec(firstSession));
+
+        // Second client (or restarted headset process) reconnects to the still-open handshake host.
+        using var secondViewer = BringUpHandshakeClient.Create();
+        var secondTask = Task.Run(() => secondViewer.Connect(new IPEndPoint(IPAddress.Loopback, host.Port), 10_000));
+        var deadline = Environment.TickCount64 + 5_000;
+        IPEndPoint? resumedEp = null;
+        byte[]? resumedKey = null;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (host.TryPollClientHello(out var ep, out var key, out _, out _))
+            {
+                resumedEp = ep;
+                resumedKey = key;
+                host.SendHostReply(ep, 2880, 1440, BringUpHandshake.LayoutFoveated, 35, 35, 100, 100, true);
+                break;
+            }
+            Thread.Sleep(5);
+        }
+
+        Assert.NotNull(resumedEp);
+        Assert.NotNull(resumedKey);
+        Assert.NotEqual(firstClientPub, resumedKey);
+        Assert.NotEqual(firstEndPoint, resumedEp);
+        var secondHostPub = await secondTask;
+        Assert.Equal(firstHostPub, secondHostPub);
+
+        using var secondHostKeys = SessionCrypto.DeriveKeys(
+            host.OwnKeys.PrivateKey, resumedKey!, host.OwnKeys.PublicKey, 1, SessionRole.Streamer);
+        using var secondClientKeys = SessionCrypto.DeriveKeys(
+            secondViewer.OwnKeys.PrivateKey, secondHostPub, secondViewer.OwnKeys.PublicKey, 1, SessionRole.Client);
+        using var secondHostSession = new SecureSession(secondHostKeys, 1);
+        tracking.ResetCodec(new DatagramCodec(secondHostSession));
+
+        var sender = new SecureSession(secondClientKeys, 1);
+        var codec = new DatagramCodec(sender);
+        var pkt = new byte[codec.FragmentedSize(12)];
+        var fb = new byte[12];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(fb.AsSpan(0, 4), 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(fb.AsSpan(4, 4), 2);
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(fb.AsSpan(8, 4), 25.5f);
+        var pktLen = codec.SingleFragmented(fb, PyrolinkVR.Protocol.Channel.Feedback, 0, pkt);
+        tracking.Receive(pkt.AsSpan(0, pktLen), 1000);
+        sender.Dispose();
+        Assert.True(tracking.TryTakeFeedback(out var sup, out var gap, out var rtt));
+        Assert.Equal(1u, sup);
+        Assert.Equal(2u, gap);
+        Assert.Equal(25.5f, rtt, 2);
+    }
+
+    [Fact]
+    public void Host_ignores_a_retransmitted_hello_from_the_client_it_already_accepted()
+    {
+        using var host = BringUpHandshakeHost.Create(IPAddress.Loopback, 0, 2880, 1440,
+            BringUpHandshake.LayoutFoveated, 35, 35, 100, 100, true);
+        using var viewer = BringUpHandshakeClient.Create();
+        var hostEp = new IPEndPoint(IPAddress.Loopback, host.Port);
+
+        // Send one hello by hand so the same datagram can be replayed verbatim, which is what
+        // the viewer's 500 ms retransmit looks like when the host thread is delayed.
+        var own = SessionCrypto.GenerateKeyPair();
+        var hello = new byte[BringUpHandshake.Size];
+        BringUpHandshake.Write(hello, BringUpHandshake.RoleClientHello, own.PublicKey);
+        viewer.Socket.Send(hello, hello.Length, hostEp);
+
+        var deadline = Environment.TickCount64 + 5_000;
+        var acceptedFirst = false;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (host.TryPollClientHello(out _, out _, out _, out _))
+            {
+                acceptedFirst = true;
+                break;
+            }
+            Thread.Sleep(5);
+        }
+        Assert.True(acceptedFirst, "the host never accepted the first hello");
+
+        // Replay the identical hello: same endpoint, same key, well inside the dedup window.
+        viewer.Socket.Send(hello, hello.Length, hostEp);
+        var replayDeadline = Environment.TickCount64 + 1_000;
+        var acceptedReplay = false;
+        while (Environment.TickCount64 < replayDeadline)
+        {
+            if (host.TryPollClientHello(out _, out _, out _, out _))
+            {
+                acceptedReplay = true;
+                break;
+            }
+            Thread.Sleep(5);
+        }
+
+        Assert.False(acceptedReplay, "a retransmitted hello was reported as a new client");
+    }
+
+    [Fact]
+    public async Task Client_hello_with_canting_optics_round_trips_over_udp_and_detects_cache_changes()
+    {
+        // Play For Dream MR uses +-4 deg canting (~cos 2 deg, sin 2 deg in yaw); Quest 3 is 0 deg.
+        float sin2 = MathF.Sin(2f * MathF.PI / 180f);
+        float cos2 = MathF.Cos(2f * MathF.PI / 180f);
+        var pfdOptics = new ClientOpticsHint(
+            [-1.12f, 0.90f, 1.00f, -1.00f],
+            [-0.90f, 1.12f, 1.00f, -1.00f],
+            [cos2, 0f, sin2, 0f],
+            [cos2, 0f, -sin2, 0f],
+            0.0645f,
+            90f);
+        var questOptics = new ClientOpticsHint(
+            [-0.95f, 0.80f, 0.96f, -0.96f],
+            [-0.80f, 0.95f, 0.96f, -0.96f],
+            [1f, 0f, 0f, 0f],
+            [1f, 0f, 0f, 0f],
+            0.0630f,
+            90f);
+
+        var pub = SessionCrypto.GenerateKeyPair().PublicKey;
+        var packet = new byte[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize];
+        BringUpHandshake.WriteClientHelloWithOptics(packet, pub, 90, 3552, pfdOptics);
+
+        Assert.True(BringUpHandshake.TryRead(packet, out var role, out var parsedKey, out var hz, out var h, out _,
+            out _, out _, out _, out _, out _, out var parsedOptics));
+        Assert.Equal(BringUpHandshake.RoleClientHello, role);
+        Assert.Equal(pub, parsedKey);
+        Assert.Equal(90, hz);
+        Assert.Equal(3552, h);
+        Assert.NotNull(parsedOptics);
+        Assert.Equal(0.0645f, parsedOptics!.Value.IpdMeters, 4);
+        Assert.Equal(pfdOptics.RelRotLeft[2], parsedOptics.Value.RelRotLeft[2], 4);
+
+        // Corrupting the OPT1 magic must fail parsing rather than silently dropping optics.
+        var badMagic = (byte[])packet.Clone();
+        badMagic[BringUpHandshake.Size] ^= 0xFF;
+        Assert.False(BringUpHandshake.TryRead(badMagic, out _, out _, out _, out _, out _));
+
+        // Verify UDP WaitForClientHelloWithOptics + OpticsCacheSync cold write -> noop -> headset switch.
+        using var host = BringUpHandshakeHost.Create(IPAddress.Loopback, 0);
+        using var udpClient = new UdpClient(0);
+        var hostTask = Task.Run(() => host.WaitForClientHelloWithOptics(5_000));
+        udpClient.Send(packet, packet.Length, new IPEndPoint(IPAddress.Loopback, host.Port));
+        var (_, _, reqHz, reqHeight, receivedOptics) = await hostTask;
+        Assert.Equal(90, reqHz);
+        Assert.Equal(3552, reqHeight);
+        Assert.NotNull(receivedOptics);
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "PyrolinkVR_OpticsTest_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var firstSync = OpticsCacheSync.SyncFiles(tempDir, receivedOptics, reqHeight, reqHz);
+            Assert.True(firstSync.AnyChanged);
+            Assert.True(firstSync.OpticsWritten);
+            Assert.True(firstSync.RequestWritten);
+
+            // Second launch with the same headset optics and request must be a no-op (no SteamVR restart).
+            var secondSync = OpticsCacheSync.SyncFiles(tempDir, receivedOptics, reqHeight, reqHz);
+            Assert.False(secondSync.AnyChanged);
+
+            // Switching to Quest 3 (0 deg canting, narrower FoV, 2688 height) must trigger rewrite.
+            var switchSync = OpticsCacheSync.SyncFiles(tempDir, questOptics, 2688, 90);
+            Assert.True(switchSync.AnyChanged);
+            Assert.True(switchSync.OpticsWritten);
+            Assert.True(switchSync.RequestWritten);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Client_hello_with_device_profile_round_trips_and_syncs_cache()
+    {
+        var opt = new ClientOpticsHint(
+            [-0.95f, 0.80f, 0.96f, -0.96f],
+            [-0.80f, 0.95f, 0.96f, -0.96f],
+            [1f, 0f, 0f, 0f],
+            [1f, 0f, 0f, 0f],
+            0.063f,
+            90f);
+        var questDev = new ClientDeviceHint(
+            ControllerFamily.Quest3,
+            false,
+            "Meta",
+            "Quest 3",
+            "eureka",
+            "Oculus",
+            "/interaction_profiles/oculus/touch_controller");
+        var pfdDev = new ClientDeviceHint(
+            ControllerFamily.PlayForDreamMR,
+            false,
+            "Play For Dream",
+            "PFDM MR",
+            "pfdm",
+            "YVR",
+            "/interaction_profiles/yvr/touch_controller");
+
+        var pub = SessionCrypto.GenerateKeyPair().PublicKey;
+        var packet = new byte[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + BringUpHandshake.ClientDeviceExtraSize];
+        BringUpHandshake.WriteClientHelloWithOpticsAndDevice(packet, pub, 90, 2688, opt, questDev);
+
+        Assert.True(BringUpHandshake.TryRead(packet, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out var parsedOpt, out var parsedDev));
+        Assert.NotNull(parsedOpt);
+        Assert.NotNull(parsedDev);
+        Assert.Equal(ControllerFamily.Quest3, parsedDev!.Value.Family);
+        Assert.Equal("Meta", parsedDev.Value.Manufacturer);
+        Assert.Equal("Quest 3", parsedDev.Value.Model);
+        Assert.Equal("eureka", parsedDev.Value.Device);
+        Assert.Equal("/interaction_profiles/oculus/touch_controller", parsedDev.Value.InteractionProfile);
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "PyrolinkVR_DevTest_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var s1 = OpticsCacheSync.SyncFiles(tempDir, parsedOpt, 2688, 90, parsedDev);
+            Assert.True(s1.AnyChanged);
+            Assert.True(s1.DeviceWritten);
+            var s2 = OpticsCacheSync.SyncFiles(tempDir, parsedOpt, 2688, 90, parsedDev);
+            Assert.False(s2.AnyChanged);
+            var s3 = OpticsCacheSync.SyncFiles(tempDir, parsedOpt, 2688, 90, pfdDev);
+            Assert.True(s3.AnyChanged);
+            Assert.True(s3.DeviceWritten);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HostSessionService_auto_broadcast_standby_waits_and_stops_cleanly()
+    {
+        var waitEntered = new ManualResetEventSlim(false);
+        using var service = new HostSessionService();
+        service.StatusChanged += st =>
+        {
+            if (st.State == HostSessionState.WaitingForHeadset)
+                waitEntered.Set();
+        };
+
+        var cfg = new HostSessionConfig(
+            StreamerOptions.Default with { Source = FrameSource.Vr },
+            IPAddress.Loopback,
+            HandshakePort: 0,
+            AutoApprovePairing: true,
+            WaitIndefinitely: true,
+            Continuous: true);
+
+        Assert.True(service.Start(cfg));
+        Assert.True(waitEntered.Wait(3000), "HostSessionService did not enter WaitingForHeadset standby");
+        Assert.True(service.IsRunning);
+
+        service.Stop();
+        Assert.False(service.IsRunning);
+        Assert.Equal(HostSessionState.Stopped, service.CurrentStatus.State);
+    }
+}

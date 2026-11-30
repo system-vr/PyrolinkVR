@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PyrolinkVR probe</string>
+    <string name="decode_full">Decode full panel eye</string>
+    <string name="decode_quest">Decode Quest 3 eye</string>
+    <string name="network">Measure Wi-Fi</string>
+        <string name="ladder">Auto Wi-Fi ladder</string>
+        <string name="decode_canvas_full">Decode 6216x2880</string>
+        <string name="decode_canvas_half">Decode 3108x1440</string>
+    <string name="export_log">Export log</string>
+</resources>

@@ -1,0 +1,265 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+
+namespace PyrolinkVR.Encode;
+
+/// <summary>
+/// Handles in-VR LAN download speed test control packets (<c>SPD1</c> / <c>SPD0</c>) arriving
+/// on the standby handshake socket and paces stepped-rate UDP flood datagrams (<c>SPD2</c>)
+/// back to the requesting headset endpoint.
+/// </summary>
+public sealed class UdpSpeedTestHost : IDisposable
+{
+    /// <summary>'SPD1' LE: start download flood request (14 bytes).</summary>
+    public const uint StartMagic = 0x31445053;
+
+    /// <summary>'SPD0' LE: stop active download flood request (8 bytes).</summary>
+    public const uint StopMagic = 0x30445053;
+
+    /// <summary>'SPD2' LE: download flood payload datagram header.</summary>
+    public const uint DataMagic = 0x32445053;
+
+    /// <summary>'SPDE' LE: download flood completion marker (16 bytes).</summary>
+    public const uint EndMagic = 0x45445053;
+
+    public const int StartPacketSize = 14;
+    public const int StopPacketSize = 8;
+    public const int DataHeaderSize = 16;
+
+    private static readonly int[] DefaultRateTiersMbps = [150, 300, 500, 750, 1000, 1350, 1700, 2000];
+
+    private readonly object _gate = new();
+    private CancellationTokenSource? _activeCts;
+    private Task? _activeTask;
+    private uint _activeNonce;
+    private Action<string>? _log;
+    private bool _disposed;
+
+    public void SetLogger(Action<string>? log)
+    {
+        lock (_gate) _log = log;
+    }
+
+    /// <summary>
+    /// Inspects an incoming UDP datagram from the handshake socket. Returns <c>true</c> if it was
+    /// consumed as a speed test control packet (<c>SPD1</c> or <c>SPD0</c>).
+    /// </summary>
+    public bool TryHandlePacket(ReadOnlySpan<byte> datagram, IPEndPoint remote)
+    {
+        if (datagram.Length < 8)
+            return false;
+
+        uint magic = BinaryPrimitives.ReadUInt32LittleEndian(datagram);
+        if (magic == StopMagic)
+        {
+            uint nonce = BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(4));
+            StopActive(nonce);
+            return true;
+        }
+
+        if (magic == StartMagic && datagram.Length >= StartPacketSize)
+        {
+            uint nonce = BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(4));
+            int durationMs = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(8)), 1000, 15_000);
+            int maxMbps = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(10)), 25, 2500);
+            int payloadBytes = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(12)), 64, 1472);
+            StartRun(new IPEndPoint(remote.Address, remote.Port), nonce, durationMs, maxMbps, payloadBytes);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>Stops any active speed test flood (or only the matching non-zero nonce).</summary>
+    public void StopActive(uint nonce = 0)
+    {
+        CancellationTokenSource? ctsToCancel = null;
+        Action<string>? log = null;
+        lock (_gate)
+        {
+            if (_activeCts is null) return;
+            if (nonce != 0 && _activeNonce != nonce) return;
+            ctsToCancel = _activeCts;
+            _activeCts = null;
+            _activeNonce = 0;
+            log = _log;
+        }
+
+        try { ctsToCancel.Cancel(); } catch (ObjectDisposedException) { }
+        log?.Invoke("  speed-test  stopped by client");
+    }
+
+    private void StartRun(IPEndPoint target, uint nonce, int durationMs, int maxMbps, int payloadBytes)
+    {
+        CancellationTokenSource? prevCts;
+        CancellationTokenSource newCts;
+        Action<string>? log;
+
+        lock (_gate)
+        {
+            if (_disposed) return;
+            // Ignore duplicate retries for a run that is already active.
+            if (_activeCts is not null && _activeNonce == nonce)
+                return;
+
+            prevCts = _activeCts;
+            newCts = new CancellationTokenSource();
+            _activeCts = newCts;
+            _activeNonce = nonce;
+            log = _log;
+        }
+
+        if (prevCts is not null)
+        {
+            try { prevCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        log?.Invoke($"  speed-test  starting stepped UDP download flood to {target} ({durationMs} ms, up to {maxMbps} Mbps)");
+        var ct = newCts.Token;
+        var task = Task.Run(() => RunFlood(target, nonce, durationMs, maxMbps, payloadBytes, newCts, log, ct));
+        lock (_gate) _activeTask = task;
+    }
+
+    private void RunFlood(
+        IPEndPoint target,
+        uint nonce,
+        int durationMs,
+        int maxMbps,
+        int payloadBytes,
+        CancellationTokenSource ownCts,
+        Action<string>? log,
+        CancellationToken ct)
+    {
+        var tiers = BuildTiers(maxMbps);
+        double stepMs = durationMs / (double)tiers.Length;
+        uint peakOfferedX10 = (uint)(tiers[^1] * 10);
+        uint sequence = 0;
+
+        try
+        {
+            using var udp = new Socket(target.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
+            {
+                SendBufferSize = 4 << 20
+            };
+
+            var datagram = new byte[payloadBytes];
+            BinaryPrimitives.WriteUInt32LittleEndian(datagram.AsSpan(0, 4), DataMagic);
+            BinaryPrimitives.WriteUInt32LittleEndian(datagram.AsSpan(4, 4), nonce);
+
+            var clock = Stopwatch.StartNew();
+            for (int tierIdx = 0; tierIdx < tiers.Length && !ct.IsCancellationRequested; tierIdx++)
+            {
+                int tierMbps = tiers[tierIdx];
+                uint offeredX10 = (uint)(tierMbps * 10);
+                BinaryPrimitives.WriteUInt32LittleEndian(datagram.AsSpan(12, 4), offeredX10);
+
+                double packetsPerSec = tierMbps * 1e6 / 8.0 / payloadBytes;
+                double intervalMs = 1000.0 / packetsPerSec;
+                double tierEndMs = (tierIdx + 1) * stepMs;
+                double nextSendMs = clock.Elapsed.TotalMilliseconds;
+
+                while (!ct.IsCancellationRequested)
+                {
+                    double nowMs = clock.Elapsed.TotalMilliseconds;
+                    if (nowMs >= tierEndMs) break;
+
+                    if (nowMs < nextSendMs)
+                    {
+                        if (nextSendMs - nowMs > 2.0) Thread.Sleep(1);
+                        else Thread.SpinWait(32);
+                        continue;
+                    }
+
+                    BinaryPrimitives.WriteUInt32LittleEndian(datagram.AsSpan(8, 4), sequence);
+                    udp.SendTo(datagram, target);
+                    sequence++;
+                    nextSendMs += intervalMs;
+
+                    if (nowMs - nextSendMs > 50.0)
+                        nextSendMs = nowMs;
+                }
+            }
+
+            // Send completion marker 3 times even on fast finishes (not on cancellation)
+            if (!ct.IsCancellationRequested)
+            {
+                var endPacket = new byte[DataHeaderSize];
+                BinaryPrimitives.WriteUInt32LittleEndian(endPacket.AsSpan(0, 4), EndMagic);
+                BinaryPrimitives.WriteUInt32LittleEndian(endPacket.AsSpan(4, 4), nonce);
+                BinaryPrimitives.WriteUInt32LittleEndian(endPacket.AsSpan(8, 4), sequence);
+                BinaryPrimitives.WriteUInt32LittleEndian(endPacket.AsSpan(12, 4), peakOfferedX10);
+                for (int i = 0; i < 3; i++)
+                {
+                    udp.SendTo(endPacket, target);
+                    Thread.Sleep(5);
+                }
+
+                double elapsedSec = Math.Max(0.001, clock.Elapsed.TotalSeconds);
+                double avgMbps = sequence * payloadBytes * 8.0 / elapsedSec / 1e6;
+                log?.Invoke($"  speed-test  finished {sequence} pkts in {elapsedSec:F1} s (avg offered {avgMbps:F0} Mbps)");
+            }
+        }
+        catch (SocketException ex)
+        {
+            log?.Invoke($"  speed-test  socket error: {ex.Message}");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_activeCts, ownCts))
+                {
+                    _activeCts = null;
+                    _activeNonce = 0;
+                }
+            }
+            ownCts.Dispose();
+        }
+    }
+
+    public static int[] BuildTiers(int maxMbps)
+    {
+        var list = new List<int>(DefaultRateTiersMbps.Length + 1);
+        foreach (var tier in DefaultRateTiersMbps)
+        {
+            if (tier <= maxMbps)
+                list.Add(tier);
+        }
+
+        if (list.Count == 0 || list[^1] < maxMbps)
+        {
+            // For small custom limits (e.g., tests or 100 Mbps links), ensure a progressive ramp up to maxMbps.
+            if (list.Count == 0 && maxMbps >= 50)
+                list.Add(maxMbps / 2);
+            list.Add(maxMbps);
+        }
+
+        return [.. list];
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? cts;
+        Task? task;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            cts = _activeCts;
+            _activeCts = null;
+            task = _activeTask;
+            _activeTask = null;
+        }
+
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        try { task?.Wait(TimeSpan.FromSeconds(1)); } catch { }
+    }
+}

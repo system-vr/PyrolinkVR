@@ -1,0 +1,1088 @@
+using System.Globalization;
+using System.Net;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Interactivity;
+using Avalonia.Media;
+using Avalonia.Threading;
+using PyrolinkVR.Codec;
+using PyrolinkVR.Encode;
+using PyrolinkVR.Platform;
+using PyrolinkVR.Protocol;
+using PyrolinkVR.Transport;
+using PyrolinkVR.Video;
+
+namespace PyrolinkVR.Streamer.Gui;
+
+internal sealed record ComboChoice(string? Id, string Label)
+{
+    public override string ToString() => Label;
+}
+
+internal sealed record GameChoice(int AppId, string Label)
+{
+    public override string ToString() => Label;
+}
+
+public sealed partial class MainWindow : Window
+{
+    private const string AutoProfileSelectionKey = "__auto__";
+
+    private readonly HostSessionService _session;
+    private readonly bool _ownsSession;
+    private readonly HeadsetProfileStore _profiles = new();
+    private readonly GlobalStreamerSettingsStore _globalSettings = new();
+    private readonly object _profileUiLock = new();
+    private DiscoveryPayload? _pendingPairRequest;
+    private volatile HostSessionConfig? _latestSessionConfig;
+    private string _selectedProfileKey = AutoProfileSelectionKey;
+    private string? _detectedHeadsetKey;
+    private ResolvedHeadsetProfile? _loadedProfile;
+    private bool _initializing;
+    private bool _applyingProfile;
+    private readonly LiveTuningTracker _liveTuning = new();
+    private int _connectedEyeWidth;
+    private int _connectedEyeHeight;
+    private int _activePeriphWidth;
+    private int _activePeriphHeight;
+    private int _activeFocusWidth;
+    private int _activeFocusHeight;
+    private bool _activeFoveatedStreaming;
+
+    public MainWindow()
+        : this(new HostSessionService(), ownsSession: true, startSession: true)
+    {
+    }
+
+    /// <summary>
+    /// Creates the window over a session owned by someone else, typically the tray icon.
+    /// </summary>
+    /// <param name="session">The session to display and control.</param>
+    /// <remarks>
+    /// The session outlives the window in tray mode: closing the window must leave the
+    /// streamer listening, so the window must not dispose it. It also must not start it,
+    /// because the tray already did.
+    /// </remarks>
+    public MainWindow(HostSessionService session, bool startSession = false)
+        : this(session, ownsSession: false, startSession: startSession)
+    {
+    }
+
+    private MainWindow(HostSessionService session, bool ownsSession, bool startSession)
+    {
+        _session = session;
+        _ownsSession = ownsSession;
+        _initializing = true;
+        InitializeComponent();
+        var ver = Assembly.GetExecutingAssembly().GetName().Version;
+        if (ver is not null)
+            VersionBadgeText.Text = $"LINK v{ver.Major}.{ver.Minor:00}";
+        CodecDevice.TryUseBuildTreeOutput();
+
+        _session.StatusChanged += status => Dispatcher.UIThread.Post(() => ApplySessionStatus(status));
+        _session.TelemetryUpdated += snap => Dispatcher.UIThread.Post(() => ApplyTelemetry(snap));
+        _session.LogMessage += line => Dispatcher.UIThread.Post(() => AppendLog(line));
+        _session.PairRequested += req => Dispatcher.UIThread.Post(() => ShowPairingRequest(req));
+        _session.ConfirmSteamVrRestart = ConfirmSteamVrRestart;
+
+        PopulateAudioAndGameChoices();
+        RefreshProfileCombo(AutoProfileSelectionKey);
+        ApplyProfileSettingsToUi(_profiles.ResolveByKey(HeadsetProfileStore.DefaultKey), keepSelection: true);
+        if (_ownsSession)
+            _session.SetLogLevel(_globalSettings.Load().LogLevel);
+        LogLevelCombo.SelectedIndex = _session.LogLevel == StreamerLogLevel.Debug ? 1 : 0;
+        UpdateLabels();
+        WireStandbyConfigHandlers();
+        _initializing = false;
+
+        Closing += OnWindowClosing;
+        Closed += OnWindowClosed;
+
+        // Start LAN auto-broadcasting and handshake standby immediately when opened on the PC.
+        if (startSession)
+            StartSession();
+        else if (_session.IsRunning)
+            ApplySessionStatus(_session.CurrentStatus);
+    }
+
+    /// <summary>
+    /// Hides the window instead of closing it when the streamer is tray-resident.
+    /// </summary>
+    /// <remarks>
+    /// The streamer has to keep listening after the window is dismissed, so closing the
+    /// window is a hide, not a shutdown. Quitting is the tray menu's job, and it is the only
+    /// path that stops the session.
+    /// </remarks>
+    private void OnWindowClosing(object? sender, WindowClosingEventArgs e)
+    {
+        var desktop = Avalonia.Application.Current?.ApplicationLifetime
+            as Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime;
+
+        // Never block OS shutdown/logout or explicit app termination; cancelling Close on
+        // OSShutdown causes Wayland/X11 compositors (e.g. KDE Plasma) to abort shutdown.
+        if (_ownsSession || e.CloseReason is WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)
+        {
+            if (e.CloseReason == WindowCloseReason.OSShutdown && desktop is not null)
+                Dispatcher.UIThread.Post(() => desktop.Shutdown());
+            return;
+        }
+
+        // Only hide to tray when running in explicit tray-lifetime mode (a tray icon exists).
+        if (desktop is not null && desktop.ShutdownMode != ShutdownMode.OnExplicitShutdown)
+            return;
+
+        e.Cancel = true;
+        Hide();
+    }
+
+    private void OnWindowClosed(object? sender, EventArgs e)
+    {
+        if (_ownsSession)
+            _session.Dispose();
+    }
+
+    /// <summary>Surfaces a tray-side failure in the window's log.</summary>
+    internal void ReportTrayError(string message) => LogLine($"  error       {message}");
+
+    /// <summary>
+    /// Asks the user before the streamer restarts SteamVR.
+    /// </summary>
+    /// <remarks>
+    /// Called from the session's worker thread, so it posts to the UI thread and awaits the
+    /// modal dialog asynchronously without blocking the Avalonia Dispatcher loop. If the main
+    /// window is hidden in tray mode it is brought forward first so the dialog is visible.
+    /// </remarks>
+    private bool ConfirmSteamVrRestart(string reason)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            var frame = new Avalonia.Threading.DispatcherFrame();
+            var result = false;
+            _ = AskUserAsync(reason).ContinueWith(t =>
+            {
+                result = t.IsCompletedSuccessfully && t.Result;
+                frame.Continue = false;
+            }, TaskScheduler.Default);
+            Dispatcher.UIThread.PushFrame(frame);
+            return result;
+        }
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Dispatcher.UIThread.Post(async () =>
+        {
+            try
+            {
+                tcs.TrySetResult(await AskUserAsync(reason));
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        });
+        return tcs.Task.GetAwaiter().GetResult();
+    }
+
+    private async Task<bool> AskUserAsync(string reason)
+    {
+        if (!IsVisible)
+            Show();
+        if (WindowState == WindowState.Minimized)
+            WindowState = WindowState.Normal;
+        Activate();
+
+        var result = false;
+        var dialog = new Window
+        {
+            Title = "Restart SteamVR?",
+            Width = 480,
+            SizeToContent = SizeToContent.Height,
+            CanResize = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = Brush.Parse("#0B1220"),
+        };
+
+        var restart = new Button { Content = "Restart SteamVR", Padding = new Thickness(16, 6), IsDefault = true };
+        var skip = new Button { Content = "Keep it running", Padding = new Thickness(16, 6), IsCancel = true };
+        restart.Click += (_, _) => { result = true; dialog.Close(); };
+        skip.Click += (_, _) => { result = false; dialog.Close(); };
+
+        dialog.Content = new StackPanel
+        {
+            Margin = new Thickness(20),
+            Spacing = 14,
+            Children =
+            {
+                new TextBlock
+                {
+                    Text = "Restart SteamVR?",
+                    FontSize = 17,
+                    FontWeight = FontWeight.Bold,
+                    Foreground = Brush.Parse("#F0F6FA"),
+                },
+                new TextBlock
+                {
+                    Text = reason,
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = Brush.Parse("#9FB6CC"),
+                },
+                new TextBlock
+                {
+                    Text = "Restarting closes whatever is currently running in SteamVR. "
+                         + "Keeping it running may leave the headset image distorted.",
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = Brush.Parse("#7EA2C0"),
+                },
+                new StackPanel
+                {
+                    Orientation = Avalonia.Layout.Orientation.Horizontal,
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+                    Spacing = 8,
+                    Children = { skip, restart },
+                },
+            },
+        };
+
+        await dialog.ShowDialog(this);
+        return result;
+    }
+
+    private void WireStandbyConfigHandlers()
+    {
+        void Refresh()
+        {
+            if (_initializing || _applyingProfile) return;
+            RefreshLatestSessionConfig();
+            ApplyControlLockState();
+            UpdateProfileBadge();
+        }
+        void RestartIfAutoApproveChanged()
+        {
+            if (_initializing || _applyingProfile) return;
+            Refresh();
+            if (_session.CurrentStatus.State == HostSessionState.WaitingForHeadset)
+            {
+                _session.Stop();
+                StartSession(clearLog: false);
+            }
+        }
+
+        void OnAudioSelectionChanged(bool isMicSink)
+        {
+            Refresh();
+            if (_initializing || _applyingProfile || !_session.IsRunning) return;
+            var id = ((isMicSink ? MicTargetCombo : AudioOutputCombo).SelectedItem as ComboChoice)?.Id;
+            var matched = isMicSink
+                ? _liveTuning.TryCreateMicTargetCommand(id, out var cmd)
+                : _liveTuning.TryCreateAudioOutputCommand(id, out cmd);
+            if (matched)
+                _session.ApplyLiveCommand(cmd, out _);
+        }
+
+        FoveatedStreamingToggle.IsCheckedChanged += (_, _) => Refresh();
+        AudioOutputCombo.SelectionChanged += (_, _) => OnAudioSelectionChanged(isMicSink: false);
+        MicTargetCombo.SelectionChanged += (_, _) => OnAudioSelectionChanged(isMicSink: true);
+        AutoApproveToggle.IsCheckedChanged += (_, _) => RestartIfAutoApproveChanged();
+    }
+
+    private void PopulateAudioAndGameChoices()
+    {
+        var endpoints = AudioBackendFactory.ListOutputDevices();
+
+        var outChoices = new List<ComboChoice> { new(null, "Default Playback Device") };
+        foreach (var ep in endpoints)
+        {
+            var tag = ep.IsDefault ? " (Default)" : string.Empty;
+            outChoices.Add(new ComboChoice(ep.Id, ep.Name + tag));
+        }
+        AudioOutputCombo.ItemsSource = outChoices;
+        AudioOutputCombo.SelectedIndex = 0;
+
+        var micChoices = new List<ComboChoice> { new(null, "Disabled (No Virtual Mic Sink)") };
+        foreach (var ep in endpoints)
+        {
+            var tag = ep.IsVirtualMicSink ? " [Virtual Mic]" : string.Empty;
+            micChoices.Add(new ComboChoice(ep.Id, ep.Name + tag));
+        }
+        MicTargetCombo.ItemsSource = micChoices;
+        MicTargetCombo.SelectedIndex = 0;
+
+        var games = SteamGameLibrary.DiscoverInstalledGames();
+        var gameChoices = new List<GameChoice>();
+        foreach (var g in games)
+            gameChoices.Add(new GameChoice(g.AppId, $"{g.Name} ({g.AppId})"));
+        if (gameChoices.Count == 0)
+            gameChoices.Add(new GameChoice(0, "No Steam apps discovered"));
+        GameCombo.ItemsSource = gameChoices;
+        GameCombo.SelectedIndex = 0;
+        LaunchGameButton.IsEnabled = games.Count > 0;
+    }
+
+    private void OnSliderChanged(object? sender, RangeBaseValueChangedEventArgs e)
+    {
+        UpdateLabels();
+        if (_initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        if (ReferenceEquals(sender, MbpsSlider))
+        {
+            if (_liveTuning.TryCreateBitrateCommand(MbpsSlider.Value, out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
+        else if (ReferenceEquals(sender, PeriphSlider) && PeriphRow.IsEnabled)
+        {
+            if (_liveTuning.TryCreatePeripheralCommand(PeriphSlider.Value, out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
+        else if (ReferenceEquals(sender, FocusMultSlider) && FocusMultRow.IsEnabled)
+        {
+            if (_liveTuning.TryCreateFocusMultCommand(FocusMultSlider.Value, out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
+        else if (ReferenceEquals(sender, FocusXSlider) && FocusXRow.IsEnabled)
+        {
+            if (_liveTuning.TryCreateFocusXCommand(FocusXSlider.Value, out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
+        else if (ReferenceEquals(sender, FocusYSlider) && FocusYRow.IsEnabled)
+        {
+            if (_liveTuning.TryCreateFocusYCommand(FocusYSlider.Value, out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
+    }
+
+    private StreamerLogLevel SelectedLogLevel =>
+        LogLevelCombo?.SelectedIndex == 1 ? StreamerLogLevel.Debug : StreamerLogLevel.Info;
+
+    private void OnHudOverlayChanged(object? sender, RoutedEventArgs e)
+    {
+        if (HudOverlayToggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = HudOverlayToggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "hud on" : "hud off", out _);
+    }
+
+    private void OnSharpnessOptionChanged(object? sender, RoutedEventArgs e)
+    {
+        if (CompositorFilterToggle is null || ClientLumaSharpenToggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var comp = CompositorFilterToggle.IsChecked == true ? "on" : "off";
+        var luma = ClientLumaSharpenToggle.IsChecked == true ? "on" : "off";
+        _session.ApplyLiveCommand($"sharpness {comp} {luma}", out _);
+    }
+
+    private void OnMotionBitrateChanged(object? sender, RoutedEventArgs e)
+    {
+        if (MotionBitrateToggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = MotionBitrateToggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "motion on" : "motion off", out _);
+    }
+
+    private void OnDynamicPeriphChanged(object? sender, RoutedEventArgs e)
+    {
+        if (DynamicPeriphToggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = DynamicPeriphToggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "dynperiph on" : "dynperiph off", out _);
+    }
+
+    private void OnChroma444Changed(object? sender, RoutedEventArgs e)
+    {
+        if (Chroma444Toggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = Chroma444Toggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "chroma444 on" : "chroma444 off", out _);
+    }
+
+    private void OnLogLevelChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (LogLevelCombo is null || _initializing) return;
+        var level = SelectedLogLevel;
+        _globalSettings.Save(new GlobalStreamerSettings { LogLevel = level });
+        _session.SetLogLevel(level);
+    }
+
+    private void UpdateLabels()
+    {
+        if (MbpsLabel is null) return;
+        MbpsLabel.Text = $"{(int)MbpsSlider.Value} Mbps";
+        var fps = (int)FpsSlider.Value;
+        FpsLabel.Text = fps <= 0 ? "Auto" : $"{fps} Hz";
+        PeriphLabel.Text = PeriphSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
+        FocusMultLabel.Text = FocusMultSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
+        FocusXLabel.Text = FocusXSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
+        FocusYLabel.Text = FocusYSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
+        UpdateFoveatedResolutionBadge();
+    }
+
+    private void UpdateFoveatedResolutionBadge()
+    {
+        if (FoveatedResBadgeText is null) return;
+        if (_connectedEyeWidth <= 0 || _connectedEyeHeight <= 0)
+        {
+            FoveatedResBadgeText.Text = "Periph --  ·  Focus --";
+            FoveatedResBadgeText.Foreground = Brush.Parse("#7EA2C0");
+            FoveatedResBadge.BorderBrush = Brush.Parse("#194262");
+            return;
+        }
+        if (!_activeFoveatedStreaming || _activePeriphWidth <= 0)
+        {
+            FoveatedResBadgeText.Text = $"Full Frame {_connectedEyeWidth * 2}×{_connectedEyeHeight}";
+            FoveatedResBadgeText.Foreground = Brush.Parse("#A5F3FC");
+            FoveatedResBadge.BorderBrush = Brush.Parse("#0E7490");
+            return;
+        }
+
+        // Reflect slider focus changes immediately while streaming rather than waiting for the 1 Hz telemetry tick.
+        var split = ViewSplitSettings.Default with
+        {
+            PeripheralScale = PeriphSlider.Value,
+            FocusMultiplier = FocusMultSlider.Value,
+            FocusSectionX = FocusXSlider.Value,
+            FocusSectionY = FocusYSlider.Value,
+        };
+        var (livePeriphW, livePeriphH) = FoveatedGeometry.ComputePeriphCodedExtent(_connectedEyeWidth, _connectedEyeHeight, split);
+        var (liveFocusW, liveFocusH) = FoveatedGeometry.ComputeFocusCodedExtent(_connectedEyeWidth, _connectedEyeHeight, split);
+        var periphW = livePeriphW > 0 ? livePeriphW : _activePeriphWidth;
+        var periphH = livePeriphH > 0 ? livePeriphH : _activePeriphHeight;
+        var focusW = liveFocusW > 0 ? liveFocusW : _activeFocusWidth;
+        var focusH = liveFocusH > 0 ? liveFocusH : _activeFocusHeight;
+        FoveatedResBadgeText.Text = $"Periph {periphW}×{periphH}  ·  Focus {focusW}×{focusH}";
+        FoveatedResBadgeText.Foreground = Brush.Parse("#22D3EE");
+        FoveatedResBadge.BorderBrush = Brush.Parse("#0E7490");
+    }
+
+    private void OnStartStopClick(object? sender, RoutedEventArgs e)
+    {
+        if (_session.IsRunning)
+        {
+            _session.Stop();
+            ClearConnectedResolutionState();
+            SetRunningState(false, "Idle");
+            return;
+        }
+        StartSession();
+    }
+
+    private void StartSession(bool clearLog = true)
+    {
+        if (!CodecDevice.TryUseBuildTreeOutput())
+        {
+            LogLine(CodecDevice.MissingLibraryMessage);
+            SetRunningState(false, "Codec Missing");
+            return;
+        }
+
+        if (clearLog) LogBox.Text = string.Empty;
+        var uiSettings = CaptureUiSettings();
+        ResetLiveSentTracking(uiSettings);
+        var config = RefreshLatestSessionConfig();
+        _session.Start(config);
+
+        SetRunningState(true, "Broadcasting // Waiting for headset...", streamingActive: false);
+    }
+
+    private void ResetLiveSentTracking(HeadsetProfileSettings settings) => _liveTuning.Reset(settings);
+
+    private HostSessionConfig RefreshLatestSessionConfig()
+    {
+        var cfg = BuildSessionConfig(CaptureUiSettings(), ActiveProfileTargetKey);
+        _latestSessionConfig = cfg;
+        return cfg;
+    }
+
+    private HostSessionConfig BuildSessionConfig(HeadsetProfileSettings settings, string? resolvedProfileKey = null)
+    {
+        return new HostSessionConfig(
+            settings.ToStreamerOptions(),
+            IPAddress.Any,
+            BringUpHandshake.DefaultPort,
+            AutoApprovePairing: settings.AutoApprovePairing,
+            WaitIndefinitely: true,
+            Continuous: true,
+            ReloadConfig: () => _latestSessionConfig ?? BuildSessionConfig(HeadsetProfileSettings.Default),
+            ResolveConfigForClient: ResolveConfigForConnectedClient,
+            ResolvedProfileKey: resolvedProfileKey);
+    }
+
+    internal HostSessionConfig? CurrentSessionConfig => _latestSessionConfig;
+
+    internal HostSessionConfig ResolveConfigForConnectedClient(ClientDeviceHint? clientDevice)
+    {
+        string selectedKey;
+        lock (_profileUiLock)
+            selectedKey = _selectedProfileKey;
+
+        if (!string.Equals(selectedKey, AutoProfileSelectionKey, StringComparison.Ordinal))
+        {
+            // User explicitly selected a manual/custom profile in the UI.
+            var manualCfg = _latestSessionConfig ?? BuildSessionConfig(_profiles.ResolveByKey(selectedKey).Settings, selectedKey);
+            return manualCfg with { ResolvedProfileKey = selectedKey };
+        }
+
+        var resolved = _profiles.ResolveForHeadset(clientDevice, out var detectedKey);
+        var profileLabel = detectedKey ?? resolved.ProfileKey;
+        LogLine($"  profile     {profileLabel} ({HeadsetProfileStore.FormatSourceLabel(resolved.Source)})");
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            lock (_profileUiLock)
+                _detectedHeadsetKey = profileLabel;
+            ApplyProfileSettingsToUi(resolved, keepSelection: true);
+        });
+
+        var cfg = new HostSessionConfig(
+            resolved.Settings.ToStreamerOptions(),
+            IPAddress.Any,
+            BringUpHandshake.DefaultPort,
+            AutoApprovePairing: resolved.Settings.AutoApprovePairing,
+            WaitIndefinitely: true,
+            Continuous: true,
+            ReloadConfig: () => _latestSessionConfig ?? BuildSessionConfig(HeadsetProfileSettings.Default),
+            ResolveConfigForClient: ResolveConfigForConnectedClient,
+            ResolvedProfileKey: profileLabel);
+        _latestSessionConfig = cfg;
+        return cfg;
+    }
+
+    private void ApplySessionStatus(HostSessionStatus status)
+    {
+        if (!string.IsNullOrEmpty(status.HeadsetModel))
+        {
+            var ctrl = string.IsNullOrEmpty(status.ControllerFamily) ? "" : $" · Controllers: {status.ControllerFamily}";
+            var ip = string.IsNullOrEmpty(status.InteractionProfile) ? "" : $" ({status.InteractionProfile})";
+            HeadsetInfoText.Text = $"{status.HeadsetModel}{ctrl}{ip}";
+        }
+
+        switch (status.State)
+        {
+            case HostSessionState.WaitingForHeadset:
+                ClearConnectedResolutionState();
+                lock (_profileUiLock)
+                {
+                    if (_selectedProfileKey == AutoProfileSelectionKey && _detectedHeadsetKey is not null)
+                    {
+                        _detectedHeadsetKey = null;
+                        ApplyProfileSettingsToUi(
+                            _profiles.ResolveByKey(HeadsetProfileStore.DefaultKey),
+                            keepSelection: true);
+                    }
+                }
+                SetRunningState(true, "Broadcasting // Waiting for headset...", streamingActive: false);
+                StatusDot.Fill = Brush.Parse("#4CAF50");
+                break;
+            case HostSessionState.PreparingSteamVr:
+                EnsureProfileHydratedForSession(status.ResolvedProfileKey);
+                SetRunningState(true, "Preparing SteamVR...", streamingActive: true);
+                StatusDot.Fill = Brush.Parse("#FBBF24");
+                break;
+            case HostSessionState.Streaming:
+                EnsureProfileHydratedForSession(status.ResolvedProfileKey);
+                _connectedEyeWidth = status.CodedWidth > 0 ? (status.CodedWidth / 2) & ~1 : 0;
+                _connectedEyeHeight = status.CodedHeight & ~1;
+                _activeFoveatedStreaming = status.FoveatedPeriphWidth > 0 && status.FoveatedPeriphHeight > 0;
+                _activePeriphWidth = status.FoveatedPeriphWidth;
+                _activePeriphHeight = status.FoveatedPeriphHeight;
+                _activeFocusWidth = status.FoveatedFocusWidth;
+                _activeFocusHeight = status.FoveatedFocusHeight;
+                SetRunningState(true, "Streaming", streamingActive: true);
+                StatusDot.Fill = Brush.Parse("#29B6F6");
+                UpdateFoveatedResolutionBadge();
+                break;
+            case HostSessionState.Stopped:
+            case HostSessionState.Idle:
+                ClearConnectedResolutionState();
+                SetRunningState(false, "Idle");
+                break;
+            case HostSessionState.Faulted:
+                ClearConnectedResolutionState();
+                SetRunningState(false, status.Summary);
+                StatusDot.Fill = Brush.Parse("#EF4444");
+                break;
+        }
+    }
+
+    private void ClearConnectedResolutionState()
+    {
+        _connectedEyeWidth = 0;
+        _connectedEyeHeight = 0;
+        _activeFoveatedStreaming = false;
+        _activePeriphWidth = 0;
+        _activePeriphHeight = 0;
+        _activeFocusWidth = 0;
+        _activeFocusHeight = 0;
+        UpdateFoveatedResolutionBadge();
+    }
+
+    private void ApplyTelemetry(HostTelemetrySnapshot snap)
+    {
+        StatFps.Text = $"{snap.Fps:F1} fps";
+        StatMbps.Text = Math.Abs(snap.ActiveAbrMbps - snap.ConfiguredMbps) > 5.0
+            ? $"{snap.MeanMbps:F0} Mbps (ABR {snap.ActiveAbrMbps:F0})"
+            : $"{snap.MeanMbps:F0} Mbps";
+        StatEnc.Text = $"{snap.EncodeMs:F1} ms";
+        StatDriver.Text = snap.IsVr ? $"{snap.DriverMs:F1} ms" : $"{snap.CaptureMs:F1} ms";
+        if (snap.FoveatedPeriphWidth > 0 && snap.FoveatedFocusWidth > 0)
+        {
+            _activeFoveatedStreaming = true;
+            _activePeriphWidth = snap.FoveatedPeriphWidth;
+            _activePeriphHeight = snap.FoveatedPeriphHeight;
+            _activeFocusWidth = snap.FoveatedFocusWidth;
+            _activeFocusHeight = snap.FoveatedFocusHeight;
+            UpdateFoveatedResolutionBadge();
+        }
+    }
+
+    private void ShowPairingRequest(DiscoveryPayload req)
+    {
+        _pendingPairRequest = req;
+        var fp = PairingStore.FormatFingerprintHex(req.DeviceId);
+        PairingTitleText.Text = $"Pairing Request: {req.Name}";
+        PairingSubText.Text = $"Fingerprint: {fp} — Allow this headset to connect?";
+        PairingBanner.IsVisible = true;
+    }
+
+    private void OnApprovePairingClick(object? sender, RoutedEventArgs e)
+    {
+        if (_pendingPairRequest is { } req)
+        {
+            _session.ApprovePairing(req.DeviceId, req.Name);
+            LogLine($"  pairing     approved {req.Name} ({PairingStore.FormatFingerprintHex(req.DeviceId)})");
+        }
+        _pendingPairRequest = null;
+        PairingBanner.IsVisible = false;
+    }
+
+    private void OnDeclinePairingClick(object? sender, RoutedEventArgs e)
+    {
+        if (_pendingPairRequest is { } req)
+        {
+            _session.DeclinePairing(req.DeviceId);
+            LogLine($"  pairing     declined {req.Name}");
+        }
+        _pendingPairRequest = null;
+        PairingBanner.IsVisible = false;
+    }
+
+    private void OnLaunchGameClick(object? sender, RoutedEventArgs e)
+    {
+        if (GameCombo.SelectedItem is GameChoice g && g.AppId > 0)
+        {
+            if (SteamGameLibrary.LaunchGame(g.AppId, out var err))
+                LogLine($"  steam       launching {g.Label}");
+            else
+                LogLine($"  steam       launch failed: {err}");
+        }
+    }
+
+    private async void OnCopyLogClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var clipboard = GetTopLevel(this)?.Clipboard;
+            if (clipboard is null) return;
+            await clipboard.SetTextAsync(LogBox.Text ?? string.Empty);
+            CopyLogButton.Content = "Copied";
+            await Task.Delay(1200);
+            CopyLogButton.Content = "Copy";
+        }
+        catch { }
+    }
+
+    private void OnTabClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag })
+            SelectTab(tag);
+    }
+
+    private void SelectTab(string tag)
+    {
+        SettingsTabPanel.IsVisible = tag == "settings";
+        AudioSystemTabPanel.IsVisible = tag == "audio";
+        GamesTabPanel.IsVisible = tag == "games";
+        LogsTabPanel.IsVisible = tag == "logs";
+
+        var tabs = new[]
+        {
+            (SettingsTabButton, tag == "settings"),
+            (AudioSystemTabButton, tag == "audio"),
+            (GamesTabButton, tag == "games"),
+            (LogsTabButton, tag == "logs"),
+        };
+        foreach (var (btn, active) in tabs)
+        {
+            btn.Background = Brush.Parse(active ? "#0B354C" : "Transparent");
+            btn.BorderBrush = Brush.Parse(active ? "#00E5FF" : "Transparent");
+            btn.Foreground = Brush.Parse(active ? "#ECFEFF" : "#7EA2C0");
+        }
+    }
+
+    private void OnClearLogClick(object? sender, RoutedEventArgs e) => LogBox.Text = string.Empty;
+
+    private void SetRunningState(bool running, string status, bool streamingActive = false)
+    {
+        StartStopButton.Content = running ? (streamingActive ? "Stop Streamer" : "Stop Broadcast") : "Start Streamer";
+        StartStopButton.Background = Brush.Parse(running ? "#BE185D" : "#0891B2");
+        StatusText.Text = status;
+        StatusDot.Fill = Brush.Parse(running ? "#22D3EE" : "#64748B");
+
+        ApplyControlLockState(running, streamingActive);
+
+        if (!running || !streamingActive)
+        {
+            StatFps.Text = "-- fps";
+            StatMbps.Text = "-- Mbps";
+            StatEnc.Text = "-- ms";
+            StatDriver.Text = "-- ms";
+            if (!running) PairingBanner.IsVisible = false;
+        }
+    }
+
+    private void EnsureProfileHydratedForSession(string? resolvedProfileKey)
+    {
+        if (string.IsNullOrEmpty(resolvedProfileKey))
+            return;
+
+        lock (_profileUiLock)
+        {
+            if (_selectedProfileKey != AutoProfileSelectionKey ||
+                string.Equals(_detectedHeadsetKey, resolvedProfileKey, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _detectedHeadsetKey = resolvedProfileKey;
+        }
+
+        _profiles.Reload();
+        var resolved = _profiles.ResolveByKey(resolvedProfileKey);
+        if (_session.LogLevel == StreamerLogLevel.Debug)
+            LogLine($"  debug ui    hydrated profile '{resolvedProfileKey}' ({HeadsetProfileStore.FormatSourceLabel(resolved.Source)}) on attach");
+        ApplyProfileSettingsToUi(resolved, keepSelection: true);
+    }
+
+    private bool IsAutoWaitingLocked()
+    {
+        if (_session.CurrentStatus.State is HostSessionState.PreparingSteamVr or HostSessionState.Streaming)
+            return false;
+        lock (_profileUiLock)
+            return _selectedProfileKey == AutoProfileSelectionKey && string.IsNullOrEmpty(_detectedHeadsetKey);
+    }
+
+    private void ApplyControlLockState(bool? runningOverride = null, bool? streamingOverride = null)
+    {
+        var running = runningOverride ?? _session.IsRunning;
+        var streamingActive = streamingOverride ??
+            (_session.CurrentStatus.State is HostSessionState.PreparingSteamVr or HostSessionState.Streaming);
+        var autoWaiting = IsAutoWaitingLocked();
+        var editableSettings = (!running || !streamingActive) && !autoWaiting;
+        var canLiveTune = !autoWaiting && (editableSettings || (running && streamingActive));
+
+        var isVrFoveated = FoveatedStreamingToggle.IsChecked == true;
+        VrModeRow.IsVisible = false;
+        VrModeRow.IsEnabled = false;
+        FoveatedStreamingRow.IsEnabled = editableSettings;
+        Chroma444Row.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        CompositorFilterRow.IsEnabled = !autoWaiting;
+        ClientLumaSharpenRow.IsEnabled = !autoWaiting;
+        MotionBitrateRow.IsEnabled = !autoWaiting;
+        DynamicPeriphRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        HudOverlayRow.IsEnabled = !autoWaiting;
+        MbpsRow.IsEnabled = canLiveTune;
+        FpsRow.IsEnabled = editableSettings;
+        PeriphRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        FocusMultRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        FocusXRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        FocusYRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        AudioOutputRow.IsEnabled = canLiveTune;
+        MicTargetRow.IsEnabled = canLiveTune;
+        AutoApproveRow.IsEnabled = editableSettings;
+        LogLevelRow.IsEnabled = true;
+
+        var canSelectProfile = !running || !streamingActive;
+        ProfileCombo.IsEnabled = canSelectProfile;
+        NewProfileToggleButton.IsEnabled = canSelectProfile;
+        SaveProfileButton.IsEnabled = !autoWaiting && (editableSettings || _loadedProfile is not null);
+        if (!canSelectProfile || autoWaiting)
+            ResetProfileButton.IsEnabled = false;
+        else
+            UpdateProfileBadge();
+    }
+
+    private void LogLine(string line)
+    {
+        Console.WriteLine(line);
+        AppendLog(line);
+    }
+
+    private void AppendLog(string line)
+    {
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(() => AppendLog(line));
+            return;
+        }
+        var text = LogBox.Text ?? string.Empty;
+        if (text.Length > 24_000)
+            text = text[^12_000..];
+        LogBox.Text = text + line + Environment.NewLine;
+        LogBox.CaretIndex = LogBox.Text.Length;
+    }
+
+    private string ActiveProfileTargetKey
+    {
+        get
+        {
+            lock (_profileUiLock)
+            {
+                if (_selectedProfileKey != AutoProfileSelectionKey)
+                    return _selectedProfileKey;
+                return string.IsNullOrEmpty(_detectedHeadsetKey)
+                    ? HeadsetProfileStore.DefaultKey
+                    : _detectedHeadsetKey;
+            }
+        }
+    }
+
+    private void RefreshProfileCombo(string selectKey)
+    {
+        _applyingProfile = true;
+        try
+        {
+            var items = new List<ComboChoice>
+            {
+                new(AutoProfileSelectionKey, "Auto (Detect on Connect)")
+            };
+            foreach (var key in _profiles.GetProfileKeys())
+            {
+                var suffix = _profiles.HasCustomOverride(key)
+                    ? (_profiles.HasDistributedDefault(key) ? " [Custom]" : " [User]")
+                    : (_profiles.HasDistributedDefault(key) ? " [Default]" : string.Empty);
+                items.Add(new ComboChoice(key, key + suffix));
+            }
+            ProfileCombo.ItemsSource = items;
+            var idx = items.FindIndex(c => string.Equals(c.Id, selectKey, StringComparison.OrdinalIgnoreCase));
+            ProfileCombo.SelectedIndex = idx >= 0 ? idx : 0;
+            lock (_profileUiLock)
+                _selectedProfileKey = (ProfileCombo.SelectedItem as ComboChoice)?.Id ?? AutoProfileSelectionKey;
+        }
+        finally
+        {
+            _applyingProfile = false;
+        }
+    }
+
+    private void OnProfileComboChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || _applyingProfile) return;
+        var chosen = (ProfileCombo.SelectedItem as ComboChoice)?.Id ?? AutoProfileSelectionKey;
+        lock (_profileUiLock)
+        {
+            _selectedProfileKey = chosen;
+            if (chosen != AutoProfileSelectionKey)
+                _detectedHeadsetKey = null;
+        }
+        var target = chosen == AutoProfileSelectionKey ? HeadsetProfileStore.DefaultKey : chosen;
+        ApplyProfileSettingsToUi(_profiles.ResolveByKey(target), keepSelection: true);
+        RefreshLatestSessionConfig();
+    }
+
+    private void OnSaveProfileClick(object? sender, RoutedEventArgs e)
+    {
+        var targetKey = ActiveProfileTargetKey;
+        var current = CaptureUiSettings();
+        _profiles.SaveCustomProfile(targetKey, current);
+        LogLine($"  profile     saved custom override for '{targetKey}'");
+
+        var nextSelection = _selectedProfileKey == AutoProfileSelectionKey && _detectedHeadsetKey is null
+            ? targetKey
+            : _selectedProfileKey;
+        RefreshProfileCombo(nextSelection);
+        ApplyProfileSettingsToUi(_profiles.ResolveByKey(targetKey), keepSelection: true);
+        RefreshLatestSessionConfig();
+    }
+
+    private void OnNewProfileToggleClick(object? sender, RoutedEventArgs e)
+    {
+        NewProfileBar.IsVisible = !NewProfileBar.IsVisible;
+        if (NewProfileBar.IsVisible)
+        {
+            NewProfileNameBox.Text = string.Empty;
+            NewProfileNameBox.Focus();
+        }
+    }
+
+    private void OnCreateProfileClick(object? sender, RoutedEventArgs e)
+    {
+        var name = (NewProfileNameBox.Text ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(name)) return;
+        _profiles.SaveCustomProfile(name, CaptureUiSettings());
+        NewProfileBar.IsVisible = false;
+        LogLine($"  profile     created custom profile '{name}'");
+
+        lock (_profileUiLock)
+            _detectedHeadsetKey = null;
+        RefreshProfileCombo(name);
+        ApplyProfileSettingsToUi(_profiles.ResolveByKey(name), keepSelection: true);
+        RefreshLatestSessionConfig();
+    }
+
+    private void OnCancelNewProfileClick(object? sender, RoutedEventArgs e)
+    {
+        NewProfileBar.IsVisible = false;
+    }
+
+    private void OnResetProfileClick(object? sender, RoutedEventArgs e)
+    {
+        var targetKey = ActiveProfileTargetKey;
+        if (_profiles.ResetCustomProfile(targetKey))
+        {
+            var hadDefault = _profiles.HasDistributedDefault(targetKey);
+            LogLine(hadDefault
+                ? $"  profile     reset '{targetKey}' to distributed default"
+                : $"  profile     deleted custom profile '{targetKey}'");
+
+            var selectAfter = hadDefault ? _selectedProfileKey : AutoProfileSelectionKey;
+            var loadAfter = hadDefault ? targetKey : HeadsetProfileStore.DefaultKey;
+            RefreshProfileCombo(selectAfter);
+            ApplyProfileSettingsToUi(_profiles.ResolveByKey(loadAfter), keepSelection: true);
+            RefreshLatestSessionConfig();
+            return;
+        }
+
+        if (_loadedProfile is not null)
+        {
+            LogLine($"  profile     reverted unsaved changes for '{targetKey}'");
+            ApplyProfileSettingsToUi(_loadedProfile, keepSelection: true);
+            RefreshLatestSessionConfig();
+        }
+    }
+
+    private void ApplyProfileSettingsToUi(ResolvedHeadsetProfile profile, bool keepSelection)
+    {
+        _applyingProfile = true;
+        try
+        {
+            _loadedProfile = profile;
+            var s = profile.Settings;
+            VrModeToggle.IsChecked = true;
+            FoveatedStreamingToggle.IsChecked = s.FoveatedStreaming;
+            Chroma444Toggle.IsChecked = s.Chroma444;
+            CompositorFilterToggle.IsChecked = s.CompositorFilter;
+            ClientLumaSharpenToggle.IsChecked = s.ClientLumaSharpen;
+            MotionBitrateToggle.IsChecked = s.MotionBitrateScaling;
+            DynamicPeriphToggle.IsChecked = s.DynamicPeripheralScale;
+            HudOverlayToggle.IsChecked = s.HudOverlay;
+            MbpsSlider.Value = Math.Clamp(s.BitrateMbps, MbpsSlider.Minimum, MbpsSlider.Maximum);
+            FpsSlider.Value = Math.Clamp(s.TargetFps, FpsSlider.Minimum, FpsSlider.Maximum);
+            PeriphSlider.Value = Math.Clamp(s.PeripheralMultiplier, PeriphSlider.Minimum, PeriphSlider.Maximum);
+            FocusMultSlider.Value = Math.Clamp(s.FocusMultiplier, FocusMultSlider.Minimum, FocusMultSlider.Maximum);
+            FocusXSlider.Value = Math.Clamp(s.HorizontalFocusSection, FocusXSlider.Minimum, FocusXSlider.Maximum);
+            FocusYSlider.Value = Math.Clamp(s.VerticalFocusSection, FocusYSlider.Minimum, FocusYSlider.Maximum);
+            AutoApproveToggle.IsChecked = s.AutoApprovePairing;
+
+            if (AudioOutputCombo.ItemsSource is List<ComboChoice> outs)
+            {
+                var idx = string.IsNullOrEmpty(s.AudioOutputDeviceId)
+                    ? 0
+                    : outs.FindIndex(c => c.Id == s.AudioOutputDeviceId);
+                AudioOutputCombo.SelectedIndex = idx >= 0 ? idx : 0;
+            }
+            if (MicTargetCombo.ItemsSource is List<ComboChoice> mics)
+            {
+                var idx = string.IsNullOrEmpty(s.MicTargetDeviceId)
+                    ? 0
+                    : mics.FindIndex(c => c.Id == s.MicTargetDeviceId);
+                MicTargetCombo.SelectedIndex = idx >= 0 ? idx : 0;
+            }
+            if (!keepSelection)
+                RefreshProfileCombo(profile.ProfileKey);
+            UpdateLabels();
+        }
+        finally
+        {
+            _applyingProfile = false;
+        }
+        RefreshLatestSessionConfig();
+        ResetLiveSentTracking(profile.Settings);
+        UpdateProfileBadge();
+        ApplyControlLockState();
+    }
+
+    private void UpdateProfileBadge()
+    {
+        if (ProfileBadgeText is null || _loadedProfile is null) return;
+        var current = CaptureUiSettings();
+        var dirty = !current.ValueEquals(_loadedProfile.Settings);
+        var targetKey = ActiveProfileTargetKey;
+        var isAutoWaiting = IsAutoWaitingLocked();
+
+        string label;
+        string borderHex;
+        string textHex;
+        if (isAutoWaiting)
+        {
+            label = "Auto · Select profile to edit";
+            borderHex = "#194262";
+            textHex = "#7EA2C0";
+        }
+        else if (dirty)
+        {
+            label = $"{targetKey} · Modified *";
+            borderHex = "#F59E0B";
+            textHex = "#FDE68A";
+        }
+        else
+        {
+            (label, borderHex, textHex) = _loadedProfile.Source switch
+            {
+                HeadsetProfileSource.CustomOverride => ($"{_loadedProfile.ProfileKey} · Custom", "#D946EF", "#F5D0FE"),
+                HeadsetProfileSource.CustomProfile => ($"{_loadedProfile.ProfileKey} · User", "#D946EF", "#F5D0FE"),
+                HeadsetProfileSource.DistributedDefault => ($"{_loadedProfile.ProfileKey} · Default", "#00E5FF", "#A5F3FC"),
+                _ => ($"{_loadedProfile.ProfileKey}", "#194262", "#94A3B8"),
+            };
+        }
+
+        ProfileBadgeText.Text = label;
+        ProfileBadgeText.Foreground = Brush.Parse(textHex);
+        ProfileBadge.BorderBrush = Brush.Parse(borderHex);
+
+        var hasCustom = _profiles.HasCustomOverride(targetKey);
+        var hasDefault = _profiles.HasDistributedDefault(targetKey);
+        ResetProfileButton.Content = hasDefault || !hasCustom ? "Reset Default" : "Delete";
+        ResetProfileButton.IsEnabled = !isAutoWaiting && (hasCustom || dirty);
+    }
+
+    private HeadsetProfileSettings CaptureUiSettings() => new()
+    {
+        VrMode = true,
+        BitrateMbps = (int)Math.Round(MbpsSlider.Value),
+        TargetFps = (int)Math.Round(FpsSlider.Value),
+        FoveatedStreaming = FoveatedStreamingToggle.IsChecked == true,
+        Chroma444 = Chroma444Toggle.IsChecked == true,
+        CompositorFilter = CompositorFilterToggle.IsChecked == true,
+        ClientLumaSharpen = ClientLumaSharpenToggle.IsChecked == true,
+        MotionBitrateScaling = MotionBitrateToggle.IsChecked == true,
+        DynamicPeripheralScale = DynamicPeriphToggle.IsChecked == true,
+        HudOverlay = HudOverlayToggle.IsChecked == true,
+        PeripheralMultiplier = Math.Round(PeriphSlider.Value, 2),
+        FocusMultiplier = Math.Round(FocusMultSlider.Value, 2),
+        HorizontalFocusSection = Math.Round(FocusXSlider.Value, 2),
+        VerticalFocusSection = Math.Round(FocusYSlider.Value, 2),
+        AudioOutputDeviceId = (AudioOutputCombo.SelectedItem as ComboChoice)?.Id,
+        MicTargetDeviceId = (MicTargetCombo.SelectedItem as ComboChoice)?.Id,
+        AutoApprovePairing = AutoApproveToggle.IsChecked == true,
+    };
+}

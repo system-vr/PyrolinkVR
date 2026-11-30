@@ -1,0 +1,352 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using PyrolinkVR.Platform;
+using PyrolinkVR.Protocol;
+using PyrolinkVR.Video;
+
+namespace PyrolinkVR.Encode;
+
+/// <summary>
+/// Serializable headset UI and encoding configuration stored in distributed default and
+/// user-overridable custom JSON profile files.
+/// </summary>
+public sealed record HeadsetProfileSettings
+{
+    public bool VrMode { get; init; } = true;
+    public int BitrateMbps { get; init; } = 1500;
+    public int TargetFps { get; init; } = 0;
+    public bool FoveatedStreaming { get; init; } = true;
+    public bool Chroma444 { get; init; } = true;
+    public bool CompositorFilter { get; init; } = true;
+    public bool ClientLumaSharpen { get; init; } = true;
+    public bool MotionBitrateScaling { get; init; } = true;
+    public bool DynamicPeripheralScale { get; init; } = true;
+    public bool HudOverlay { get; init; } = false;
+    public double PeripheralMultiplier { get; init; } = 0.30;
+    public double FocusMultiplier { get; init; } = 1.00;
+    public double HorizontalFocusSection { get; init; } = 0.35;
+    public double VerticalFocusSection { get; init; } = 0.35;
+    public string? AudioOutputDeviceId { get; init; }
+    public string? MicTargetDeviceId { get; init; }
+
+    /// <summary>
+    /// Whether a headset that asks to pair is accepted without asking the user.
+    /// </summary>
+    /// <remarks>
+    /// Off by default. Requirements F8.2 requires an explicit approval, and the streamer is
+    /// now resident and listening whenever the machine is on, so an auto-approving default
+    /// would let any device on the LAN start a stream without the user ever seeing it.
+    /// </remarks>
+    public bool AutoApprovePairing { get; init; } = false;
+
+    public static HeadsetProfileSettings Default { get; } = new();
+
+    public StreamerOptions ToStreamerOptions()
+    {
+        var split = (ViewSplitSettings.Default with
+        {
+            FocusSectionX = HorizontalFocusSection,
+            FocusSectionY = VerticalFocusSection,
+            PeripheralScale = PeripheralMultiplier,
+            FocusMultiplier = FocusMultiplier,
+        }).Clamped();
+
+        var bitrate = Math.Clamp(BitrateMbps, 50, 4000);
+        var fps = VrMode && TargetFps <= 0 ? 0 : Math.Max(0, TargetFps);
+
+        return new StreamerOptions(
+            CanvasWidth: 0,
+            CanvasHeight: 0,
+            ClientPort: 40220,
+            BitrateMbps: bitrate,
+            FramesPerSecond: fps,
+            Source: VrMode ? FrameSource.Vr : FrameSource.Desktop,
+            EncodeScale: 0.0,
+            FoveatedStreaming: VrMode && FoveatedStreaming,
+            ViewSplit: split,
+            Chroma444: Chroma444,
+            EnableAudio: true,
+            AudioOutputDeviceId: AudioOutputDeviceId,
+            MicTargetDeviceId: MicTargetDeviceId,
+            ShowHudOverlay: VrMode && HudOverlay,
+            CompositorFilter: CompositorFilter,
+            ClientLumaSharpen: ClientLumaSharpen,
+            MotionBitrateScaling: MotionBitrateScaling,
+            DynamicPeripheralScale: DynamicPeripheralScale);
+    }
+
+    public bool ValueEquals(HeadsetProfileSettings other) =>
+        VrMode == other.VrMode &&
+        BitrateMbps == other.BitrateMbps &&
+        TargetFps == other.TargetFps &&
+        FoveatedStreaming == other.FoveatedStreaming &&
+        Chroma444 == other.Chroma444 &&
+        CompositorFilter == other.CompositorFilter &&
+        ClientLumaSharpen == other.ClientLumaSharpen &&
+        MotionBitrateScaling == other.MotionBitrateScaling &&
+        DynamicPeripheralScale == other.DynamicPeripheralScale &&
+        HudOverlay == other.HudOverlay &&
+        Math.Abs(PeripheralMultiplier - other.PeripheralMultiplier) < 1e-4 &&
+        Math.Abs(FocusMultiplier - other.FocusMultiplier) < 1e-4 &&
+        Math.Abs(HorizontalFocusSection - other.HorizontalFocusSection) < 1e-4 &&
+        Math.Abs(VerticalFocusSection - other.VerticalFocusSection) < 1e-4 &&
+        string.Equals(AudioOutputDeviceId, other.AudioOutputDeviceId, StringComparison.Ordinal) &&
+        string.Equals(MicTargetDeviceId, other.MicTargetDeviceId, StringComparison.Ordinal) &&
+        AutoApprovePairing == other.AutoApprovePairing;
+}
+
+public enum HeadsetProfileSource
+{
+    BuiltInFallback,
+    DistributedDefault,
+    CustomOverride,
+    CustomProfile,
+}
+
+public sealed record ResolvedHeadsetProfile(
+    string ProfileKey,
+    HeadsetProfileSettings Settings,
+    HeadsetProfileSource Source,
+    bool HasDistributedDefault,
+    bool HasCustomOverride,
+    bool MatchedExactKey);
+
+/// <summary>
+/// Manages distributed read-only default headset profiles alongside a separate user custom
+/// profile override file under LocalApplicationData.
+/// </summary>
+public sealed class HeadsetProfileStore
+{
+    public const string DefaultKey = "Default";
+    public const string DefaultFileName = "headset-profiles.default.json";
+    public const string CustomFileName = "headset-profiles.custom.json";
+
+    private static readonly JsonSerializerOptions ReadJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    private static readonly JsonSerializerOptions WriteJsonOptions = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+    };
+
+    private readonly object _lock = new();
+    private Dictionary<string, HeadsetProfileSettings> _defaults = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, HeadsetProfileSettings> _customs = new(StringComparer.OrdinalIgnoreCase);
+
+    public string DefaultProfilesPath { get; }
+    public string CustomProfilesPath { get; }
+
+    public HeadsetProfileStore(string? defaultProfilesPath = null, string? customProfilesPath = null)
+    {
+        DefaultProfilesPath = defaultProfilesPath ?? Path.Combine(AppContext.BaseDirectory, DefaultFileName);
+        CustomProfilesPath = customProfilesPath ?? Path.Combine(AppPaths.StateDirectory, CustomFileName);
+        Reload();
+    }
+
+    public static string? ResolveHeadsetKey(ClientDeviceHint? device)
+    {
+        if (!device.HasValue) return null;
+        if (device.Value.Family != ControllerFamily.Generic)
+            return OpticsCacheSync.FamilyWireName(device.Value.Family);
+
+        var combined = $"{device.Value.Manufacturer} {device.Value.Model} {device.Value.Device} {device.Value.RuntimeName}"
+            .ToLowerInvariant();
+        if (combined.Contains("dream", StringComparison.Ordinal) ||
+            combined.Contains("pfdm", StringComparison.Ordinal) ||
+            combined.Contains("yvr", StringComparison.Ordinal))
+            return "PlayForDreamMR";
+        if (combined.Contains("quest 3s", StringComparison.Ordinal)) return "Quest3S";
+        if (combined.Contains("quest 3", StringComparison.Ordinal)) return "Quest3";
+        if (combined.Contains("quest pro", StringComparison.Ordinal)) return "QuestPro";
+        if (combined.Contains("quest 2", StringComparison.Ordinal)) return "Quest2";
+        if (combined.Contains("pico 4 ultra", StringComparison.Ordinal)) return "Pico4Ultra";
+        if (combined.Contains("pico 4", StringComparison.Ordinal)) return "Pico4";
+        if (combined.Contains("focus", StringComparison.Ordinal)) return "ViveFocus";
+
+        var model = SanitizeKey(device.Value.Model);
+        return string.IsNullOrEmpty(model) ? null : model;
+    }
+
+    public void Reload()
+    {
+        lock (_lock)
+        {
+            _defaults = LoadReadOnlyDictionary(DefaultProfilesPath);
+            _customs = LoadReadOnlyDictionary(CustomProfilesPath);
+        }
+    }
+
+    public IReadOnlyList<string> GetProfileKeys()
+    {
+        lock (_lock)
+        {
+            var keys = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void Add(string k)
+            {
+                if (seen.Add(k)) keys.Add(k);
+            }
+
+            Add(DefaultKey);
+            foreach (var k in _defaults.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+                Add(k);
+            foreach (var k in _customs.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase))
+                Add(k);
+            return keys;
+        }
+    }
+
+    public ResolvedHeadsetProfile ResolveByKey(string? profileKey)
+    {
+        var key = string.IsNullOrWhiteSpace(profileKey) ? DefaultKey : profileKey.Trim();
+        lock (_lock)
+        {
+            return ResolveLocked(key, fallbackToDefault: true);
+        }
+    }
+
+    public static string FormatSourceLabel(HeadsetProfileSource source) => source switch
+    {
+        HeadsetProfileSource.CustomOverride => "Custom Override",
+        HeadsetProfileSource.CustomProfile => "Custom Profile",
+        HeadsetProfileSource.DistributedDefault => "Distributed Default",
+        _ => "Default",
+    };
+
+    public ResolvedHeadsetProfile ResolveForHeadset(ClientDeviceHint? device, out string? detectedKey)
+    {
+        detectedKey = ResolveHeadsetKey(device);
+        lock (_lock)
+        {
+            if (!string.IsNullOrEmpty(detectedKey))
+            {
+                var exact = ResolveLocked(detectedKey, fallbackToDefault: false);
+                if (exact.MatchedExactKey) return exact;
+            }
+            return ResolveLocked(DefaultKey, fallbackToDefault: true) with { MatchedExactKey = false };
+        }
+    }
+
+    public void SaveCustomProfile(string profileKey, HeadsetProfileSettings settings)
+    {
+        var cleanKey = SanitizeKey(profileKey);
+        if (string.IsNullOrEmpty(cleanKey))
+            throw new ArgumentException("Profile name cannot be empty.", nameof(profileKey));
+
+        lock (_lock)
+        {
+            _customs[cleanKey] = settings;
+            WriteCustomDictionaryLocked();
+        }
+    }
+
+    public bool ResetCustomProfile(string profileKey)
+    {
+        var cleanKey = SanitizeKey(profileKey);
+        if (string.IsNullOrEmpty(cleanKey)) return false;
+
+        lock (_lock)
+        {
+            if (!_customs.Remove(cleanKey)) return false;
+            WriteCustomDictionaryLocked();
+            return true;
+        }
+    }
+
+    public bool HasCustomOverride(string? profileKey)
+    {
+        if (string.IsNullOrWhiteSpace(profileKey)) return false;
+        lock (_lock) return _customs.ContainsKey(profileKey.Trim());
+    }
+
+    public bool HasDistributedDefault(string? profileKey)
+    {
+        if (string.IsNullOrWhiteSpace(profileKey)) return false;
+        lock (_lock) return _defaults.ContainsKey(profileKey.Trim());
+    }
+
+    private ResolvedHeadsetProfile ResolveLocked(string key, bool fallbackToDefault)
+    {
+        bool hasDefault = _defaults.TryGetValue(key, out var defaultSettings);
+        bool hasCustom = _customs.TryGetValue(key, out var customSettings);
+
+        if (hasCustom && customSettings is not null)
+        {
+            return new ResolvedHeadsetProfile(
+                key,
+                customSettings,
+                hasDefault ? HeadsetProfileSource.CustomOverride : HeadsetProfileSource.CustomProfile,
+                hasDefault,
+                true,
+                MatchedExactKey: true);
+        }
+
+        if (hasDefault && defaultSettings is not null)
+        {
+            return new ResolvedHeadsetProfile(
+                key,
+                defaultSettings,
+                HeadsetProfileSource.DistributedDefault,
+                true,
+                false,
+                MatchedExactKey: true);
+        }
+
+        if (fallbackToDefault && !string.Equals(key, DefaultKey, StringComparison.OrdinalIgnoreCase))
+        {
+            var fallback = ResolveLocked(DefaultKey, fallbackToDefault: false);
+            return fallback with { MatchedExactKey = false };
+        }
+
+        return new ResolvedHeadsetProfile(
+            DefaultKey,
+            HeadsetProfileSettings.Default,
+            HeadsetProfileSource.BuiltInFallback,
+            false,
+            false,
+            MatchedExactKey: false);
+    }
+
+    private static Dictionary<string, HeadsetProfileSettings> LoadReadOnlyDictionary(string path)
+    {
+        var dict = new Dictionary<string, HeadsetProfileSettings>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!File.Exists(path)) return dict;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var parsed = JsonSerializer.Deserialize<Dictionary<string, HeadsetProfileSettings>>(fs, ReadJsonOptions);
+            if (parsed is null) return dict;
+            foreach (var kv in parsed)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
+                    dict[kv.Key.Trim()] = kv.Value;
+            }
+        }
+        catch
+        {
+        }
+        return dict;
+    }
+
+    private void WriteCustomDictionaryLocked()
+    {
+        var dir = Path.GetDirectoryName(CustomProfilesPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+        var ordered = new SortedDictionary<string, HeadsetProfileSettings>(_customs, StringComparer.OrdinalIgnoreCase);
+        var json = JsonSerializer.Serialize(ordered, WriteJsonOptions);
+        File.WriteAllText(CustomProfilesPath, json + Environment.NewLine);
+    }
+
+    private static string SanitizeKey(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        return raw.Trim();
+    }
+}

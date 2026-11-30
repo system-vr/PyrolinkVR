@@ -1,0 +1,375 @@
+// PyrolinkVR client OpenXR session. Owns the OpenXR instance, session, reference spaces,
+// controllers/hand input, optional eye/face trackers, and per-eye swapchains built on top
+// of the shared Vulkan device. Handles frame timing, space recentering, and layer submission.
+#pragma once
+
+#include <vulkan/vulkan.h>
+#include <jni.h>
+#include <ctime>
+#include <openxr/openxr.h>
+#ifndef XR_USE_TIMESPEC
+#define XR_USE_TIMESPEC
+#endif
+#include <openxr/openxr_platform.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <vector>
+#include <string>
+
+#include "device_traits.h"
+#include "tracking/tracking_uplink.h"
+#include "xr_input.h"
+#include "xr_trackers.h"
+
+namespace pyrolinkvr {
+
+struct XrEye {
+    XrSwapchain swapchain = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageVulkanKHR> images;
+    std::vector<XrSwapchainImageFoveationVulkanFB> foveation_images;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int64_t format = 0;
+};
+
+class XrSessionManager {
+public:
+    // Creates the OpenXR instance and system, then creates the Vulkan instance/device
+        // *through* OpenXR (XR_KHR_vulkan_enable2) so the runtime owns the device — this is
+        // what the YVR runtime requires; binding a separately-created device fails session
+        // validation. The created handles are returned via the out-params so the codec can
+        // share the same device. application_vm/activity are the app's JavaVM and Activity.
+        bool CreateInstanceAndSystem(void* application_vm, void* application_activity,
+                                     std::string& error);
+        bool CreateVulkanDevice(std::string& error);
+
+        // Binds the session to the Vulkan device created by CreateVulkanDevice and sets up
+        // swapchains + reference space. Call after CreateInstanceAndSystem + CreateVulkanDevice.
+        bool InitSession(std::string& error);
+
+        VkInstance vk_instance() const { return vk_instance_; }
+        VkPhysicalDevice vk_physical() const { return physical_; }
+        VkDevice vk_device() const { return device_; }
+        uint32_t queue_family() const { return queue_family_; }
+        VkQueue queue() const { return queue_; }
+        XrInstance xr_instance() const { return instance_; }
+        XrSystemId xr_system() const { return system_id_; }
+        // The codec keeps pointers to these for the device lifetime, so they live as members.
+        const VkInstanceCreateInfo* vk_instance_create_info() const { return &vk_instance_info_; }
+        const VkDeviceCreateInfo* vk_device_create_info() const { return &vk_device_info_; }
+        int64_t swapchain_format() const { return swapchain_format_; }
+        bool has_foveation_fdm() const { return has_foveation_fdm_; }
+        bool has_nonsub_fdm() const { return has_nonsub_fdm_; }
+        bool has_layer_settings() const { return has_layer_settings_; }
+        void SetCompositionLayerFilter(bool enabled, bool quality = true) {
+            if (!has_layer_settings_ || !enabled) {
+                layer_flags_.store(0, std::memory_order_relaxed);
+                return;
+            }
+            const uint64_t flags = quality
+                ? (XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
+                   XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB)
+                : (XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB |
+                   XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB);
+            layer_flags_.store(flags, std::memory_order_relaxed);
+        }
+        void RequestRefreshRate(float hz);
+
+    // --- frame-context API ---
+        // Splits the OpenXR frame lifecycle so decode submits can run asynchronously on the
+        // decode worker while the render thread acquires swapchains, draws both eyes, and ends
+        // the frame immediately after wakeup.
+        //
+        // WaitForFrame acquires the predicted display time and returns whether the runtime
+        // wants this frame rendered. It also begins the OpenXR frame. False means the frame
+        // was ended already (or the session is not running) and the engine should skip it.
+        bool WaitForFrame(bool& should_render);
+        // Acquires and waits one eye's swapchain image, recording nothing.
+        bool AcquireEye(uint32_t eye, uint32_t& image_index);
+        VkImage eye_image(uint32_t eye, uint32_t image_index) const { return eyes_[eye].images[image_index].image; }
+        VkImage eye_foveation_image(uint32_t eye, uint32_t image_index) const {
+            return image_index < eyes_[eye].foveation_images.size()
+                ? eyes_[eye].foveation_images[image_index].image
+                : VK_NULL_HANDLE;
+        }
+        uint32_t eye_width(uint32_t eye) const { return eyes_[eye].width; }
+        uint32_t eye_height(uint32_t eye) const { return eyes_[eye].height; }
+        uint32_t eye_count() const { return eye_count_; }
+
+        // Optional second OpenXR projection layer for 1:1 native-resolution foveated focus presentation.
+        bool supports_focus_layer() const {
+            return focus_layer_supported_ && eye_count_ > 0 && focus_eyes_[0].swapchain != XR_NULL_HANDLE;
+        }
+        bool AcquireFocusEye(uint32_t eye, uint32_t& image_index);
+        VkImage focus_eye_image(uint32_t eye, uint32_t image_index) const {
+            return focus_eyes_[eye].images[image_index].image;
+        }
+        uint32_t focus_eye_width(uint32_t eye) const { return focus_eyes_[eye].width; }
+        uint32_t focus_eye_height(uint32_t eye) const { return focus_eyes_[eye].height; }
+        void SetFocusLayerFrame(uint32_t eye, uint32_t rect_w, uint32_t rect_h, const float focus_rect[4]) {
+            if (eye >= 2 || !focus_rect) return;
+            focus_rect_w_[eye] = rect_w;
+            focus_rect_h_[eye] = rect_h;
+            for (int i = 0; i < 4; ++i) focus_uv_[eye][i] = focus_rect[i];
+            focus_layer_active_ = true;
+        }
+    // Diagnostics for the frame loop: how long xrWaitFrame blocked, and the view state flags
+    // it reported (position/orientation validity). A wait near the display period with valid
+    // views means the runtime is scheduling us; a long wait means it is not.
+    double wait_ms() const { return wait_ms_; }
+    double wake_slack_ms() const { return wake_slack_ms_; }
+    double predicted_display_steady_ms() const { return predicted_display_steady_ms_; }
+    XrViewStateFlags view_state_flags() const { return view_state_flags_; }
+
+    struct TrackedPoseSnapshot {
+        XrPosef head_pose{};
+        XrPosef eye_views[2]{};
+        XrFovf eye_fov[2]{};
+        XrVector3f linear_velocity{};
+        XrVector3f angular_velocity{};
+        XrTime display_time = 0;
+        bool have_pose = false;
+        bool have_velocity = false;
+        bool eyes_positioned = false;
+        bool have_gaze = false;
+        XrPosef gaze_pose{};
+    };
+    // Samples a fresh mid-period pose at predicted_display_time + elapsed_since_wake_ns
+    // without disturbing the current OpenXR frame state (call only from the OpenXR thread).
+    bool SamplePoseAtElapsedNs(int64_t elapsed_since_wake_ns, TrackedPoseSnapshot& out);
+
+        // Releases every acquired eye and submits the layers via xrEndFrame.
+        bool EndFrame(bool rendered);
+
+    bool IsRunning() const { return running_; }
+    bool session_lost() const { return logged_pump_fail_; }
+    void RegisterWorkerThread(uint32_t tid);
+    void SetQueueMutex(std::mutex* queue_mutex) { queue_mutex_ = queue_mutex; }
+    void Shutdown();
+
+    // Height to add to the reported pose so it is floor-relative. Zero when the runtime gave
+    // a calibrated floor origin; auto-calibrated for LOCAL or YVR's ~0.82 m floor quirk, or
+    // anchored to the user's explicit target height (standing/seated) on connect & recenter.
+    float floor_height_offset() const { return floor_offset_; }
+    void set_floor_target_cm(int cm) { floor_target_cm_ = cm; floor_calibrated_ = false; }
+    void set_yvr_device_hint(bool is_yvr) { if (is_yvr) { yvr_hint_ = true; is_yvr_runtime_ = true; } }
+    bool has_local_floor() const { return has_local_floor_; }
+    const DeviceTraits& device_traits() const { return traits_; }
+    void RefreshActiveInteractionProfile() {
+        const std::string p = input_.QueryActiveInteractionProfile();
+        if (!p.empty()) traits_.active_interaction_profile = p;
+    }
+    void ApplyHaptic(int hand, float duration_s, float frequency_hz, float amplitude) {
+        input_.ApplyHaptic(hand, duration_s, frequency_hz, amplitude);
+    }
+
+    using HandState = XrHandState;
+    const HandState& hand(int index) const { return input_.hand(index); }
+
+    // Latest head pose, for the tracking uplink. Valid after WaitForFrame.
+    XrPosef head_pose{};
+    bool have_pose = false;
+    // Latest eye gaze pose in VIEW (head) space from XR_EXT_eye_gaze_interaction (or social eye fallback).
+    XrPosef gaze_pose{};
+    bool have_gaze = false;
+    bool supports_eye_gaze() const { return tracker_caps_.supports_eye_gaze; }
+    const FaceEyeSample& face_eye() const { return face_eye_; }
+
+    // Everything the PC needs to render this frame's view: pose, the velocities SteamVR
+    // extrapolates with, and the headset's real optics. Filled by WaitForFrame from the
+    // same xrLocateViews call that positions the eyes, so the sample and the presented
+    // image agree on which pose they describe.
+    //
+    // fov is eye 0's, in OpenXR's convention (left/down negative). predicted_display_time
+    // is the headset-clock time the frame is intended for, in nanoseconds.
+    XrFovf head_fov{};
+    // Per-eye optics. Real headsets are asymmetric (the nose side is narrower), so mirroring
+    // one eye's angles onto both makes the two projections inconsistent with the poses they
+    // were rendered from, which reads as wrong depth rather than as a flat image.
+    XrFovf eye_fov[2]{};
+        // Each eye's own position in the reference space, from XrView.pose. The gap between them
+        // is the headset's real stereo baseline; sending it means the PC never has to assume an
+        // IPD, and on a headset whose eyes are not symmetric about the head it is the only
+        // correct source. A runtime that does not position views leaves this false.
+        XrVector3f eye_position[2]{};
+        bool eyes_positioned = false;
+        // Each eye's full view pose, not just its position: the layer must be submitted at the
+        // pose the image was rendered for, which includes orientation.
+        XrPosef eye_view(int index) const { return views_[index].pose; }
+
+    /// <summary>Increments whenever the runtime moves the tracking space (a recenter).</summary>
+    uint64_t space_generation() const { return space_generation_; }
+
+        /// <summary>
+        /// Sets the pose the next layer should be submitted at: the one the image was rendered
+        /// for, not the live head pose. Cleared by EndFrame so a frame with no known pose falls
+        /// back to the live views rather than reusing a stale one.
+        /// </summary>
+        void SetLayerPose(const XrPosef views[2], const XrFovf fov[2]) {
+            for (int i = 0; i < 2; i++) { layer_pose_[i] = views[i]; layer_fov_[i] = fov[i]; }
+            have_layer_pose_ = true;
+        }
+        // Which reference space won: 0 STAGE, 1 LOCAL_FLOOR, 2 LOCAL. Logged so a height problem
+        // can be attributed to the origin rather than guessed at.
+        int reference_space_kind_ = 2;
+    // True when the chosen origin is at the floor, so no standing-height offset is needed.
+    bool space_is_floor_ = false;
+    // Bumped whenever the runtime moves the tracking space. Poses recorded before a bump are
+    // in the old space and must not be used to place a layer.
+    uint64_t space_generation_ = 0;
+    bool is_yvr_runtime_ = false;
+    bool yvr_hint_ = false;
+    DeviceTraits traits_;
+    int floor_target_cm_ = 0;
+    float floor_offset_ = 0.0f;
+    bool floor_calibrated_ = false;
+    bool floor_recenter_pending_ = false;
+    uint64_t last_floor_space_gen_ = 0;
+    // The pose the current frame's image was rendered for, when known. See SetLayerPose.
+    XrPosef layer_pose_[2]{};
+    XrFovf layer_fov_[2]{};
+    bool have_layer_pose_ = false;
+    XrVector3f linear_velocity{};
+    XrVector3f angular_velocity{};
+    bool have_velocity = false;
+    XrTime predicted_display_time = 0;
+    // The headset's real display period, from xrWaitFrame. SteamVR must be paced at this rate,
+    // not at a configured guess: the headset can be set to 80 Hz while the driver assumes 90,
+    // and the mismatch shows up as a wrong refresh rate in SteamVR and uneven frame pacing.
+    XrDuration predicted_display_period = 0;
+    /// <summary>The headset's refresh rate in Hz, or 0 before the first frame.</summary>
+    float refresh_hz() const {
+        return predicted_display_period > 0 ? 1e9f / float(predicted_display_period) : 0.0f;
+    }
+
+private:
+    std::unique_lock<std::mutex> LockQueue() {
+        return queue_mutex_ ? std::unique_lock<std::mutex>(*queue_mutex_) : std::unique_lock<std::mutex>{};
+    }
+
+    bool CreateSwapchains(std::string& error);
+    bool CreateInputActions(std::string& error);
+    void SyncActions();
+    std::string InteractionProfileName() const { return traits_.active_interaction_profile; }
+
+    std::mutex* queue_mutex_ = nullptr;
+    XrInputManager input_;
+    XrTrackerManager trackers_;
+    XrTrackerCaps tracker_caps_{};
+
+    XrInstance instance_ = XR_NULL_HANDLE;
+    XrSystemId system_id_ = XR_NULL_SYSTEM_ID;
+    XrSession session_ = XR_NULL_HANDLE;
+    XrSpace reference_space_ = XR_NULL_HANDLE;
+    XrSpace view_space_ = XR_NULL_HANDLE;
+    bool has_local_floor_ = false;
+    bool has_perf_settings_ = false;
+    bool has_thread_settings_ = false;
+    bool has_layer_settings_ = false;
+    bool has_display_refresh_rate_ = false;
+    bool has_fb_foveation_ = false;
+    bool has_fb_foveation_config_ = false;
+    bool has_fb_foveation_vulkan_ = false;
+    bool has_fb_swapchain_update_ = false;
+    bool has_vk_fdm_ = false;
+    bool has_foveation_fdm_ = false;
+    bool has_nonsub_fdm_ = false;
+    bool has_convert_timespec_ = false;
+
+    FaceEyeSample face_eye_{};
+    PFN_xrSetAndroidApplicationThreadKHR set_thread_fn_ = nullptr;
+    PFN_xrConvertTimespecTimeToTimeKHR convert_timespec_to_time_ = nullptr;
+    PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh_rates_fb_ = nullptr;
+    PFN_xrGetDisplayRefreshRateFB get_refresh_rate_fb_ = nullptr;
+    PFN_xrRequestDisplayRefreshRateFB request_refresh_rate_fb_ = nullptr;
+    PFN_xrCreateFoveationProfileFB create_foveation_profile_fb_ = nullptr;
+    PFN_xrDestroyFoveationProfileFB destroy_foveation_profile_fb_ = nullptr;
+    PFN_xrUpdateSwapchainFB update_swapchain_fb_ = nullptr;
+    XrFoveationProfileFB foveation_profile_ = XR_NULL_HANDLE;
+    float pending_refresh_hz_ = 0.0f;
+    int refresh_attempts_ = 0;
+    void ApplyPendingRefreshRate();
+    void ReadHands();
+    bool logged_yvr_velocity_fix_ = false;
+    // Fallback eye height above the floor when only a head-relative or uncalibrated origin is available.
+    static constexpr float kNominalStandingHeight = 1.65f;
+    XrViewConfigurationType view_config_ = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    std::vector<XrView> views_;
+    std::vector<XrViewConfigurationView> config_views_;
+    XrEye eyes_[2];
+    XrEye focus_eyes_[2];
+    uint32_t max_layer_count_ = 1;
+    bool focus_layer_supported_ = false;
+    uint32_t eye_count_ = 0;
+        int64_t swapchain_format_ = 0;
+
+        VkInstance vk_instance_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkPhysicalDevice physical_ = VK_NULL_HANDLE;
+    VkQueue queue_ = VK_NULL_HANDLE;
+    uint32_t queue_family_ = 0;
+    VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+
+        // Vulkan enable2 entry points (loaded by name from the instance).
+        PFN_xrGetVulkanGraphicsRequirements2KHR get_vk_requirements2_ = nullptr;
+        PFN_xrCreateVulkanInstanceKHR create_vk_instance_ = nullptr;
+        PFN_xrGetVulkanGraphicsDevice2KHR get_vk_device2_ = nullptr;
+        PFN_xrCreateVulkanDeviceKHR create_vk_device_ = nullptr;
+
+        // The CreateInfos passed to OpenXR must outlive the device (the codec keeps pointers).
+        VkApplicationInfo vk_app_info_{};
+        VkInstanceCreateInfo vk_instance_info_{};
+        VkDeviceCreateInfo vk_device_info_{};
+        VkDeviceQueueCreateInfo vk_queue_info_{};
+        float vk_queue_priority_ = 0.0f;
+        VkPhysicalDeviceFeatures2 vk_features2_{};
+        VkPhysicalDeviceVulkan11Features vk11_features_{};
+        VkPhysicalDeviceVulkan12Features vk12_features_{};
+        VkPhysicalDeviceVulkan13Features vk13_features_{};
+        VkPhysicalDeviceFragmentDensityMapFeaturesEXT vk_fdm_features_{};
+        std::vector<const char*> vk_device_extensions_;
+
+    bool running_ = false;
+    bool session_ready_ = false;
+    bool session_focused_ = false;
+        bool logged_pump_fail_ = false;
+        bool logged_not_running_ = false;
+        bool logged_first_render_ = false;
+        bool logged_copy_ok_ = false;
+        bool logged_copy_fail_ = false;
+
+        // State for the split frame API (WaitForFrame / AcquireEye / EndFrame).
+        double wait_ms_ = 0.0;
+        double wake_slack_ms_ = -1.0;
+        double predicted_display_steady_ms_ = 0.0;
+        bool logged_slack_clock_ = false;
+        XrViewStateFlags view_state_flags_ = 0;
+        XrFrameState frame_state_{XR_TYPE_FRAME_STATE};
+        XrCompositionLayerProjectionView proj_views_[2]{};
+        XrSwapchainSubImage sub_images_[2]{};
+        XrCompositionLayerProjection layer_{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        XrCompositionLayerSettingsFB layer_settings_{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+        XrCompositionLayerProjectionView focus_proj_views_[2]{};
+        XrSwapchainSubImage focus_sub_images_[2]{};
+        XrCompositionLayerProjection layer_focus_{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        XrCompositionLayerSettingsFB layer_focus_settings_{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+        uint32_t focus_rect_w_[2]{};
+        uint32_t focus_rect_h_[2]{};
+        float focus_uv_[2][4]{};
+        bool focus_frame_acquired_[2]{};
+        bool focus_layer_active_ = false;
+        bool logged_focus_layer_ok_ = false;
+        std::atomic<uint64_t> layer_flags_{0};
+        uint32_t frame_image_index_[2]{};
+        bool frame_acquired_[2]{};
+        uint32_t acquired_count_ = 0;
+        bool frame_open_ = false;
+        bool acquired_any_ = false;
+        bool logged_endframe_detail_ = false;
+        bool logged_endframe_ok_ = false;
+};
+
+} // namespace pyrolinkvr

@@ -1,0 +1,10 @@
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -261,6 +261,7 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info,
+ 	context_opts.memory_priorities = false;
+ 	context_opts.lean_memory_mode = true;
+ 	dev->device.set_context(dev->context, context_opts);
++	dev->device.init_frame_contexts(8);
+ 
+ 	dev->device.set_queue_lock(
+ 		[cb = info->queue_lock_callback, userdata = info->userdata]() {

@@ -1,0 +1,245 @@
+using PyrolinkVR.Encode;
+using PyrolinkVR.Protocol;
+using PyrolinkVR.Video;
+using Xunit;
+
+namespace PyrolinkVR.BringUp.Tests;
+
+public class HeadsetProfileStoreTests
+{
+    private static string CreateTempDir()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "PyrolinkVR_ProfilesTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static string RepoDefaultProfilesPath()
+    {
+        // Locate the distributed GUI JSON directly from the test assembly or repo root so changes are pinned.
+        var candidate = Path.GetFullPath(Path.Combine(
+            AppContext.BaseDirectory,
+            "..", "..", "..", "..", "PyrolinkVR.Streamer.Gui", HeadsetProfileStore.DefaultFileName));
+        Assert.True(File.Exists(candidate), $"Missing distributed default profiles file: {candidate}");
+        return candidate;
+    }
+
+    [Fact]
+    public void Distributed_default_profiles_load_read_only_with_exact_PlayForDreamMR_settings()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+            File.SetAttributes(defaultPath, FileAttributes.ReadOnly);
+
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var pfdHint = new ClientDeviceHint(
+                ControllerFamily.PlayForDreamMR,
+                false,
+                "Play For Dream",
+                "PFDM MR",
+                "pfdm",
+                "YVR",
+                "/interaction_profiles/yvr/touch_controller");
+
+            var resolved = store.ResolveForHeadset(pfdHint, out var detectedKey);
+            Assert.Equal("PlayForDreamMR", detectedKey);
+            Assert.Equal("PlayForDreamMR", resolved.ProfileKey);
+            Assert.Equal(HeadsetProfileSource.DistributedDefault, resolved.Source);
+            Assert.True(resolved.HasDistributedDefault);
+            Assert.False(resolved.HasCustomOverride);
+            Assert.True(resolved.MatchedExactKey);
+
+            var s = resolved.Settings;
+            Assert.True(s.VrMode);
+            Assert.Equal(400, s.BitrateMbps);
+            Assert.Equal(0, s.TargetFps);
+            Assert.True(s.FoveatedStreaming);
+            Assert.False(s.Chroma444);
+            Assert.False(s.HudOverlay);
+            Assert.Equal(0.3, s.PeripheralMultiplier, 3);
+            Assert.Equal(1.0, s.FocusMultiplier, 3);
+            Assert.Equal(0.2, s.HorizontalFocusSection, 3);
+            Assert.Equal(0.2, s.VerticalFocusSection, 3);
+            Assert.Null(s.AudioOutputDeviceId);
+            Assert.False(s.AutoApprovePairing);
+
+            var opts = s.ToStreamerOptions();
+            Assert.Equal(400, opts.BitrateMbps);
+            Assert.False(opts.Chroma444);
+            Assert.True(opts.FoveatedStreaming);
+            Assert.Equal(0.3, opts.EffectiveViewSplit.PeripheralScale, 3);
+            Assert.Equal(0.2, opts.EffectiveViewSplit.FocusSectionX, 3);
+            Assert.Equal(0.2, opts.EffectiveViewSplit.FocusSectionY, 3);
+        }
+        finally
+        {
+            var defCopy = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            if (File.Exists(defCopy)) File.SetAttributes(defCopy, FileAttributes.Normal);
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Custom_override_takes_precedence_in_separate_json_and_resets_to_distributed_default()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+            File.SetAttributes(defaultPath, FileAttributes.ReadOnly);
+            var originalDefaultText = File.ReadAllText(defaultPath);
+
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var pfdHint = new ClientDeviceHint(
+                ControllerFamily.PlayForDreamMR, false, "Play For Dream", "PFDM MR", "pfdm", "YVR", "/interaction_profiles/yvr/touch_controller");
+            var questHint = new ClientDeviceHint(
+                ControllerFamily.Quest3, false, "Meta", "Quest 3", "eureka", "Oculus", "/interaction_profiles/oculus/touch_controller");
+
+            var customPfd = store.ResolveForHeadset(pfdHint, out _).Settings with
+            {
+                BitrateMbps = 950,
+                HudOverlay = true,
+            };
+            store.SaveCustomProfile("PlayForDreamMR", customPfd);
+            Assert.True(File.Exists(customPath));
+            Assert.Equal(originalDefaultText, File.ReadAllText(defaultPath));
+
+            // Reload from disk to verify persistence and isolation between headsets.
+            var reloaded = new HeadsetProfileStore(defaultPath, customPath);
+            var pfdResolved = reloaded.ResolveForHeadset(pfdHint, out _);
+            Assert.Equal(HeadsetProfileSource.CustomOverride, pfdResolved.Source);
+            Assert.Equal(950, pfdResolved.Settings.BitrateMbps);
+            Assert.True(pfdResolved.Settings.HudOverlay);
+
+            var questResolved = reloaded.ResolveForHeadset(questHint, out _);
+            Assert.Equal(HeadsetProfileSource.DistributedDefault, questResolved.Source);
+            Assert.Equal(store.ResolveByKey("Quest3").Settings.BitrateMbps, questResolved.Settings.BitrateMbps);
+
+            // The Quest 3 must be untouched by the Play For Dream MR override, so every
+            // setting has to match the distributed profile rather than just the bitrate.
+            Assert.True(questResolved.Settings.ValueEquals(store.ResolveByKey("Quest3").Settings));
+
+            // Reset restores the distributed Play For Dream MR default without editing the default file.
+            Assert.True(reloaded.ResetCustomProfile("PlayForDreamMR"));
+            var resetResolved = reloaded.ResolveForHeadset(pfdHint, out _);
+            Assert.Equal(HeadsetProfileSource.DistributedDefault, resetResolved.Source);
+            Assert.Equal(400, resetResolved.Settings.BitrateMbps);
+            Assert.False(resetResolved.Settings.HudOverlay);
+
+            // Creating and deleting a user-only custom profile works cleanly.
+            reloaded.SaveCustomProfile("Sim Racing", customPfd with { BitrateMbps = 1200 });
+            var customOnly = reloaded.ResolveByKey("Sim Racing");
+            Assert.Equal(HeadsetProfileSource.CustomProfile, customOnly.Source);
+            Assert.False(customOnly.HasDistributedDefault);
+            Assert.Equal(1200, customOnly.Settings.BitrateMbps);
+
+            Assert.True(reloaded.ResetCustomProfile("Sim Racing"));
+            Assert.False(reloaded.HasCustomOverride("Sim Racing"));
+        }
+        finally
+        {
+            var defCopy = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            if (File.Exists(defCopy)) File.SetAttributes(defCopy, FileAttributes.Normal);
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Unknown_headset_falls_back_to_default_profile()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var unknown = new ClientDeviceHint(
+                ControllerFamily.Generic, false, "Acme", "HeadsetX", "hx", "OpenXR", "/interaction_profiles/khr/simple_controller");
+
+            var resolved = store.ResolveForHeadset(unknown, out var key);
+            Assert.Equal("HeadsetX", key);
+            Assert.Equal("Default", resolved.ProfileKey);
+            Assert.False(resolved.MatchedExactKey);
+            Assert.Equal(HeadsetProfileSource.DistributedDefault, resolved.Source);
+            Assert.Equal(store.ResolveByKey(HeadsetProfileStore.DefaultKey).Settings.BitrateMbps, resolved.Settings.BitrateMbps);
+
+            // Every distributed default profile leaves audio output and mic target null so the UI
+            // binds cleanly to index 0 instead of falsely flagging the profile as Modified*.
+            foreach (var profileKey in store.GetProfileKeys())
+            {
+                var p = store.ResolveByKey(profileKey);
+                Assert.Null(p.Settings.AudioOutputDeviceId);
+                Assert.Null(p.Settings.MicTargetDeviceId);
+                Assert.True(p.Settings.ValueEquals(p.Settings with { }));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void GlobalStreamerSettingsStore_persists_LogLevel_independently_from_profiles()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var settingsPath = Path.Combine(tempDir, GlobalStreamerSettingsStore.FileName);
+            var store = new GlobalStreamerSettingsStore(settingsPath);
+            Assert.Equal(StreamerLogLevel.Info, store.Load().LogLevel);
+
+            store.Save(new GlobalStreamerSettings { LogLevel = StreamerLogLevel.Debug });
+
+            var reloaded = new GlobalStreamerSettingsStore(settingsPath);
+            Assert.Equal(StreamerLogLevel.Debug, reloaded.Load().LogLevel);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HostSessionService_SetLogLevel_persists_global_state_and_handles_live_commands()
+    {
+        using var service = new HostSessionService();
+        Assert.Equal(StreamerLogLevel.Info, service.LogLevel);
+        service.SetLogLevel(StreamerLogLevel.Debug);
+        Assert.Equal(StreamerLogLevel.Debug, service.LogLevel);
+        service.ApplyLiveCommand("log info", out _);
+        Assert.Equal(StreamerLogLevel.Info, service.LogLevel);
+    }
+
+    [Fact]
+    public void HostSessionStatus_and_FormatSourceLabel_preserve_resolved_profile_key()
+    {
+        var status = new HostSessionStatus(
+            HostSessionState.Streaming,
+            "Streaming",
+            ResolvedProfileKey: "PlayForDreamMR");
+        Assert.Equal("PlayForDreamMR", status.ResolvedProfileKey);
+        Assert.Equal("Distributed Default", HeadsetProfileStore.FormatSourceLabel(HeadsetProfileSource.DistributedDefault));
+        Assert.Equal("Custom Override", HeadsetProfileStore.FormatSourceLabel(HeadsetProfileSource.CustomOverride));
+        Assert.Equal("Custom Profile", HeadsetProfileStore.FormatSourceLabel(HeadsetProfileSource.CustomProfile));
+    }
+
+    [Fact]
+    public void ComputeAdjustedNetworkRttMs_excludes_pc_game_render_spikes()
+    {
+        var menuNetRtt = StreamerScheduling.ComputeAdjustedNetworkRttMs(feedbackRttMs: 25.5, pcRenderPlusEncodeMs: 2.9);
+        var gameNetRtt = StreamerScheduling.ComputeAdjustedNetworkRttMs(feedbackRttMs: 34.5, pcRenderPlusEncodeMs: 12.1);
+        Assert.InRange(Math.Abs(gameNetRtt - menuNetRtt), 0.0, 0.5);
+
+        var congestedNetRtt = StreamerScheduling.ComputeAdjustedNetworkRttMs(feedbackRttMs: 52.0, pcRenderPlusEncodeMs: 12.1);
+        Assert.True(congestedNetRtt - menuNetRtt > 15.0);
+    }
+}

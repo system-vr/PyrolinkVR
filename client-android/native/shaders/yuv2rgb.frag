@@ -1,0 +1,177 @@
+#version 450
+// YCbCr (planar YUV420, three R8 planes) -> RGB for presentation.
+//
+// Colour maths matches the PC's BgraToNv12Converter exactly: **full-range BT.709 with
+// centre chroma siting**. The streamer converts to full range, so applying limited-range
+// scaling here would shift every value and mis-compare against the desktop viewer.
+//
+// Output is LINEAR. The eye swapchain is an _SRGB format, and the compositor re-encodes
+// whatever the fragment shader writes. Writing the encoded (transfer-function) value
+// directly would apply sRGB twice and come out washed out with crushed contrast. So the
+// shader converts encoded+linear, and the swapchain's store does the encoding.
+//
+// The decoder writes full-range *gamma-encoded* Y/Cb/Cr (it treats them as plain samples,
+// not as a linear-light signal), so the decoded RGB is sRGB-encoded and must be decoded
+// before handing to the sRGB store.
+
+precision mediump int;
+precision highp float;
+
+layout(location = 0) in vec2 v_eye_uv;
+layout(location = 1) in vec2 v_periph_uv;
+layout(location = 2) in vec2 v_focus_uv;
+layout(location = 3) in vec3 v_mono_ray;
+layout(location = 0) out mediump vec4 frag_color;
+
+layout(constant_id = 0) const bool kDualPeriph = false;
+layout(constant_id = 1) const bool kDualFocus = false;
+layout(constant_id = 2) const bool kIsMono = false;
+layout(constant_id = 3) const bool kIsFoveated = false;
+// 0 = full / blend border, 1 = Foveated Streaming peripheral-only, 2 = Foveated Streaming focus-only
+layout(constant_id = 4) const int kPassMode = 0;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D u_plane_y;
+layout(set = 0, binding = 1) uniform mediump sampler2D u_plane_cb;
+layout(set = 0, binding = 2) uniform mediump sampler2D u_plane_cr;
+layout(set = 0, binding = 3) uniform mediump sampler2D u_focus_y;
+layout(set = 0, binding = 4) uniform mediump sampler2D u_focus_cb;
+layout(set = 0, binding = 5) uniform mediump sampler2D u_focus_cr;
+
+// Full-range BT.709 inverse matrix (Kr = 0.2126, Kb = 0.0722) with chroma zero-point bias folded in.
+const mediump mat3 kYuvToRgb = mat3(
+    vec3(1.0,        1.0,        1.0),
+    vec3(0.0,       -0.13397432 / 0.7152, 1.8556),
+    vec3(1.5748,    -0.33480248 / 0.7152, 0.0));
+const mediump vec3 kYuvBias = kYuvToRgb * vec3(0.0, -128.0 / 255.0, -128.0 / 255.0);
+
+// Fast branchless sRGB->linear polynomial (3 FMAs vs pow(2.4) SFU ops across 27M px/frame).
+mediump vec3 srgb_to_linear(mediump vec3 c) {
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+layout(push_constant) uniform Region {
+    vec2 periph_offset;
+    vec2 periph_scale;
+    vec2 focus_offset;
+    vec2 focus_scale;
+    vec4 basis_c;
+    vec4 basis_rx;
+    vec4 basis_ry;
+    vec4 mono_eye_dist;
+    vec4 mono_inv_half;
+} region;
+
+mediump float sample_sharpened_y(mediump sampler2D tex, vec2 uv, mediump float k) {
+    mediump float c = texture(tex, uv).r;
+    if (k <= 0.001) return c;
+    vec2 step_uv = 1.0 / vec2(textureSize(tex, 0));
+    mediump float n = texture(tex, uv + vec2(0.0, -step_uv.y)).r;
+    mediump float s = texture(tex, uv + vec2(0.0,  step_uv.y)).r;
+    mediump float e = texture(tex, uv + vec2( step_uv.x, 0.0)).r;
+    mediump float w = texture(tex, uv + vec2(-step_uv.x, 0.0)).r;
+    mediump float lo = min(c, min(min(n, s), min(e, w)));
+    mediump float hi = max(c, max(max(n, s), max(e, w)));
+    mediump float detail = 4.0 * c - (n + s + e + w);
+    return clamp(c + k * detail, lo, hi);
+}
+
+mediump vec3 sample_yuv_periph(vec2 uv) {
+    // Scale-aware peripheral sharpening (0 at <=0.35x, ramping up to base k at >=0.70x)
+    // avoids amplifying low-resolution peripheral aliasing and temporal shimmer.
+    mediump float k_periph = region.basis_c.w;
+    mediump float y = sample_sharpened_y(u_plane_y, uv, k_periph);
+    if (kDualPeriph) {
+        mediump vec2 cbcr = texture(u_plane_cb, uv).rg;
+        return clamp(kYuvToRgb * vec3(y, cbcr.x, cbcr.y) + kYuvBias, 0.0, 1.0);
+    }
+    mediump vec3 ycc = vec3(y, texture(u_plane_cb, uv).r, texture(u_plane_cr, uv).r);
+    return clamp(kYuvToRgb * ycc + kYuvBias, 0.0, 1.0);
+}
+
+mediump vec3 sample_yuv_focus(vec2 uv) {
+    mediump float y = sample_sharpened_y(u_focus_y, uv, region.mono_inv_half.w);
+    if (kDualFocus) {
+        mediump vec2 cbcr = texture(u_focus_cb, uv).rg;
+        return clamp(kYuvToRgb * vec3(y, cbcr.x, cbcr.y) + kYuvBias, 0.0, 1.0);
+    }
+    mediump vec3 ycc = vec3(y, texture(u_focus_cb, uv).r, texture(u_focus_cr, uv).r);
+    return clamp(kYuvToRgb * ycc + kYuvBias, 0.0, 1.0);
+}
+
+mediump vec4 apply_white_fade(mediump vec3 linear_rgb) {
+    mediump float wf = region.mono_inv_half.z;
+    if (wf > 0.001) {
+        linear_rgb = mix(linear_rgb, vec3(1.0), clamp(wf, 0.0, 1.0));
+    }
+    // True triangular-PDF interleaved-gradient dither (~0.5 LSB in darks, zero SFU sqrt) breaks up 8-bit OLED banding.
+    float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 9.0), vec2(0.06711056, 0.00583715))));
+    mediump float dither = (ign1 + ign2 - 1.0) * (1.0 / 255.0);
+    linear_rgb = max(linear_rgb + dither * (0.08 + 0.50 * linear_rgb), vec3(0.0));
+    return vec4(linear_rgb, 1.0);
+}
+
+void main() {
+    if (kIsMono) {
+        if (v_mono_ray.z >= -1e-4) {
+            frag_color = apply_white_fade(vec3(0.008, 0.010, 0.014));
+            return;
+        }
+        float t = (-region.mono_eye_dist.w - region.mono_eye_dist.z) / v_mono_ray.z;
+        if (t <= 0.0) {
+            frag_color = apply_white_fade(vec3(0.008, 0.010, 0.014));
+            return;
+        }
+        vec2 hit = region.mono_eye_dist.xy + t * v_mono_ray.xy;
+        vec2 screen_uv = vec2(hit.x * region.mono_inv_half.x + 0.5,
+                              0.5 - hit.y * region.mono_inv_half.y);
+        if (screen_uv.x < 0.0 || screen_uv.x > 1.0 || screen_uv.y < 0.0 || screen_uv.y > 1.0) {
+            frag_color = apply_white_fade(vec3(0.008, 0.010, 0.014));
+            return;
+        }
+        vec2 muv = region.periph_offset + screen_uv * region.periph_scale;
+        mediump vec3 mrgb = sample_yuv_periph(muv);
+        frag_color = apply_white_fade(srgb_to_linear(mrgb));
+        return;
+    }
+
+    if (kIsFoveated) {
+        if (kPassMode == 1) {
+            mediump vec3 rgb = sample_yuv_periph(v_periph_uv);
+            frag_color = apply_white_fade(srgb_to_linear(rgb));
+            return;
+        }
+        if (kPassMode == 2) {
+            mediump vec3 rgb = sample_yuv_focus(v_focus_uv);
+            frag_color = apply_white_fade(srgb_to_linear(rgb));
+            return;
+        }
+        if (kPassMode == 3) {
+            mediump vec3 focus_rgb = sample_yuv_focus(v_eye_uv);
+            mediump float edge = min(min(v_eye_uv.x, 1.0 - v_eye_uv.x), min(v_eye_uv.y, 1.0 - v_eye_uv.y));
+            mediump float alpha = smoothstep(0.0, 0.04, edge);
+            mediump vec4 out_col = apply_white_fade(srgb_to_linear(focus_rgb));
+            frag_color = vec4(out_col.rgb, alpha);
+            return;
+        }
+        mediump float edge = min(min(v_focus_uv.x, 1.0 - v_focus_uv.x), min(v_focus_uv.y, 1.0 - v_focus_uv.y));
+        if (edge >= 0.0) {
+            mediump vec3 focus_rgb = sample_yuv_focus(v_focus_uv);
+            if (edge >= 0.03) {
+                frag_color = apply_white_fade(srgb_to_linear(focus_rgb));
+                return;
+            }
+            mediump vec3 periph_rgb = sample_yuv_periph(v_periph_uv);
+            mediump float alpha = smoothstep(0.0, 0.03, edge);
+            frag_color = apply_white_fade(mix(srgb_to_linear(periph_rgb), srgb_to_linear(focus_rgb), alpha));
+            return;
+        }
+        mediump vec3 rgb = sample_yuv_periph(v_periph_uv);
+        frag_color = apply_white_fade(srgb_to_linear(rgb));
+        return;
+    }
+
+    vec2 puv = clamp(v_periph_uv, region.periph_offset, region.periph_offset + region.periph_scale);
+    mediump vec3 rgb = sample_yuv_periph(puv);
+    frag_color = apply_white_fade(srgb_to_linear(rgb));
+}

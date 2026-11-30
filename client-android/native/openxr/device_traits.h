@@ -1,0 +1,40 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace pyrolinkvr {
+
+struct DeviceTraits {
+    std::string manufacturer;
+    std::string model;
+    std::string device;
+    std::string pico_model;
+    std::string runtime_name;
+    std::string system_name;
+    std::string controller_family = "Generic";
+    std::string active_interaction_profile;
+
+    bool is_yvr_runtime = false;
+    bool allow_fdm_foveation = true;
+    bool bind_simple_controller = true;
+    bool prefer_stage_space = false;
+    uint32_t swapchain_floor_w = 2560;
+    uint32_t swapchain_floor_h = 2688;
+    std::vector<std::string> interaction_profiles;
+};
+
+DeviceTraits DetectDeviceTraits(
+    const std::string& manufacturer,
+    const std::string& model,
+    const std::string& device,
+    const std::string& pico_model,
+    const std::string& runtime_name,
+    const std::string& system_name);
+
+DeviceTraits ReadLocalDeviceTraits(
+    const std::string& runtime_name = "",
+    const std::string& system_name = "");
+
+} // namespace pyrolinkvr

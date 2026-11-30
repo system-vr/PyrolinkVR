@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>14</LangVersion>
+    <RootNamespace>PyrolinkVR.Transport</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+      <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+    </ItemGroup>
+    <ItemGroup>
+      <!-- The Channel enum lives in the protocol library so both ends share it. -->
+      <ProjectReference Include="..\..\protocol\csharp\PyrolinkVR.Protocol\PyrolinkVR.Protocol.csproj" />
+    </ItemGroup>
+</Project>

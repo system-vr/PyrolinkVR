@@ -1,0 +1,49 @@
+# Adreno 740 payload path: force SSBO instead of texel buffers
+#
+# Symptom (Quest 3 / PFD MR / Galaxy XR): horizontal grey bands at Y ~= 0.5 in the decoded
+# picture, repeating every 1024 full-res rows, with the second 512-row half of each period
+# blank while detail edges survive. Only the compute path shows it; the fragment path does not.
+#
+# Cause: WaveletBuffers::init() promotes payload reads to texel buffers on Qualcomm whenever
+# storageBuffer16BitAccess is present. That is true on Adreno 740, so the decoder reads payload
+# rows through a texel buffer and misreads them past row 512 of each 1024-row span.
+#
+# The identical symptom -- "blanks rows 512-1024 on Adreno 740" -- has been
+# observed before on the same GPU and fixed with PYROWAVE_FORCE_SSBO=1,
+# i.e. use_readonly_texel_buffer = false.
+#
+# This patch is deliberately separate from 0003-cdf53-v2 so the two concerns stay
+# distinguishable: 0003 adds Decoder V2, this one fixes the payload read path it depends on.
+#
+# PYROWAVE_ALLOW_TEXEL_BUFFERS=1 restores the old behaviour for A/B testing.
+diff --git a/pyrowave_common.cpp b/pyrowave_common.cpp
+index eda412c..7c3d1f4 100644
+--- a/pyrowave_common.cpp
++++ b/pyrowave_common.cpp
+@@ -278,12 +278,26 @@ bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsam
+ 		}
+ 	}
+ 
+ 	if (use_readonly_texel_buffer)
+ 		LOGI("Using texel buffers instead of SSBO.\n");
+ 
++	// Adreno 740 (Quest 3, PFD MR, Galaxy XR) blanks 512-row bands of the decoded picture on
++	// the compute path when payloads are read through texel buffers; the same symptom
++	// ("blanks rows 512-1024 on Adreno 740") has been fixed before by forcing the SSBO
++	// payload path. The vendor allowlist above *enables*
++	// texel buffers for Qualcomm whenever storageBuffer16BitAccess is present, which it is on
++	// every one of these devices, so the decoder takes the broken path by default.
++	// PYROWAVE_ALLOW_TEXEL_BUFFERS restores it for A/B testing without a rebuild.
++	if (device->get_device_features().driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&
++	    !getenv("PYROWAVE_ALLOW_TEXEL_BUFFERS"))
++	{
++		use_readonly_texel_buffer = false;
++		LOGI("Qualcomm: forcing SSBO payload path (Adreno 740 texel-buffer row bug).\n");
++	}
++
+ 	shaders = Shaders<>(*device, layout, [this](const char *, const char *env) {
+ 		if (strcmp(env, "FP16") == 0)
+ 			return device->get_device_features().vk12_features.shaderFloat16 ? 1 : 0;
+ 		return 0;
+ 	});
+ 

@@ -1,0 +1,91 @@
+#pragma once
+
+#include "vr_math.h"
+
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <mutex>
+
+namespace pyrolinkvr::bridge {
+
+constexpr uint64_t kUniverseId = 47310;
+
+struct PoseState {
+    ControllerState left;
+    ControllerState right;
+    std::atomic<uint64_t> id{0};
+    std::mutex mutex;
+    std::condition_variable arrived;
+    vr::HmdQuaternion_t orientation = {1, 0, 0, 0};
+    double position[3] = {0, 1.6, 0};
+    double linear_velocity[3] = {};
+    double angular_velocity[3] = {};
+    float fov[4] = {};
+    float fov2[4] = {};
+    bool have_fov = false;
+    float eye_left[3] = {};
+    float eye_right[3] = {};
+    vr::HmdQuaternion_t eye_left_rot{1, 0, 0, 0};
+    vr::HmdQuaternion_t eye_right_rot{1, 0, 0, 0};
+    bool have_eyes = false;
+    EyeReprojParams reproj[2] = {};
+    float refresh_hz = 0.0f;
+    float phase_err_ms = 0.0f;
+    uint32_t phase_seq = 0;
+    bool debug_log = false;
+    std::atomic<bool> scene_changed{false};
+    std::atomic<uint64_t> last_vsync_us{0};
+    std::atomic<uint64_t> latest_recv_us{0};
+
+    struct PoseEntry {
+        vr::HmdQuaternion_t rot{1, 0, 0, 0};
+        double pos[3] = {0, 0, 0};
+        uint64_t recv_us = 0;
+    };
+    std::map<uint64_t, PoseEntry> history;
+
+    void remember(uint64_t pose_id, const vr::HmdQuaternion_t& rotation, const double p[3], uint64_t recv_us = 0) {
+        if (!history.empty() && pose_id < history.rbegin()->first) {
+            history.clear();
+        }
+        PoseEntry e;
+        e.rot = rotation;
+        for (int i = 0; i < 3; ++i) e.pos[i] = p[i];
+        e.recv_us = recv_us;
+        history[pose_id] = e;
+        while (history.size() > 256) history.erase(history.begin());
+    }
+
+    uint64_t recv_us_for(uint64_t pose_id) const {
+        auto it = history.find(pose_id);
+        return it != history.end() ? it->second.recv_us : 0;
+    }
+
+    uint64_t best_match(const vr::HmdQuaternion_t& rotation, const double p[3]) const {
+        uint64_t best = 0;
+        double best_distance = 1e9;
+        for (auto it = history.rbegin(); it != history.rend(); ++it) {
+            const vr::HmdQuaternion_t& q = it->second.rot;
+            const double d_pos = std::abs(q.w - rotation.w) + std::abs(q.x - rotation.x) +
+                                 std::abs(q.y - rotation.y) + std::abs(q.z - rotation.z);
+            const double d_neg = std::abs(q.w + rotation.w) + std::abs(q.x + rotation.x) +
+                                 std::abs(q.y + rotation.y) + std::abs(q.z + rotation.z);
+            const double q_dist = std::min(d_pos, d_neg);
+            const double p_dist = 0.25 * (std::abs(it->second.pos[0] - p[0]) +
+                                          std::abs(it->second.pos[1] - p[1]) +
+                                          std::abs(it->second.pos[2] - p[2]));
+            const double distance = q_dist + p_dist;
+            if (distance < best_distance) {
+                best_distance = distance;
+                best = it->first;
+                if (best_distance < 1e-4) break;
+            }
+        }
+        return best_distance < 0.05 ? best : 0;
+    }
+};
+
+} // namespace pyrolinkvr::bridge
