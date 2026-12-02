@@ -879,6 +879,78 @@ public class GpuEncodeTests
         Assert.True(psnr >= 35.0, $"Expected PSNR >= 35 dB, got {psnr:F2} dB (base={baseFrame.TotalBytes} B -> tuned={tunedFrame.TotalBytes} B)");
     }
 
+    [Fact]
+    public async System.Threading.Tasks.Task Batch_encode_parallel_prepared_packetize_matches_sequential()
+    {
+        using var device = CreateGpuDeviceOrLog();
+        if (device is null) return;
+
+        const int w = 256, h = 256, cap = 80_000, boundary = 1368;
+        var bgra = new byte[w * 2 * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w * 2; x++)
+            {
+                int i = (y * w * 2 + x) * 4;
+                bgra[i] = (byte)((x * 3 + y) & 0xFF);
+                bgra[i + 1] = (byte)((x + y * 5) & 0xFF);
+                bgra[i + 2] = (byte)((x * 7 ^ y * 3) & 0xFF);
+                bgra[i + 3] = 255;
+            }
+
+        using var canvas = GpuCanvas.UploadBgra(device, w * 2, h, bgra);
+        using var encL = CodecEncoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, PyrowaveWavelet.Cdf53);
+        using var encR = CodecEncoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, PyrowaveWavelet.Cdf53);
+
+        var seqL = new byte[cap];
+        var seqR = new byte[cap];
+        var batch = new CodecEncoder.GpuViewBatchItem[]
+        {
+            new(encL, 0, 0, cap, w, h),
+            new(encR, w, 0, cap, w, h),
+        };
+        CodecEncoder.StartEncodeGpuViewBatch(canvas, batch);
+        var seqLenL = encL.FinishPacketizeInto(cap, boundary, seqL, 0);
+        var seqLenR = encR.FinishPacketizeInto(cap, boundary, seqR, 0);
+        Assert.True(seqLenL > 0 && seqLenR > 0);
+
+        // Decode sequential reference frames to compare decoded pixels (packet headers contain
+        // a per-frame sequence counter so raw bytes differ across frames while pixels match).
+        byte[] DecodeBytes(byte[] data, int len)
+        {
+            using var dec = CodecDecoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
+            dec.SetCdf53V2(3);
+            dec.PushPacket(data.AsSpan(0, len));
+            Assert.True(dec.IsFrameReady());
+            var yOut = new byte[w * h];
+            dec.Decode(yOut, new byte[w * h / 4], new byte[w * h / 4]);
+            return yOut;
+        }
+
+        var refYL = DecodeBytes(seqL, seqLenL);
+        var refYR = DecodeBytes(seqR, seqLenR);
+
+        var parL = new byte[cap];
+        var parR = new byte[cap];
+        for (int iter = 0; iter < 12; iter++)
+        {
+            CodecEncoder.StartEncodeGpuViewBatch(canvas, batch);
+            var nL = encL.WaitAndPreparePacketize(boundary);
+            var nR = encR.WaitAndPreparePacketize(boundary);
+            int lenL = 0, lenR = 0;
+            var taskR = System.Threading.Tasks.Task.Run(() => lenR = encR.PacketizePreparedInto(nR, cap, boundary, parR, 0));
+            lenL = encL.PacketizePreparedInto(nL, cap, boundary, parL, 0);
+            await taskR;
+
+            Assert.Equal(seqLenL, lenL);
+            Assert.Equal(seqLenR, lenR);
+            if (iter == 0 || iter == 11)
+            {
+                Assert.True(refYL.AsSpan().SequenceEqual(DecodeBytes(parL, lenL)), $"Left decoded pixels mismatch on iter {iter}");
+                Assert.True(refYR.AsSpan().SequenceEqual(DecodeBytes(parR, lenR)), $"Right decoded pixels mismatch on iter {iter}");
+            }
+        }
+    }
+
     private static void PushAll(CodecDecoder decoder, EncodedFrame frame)
     {
         foreach (var packet in frame.Packets)

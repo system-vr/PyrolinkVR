@@ -800,7 +800,9 @@ public sealed class HostSessionService : IDisposable
 
                 if (options.Source == FrameSource.Vr)
                 {
-                    var pcTotal = gMs + dMs + hMs + capMs + convMs + encMs + sMs;
+                    // Encode+send run asynchronously in parallel with capture's wait for the next VR
+                    // frame, so omit inter-frame idle cap wait from PC total to avoid double-counting.
+                    var pcTotal = gMs + dMs + hMs + convMs + encMs + sMs;
                     EmitLog(
                         $"        game {gMs:F1}  driver {dMs:F1}  wait {hMs:F1}  " +
                         $"cap {capMs:F1}  conv {convMs:F1}  enc {encMs:F1}  send {sMs:F1} ms" +

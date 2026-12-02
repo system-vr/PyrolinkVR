@@ -68,11 +68,15 @@ public sealed class CodecDevice : IDisposable
         /// behind the encoder. Use only on encode-only devices (not devices shared with a
         /// fragment-path <see cref="CodecDecoder"/>, which requires a graphics queue).
         /// </param>
+        /// <param name="deviceLuid">
+        /// Optional 8-byte DXGI adapter LUID to select a specific GPU (for example, a dedicated
+        /// secondary encoder GPU or iGPU). Pass null to use the default adapter.
+        /// </param>
         /// <exception cref="PyrowaveException">
         /// <see cref="PyrowaveResult.ErrorNoVulkan"/> when either the codec or the loader
         /// cannot provide what the GPU path needs.
         /// </exception>
-        public static CodecDevice CreateForGpuEncoding(bool preferAsyncCompute = false)
+        public static unsafe CodecDevice CreateForGpuEncoding(bool preferAsyncCompute = false, byte[]? deviceLuid = null)
         {
             TryUseBuildTreeOutput();
             Vulkan.EnsureLoaded();
@@ -81,14 +85,30 @@ public sealed class CodecDevice : IDisposable
                     PyrowaveResult.ErrorNoVulkan,
                     "GPU encoding needs the Vulkan loader: " + Vulkan.UnavailableReason);
 
-            // MEDIUM avoids requiring elevated privileges on Linux; callers that only encode
-            // (e.g. BringUpStreamer) opt into VK_QUEUE_COMPUTE_BIT to move wavelet encoding
-            // onto the Async Compute queue and avoid contending with VR game graphics queues.
+            if (deviceLuid is not null && deviceLuid.Length != 8)
+                throw new ArgumentException("DXGI device LUID must be exactly 8 bytes.", nameof(deviceLuid));
+
+            // On Windows, prefer VK_QUEUE_GLOBAL_PRIORITY_HIGH for encode-only Async Compute
+            // devices so wavelet dispatches preempt/interleave ahead of heavy VR game graphics
+            // queues, falling back to MEDIUM if the WDDM driver declines elevated priority.
+            // Linux stays at MEDIUM to avoid requiring CAP_SYS_NICE.
             const int VkQueueGlobalPriorityMedium = 0x100;
+            const int VkQueueGlobalPriorityHigh = 0x200;
             const uint VkQueueComputeBit = 0x00000002u;
-            NativeCheck.ThrowIfFailed(
-                NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, 0, VkQueueGlobalPriorityMedium, out var handle),
-                "pyrowave_create_device_by_compat2");
+            nint handle = 0;
+            var rc = -1;
+            fixed (byte* luidPtr = deviceLuid)
+            {
+                var luidArg = deviceLuid is not null ? (nint)luidPtr : 0;
+                if (preferAsyncCompute && OperatingSystem.IsWindows())
+                    rc = NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, luidArg, VkQueueGlobalPriorityHigh, out handle);
+                if (rc != 0 || handle == 0)
+                {
+                    NativeCheck.ThrowIfFailed(
+                        NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, luidArg, VkQueueGlobalPriorityMedium, out handle),
+                        "pyrowave_create_device_by_compat2");
+                }
+            }
             if (handle == 0)
                 throw new PyrowaveException(PyrowaveResult.ErrorGeneric, "pyrowave_create_device_by_compat2 returned a null device");
             if (preferAsyncCompute)
@@ -112,6 +132,19 @@ public sealed class CodecDevice : IDisposable
 
         /// <summary>Vulkan physical device name, when GPU encoding is active.</summary>
         public string? GpuDeviceName => _gpu?.DeviceName;
+
+        /// <summary>Granted Vulkan compute-queue global priority (<c>VkQueueGlobalPriority</c>).</summary>
+        public int GlobalComputePriority => NativeMethods.DeviceGetGlobalPriority(Handle);
+
+        /// <summary>Human-readable label for <see cref="GlobalComputePriority"/>.</summary>
+        public string GlobalComputePriorityName => GlobalComputePriority switch
+        {
+            0x400 => "REALTIME",
+            0x200 => "HIGH",
+            0x100 => "MEDIUM",
+            0x080 => "LOW",
+            var other => $"0x{other:X}",
+        };
 
         /// <summary>The GPU context, or null for a CPU-only device.</summary>
         internal GpuContext Gpu => _gpu ?? throw new InvalidOperationException(
@@ -343,6 +376,13 @@ public sealed class GpuExternalFence : IDisposable
     }
 
     internal ulong Semaphore => _disposed ? 0 : _semaphore;
+
+    /// <summary>
+    /// Waits on the host for this timeline semaphore to reach at least <paramref name="value"/>.
+    /// Returns true if the semaphore reached the target value before <paramref name="timeoutNs"/>.
+    /// </summary>
+    public bool Wait(ulong value, ulong timeoutNs = 50_000_000)
+        => !_disposed && _semaphore != 0 && _context.WaitTimelineSemaphore(_semaphore, value, timeoutNs);
 
     public void Dispose()
     {

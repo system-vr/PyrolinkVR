@@ -230,4 +230,33 @@ public class MotionBitrateTests
         Assert.Equal((ushort)1024, h420);
         Assert.False(is444Off);
     }
+
+    [Fact]
+    public void PcGpuLoadGovernor_StepsPeripheralAndDisablesChroma444UnderSustainedLoad()
+    {
+        // High PC GPU encode time reduces target peripheral scale even when bandwidth is plentiful.
+        var encCapped1 = StreamerScheduling.ComputeTargetDynamicPeripheralScale(
+            500.0, 1.0, 80, 5156, 5120, 1030, 1024, 0.50, gpuEncodeMs: 7.5);
+        Assert.Equal(0.45, encCapped1, 3);
+        var encCapped2 = StreamerScheduling.ComputeTargetDynamicPeripheralScale(
+            500.0, 1.0, 80, 5156, 5120, 1030, 1024, 0.50, gpuEncodeMs: 10.5);
+        Assert.Equal(0.40, encCapped2, 3);
+
+        // Hysteresis: sustained overload latches pcGpuOverloaded after 2s and disables 4:4:4 focus.
+        double ema = 0.0, overHold = 0.0, recHold = 0.0;
+        bool overloaded = false;
+        bool fastLinear = false;
+        for (int i = 0; i < 80 * 3; i++) // 3s at 80 Hz with 8 ms encode + 11 ms game GPU
+            fastLinear = StreamerScheduling.UpdatePcGpuLoadState(8.0, 11.0, 80, 1.0 / 80.0, ref ema, ref overHold, ref recHold, ref overloaded);
+        Assert.True(fastLinear);
+        Assert.True(overloaded);
+        Assert.False(StreamerScheduling.ShouldEnableFocusChroma444(true, 450.0, pcGpuOverloaded: overloaded));
+
+        // Sustained clean load for 12s clears overload and restores 4:4:4 eligibility.
+        for (int i = 0; i < 80 * 12; i++)
+            fastLinear = StreamerScheduling.UpdatePcGpuLoadState(2.0, 5.0, 80, 1.0 / 80.0, ref ema, ref overHold, ref recHold, ref overloaded);
+        Assert.False(overloaded);
+        Assert.False(fastLinear);
+        Assert.True(StreamerScheduling.ShouldEnableFocusChroma444(true, 450.0, pcGpuOverloaded: overloaded));
+    }
 }

@@ -310,6 +310,44 @@ internal sealed unsafe class GpuContext : IDisposable
             Vulkan.vkDestroyBuffer(_device, buffer, 0);
     }
 
+    private nint _vkWaitSemaphoresPtr;
+    private bool _vkWaitSemaphoresResolved;
+
+    internal bool WaitTimelineSemaphore(ulong semaphore, ulong value, ulong timeoutNs = 50_000_000)
+    {
+        if (_disposed || _device == 0 || semaphore == 0)
+            return false;
+
+        if (!_vkWaitSemaphoresResolved)
+        {
+            nint fnPtr;
+            fixed (byte* procName = "vkWaitSemaphores\0"u8)
+                fnPtr = Vulkan.vkGetDeviceProcAddr(_device, procName);
+            if (fnPtr == 0)
+            {
+                fixed (byte* procName = "vkWaitSemaphoresKHR\0"u8)
+                    fnPtr = Vulkan.vkGetDeviceProcAddr(_device, procName);
+            }
+            _vkWaitSemaphoresPtr = fnPtr;
+            _vkWaitSemaphoresResolved = true;
+        }
+        if (_vkWaitSemaphoresPtr == 0)
+            return false;
+
+        var waitFn = (delegate* unmanaged<nint, Vulkan.VkSemaphoreWaitInfo*, ulong, int>)_vkWaitSemaphoresPtr;
+        var sem = semaphore;
+        var val = value;
+        var info = new Vulkan.VkSemaphoreWaitInfo
+        {
+            SType = Vulkan.VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+            Flags = 0,
+            SemaphoreCount = 1,
+            PSemaphores = &sem,
+            PValues = &val,
+        };
+        return waitFn(_device, &info, timeoutNs) == Vulkan.VK_SUCCESS;
+    }
+
     internal void DestroySemaphore(ulong semaphore)
     {
         if (semaphore != 0 && !_disposed)

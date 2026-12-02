@@ -547,7 +547,8 @@ public static class StreamerScheduling
         double userMaxScale,
         double gpuDecodeMs = 0.0,
         uint decodeRepeats = 0,
-        int decodeEscalationSteps = 0)
+        int decodeEscalationSteps = 0,
+        double gpuEncodeMs = 0.0)
     {
         var maxScale = Math.Clamp(userMaxScale, DynamicPeriphMinScale, 1.0);
         if (!double.IsFinite(baseMbps) || baseMbps <= 0.0 || targetFps <= 0 || eyeWidth <= 0 || eyeHeight <= 0)
@@ -573,18 +574,27 @@ public static class StreamerScheduling
                 bppTarget = Math.Clamp(Math.Round(Math.Round(idealScale / DynamicPeriphStepSize) * DynamicPeriphStepSize, 2), DynamicPeriphMinScale, maxScale);
         }
 
-        // Close the headset GPU decode-time loop with latched escalation (up to 3 steps).
+        // Close both the headset GPU decode-time loop and the PC GPU encode-time loop.
         var periodMs = 1000.0 / Math.Max(30, targetFps);
-        var activeSteps = Math.Clamp(decodeEscalationSteps, 0, 3);
-        if (activeSteps == 0 && double.IsFinite(gpuDecodeMs) && gpuDecodeMs > 0.0 &&
+        var decodeSteps = Math.Clamp(decodeEscalationSteps, 0, 3);
+        if (decodeSteps == 0 && double.IsFinite(gpuDecodeMs) && gpuDecodeMs > 0.0 &&
             ((gpuDecodeMs > periodMs * 0.58 && decodeRepeats > 0) || gpuDecodeMs > periodMs * 0.72))
         {
-            activeSteps = 1;
+            decodeSteps = 1;
         }
+        var encodeSteps = 0;
+        if (double.IsFinite(gpuEncodeMs) && gpuEncodeMs > 0.0)
+        {
+            if (gpuEncodeMs > periodMs * 0.78)
+                encodeSteps = 2;
+            else if (gpuEncodeMs > periodMs * 0.55)
+                encodeSteps = 1;
+        }
+        var activeSteps = Math.Clamp(Math.Max(decodeSteps, encodeSteps), 0, 3);
         if (activeSteps > 0)
         {
-            var decodeCap = Math.Round(Math.Max(DynamicPeriphMinScale, bppTarget - activeSteps * DynamicPeriphStepSize), 2);
-            return Math.Min(bppTarget, decodeCap);
+            var loadCap = Math.Round(Math.Max(DynamicPeriphMinScale, bppTarget - activeSteps * DynamicPeriphStepSize), 2);
+            return Math.Min(bppTarget, loadCap);
         }
         return bppTarget;
     }
@@ -670,11 +680,84 @@ public static class StreamerScheduling
     }
 
     /// <summary>
-    /// Budget-conditioned Focus 4:4:4 policy: honors 4:4:4 only when the configured bitrate can
-    /// carry full-chroma focus without starving luma detail (>= 320 Mbps).
+    /// Tracks smoothed PC GPU encode load with hysteresis so sustained GPU contention can
+    /// step down focus chroma (4:4:4 -> 4:2:0) without flapping, while returning an instant
+    /// per-frame signal for zero-reallocation peripheral linear-scaler fallback.
     /// </summary>
-    public static bool ShouldEnableFocusChroma444(bool requestedChroma444, double configuredBitrateMbps)
-        => requestedChroma444 && (!double.IsFinite(configuredBitrateMbps) || configuredBitrateMbps >= 320.0);
+    public static bool UpdatePcGpuLoadState(
+        double sampleEncodeMs,
+        double gameGpuMs,
+        int targetFps,
+        double dtSec,
+        ref double encodeEmaMs,
+        ref double overloadHoldSec,
+        ref double recoveryHoldSec,
+        ref bool pcGpuOverloaded)
+    {
+        var periodMs = 1000.0 / Math.Max(30, targetFps);
+        var dt = Math.Clamp(dtSec, 0.0, 0.25);
+        if (double.IsFinite(sampleEncodeMs) && sampleEncodeMs > 0.0)
+        {
+            encodeEmaMs = encodeEmaMs <= 0.0
+                ? sampleEncodeMs
+                : encodeEmaMs + (sampleEncodeMs - encodeEmaMs) * 0.15;
+        }
+
+        var gameHot = double.IsFinite(gameGpuMs) && gameGpuMs > periodMs * 0.85;
+        var highNow = encodeEmaMs > periodMs * 0.50 || (gameHot && encodeEmaMs > periodMs * 0.35);
+        var cleanNow = encodeEmaMs < periodMs * 0.32 && (!double.IsFinite(gameGpuMs) || gameGpuMs < periodMs * 0.75);
+
+        if (!pcGpuOverloaded)
+        {
+            recoveryHoldSec = 0.0;
+            if (highNow)
+            {
+                overloadHoldSec += dt;
+                if (overloadHoldSec >= 2.0)
+                {
+                    pcGpuOverloaded = true;
+                    overloadHoldSec = 0.0;
+                }
+            }
+            else
+            {
+                overloadHoldSec = Math.Max(0.0, overloadHoldSec - dt);
+            }
+        }
+        else
+        {
+            overloadHoldSec = 0.0;
+            if (cleanNow)
+            {
+                recoveryHoldSec += dt;
+                if (recoveryHoldSec >= 10.0)
+                {
+                    pcGpuOverloaded = false;
+                    recoveryHoldSec = 0.0;
+                }
+            }
+            else
+            {
+                recoveryHoldSec = 0.0;
+            }
+        }
+
+        // Fast-linear peripheral scaler is zero-cost to toggle per frame, so engage slightly earlier.
+        return pcGpuOverloaded || encodeEmaMs > periodMs * 0.42 || (gameHot && encodeEmaMs > periodMs * 0.28);
+    }
+
+    /// <summary>
+    /// Budget- and load-conditioned Focus 4:4:4 policy: honors 4:4:4 only when the configured
+    /// bitrate can carry full-chroma focus without starving luma detail (>= 320 Mbps) and the
+    /// PC GPU is not in sustained encode overload.
+    /// </summary>
+    public static bool ShouldEnableFocusChroma444(
+        bool requestedChroma444,
+        double configuredBitrateMbps,
+        bool pcGpuOverloaded = false)
+        => requestedChroma444 &&
+           !pcGpuOverloaded &&
+           (!double.IsFinite(configuredBitrateMbps) || configuredBitrateMbps >= 320.0);
 
     /// <summary>
     /// Applies the motion scale to the base bitrate while respecting the VR quality floor.

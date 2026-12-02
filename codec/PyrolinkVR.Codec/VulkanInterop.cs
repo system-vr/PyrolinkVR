@@ -137,6 +137,7 @@ internal static unsafe class Vulkan
     internal const uint VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14;
     internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO = 1000207002;
     internal const uint VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO = 1000207003;
+    internal const uint VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO = 1000207004;
     internal const uint VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR = 1000078000;
     internal const int VK_SEMAPHORE_TYPE_TIMELINE = 1;
     internal const uint VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT = 0x00000008;
@@ -542,5 +543,15 @@ internal static unsafe class Vulkan
         public nint PWaitSemaphoreValues;
         public uint SignalSemaphoreValueCount;
         public nint PSignalSemaphoreValues;
+    }
+
+    internal struct VkSemaphoreWaitInfo
+    {
+        public uint SType;
+        public nint PNext;
+        public uint Flags;
+        public uint SemaphoreCount;
+        public ulong* PSemaphores;
+        public ulong* PValues;
     }
 }

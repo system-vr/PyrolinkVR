@@ -1,6 +1,6 @@
-# Staged <=2x anti-aliased Hann-windowed sinc downscale for deep VR peripheral scales (>2x) + sinc warmup
+# Staged <=2x anti-aliased downscale (bilinear 2x box Stage 1 + 8-tap Hann-windowed sinc Stage 2 Y, interleaved L+R) + sinc warmup
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
-index 6196417..be9a39b 100644
+index 6196417..01d2f6a 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
 @@ -946,6 +946,10 @@ struct pyrowave_encoder_opaque
@@ -14,39 +14,43 @@ index 6196417..be9a39b 100644
  	VideoScaler scaler;
  	CachedScaledView scaled_view_cache[4];
  	int scaled_view_next = 0;
-@@ -1325,6 +1329,110 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
+@@ -1325,6 +1329,159 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
  	return pyrowave_encoder_encode_gpu_synchronous_inner(encoder, acquire, release, views, rate_control);
  }
  
-+static void rescale_rgb_to_ycbcr_staged(
++static void rescale_rgb_to_ycbcr_staged_batch(
 +	Device *device,
 +	CommandBuffer &cmd,
-+	pyrowave_encoder enc,
-+	const ImageView *src_view,
-+	const pyrowave_scaled_encode_info &scaling_info)
++	pyrowave_encoder *encoders,
++	const ImageView *const *src_views,
++	const pyrowave_scaled_encode_info *scaling_infos,
++	size_t count)
 +{
-+	VideoScaler::RescaleInfo info = {};
-+	info.input_color_space = scaling_info.input_color_space;
-+	info.output_color_space = scaling_info.output_color_space;
-+	info.crop_rect = scaling_info.crop_rect;
-+	info.skip_dither = scaling_info.skip_dither;
-+	info.force_linear_filtering = scaling_info.force_linear_filtering;
-+	enc->scaler.set_ycbcr_chroma_midpoint(scaling_info.ycbcr_chroma_midpoint);
++	bool staged[8] = {};
++	bool any_staged = false;
 +
-+	const uint32_t src_w = scaling_info.crop_rect
-+		? scaling_info.crop_rect->extent.width
-+		: src_view->get_image().get_width();
-+	const uint32_t src_h = scaling_info.crop_rect
-+		? scaling_info.crop_rect->extent.height
-+		: src_view->get_image().get_height();
-+
-+	// Granite's 8-tap Hann-windowed sinc scaler clamps ratio at 2x; stage >2x downscales
-+	// through an intermediate half-resolution YCbCr pass so deep peripheral scales (0.25-0.45x)
-+	// stay properly anti-aliased instead of folding high frequencies into shimmer.
-+	const bool need_stage = !scaling_info.force_linear_filtering &&
-+		(src_w > uint32_t(enc->width) * 2u || src_h > uint32_t(enc->height) * 2u);
-+	if (need_stage)
++	for (size_t k = 0; k < count; k++)
 +	{
++		auto *enc = encoders[k];
++		const auto &scaling_info = scaling_infos[k];
++		const auto *src_view = src_views[k];
++
++		const uint32_t src_w = scaling_info.crop_rect
++			? scaling_info.crop_rect->extent.width
++			: src_view->get_image().get_width();
++		const uint32_t src_h = scaling_info.crop_rect
++			? scaling_info.crop_rect->extent.height
++			: src_view->get_image().get_height();
++
++		// Granite's 8-tap Hann-windowed sinc scaler clamps ratio at 2x; stage >2x downscales
++		// through an intermediate half-resolution YCbCr pass (hardware bilinear 2x2 box in Stage 1
++		// + 8-tap Hann-windowed sinc on Y in Stage 2) so deep peripheral scales (0.25-0.45x) stay
++		// anti-aliased without paying 8-tap sinc across 4x as many Stage-1 pixels.
++		const bool need_stage = !scaling_info.force_linear_filtering &&
++			(src_w > uint32_t(enc->width) * 2u || src_h > uint32_t(enc->height) * 2u);
++		if (!need_stage)
++			continue;
++
 +		uint32_t mid_w = std::max<uint32_t>(uint32_t(enc->width), (src_w + 1u) / 2u);
 +		uint32_t mid_h = std::max<uint32_t>(uint32_t(enc->height), (src_h + 1u) / 2u);
 +		mid_w = std::min<uint32_t>(mid_w, uint32_t(enc->width) * 2u);
@@ -76,56 +80,101 @@ index 6196417..be9a39b 100644
 +
 +		if (enc->staged_planes[0] && enc->staged_planes[1] && enc->staged_planes[2])
 +		{
++			staged[k] = true;
++			any_staged = true;
++		}
++	}
++
++	if (any_staged)
++	{
++		cmd.begin_barrier_batch();
++		for (size_t k = 0; k < count; k++)
++		{
++			if (!staged[k]) continue;
 +			for (int i = 0; i < 3; i++)
 +			{
-+				cmd.image_barrier(*enc->staged_planes[i], VK_IMAGE_LAYOUT_UNDEFINED,
++				cmd.image_barrier(*encoders[k]->staged_planes[i], VK_IMAGE_LAYOUT_UNDEFINED,
 +				                  VK_IMAGE_LAYOUT_GENERAL,
 +				                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
 +				                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 +			}
-+
-+			info.input = src_view;
-+			for (int i = 0; i < 3; i++)
-+				info.output_planes[i] = &enc->staged_planes[i]->get_view();
-+			info.num_output_planes = 3;
-+			enc->scaler.rescale(cmd, info);
-+
-+			for (int i = 0; i < 3; i++)
-+			{
-+				cmd.image_barrier(*enc->staged_planes[i], VK_IMAGE_LAYOUT_GENERAL,
-+				                  VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-+				                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-+				                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-+			}
-+
-+			VideoScaler::RescaleInfo stage2 = {};
-+			stage2.input_color_space = scaling_info.output_color_space;
-+			stage2.output_color_space = scaling_info.output_color_space;
-+			stage2.crop_rect = nullptr;
-+			stage2.skip_dither = scaling_info.skip_dither;
-+			stage2.force_linear_filtering = false;
-+			stage2.num_output_planes = 1;
-+			for (int i = 0; i < 3; i++)
-+			{
-+				stage2.input = &enc->staged_planes[i]->get_view();
-+				stage2.output_planes[0] = &enc->scaler_planes[i]->get_view();
-+				enc->scaler.rescale(cmd, stage2);
-+			}
-+			return;
 +		}
++		cmd.end_barrier_batch();
 +	}
 +
-+	info.input = src_view;
-+	for (int i = 0; i < 3; i++)
-+		info.output_planes[i] = &enc->scaler_planes[i]->get_view();
-+	info.num_output_planes = 3;
-+	enc->scaler.rescale(cmd, info);
++	// Stage 1 for staged views (fast exact 2x2 hardware bilinear box pre-filter) and direct pass for non-staged views.
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		const auto &scaling_info = scaling_infos[k];
++		VideoScaler::RescaleInfo info = {};
++		info.input = src_views[k];
++		info.input_color_space = scaling_info.input_color_space;
++		info.output_color_space = scaling_info.output_color_space;
++		info.crop_rect = scaling_info.crop_rect;
++		info.skip_dither = scaling_info.skip_dither;
++		info.force_linear_filtering = staged[k] ? true : (scaling_info.force_linear_filtering != 0);
++		info.num_output_planes = 3;
++		enc->scaler.set_ycbcr_chroma_midpoint(scaling_info.ycbcr_chroma_midpoint);
++		for (int i = 0; i < 3; i++)
++			info.output_planes[i] = staged[k] ? &enc->staged_planes[i]->get_view() : &enc->scaler_planes[i]->get_view();
++		enc->scaler.rescale(cmd, info);
++	}
++
++	if (!any_staged)
++		return;
++
++	// Single shared barrier across all staged views (e.g. L+R peripheral eyes) before Stage 2.
++	cmd.begin_barrier_batch();
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!staged[k]) continue;
++		for (int i = 0; i < 3; i++)
++		{
++			cmd.image_barrier(*encoders[k]->staged_planes[i], VK_IMAGE_LAYOUT_GENERAL,
++			                  VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		}
++	}
++	cmd.end_barrier_batch();
++
++	// Stage 2: 8-tap Hann-windowed sinc on Luma (Y) for anti-shimmer, hardware bilinear on Chroma (Cb/Cr).
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!staged[k]) continue;
++		auto *enc = encoders[k];
++		const auto &scaling_info = scaling_infos[k];
++		VideoScaler::RescaleInfo stage2 = {};
++		stage2.input_color_space = scaling_info.output_color_space;
++		stage2.output_color_space = scaling_info.output_color_space;
++		stage2.crop_rect = nullptr;
++		stage2.skip_dither = scaling_info.skip_dither;
++		stage2.num_output_planes = 1;
++		for (int i = 0; i < 3; i++)
++		{
++			stage2.force_linear_filtering = (i != 0);
++			stage2.input = &enc->staged_planes[i]->get_view();
++			stage2.output_planes[0] = &enc->scaler_planes[i]->get_view();
++			enc->scaler.rescale(cmd, stage2);
++		}
++	}
++}
++
++static void rescale_rgb_to_ycbcr_staged(
++	Device *device,
++	CommandBuffer &cmd,
++	pyrowave_encoder enc,
++	const ImageView *src_view,
++	const pyrowave_scaled_encode_info &scaling_info)
++{
++	rescale_rgb_to_ycbcr_staged_batch(device, cmd, &enc, &src_view, &scaling_info, 1);
 +}
 +
  pyrowave_result
  pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
                                                 const pyrowave_gpu_sync_operation *acquire,
-@@ -1456,11 +1564,7 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+@@ -1456,11 +1613,7 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
  			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
  		}
  
@@ -138,10 +187,12 @@ index 6196417..be9a39b 100644
  	}
  	else
  	{
-@@ -1649,19 +1753,7 @@ pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
+@@ -1647,22 +1800,7 @@ pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
+ 	}
+ 	cmd->end_barrier_batch();
  
- 	for (size_t k = 0; k < count; k++)
- 	{
+-	for (size_t k = 0; k < count; k++)
+-	{
 -		auto *enc = encoders[k];
 -		VideoScaler::RescaleInfo info = {};
 -		info.input_color_space = scaling_infos[k].input_color_space;
@@ -155,11 +206,12 @@ index 6196417..be9a39b 100644
 -		info.num_output_planes = 3;
 -		enc->scaler.set_ycbcr_chroma_midpoint(scaling_infos[k].ycbcr_chroma_midpoint);
 -		enc->scaler.rescale(*cmd, info);
-+		rescale_rgb_to_ycbcr_staged(device, *cmd, encoders[k], cached_inputs[k], scaling_infos[k]);
- 	}
+-	}
++	rescale_rgb_to_ycbcr_staged_batch(device, *cmd, encoders, cached_inputs, scaling_infos, count);
  
  	cmd->begin_barrier_batch();
-@@ -2012,7 +2104,7 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+ 	for (size_t k = 0; k < count; k++)
+@@ -2012,7 +2150,7 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
  	sinfo.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
  	sinfo.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
  	sinfo.crop_rect = &crop;

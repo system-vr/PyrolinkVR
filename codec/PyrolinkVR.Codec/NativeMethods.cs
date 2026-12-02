@@ -51,6 +51,10 @@ internal static unsafe partial class NativeMethods
         [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
         internal static partial int DeviceSetQueueType(nint device, uint queueFlags);
 
+        [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_get_global_priority")]
+        [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+        internal static partial int DeviceGetGlobalPriority(nint device);
+
     [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_destroy")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial void DeviceDestroy(nint device);

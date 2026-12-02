@@ -1,0 +1,541 @@
+# Stage-interleaved multi-view batch encoding (shared barriers and concurrent small passes across L+R eyes)
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index be9a39b..7ee3a40 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -1769,26 +1769,28 @@ pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
+ 	}
+ 	cmd->end_barrier_batch();
+ 
++	Encoder *batch_encoders[8] = {};
++	ViewBuffers batch_views[8] = {};
++	Encoder::BitstreamBuffers batch_bitstreams[8] = {};
+ 	for (size_t k = 0; k < count; k++)
+ 	{
+ 		auto *enc = encoders[k];
+ 		auto *slot = slots[k];
+-		ViewBuffers buffers = {};
++		batch_encoders[k] = &enc->encoder;
+ 		for (int i = 0; i < 3; i++)
+-			buffers.planes[i] = &enc->scaler_planes[i]->get_view();
++			batch_views[k].planes[i] = &enc->scaler_planes[i]->get_view();
+ 
+-		Encoder::BitstreamBuffers bitstream_buffers = {};
+-		bitstream_buffers.meta.buffer = slot->meta_gpu.get();
+-		bitstream_buffers.meta.size = meta_bytes_arr[k];
+-		bitstream_buffers.bitstream.buffer = slot->bitstream_gpu.get();
+-		bitstream_buffers.bitstream.size = bitstream_bytes_arr[k];
+-		bitstream_buffers.target_size = target_bytes_arr[k];
++		batch_bitstreams[k].meta.buffer = slot->meta_gpu.get();
++		batch_bitstreams[k].meta.size = meta_bytes_arr[k];
++		batch_bitstreams[k].bitstream.buffer = slot->bitstream_gpu.get();
++		batch_bitstreams[k].bitstream.size = bitstream_bytes_arr[k];
++		batch_bitstreams[k].target_size = target_bytes_arr[k];
++	}
+ 
+-		if (!enc->encoder.encode(*cmd, buffers, bitstream_buffers))
+-		{
+-			device->submit_discard(cmd);
+-			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+-		}
++	if (!Encoder::encode_batch(*cmd, batch_encoders, batch_views, batch_bitstreams, count))
++	{
++		device->submit_discard(cmd);
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 	}
+ 
+ 	for (size_t k = 0; k < count; k++)
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index 047d60d..39b601b 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -86,10 +86,16 @@ struct Encoder::Impl final : public WaveletBuffers
+ 	bool encode_quant_and_coding(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+ 
+ 	bool dwt(CommandBuffer &cmd, const ViewBuffers &views);
++	bool dwt_level_dispatch(CommandBuffer &cmd, const ViewBuffers &views, int output_level);
+ 	bool quant(CommandBuffer &cmd, float quant_scale);
++	bool quant_dispatch(CommandBuffer &cmd, float quant_scale);
+ 	bool analyze_rdo(CommandBuffer &cmd);
++	bool analyze_rdo_dispatch(CommandBuffer &cmd);
++	void analyze_rdo_finalize_dispatch(CommandBuffer &cmd);
+ 	bool resolve_rdo(CommandBuffer &cmd, size_t target_payload_size);
++	bool resolve_rdo_dispatch(CommandBuffer &cmd, size_t target_payload_size);
+ 	bool block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
++	bool block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+ 
+ 	float get_noise_power_normalized_quant_resolution(int level, int component, int band) const;
+ 	float get_quant_resolution(int level, int component, int band) const;
+@@ -257,10 +263,8 @@ void Encoder::Impl::init_block_meta()
+ 	device->set_name(*bucket_buffer, "bucket-buffer");
+ }
+ 
+-bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
++bool Encoder::Impl::block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+ {
+-	cmd.begin_region("DWT block packing");
+-	auto start_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	cmd.set_program(shaders.block_packing);
+ 	cmd.set_storage_buffer(0, 0, *buffers.bitstream.buffer, buffers.bitstream.offset, buffers.bitstream.size);
+ 	cmd.set_storage_buffer(0, 1, *buffers.meta.buffer, buffers.meta.offset, buffers.meta.size);
+@@ -322,6 +326,16 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 		}
+ 	}
+ 
++	return true;
++}
++
++bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
++{
++	cmd.begin_region("DWT block packing");
++	auto start_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	if (!block_packing_dispatch(cmd, buffers, quant_scale))
++		return false;
++
+ 	auto end_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+@@ -333,12 +347,8 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
++bool Encoder::Impl::resolve_rdo_dispatch(CommandBuffer &cmd, size_t target_payload_size)
+ {
+-	cmd.begin_region("DWT resolve");
+-
+-	auto start_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-
+ 	if (target_payload_size >= sizeof(BitstreamSequenceHeader))
+ 		target_payload_size -= sizeof(BitstreamSequenceHeader);
+ 
+@@ -387,6 +397,17 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ 	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+ 	cmd.set_storage_buffer(0, 1, *quant_buffer);
+ 	cmd.dispatch(NumRDOBuckets * BlockSpaceSubdivision, 1, 1);
++	cmd.set_specialization_constant_mask(0);
++	return true;
++}
++
++bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
++{
++	cmd.begin_region("DWT resolve");
++
++	auto start_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	if (!resolve_rdo_dispatch(cmd, target_payload_size))
++		return false;
+ 
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+@@ -394,14 +415,11 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ 
+ 	auto end_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	device->register_time_interval("GPU", std::move(start_resolve), std::move(end_resolve), "Resolve");
+-	cmd.set_specialization_constant_mask(0);
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
++bool Encoder::Impl::analyze_rdo_dispatch(CommandBuffer &cmd)
+ {
+-	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-	cmd.begin_region("DWT analyze");
+ 	cmd.set_program(shaders.analyze_rate_control);
+ 
+ 	if (device->supports_subgroup_size_log2(true, 4, 6))
+@@ -458,11 +476,29 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 		}
+ 	}
+ 
+-	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+-	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	return true;
++}
+ 
++void Encoder::Impl::analyze_rdo_finalize_dispatch(CommandBuffer &cmd)
++{
+ 	cmd.set_program(shaders.analyze_rate_control_finalize);
++	if (device->supports_subgroup_size_log2(true, 4, 6))
++		cmd.set_subgroup_size_log2(true, 4, 6);
++	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+ 	cmd.dispatch(1, 1, 1);
++}
++
++bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
++{
++	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT analyze");
++	if (!analyze_rdo_dispatch(cmd))
++		return false;
++
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++
++	analyze_rdo_finalize_dispatch(cmd);
+ 
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+@@ -473,10 +509,8 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
++bool Encoder::Impl::quant_dispatch(CommandBuffer &cmd, float quant_scale)
+ {
+-	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-	cmd.begin_region("DWT quantize");
+ 	cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
+ 
+ 	cmd.set_specialization_constant_mask(0);
+@@ -597,6 +631,16 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 		}
+ 	}
+ 
++	return true;
++}
++
++bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
++{
++	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT quantize");
++	if (!quant_dispatch(cmd, quant_scale))
++		return false;
++
+ 	cmd.end_region();
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+@@ -606,7 +650,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
++bool Encoder::Impl::dwt_level_dispatch(CommandBuffer &cmd, const ViewBuffers &views, int output_level)
+ {
+ 	struct Push
+ 	{
+@@ -615,102 +659,106 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
+ 		uvec2 aligned_resolution;
+ 	} push = {};
+ 
+-	// Forward transforms.
+ 	cmd.set_program(shaders.dwt[Configuration::get().get_precision()]);
+-
+-	// Only need simple 2-lane swaps.
+ 	cmd.set_subgroup_size_log2(true, 2, 7);
+ 	cmd.set_specialization_constant_mask(7);
+ 	cmd.set_specialization_constant(0, false);
+ 	cmd.set_specialization_constant(1, legall53);
+ 	cmd.set_specialization_constant(2, false);
+ 
+-	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	if (output_level > 0)
++	{
++		push.resolution = uvec2(component_ll_views[0][output_level - 1]->get_view_width(),
++		                        component_ll_views[0][output_level - 1]->get_view_height());
++		push.aligned_resolution = push.resolution;
++	}
++	else
++	{
++		push.resolution = uvec2(views.planes[0]->get_view_width(), views.planes[0]->get_view_height());
++		push.aligned_resolution.x = aligned_width;
++		push.aligned_resolution.y = aligned_height;
++	}
+ 
+-	for (int output_level = 0; output_level < DecompositionLevels; output_level++)
++	push.inv_resolution.x = 1.0f / float(push.resolution.x);
++	push.inv_resolution.y = 1.0f / float(push.resolution.y);
++	cmd.push_constants(&push, 0, sizeof(push));
++
++	if (output_level == 0)
+ 	{
+-		if (output_level > 0)
++		cmd.set_specialization_constant(0, true);
++
++		if (chroma == ChromaSubsampling::Chroma444)
+ 		{
+-			push.resolution = uvec2(component_ll_views[0][output_level - 1]->get_view_width(),
+-			                        component_ll_views[0][output_level - 1]->get_view_height());
+-			push.aligned_resolution = push.resolution;
++			for (int c = 0; c < NumComponents; c++)
++			{
++				char label[64];
++				snprintf(label, sizeof(label), "DWT level 0, component %u", c);
++				cmd.begin_region(label);
++				cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
++				cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
++				cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
++				cmd.end_region();
++			}
+ 		}
+ 		else
+ 		{
+-			push.resolution = uvec2(views.planes[0]->get_view_width(), views.planes[0]->get_view_height());
+-			push.aligned_resolution.x = aligned_width;
+-			push.aligned_resolution.y = aligned_height;
++			cmd.set_texture(0, 0, *views.planes[0], *mirror_repeat_sampler);
++			cmd.set_storage_texture(0, 1, *component_layer_views[0][output_level]);
++			cmd.begin_region("DWT level 0 Y");
++			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
++			cmd.end_region();
+ 		}
+-
+-		push.inv_resolution.x = 1.0f / float(push.resolution.x);
+-		push.inv_resolution.y = 1.0f / float(push.resolution.y);
+-		cmd.push_constants(&push, 0, sizeof(push));
+-
+-		if (output_level == 0)
++	}
++	else
++	{
++		for (int c = 0; c < NumComponents; c++)
+ 		{
+-			cmd.set_specialization_constant(0, true);
+-
+-			if (chroma == ChromaSubsampling::Chroma444)
++			if (chroma == ChromaSubsampling::Chroma420 && c != 0 && output_level == 1)
+ 			{
+-				for (int c = 0; c < NumComponents; c++)
+-				{
+-					char label[64];
+-					snprintf(label, sizeof(label), "DWT level 0, component %u", c);
+-					cmd.begin_region(label);
+-					cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
+-					cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
+-					cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-					cmd.end_region();
+-				}
++				push.resolution = uvec2(views.planes[c]->get_view_width(), views.planes[c]->get_view_height());
++				push.aligned_resolution.x = aligned_width >> output_level;
++				push.aligned_resolution.y = aligned_height >> output_level;
++				push.inv_resolution.x = 1.0f / float(push.resolution.x);
++				push.inv_resolution.y = 1.0f / float(push.resolution.y);
++				cmd.push_constants(&push, 0, sizeof(push));
++				cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
++				cmd.set_specialization_constant(0, true);
+ 			}
+ 			else
+ 			{
+-				cmd.set_texture(0, 0, *views.planes[0], *mirror_repeat_sampler);
+-				cmd.set_storage_texture(0, 1, *component_layer_views[0][output_level]);
+-				cmd.begin_region("DWT level 0 Y");
+-				cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-				cmd.end_region();
++				cmd.set_texture(0, 0, *component_ll_views[c][output_level - 1], *mirror_repeat_sampler);
+ 			}
+-		}
+-		else
+-		{
+-			for (int c = 0; c < NumComponents; c++)
+-			{
+-				if (chroma == ChromaSubsampling::Chroma420 && c != 0 && output_level == 1)
+-				{
+-					push.resolution = uvec2(views.planes[c]->get_view_width(), views.planes[c]->get_view_height());
+-					push.aligned_resolution.x = aligned_width >> output_level;
+-					push.aligned_resolution.y = aligned_height >> output_level;
+-					push.inv_resolution.x = 1.0f / float(push.resolution.x);
+-					push.inv_resolution.y = 1.0f / float(push.resolution.y);
+-					cmd.push_constants(&push, 0, sizeof(push));
+-					cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
+-					cmd.set_specialization_constant(0, true);
+-				}
+-				else
+-				{
+-					cmd.set_texture(0, 0, *component_ll_views[c][output_level - 1], *mirror_repeat_sampler);
+-				}
+ 
+-				cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
++			cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
+ 
+-				char label[64];
+-				snprintf(label, sizeof(label), "DWT level %u, component %u", output_level, c);
+-				cmd.begin_region(label);
+-				cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-				cmd.end_region();
+-			}
++			char label[64];
++			snprintf(label, sizeof(label), "DWT level %u, component %u", output_level, c);
++			cmd.begin_region(label);
++			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
++			cmd.end_region();
+ 		}
++	}
++
++	cmd.set_specialization_constant(0, false);
++	cmd.set_specialization_constant_mask(0);
++	return true;
++}
++
++bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
++{
++	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++
++	for (int output_level = 0; output_level < DecompositionLevels; output_level++)
++	{
++		if (!dwt_level_dispatch(cmd, views, output_level))
++			return false;
+ 
+ 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+-
+-		cmd.set_specialization_constant(0, false);
+ 	}
+ 
+ 	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	device->register_time_interval("GPU", std::move(start_dwt), std::move(end_dwt), "DWT");
+-	cmd.set_specialization_constant_mask(0);
+ 	return true;
+ }
+ 
+@@ -1382,6 +1430,139 @@ bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const Bitstre
+ 	return impl->encode(cmd, views, buffers);
+ }
+ 
++bool Encoder::encode_batch(CommandBuffer &cmd, Encoder *const *encoders,
++                           const ViewBuffers *views, const BitstreamBuffers *buffers, size_t count)
++{
++	if (!encoders || !views || !buffers || count == 0)
++		return false;
++	if (count == 1)
++		return encoders[0]->impl->encode(cmd, views[0], buffers[0]);
++
++	auto *device = encoders[0]->impl->device;
++
++	cmd.begin_barrier_batch();
++	for (size_t k = 0; k < count; k++)
++	{
++		auto &imp = *encoders[k]->impl;
++		imp.sequence_count = (imp.sequence_count + 1) & SequenceCountMask;
++
++		cmd.image_barrier(*imp.wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++		if (imp.wavelet_img_low_res)
++		{
++			cmd.image_barrier(*imp.wavelet_img_low_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		}
++	}
++	cmd.end_barrier_batch();
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto &imp = *encoders[k]->impl;
++		cmd.fill_buffer(*imp.payload_data, 0, 0, 2 * sizeof(uint32_t));
++		cmd.fill_buffer(*imp.bucket_buffer, 0);
++		cmd.fill_buffer(*imp.quant_buffer, 0);
++	}
++
++	cmd.enable_subgroup_size_control(true);
++
++	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	for (int output_level = 0; output_level < DecompositionLevels; output_level++)
++	{
++		for (size_t k = 0; k < count; k++)
++		{
++			if (!encoders[k]->impl->dwt_level_dispatch(cmd, views[k], output_level))
++			{
++				cmd.enable_subgroup_size_control(false);
++				return false;
++			}
++		}
++		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
++	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_dwt), std::move(end_dwt), "DWT");
++
++	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT quantize batch");
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k]->impl->quant_dispatch(cmd, -1.0f))
++		{
++			cmd.enable_subgroup_size_control(false);
++			return false;
++		}
++	}
++	cmd.end_region();
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	auto end_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_quant), std::move(end_quant), "Quant");
++
++	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT analyze batch");
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k]->impl->analyze_rdo_dispatch(cmd))
++		{
++			cmd.enable_subgroup_size_control(false);
++			return false;
++		}
++	}
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	for (size_t k = 0; k < count; k++)
++		encoders[k]->impl->analyze_rdo_finalize_dispatch(cmd);
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	cmd.end_region();
++	auto end_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_analyze), std::move(end_analyze), "Analyze");
++
++	auto start_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT resolve batch");
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k]->impl->resolve_rdo_dispatch(cmd, buffers[k].target_size))
++		{
++			cmd.enable_subgroup_size_control(false);
++			return false;
++		}
++	}
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	cmd.end_region();
++	auto end_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_resolve), std::move(end_resolve), "Resolve");
++
++	auto start_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT block packing batch");
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k]->impl->block_packing_dispatch(cmd, buffers[k], -1.0f))
++		{
++			cmd.enable_subgroup_size_control(false);
++			return false;
++		}
++	}
++	auto end_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
++	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
++	device->register_time_interval("GPU", std::move(start_packing), std::move(end_packing), "Packing");
++	cmd.end_region();
++
++	cmd.enable_subgroup_size_control(false);
++	return true;
++}
++
+ const Vulkan::ImageView &Encoder::get_wavelet_band(int component, int level)
+ {
+ 	return *impl->component_layer_views[component][level];
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+index e975332..d5446ed 100644
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -36,6 +36,8 @@ public:
+ 
+ 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool legall53 = false);
+ 	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
++	static bool encode_batch(Vulkan::CommandBuffer &cmd, Encoder *const *encoders,
++	                         const ViewBuffers *views, const BitstreamBuffers *buffers, size_t count);
+ 
+ 	// Debug hackery
+ 	const Vulkan::ImageView &get_wavelet_band(int component, int level);

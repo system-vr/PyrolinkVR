@@ -51,6 +51,7 @@ and makes "did the patches apply cleanly?" a CI check.
 | `0018-device-create-leak-fix.patch` | Fix resource leak on error path in `pyrowave_create_device` |
 | `0019-staged-downscale.patch` | Staged ≤2×-per-pass anti-aliased Hann-windowed sinc downscale for >2× peripheral scales + sinc warmup |
 | `0020-soft-deadzone-dither.patch` | Continuous soft-threshold dead-zone + frame-invariant per-block spatial dither (anti-shimmer) |
+| `0021-interleaved-batch-encode.patch` | Stage-interleaved multi-view batch encoding (shared barriers and concurrent small passes across L+R eyes) |
 
 `0009` is absent; the numbering has a gap from an earlier reverted patch.
 

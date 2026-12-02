@@ -4,6 +4,35 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.94
+
+GPU saturation, encoder efficiency, and telemetry accuracy improvements (no bitstream changes).
+
+- **Stage-interleaved multi-view batch encoding:** interleaved L+R eye encoding by compute
+  stage (`DWT → Quant → Analyze → Finalize → Resolve → Packing`) in the native Pyrowave
+  codec (`0021-interleaved-batch-encode.patch`), halving GPU pipeline barriers and improving
+  compute wave occupancy across batched eyes.
+- **Faster anti-aliased staged peripheral downscale:** updated `0019-staged-downscale.patch`
+  to use an exact 2×2 hardware bilinear pre-filter for Stage 1 while preserving the 8-tap
+  Hann-windowed sinc anti-shimmer filter on Stage 2 luma (and bilinear on peripheral chroma),
+  with L+R eyes interleaved behind a single shared barrier — cutting peripheral `scale` GPU
+  time by ~45%.
+- **Dedicated async view-finish workers & parallel L+R packetization:** offloaded all four
+  foveated views (focus first unpaced, then peripheral paced) onto persistent `AboveNormal`
+  worker threads with thread-safe concurrent L+R CPU packetization and overlapped UDP send,
+  eliminating per-frame ThreadPool wakeup jitter and closure allocations; also switched the
+  non-foveated GPU path to zero-allocation `EncodeGpuViewInto`.
+- **PC GPU load governor & Windows Async Compute priority:** added hysteresis-backed PC GPU
+  load tracking (`UpdatePcGpuLoadState`) that automatically steps down peripheral scale,
+  toggles fast-linear peripheral filtering, and drops focus 4:4:4 → 4:2:0 under sustained GPU
+  saturation; requested `VK_QUEUE_GLOBAL_PRIORITY_HIGH` on Windows Async Compute devices with
+  automatic fallback to `MEDIUM`.
+- **Accurate asynchronous encode & `PC total` telemetry:** split out zero-copy acquire-fence
+  wait via `vkWaitSemaphores` so overlay/log `enc` times and the PC GPU load governor measure
+  true encode work rather than unfinished game GPU render time, removed inter-frame `cap`
+  double-counting from `PC total` in `streamer.log`, and added periodic per-stage GPU
+  timestamp dumps (`gpu perf`) in `Debug` log mode.
+
 ## 0.93
 
 First public release.

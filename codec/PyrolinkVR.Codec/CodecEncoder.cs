@@ -448,7 +448,8 @@ public sealed class CodecEncoder : IDisposable
         int OffsetY,
         int MaximumBitstreamBytes,
         int SourceWidth = 0,
-        int SourceHeight = 0);
+        int SourceHeight = 0,
+        bool ForceLinearFiltering = false);
 
     /// <summary>
     /// Records and submits up to 8 scaled GPU views into a single Vulkan command buffer and fence.
@@ -503,9 +504,10 @@ public sealed class CodecEncoder : IDisposable
                 OutputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
                 IntermediatePlaneFormat = Vulkan.VK_FORMAT_R8_UNORM,
                 YcbcrChromaMidpoint = 0.5f,
-                // Use Granite's 8-tap Hann-windowed sinc scaler (with staged >2x downscale in patch 0019)
-                // so downscaled VR peripheral views don't alias/shimmer before encoding.
-                ForceLinearFiltering = 0,
+                // Default to Granite's 8-tap Hann-windowed sinc scaler (with staged >2x downscale in patch 0019)
+                // so downscaled VR peripheral views don't alias/shimmer before encoding; callers can set
+                // ForceLinearFiltering under PC GPU saturation as an instant zero-reallocation fast path.
+                ForceLinearFiltering = item.ForceLinearFiltering ? (byte)1 : (byte)0,
                 SkipDither = 0,
                 CropRect = (nint)(&crops[i]),
             };
@@ -535,6 +537,75 @@ public sealed class CodecEncoder : IDisposable
                 encHandles, 0, scalingInfos, rateControls, (nuint)count);
         }
         NativeCheck.ThrowIfFailed(rc, "pyrowave_encoder_encode_gpu_scaled_batch");
+    }
+
+    /// <summary>
+    /// Waits for a prior <see cref="StartEncodeGpuView"/> or <see cref="StartEncodeGpuViewBatch"/>
+    /// on this encoder, retires its GPU fence on the calling thread, and returns the packet count
+    /// needed by <see cref="PacketizePreparedInto"/>. Call this sequentially for views that share
+    /// a batch fence before running <see cref="PacketizePreparedInto"/> in parallel across views.
+    /// </summary>
+    public int WaitAndPreparePacketize(int packetBoundary)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(packetBoundary);
+
+        NativeCheck.ThrowIfFailed(
+            NativeMethods.EncoderComputeNumPackets(_handle, (nuint)packetBoundary, out var numPackets),
+            "pyrowave_encoder_compute_num_packets");
+
+        if (numPackets == 0)
+            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, "encoder computed zero packets for an encoded frame");
+
+        if ((nuint)_packetScratch.Length < numPackets)
+            _packetScratch = new NativePacket[(int)numPackets];
+
+        return (int)numPackets;
+    }
+
+    /// <summary>
+    /// Packetizes a view whose GPU fence was already waited and released via
+    /// <see cref="WaitAndPreparePacketize"/> into <paramref name="destination"/>.
+    /// Safe to run concurrently across distinct <see cref="CodecEncoder"/> instances once
+    /// their shared batch fence has been retired.
+    /// </summary>
+    public unsafe int PacketizePreparedInto(
+        int numPackets,
+        int maximumBitstreamBytes,
+        int packetBoundary,
+        byte[] destination,
+        int destinationOffset)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentOutOfRangeException.ThrowIfNegative(destinationOffset);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(packetBoundary);
+        if (destination.Length - destinationOffset < maximumBitstreamBytes)
+            throw new ArgumentException($"destination span needs {maximumBitstreamBytes} bytes from offset {destinationOffset}", nameof(destination));
+
+        var packets = _packetScratch;
+        fixed (NativePacket* packetPtr = packets)
+        fixed (byte* dstBase = destination)
+        {
+            NativeCheck.ThrowIfFailed(
+                NativeMethods.EncoderPacketize(
+                    _handle, packetPtr, (nuint)packetBoundary, out var outPackets,
+                    dstBase + destinationOffset, (nuint)(destination.Length - destinationOffset)),
+                "pyrowave_encoder_packetize");
+
+            if ((int)outPackets > numPackets)
+                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, "pyrowave_encoder_packetize returned more packets than reserved");
+
+            long total = 0;
+            for (var i = 0; i < (int)outPackets; i++)
+                total += (int)packets[i].Size;
+
+            if (total > maximumBitstreamBytes)
+                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, "encoded frame exceeded the requested bitstream cap");
+
+            return (int)total;
+        }
     }
 
     /// <summary>
@@ -572,9 +643,11 @@ public sealed class CodecEncoder : IDisposable
         byte[] destination,
         int destinationOffset,
         int sourceWidth = 0,
-        int sourceHeight = 0)
+        int sourceHeight = 0,
+        GpuExternalFence? acquireFence = null,
+        ulong acquireFenceValue = 0)
     {
-        StartEncodeGpuView(canvas, offsetX, offsetY, maximumBitstreamBytes, sourceWidth, sourceHeight);
+        StartEncodeGpuView(canvas, offsetX, offsetY, maximumBitstreamBytes, sourceWidth, sourceHeight, acquireFence, acquireFenceValue);
         return FinishPacketizeInto(maximumBitstreamBytes, packetBoundary, destination, destinationOffset);
     }
 
