@@ -47,6 +47,9 @@ struct DeviceProfileBuilder;
 struct HapticPulse;
 struct HapticPulseBuilder;
 
+struct BatteryStatus;
+struct BatteryStatusBuilder;
+
 struct ControlMessage;
 struct ControlMessageBuilder;
 
@@ -317,35 +320,38 @@ enum class ControlPayload : uint8_t {
   Settings = 2,
   DeviceProfile = 3,
   HapticPulse = 4,
+  BatteryStatus = 5,
   MIN = NONE,
-  MAX = HapticPulse
+  MAX = BatteryStatus
 };
 
-inline const ControlPayload (&EnumValuesControlPayload())[5] {
+inline const ControlPayload (&EnumValuesControlPayload())[6] {
   static const ControlPayload values[] = {
     ControlPayload::NONE,
     ControlPayload::Hello,
     ControlPayload::Settings,
     ControlPayload::DeviceProfile,
-    ControlPayload::HapticPulse
+    ControlPayload::HapticPulse,
+    ControlPayload::BatteryStatus
   };
   return values;
 }
 
 inline const char * const *EnumNamesControlPayload() {
-  static const char * const names[6] = {
+  static const char * const names[7] = {
     "NONE",
     "Hello",
     "Settings",
     "DeviceProfile",
     "HapticPulse",
+    "BatteryStatus",
     nullptr
   };
   return names;
 }
 
 inline const char *EnumNameControlPayload(ControlPayload e) {
-  if (::flatbuffers::IsOutRange(e, ControlPayload::NONE, ControlPayload::HapticPulse)) return "";
+  if (::flatbuffers::IsOutRange(e, ControlPayload::NONE, ControlPayload::BatteryStatus)) return "";
   const size_t index = static_cast<size_t>(e);
   return EnumNamesControlPayload()[index];
 }
@@ -368,6 +374,10 @@ template<> struct ControlPayloadTraits<PyrolinkVR::Protocol::DeviceProfile> {
 
 template<> struct ControlPayloadTraits<PyrolinkVR::Protocol::HapticPulse> {
   static const ControlPayload enum_value = ControlPayload::HapticPulse;
+};
+
+template<> struct ControlPayloadTraits<PyrolinkVR::Protocol::BatteryStatus> {
+  static const ControlPayload enum_value = ControlPayload::BatteryStatus;
 };
 
 bool VerifyControlPayload(::flatbuffers::Verifier &verifier, const void *obj, ControlPayload type);
@@ -1604,6 +1614,97 @@ inline ::flatbuffers::Offset<HapticPulse> CreateHapticPulse(
   return builder_.Finish();
 }
 
+struct BatteryStatus FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef BatteryStatusBuilder Builder;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_HEADSET_PERCENT = 4,
+    VT_HEADSET_CHARGING = 6,
+    VT_LEFT_PERCENT = 8,
+    VT_LEFT_CHARGING = 10,
+    VT_RIGHT_PERCENT = 12,
+    VT_RIGHT_CHARGING = 14
+  };
+  uint8_t headset_percent() const {
+    return GetField<uint8_t>(VT_HEADSET_PERCENT, 255);
+  }
+  bool headset_charging() const {
+    return GetField<uint8_t>(VT_HEADSET_CHARGING, 0) != 0;
+  }
+  uint8_t left_percent() const {
+    return GetField<uint8_t>(VT_LEFT_PERCENT, 255);
+  }
+  bool left_charging() const {
+    return GetField<uint8_t>(VT_LEFT_CHARGING, 0) != 0;
+  }
+  uint8_t right_percent() const {
+    return GetField<uint8_t>(VT_RIGHT_PERCENT, 255);
+  }
+  bool right_charging() const {
+    return GetField<uint8_t>(VT_RIGHT_CHARGING, 0) != 0;
+  }
+  bool Verify(::flatbuffers::Verifier &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<uint8_t>(verifier, VT_HEADSET_PERCENT, 1) &&
+           VerifyField<uint8_t>(verifier, VT_HEADSET_CHARGING, 1) &&
+           VerifyField<uint8_t>(verifier, VT_LEFT_PERCENT, 1) &&
+           VerifyField<uint8_t>(verifier, VT_LEFT_CHARGING, 1) &&
+           VerifyField<uint8_t>(verifier, VT_RIGHT_PERCENT, 1) &&
+           VerifyField<uint8_t>(verifier, VT_RIGHT_CHARGING, 1) &&
+           verifier.EndTable();
+  }
+};
+
+struct BatteryStatusBuilder {
+  typedef BatteryStatus Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_headset_percent(uint8_t headset_percent) {
+    fbb_.AddElement<uint8_t>(BatteryStatus::VT_HEADSET_PERCENT, headset_percent, 255);
+  }
+  void add_headset_charging(bool headset_charging) {
+    fbb_.AddElement<uint8_t>(BatteryStatus::VT_HEADSET_CHARGING, static_cast<uint8_t>(headset_charging), 0);
+  }
+  void add_left_percent(uint8_t left_percent) {
+    fbb_.AddElement<uint8_t>(BatteryStatus::VT_LEFT_PERCENT, left_percent, 255);
+  }
+  void add_left_charging(bool left_charging) {
+    fbb_.AddElement<uint8_t>(BatteryStatus::VT_LEFT_CHARGING, static_cast<uint8_t>(left_charging), 0);
+  }
+  void add_right_percent(uint8_t right_percent) {
+    fbb_.AddElement<uint8_t>(BatteryStatus::VT_RIGHT_PERCENT, right_percent, 255);
+  }
+  void add_right_charging(bool right_charging) {
+    fbb_.AddElement<uint8_t>(BatteryStatus::VT_RIGHT_CHARGING, static_cast<uint8_t>(right_charging), 0);
+  }
+  explicit BatteryStatusBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<BatteryStatus> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<BatteryStatus>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<BatteryStatus> CreateBatteryStatus(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint8_t headset_percent = 255,
+    bool headset_charging = false,
+    uint8_t left_percent = 255,
+    bool left_charging = false,
+    uint8_t right_percent = 255,
+    bool right_charging = false) {
+  BatteryStatusBuilder builder_(_fbb);
+  builder_.add_right_charging(right_charging);
+  builder_.add_right_percent(right_percent);
+  builder_.add_left_charging(left_charging);
+  builder_.add_left_percent(left_percent);
+  builder_.add_headset_charging(headset_charging);
+  builder_.add_headset_percent(headset_percent);
+  return builder_.Finish();
+}
+
 struct ControlMessage FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   typedef ControlMessageBuilder Builder;
   enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
@@ -1629,6 +1730,9 @@ struct ControlMessage FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   const PyrolinkVR::Protocol::HapticPulse *payload_as_HapticPulse() const {
     return payload_type() == PyrolinkVR::Protocol::ControlPayload::HapticPulse ? static_cast<const PyrolinkVR::Protocol::HapticPulse *>(payload()) : nullptr;
   }
+  const PyrolinkVR::Protocol::BatteryStatus *payload_as_BatteryStatus() const {
+    return payload_type() == PyrolinkVR::Protocol::ControlPayload::BatteryStatus ? static_cast<const PyrolinkVR::Protocol::BatteryStatus *>(payload()) : nullptr;
+  }
   bool Verify(::flatbuffers::Verifier &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyField<uint8_t>(verifier, VT_PAYLOAD_TYPE, 1) &&
@@ -1652,6 +1756,10 @@ template<> inline const PyrolinkVR::Protocol::DeviceProfile *ControlMessage::pay
 
 template<> inline const PyrolinkVR::Protocol::HapticPulse *ControlMessage::payload_as<PyrolinkVR::Protocol::HapticPulse>() const {
   return payload_as_HapticPulse();
+}
+
+template<> inline const PyrolinkVR::Protocol::BatteryStatus *ControlMessage::payload_as<PyrolinkVR::Protocol::BatteryStatus>() const {
+  return payload_as_BatteryStatus();
 }
 
 struct ControlMessageBuilder {
@@ -1704,6 +1812,10 @@ inline bool VerifyControlPayload(::flatbuffers::Verifier &verifier, const void *
     }
     case ControlPayload::HapticPulse: {
       auto ptr = reinterpret_cast<const PyrolinkVR::Protocol::HapticPulse *>(obj);
+      return verifier.VerifyTable(ptr);
+    }
+    case ControlPayload::BatteryStatus: {
+      auto ptr = reinterpret_cast<const PyrolinkVR::Protocol::BatteryStatus *>(obj);
       return verifier.VerifyTable(ptr);
     }
     default: return true;

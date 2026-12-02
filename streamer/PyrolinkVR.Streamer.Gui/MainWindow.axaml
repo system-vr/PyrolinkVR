@@ -200,6 +200,13 @@
                               IsCheckedChanged="OnSharpnessOptionChanged" />
               </Grid>
 
+              <Grid x:Name="SmoothJitterBufferRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
+                    ToolTip.Tip="On (Smooth): 1-frame adaptive Wi-Fi jitter buffer for ~0% reprojection. Off (Low Latency): drops ~11-12 ms latency at the cost of occasional Wi-Fi repeat stutters.">
+                <TextBlock Text="Smoothness (Jitter Buffer)" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="SmoothJitterBufferToggle" Grid.Column="1" IsChecked="True" OnContent="Smooth" OffContent="Low Lat"
+                              IsCheckedChanged="OnSmoothJitterBufferChanged" />
+              </Grid>
+
               <Grid x:Name="HudOverlayRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
                 <TextBlock Text="VR Performance Overlay" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
                 <ToggleSwitch x:Name="HudOverlayToggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"
@@ -351,6 +358,7 @@
           <Grid ColumnDefinitions="*,Auto" Margin="0,0,0,8">
             <TextBlock Classes="SectionTitle" Text="// STREAMER LOG" VerticalAlignment="Center" />
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+              <Button Content="Open Folder" Click="OnOpenLogFolderClick" Padding="10,4" FontSize="11" />
               <Button x:Name="CopyLogButton" Content="Copy" Click="OnCopyLogClick" Padding="10,4" FontSize="11" />
               <Button Content="Clear" Click="OnClearLogClick" Padding="10,4" FontSize="11" />
             </StackPanel>

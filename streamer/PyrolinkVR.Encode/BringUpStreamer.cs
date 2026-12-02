@@ -65,7 +65,8 @@ public readonly record struct StreamerOptions(
     bool CompositorFilter = true,
     bool ClientLumaSharpen = true,
     bool MotionBitrateScaling = true,
-    bool DynamicPeripheralScale = true)
+    bool DynamicPeripheralScale = true,
+    bool SmoothJitterBuffer = true)
 {
     public ViewSplitSettings EffectiveViewSplit => (ViewSplit ?? ViewSplitSettings.Default).Clamped();
     /// <summary>
@@ -154,6 +155,8 @@ public sealed class BringUpStreamer : IDisposable
     // Only in VR mode: hands the headset's pose to the SteamVR driver.
     private readonly IVrPosePublisher? _posePublisher;
     private ulong _lastPublishedPoseId;
+    private ulong _lastPublishedBatterySeq;
+    private bool _loggedBatteryArrival;
     private bool _disposed;
     private uint _frameIndex;
     // The pose the frame being sent was rendered for. SteamVR samples a pose when it STARTS a
@@ -263,6 +266,7 @@ public sealed class BringUpStreamer : IDisposable
     private readonly byte[] _logControlDatagram = new byte[6 + DatagramHeader.Size + SessionCrypto.TagSize];
     private bool _compositorFilter = true;
     private bool _clientLumaSharpen = true;
+    private bool _smoothJitterBuffer = true;
     private byte _sharpCommandSeq;
     private readonly byte[] _sharpControlPayload = new byte[6];
     private readonly byte[] _sharpControlDatagram = new byte[6 + DatagramHeader.Size + SessionCrypto.TagSize];
@@ -282,6 +286,19 @@ public sealed class BringUpStreamer : IDisposable
     private ulong _lastPublishedFaceEyePoseId;
     private ulong _lastPublishedGazeOnlyPoseId;
     private bool _loggedFaceEye;
+    private double _diagGazeAgeSumMs;
+    private double _diagGazeAgeMaxMs;
+    private double _diagGazeLagSumNdc;
+    private double _diagGazeLagMaxNdc;
+    private double _diagGazeLeadSumNdc;
+    private double _diagGazeLeadMaxNdc;
+    private int _diagGazeLeadFrames;
+    private long _lastGazePerfTick;
+    private int _diagGazeLiveFrames;
+    private int _diagGazeSnaps;
+    private int _diagGazeBlinkHolds;
+    private int _diagGazeFallbacks;
+    private int _diagGazePerEyeFrames;
     private readonly byte[] _audioDatagram = new byte[DatagramHeader.MaxPayloadSize + DatagramHeader.Size + SessionCrypto.TagSize];
     private uint _audioFrameIndex;
     private readonly object _audioLock = new();
@@ -485,10 +502,12 @@ public sealed class BringUpStreamer : IDisposable
     {
         byte seq;
         bool qualityTier;
+        bool smoothBuf;
         lock (_settingsLock)
         {
             _compositorFilter = compositorFilter;
             _clientLumaSharpen = clientLumaSharpen;
+            smoothBuf = _smoothJitterBuffer;
             _sharpCommandSeq = StreamerScheduling.NextControlCommandSeq(_sharpCommandSeq);
             seq = _sharpCommandSeq;
             var activeMbps = _rateController is not null
@@ -496,7 +515,27 @@ public sealed class BringUpStreamer : IDisposable
                 : _configuredBitrateMbps;
             qualityTier = activeMbps >= 100.0;
         }
-        StreamerScheduling.EncodeSharpenControlPayload(compositorFilter, clientLumaSharpen, qualityTier, seq, _sharpControlPayload);
+        StreamerScheduling.EncodeSharpenControlPayload(compositorFilter, clientLumaSharpen, qualityTier, seq, _sharpControlPayload, smoothBuf);
+        SendSmallControlPacket(_sharpControlPayload, _sharpControlDatagram);
+    }
+
+    public void SetSmoothJitterBuffer(bool smoothJitterBuffer)
+    {
+        byte seq;
+        bool compOn, lumaOn, qualityTier;
+        lock (_settingsLock)
+        {
+            _smoothJitterBuffer = smoothJitterBuffer;
+            compOn = _compositorFilter;
+            lumaOn = _clientLumaSharpen;
+            _sharpCommandSeq = StreamerScheduling.NextControlCommandSeq(_sharpCommandSeq);
+            seq = _sharpCommandSeq;
+            var activeMbps = _rateController is not null
+                ? _rateController.CurrentBps / 1_000_000.0
+                : _configuredBitrateMbps;
+            qualityTier = activeMbps >= 100.0;
+        }
+        StreamerScheduling.EncodeSharpenControlPayload(compOn, lumaOn, qualityTier, seq, _sharpControlPayload, smoothJitterBuffer);
         SendSmallControlPacket(_sharpControlPayload, _sharpControlDatagram);
     }
 
@@ -577,6 +616,12 @@ public sealed class BringUpStreamer : IDisposable
                 var lumaOn = parts[2].Equals("on", StringComparison.OrdinalIgnoreCase);
                 SetSharpnessOptions(compOn, lumaOn);
                 summary = $"live        sharpness -> compositor={(compOn ? "on" : "off")} luma={(lumaOn ? "on" : "off")}";
+                return true;
+            case "smooth" when parts[1].Equals("on", StringComparison.OrdinalIgnoreCase)
+                               || parts[1].Equals("off", StringComparison.OrdinalIgnoreCase):
+                var smoothOn = parts[1].Equals("on", StringComparison.OrdinalIgnoreCase);
+                SetSmoothJitterBuffer(smoothOn);
+                summary = $"live        jitter buffer -> {(smoothOn ? "smooth (0% reproj)" : "ultra-low latency")}";
                 return true;
             case "dynperiph" when parts[1].Equals("on", StringComparison.OrdinalIgnoreCase)
                                   || parts[1].Equals("off", StringComparison.OrdinalIgnoreCase):
@@ -1005,6 +1050,23 @@ public sealed class BringUpStreamer : IDisposable
             pubPhaseSeq = _latestPhaseSeq;
         }
 
+        // Forward every received BatteryStatus (including heartbeats) to the pose publisher so
+        // the SteamVR driver's staleness timer stays fresh and updates land inside this seqlock.
+        var batSeq = _tracking.BatteryStatusSequence;
+        if (batSeq != _lastPublishedBatterySeq && _tracking.LatestBatteryStatus is { } batSnap)
+        {
+            _lastPublishedBatterySeq = batSeq;
+            _posePublisher.SetBattery(in batSnap);
+            if (!_loggedBatteryArrival)
+            {
+                _loggedBatteryArrival = true;
+                var hmdStr = batSnap.HeadsetPercent <= 100
+                    ? $"{batSnap.HeadsetPercent}%{(batSnap.HeadsetCharging ? " (charging)" : "")}"
+                    : "unknown";
+                Console.WriteLine($"  battery     headset {hmdStr}");
+            }
+        }
+
         var s = head.Value;
         // FoV is only meaningful once the headset reported non-zero angles; publishing zeros
         // would make SteamVR render a degenerate projection.
@@ -1083,6 +1145,32 @@ public sealed class BringUpStreamer : IDisposable
         }
     }
 
+    private static (double X, double Y, double Z, double W) RecombineEyeWithVergence(
+        double fx, double fy, double fz, double fw,
+        double bx, double by, double bz, double bw,
+        double ex, double ey, double ez, double ew)
+    {
+        var bNorm = bx * bx + by * by + bz * bz + bw * bw;
+        var eNorm = ex * ex + ey * ey + ez * ez + ew * ew;
+        if (bNorm < 0.25 || eNorm < 0.25) return (fx, fy, fz, fw);
+        if (bx * ex + by * ey + bz * ez + bw * ew < 0.0)
+        {
+            ex = -ex; ey = -ey; ez = -ez; ew = -ew;
+        }
+        // qRel = conj(qBase) * qEye
+        var rx = bw * ex - bx * ew - by * ez + bz * ey;
+        var ry = bw * ey + bx * ez - by * ew - bz * ex;
+        var rz = bw * ez - bx * ey + by * ex - bz * ew;
+        var rw = bw * ew + bx * ex + by * ey + bz * ez;
+        // qOut = qFresh * qRel
+        var ox = fw * rx + fx * rw + fy * rz - fz * ry;
+        var oy = fw * ry - fx * rz + fy * rw + fz * rx;
+        var oz = fw * rz + fx * ry - fy * rx + fz * rw;
+        var ow = fw * rw - fx * rx - fy * ry - fz * rz;
+        var len = Math.Sqrt(ox * ox + oy * oy + oz * oz + ow * ow);
+        return len > 1e-6 ? (ox / len, oy / len, oz / len, ow / len) : (fx, fy, fz, fw);
+    }
+
     private void PublishFaceEye(ulong headPoseId)
     {
         if (_options.Source != FrameSource.Vr) return;
@@ -1107,12 +1195,50 @@ public sealed class BringUpStreamer : IDisposable
             return;
         }
 
-        // Fallback when headset only sends XR_EXT_eye_gaze_interaction via PoseFrame (no 'PLFE').
+        // Mid-pose fresh gaze (or headsets that only send XR_EXT_eye_gaze_interaction via PoseFrame):
+        // if a recent PLFE packet exists, patch its gaze quaternion & poseId so PC OpenXR games get
+        // 3x-rate gaze updates without losing face blendshapes/openness or sending 360 B PLFE 3x/frame.
         if (_tracking.Latest(TrackingSource.Gaze) is { } gaze && gaze.PoseId != _lastPublishedGazeOnlyPoseId &&
-            (headPoseId >= gaze.PoseId ? headPoseId - gaze.PoseId : gaze.PoseId - headPoseId) <= 6)
+            gaze.PoseId > _lastPublishedFaceEyePoseId &&
+            (headPoseId >= gaze.PoseId ? headPoseId - gaze.PoseId : gaze.PoseId - headPoseId) <= 10)
         {
             _lastPublishedGazeOnlyPoseId = gaze.PoseId;
-            _faceEyePublisher?.PublishGazeOnly(gaze.PoseId, gaze.OrientationX, gaze.OrientationY, gaze.OrientationZ, gaze.OrientationW);
+            if (fe is { } baseFe && baseFe.RawWirePacket360.Length >= 360)
+            {
+                Span<byte> patched = stackalloc byte[360];
+                baseFe.RawWirePacket360.AsSpan(0, 360).CopyTo(patched);
+                var flags = (ushort)(BinaryPrimitives.ReadUInt16LittleEndian(patched.Slice(6, 2)) | 1);
+                BinaryPrimitives.WriteUInt16LittleEndian(patched.Slice(6, 2), flags);
+                BinaryPrimitives.WriteUInt64LittleEndian(patched.Slice(8, 8), gaze.PoseId);
+                BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(16, 4), gaze.OrientationX);
+                BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(20, 4), gaze.OrientationY);
+                BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(24, 4), gaze.OrientationZ);
+                BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(28, 4), gaze.OrientationW);
+                if (baseFe.HasSocialEyes && baseFe.HasGaze)
+                {
+                    var ql = RecombineEyeWithVergence(
+                        gaze.OrientationX, gaze.OrientationY, gaze.OrientationZ, gaze.OrientationW,
+                        baseFe.GazeX, baseFe.GazeY, baseFe.GazeZ, baseFe.GazeW,
+                        baseFe.LeftEyeX, baseFe.LeftEyeY, baseFe.LeftEyeZ, baseFe.LeftEyeW);
+                    var qr = RecombineEyeWithVergence(
+                        gaze.OrientationX, gaze.OrientationY, gaze.OrientationZ, gaze.OrientationW,
+                        baseFe.GazeX, baseFe.GazeY, baseFe.GazeZ, baseFe.GazeW,
+                        baseFe.RightEyeX, baseFe.RightEyeY, baseFe.RightEyeZ, baseFe.RightEyeW);
+                    BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(32, 4), (float)ql.X);
+                    BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(36, 4), (float)ql.Y);
+                    BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(40, 4), (float)ql.Z);
+                    BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(44, 4), (float)ql.W);
+                    BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(48, 4), (float)qr.X);
+                    BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(52, 4), (float)qr.Y);
+                    BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(56, 4), (float)qr.Z);
+                    BinaryPrimitives.WriteSingleLittleEndian(patched.Slice(60, 4), (float)qr.W);
+                }
+                _faceEyePublisher?.PublishRawWirePacket(patched);
+            }
+            else
+            {
+                _faceEyePublisher?.PublishGazeOnly(gaze.PoseId, gaze.OrientationX, gaze.OrientationY, gaze.OrientationZ, gaze.OrientationW);
+            }
             if (_oscSender is not null)
             {
                 Span<float> gazeQ = [gaze.OrientationX, gaze.OrientationY, gaze.OrientationZ, gaze.OrientationW];
@@ -1320,6 +1446,7 @@ public sealed class BringUpStreamer : IDisposable
         _logCommandSeq = options.LogLevel == StreamerLogLevel.Debug ? (byte)1 : (byte)0;
         _compositorFilter = options.CompositorFilter;
         _clientLumaSharpen = options.ClientLumaSharpen;
+        _smoothJitterBuffer = options.SmoothJitterBuffer;
         _motionBitrateEnabled = options.MotionBitrateScaling;
         _dynamicPeriphEnabled = options.DynamicPeripheralScale;
         _dynamicPeriphScale = _liveViewSplit.PeripheralScale;
@@ -1424,7 +1551,8 @@ public sealed class BringUpStreamer : IDisposable
             ReadOnlySpan<byte> hostPrivate,
             ReadOnlySpan<byte> hostPublic,
             out string? note,
-            ScreenCaptureSelection? preOpenedSelection = null)
+            ScreenCaptureSelection? preOpenedSelection = null,
+            int videoPayloadSize = DatagramHeader.SafePayloadSize)
         {
         ArgumentNullException.ThrowIfNull(client);
                                 if (options.BitrateMbps <= 0) throw new ArgumentOutOfRangeException(nameof(options), "bitrate must be positive");
@@ -1557,9 +1685,10 @@ public sealed class BringUpStreamer : IDisposable
                         socket.Client.SendBufferSize = (int)Math.Clamp(frameBytes * 2, 1 << 20, 16 << 20);
             socket.Connect(client);
 
+            var effectivePayloadSize = Math.Clamp(videoPayloadSize, DatagramHeader.SafePayloadSize, DatagramHeader.MaxPayloadSize);
             var streamer = new BringUpStreamer(
                 options, capture, device, encoder, canvas, session,
-                            new DatagramCodec(session), socket, canvasWidth, canvasHeight, targetFps, foveatedEncoders);
+                            new DatagramCodec(session, effectivePayloadSize), socket, canvasWidth, canvasHeight, targetFps, foveatedEncoders);
 
             device = null!;
             encoder = null;
@@ -1892,7 +2021,7 @@ public sealed class BringUpStreamer : IDisposable
                     convertMs = Elapsed(convertStart);
 
                     var encodeStart = Stopwatch.GetTimestamp();
-                    encoded = _encoder.Encode(_planes[0], _planes[1], cap, DatagramHeader.SafePayloadSize);
+                    encoded = _encoder.Encode(_planes[0], _planes[1], cap, _wire.PayloadSize);
                     encodeMs = Elapsed(encodeStart);
                     totalEncodedBytes = encoded.TotalBytes;
                     var cpuSendStart = Stopwatch.GetTimestamp();
@@ -1927,6 +2056,10 @@ public sealed class BringUpStreamer : IDisposable
             if (_foveatedEncoders is not null && activeGpuCanvas is not null)
             {
                 var encodeStart = Stopwatch.GetTimestamp();
+                // Drain any in-flight focus+periph finish/send job from frame N-1 BEFORE latching
+                // gaze so we pick up any tracking packet that arrived during the drain wait.
+                DrainViewFinish(ref sendMs);
+
                 static (double X, double Y) ToNdc(double tx, double ty, float fl, float fr, float fu, float fd)
                 {
                     var l = Math.Tan(fl);
@@ -1947,6 +2080,10 @@ public sealed class BringUpStreamer : IDisposable
                         vy + qw * ty + (qz * tx - qx * tz),
                         vz + qw * tz + (qx * ty - qy * tx));
                 }
+                static (double X, double Y, double Z) QuatForward(double qx, double qy, double qz, double qw) =>
+                    (-2.0 * (qx * qz + qw * qy),
+                     -2.0 * (qy * qz - qw * qx),
+                     -(1.0 - 2.0 * (qx * qx + qy * qy)));
                 static (double X, double Y, double Z) ToEyeLocalDir(
                     double dx, double dy, double dz,
                     TrackingReceiver.Sample headSample, bool rightEye)
@@ -1962,83 +2099,104 @@ public sealed class BringUpStreamer : IDisposable
                     return RotateQuat(-ex, -ey, -ez, ew, w.X, w.Y, w.Z);
                 }
                 double? gazeXL = null, gazeYL = null, gazeXR = null, gazeYR = null;
+                double staticXL = 0.0, staticYL = 0.0, staticXR = 0.0, staticYR = 0.0;
                 var latestHead = _tracking.LatestHead;
                 bool hasLiveGaze = false;
-                static bool PoseWithinWindow(ulong a, ulong b) => (a >= b ? a - b : b - a) <= 6;
+                bool usedPerEyeGaze = false;
+                long gazeRecvTimeUs = 0;
+                static bool PoseWithinWindow(ulong a, ulong b) => (a >= b ? a - b : b - a) <= 10;
                 if (latestHead is { } head)
                 {
+                    if (head.FovRight - head.FovLeft > 1e-4f && head.FovUp - head.FovDown > 1e-4f)
+                    {
+                        // Center static focus on straight-ahead optical axis (nasal binocular overlap)
+                        // rather than texture center (0,0), which is shifted outward on canted/asymmetric optics.
+                        var sdl = ToEyeLocalDir(0.0, 0.0, -1.0, head, rightEye: false);
+                        var sdr = ToEyeLocalDir(0.0, 0.0, -1.0, head, rightEye: true);
+                        var stxL = sdl.Z < -0.05 ? sdl.X / -sdl.Z : 0.0;
+                        var styL = sdl.Z < -0.05 ? sdl.Y / -sdl.Z : 0.0;
+                        var stxR = sdr.Z < -0.05 ? sdr.X / -sdr.Z : 0.0;
+                        var styR = sdr.Z < -0.05 ? sdr.Y / -sdr.Z : 0.0;
+                        (staticXL, staticYL) = ToNdc(stxL, styL, head.FovLeft, head.FovRight, head.FovUp, head.FovDown);
+                        var useRightFovS = head.Fov2Right - head.Fov2Left > 1e-4f && head.Fov2Up - head.Fov2Down > 1e-4f;
+                        (staticXR, staticYR) = useRightFovS
+                            ? ToNdc(stxR, styR, head.Fov2Left, head.Fov2Right, head.Fov2Up, head.Fov2Down)
+                            : ToNdc(stxR, styR, head.FovLeft, head.FovRight, head.FovUp, head.FovDown);
+                    }
+
                     var sampleGaze = _tracking.Latest(TrackingSource.Gaze);
                     var faceEyeGaze = _tracking.LatestFaceEye;
                     bool haveSample = sampleGaze is { } sg && PoseWithinWindow(head.PoseId, sg.PoseId);
                     bool haveFace = faceEyeGaze is { HasGaze: true } fe && PoseWithinWindow(head.PoseId, fe.PoseId);
-                    double? gqx = null, gqy = null, gqz = null, gqw = null;
-                    if (haveSample && (!haveFace || sampleGaze!.Value.PoseId >= faceEyeGaze!.Value.PoseId))
+                    bool haveSocial = faceEyeGaze is { HasSocialEyes: true } feS && PoseWithinWindow(head.PoseId, feS.PoseId);
+
+                    double? lqx = null, lqy = null, lqz = null, lqw = null;
+                    double? rqx = null, rqy = null, rqz = null, rqw = null;
+                    // Prefer per-eye social rays when available and at least as fresh as PoseFrame gaze
+                    // so near-field vergence stays centered on each eye's true fovea.
+                    if (haveSocial && (!haveSample || faceEyeGaze!.Value.PoseId >= sampleGaze!.Value.PoseId))
+                    {
+                        var fev = faceEyeGaze!.Value;
+                        lqx = fev.LeftEyeX; lqy = fev.LeftEyeY; lqz = fev.LeftEyeZ; lqw = fev.LeftEyeW;
+                        rqx = fev.RightEyeX; rqy = fev.RightEyeY; rqz = fev.RightEyeZ; rqw = fev.RightEyeW;
+                        gazeRecvTimeUs = fev.PcRecvTimeUs;
+                        usedPerEyeGaze = true;
+                    }
+                    else if (haveSample && (!haveFace || sampleGaze!.Value.PoseId >= faceEyeGaze!.Value.PoseId))
                     {
                         var sgv = sampleGaze!.Value;
-                        gqx = sgv.OrientationX; gqy = sgv.OrientationY; gqz = sgv.OrientationZ; gqw = sgv.OrientationW;
+                        gazeRecvTimeUs = sgv.PcRecvTimeUs;
+                        // Recombine 3x fresh mid-pose direction with 1x PLFE per-eye vergence offset
+                        // so both eyes get 3x freshness AND accurate near-field vergence.
+                        if (haveSocial && haveFace)
+                        {
+                            var fev = faceEyeGaze!.Value;
+                            var ql = RecombineEyeWithVergence(
+                                sgv.OrientationX, sgv.OrientationY, sgv.OrientationZ, sgv.OrientationW,
+                                fev.GazeX, fev.GazeY, fev.GazeZ, fev.GazeW,
+                                fev.LeftEyeX, fev.LeftEyeY, fev.LeftEyeZ, fev.LeftEyeW);
+                            var qr = RecombineEyeWithVergence(
+                                sgv.OrientationX, sgv.OrientationY, sgv.OrientationZ, sgv.OrientationW,
+                                fev.GazeX, fev.GazeY, fev.GazeZ, fev.GazeW,
+                                fev.RightEyeX, fev.RightEyeY, fev.RightEyeZ, fev.RightEyeW);
+                            lqx = ql.X; lqy = ql.Y; lqz = ql.Z; lqw = ql.W;
+                            rqx = qr.X; rqy = qr.Y; rqz = qr.Z; rqw = qr.W;
+                            usedPerEyeGaze = true;
+                        }
+                        else
+                        {
+                            lqx = rqx = sgv.OrientationX; lqy = rqy = sgv.OrientationY;
+                            lqz = rqz = sgv.OrientationZ; lqw = rqw = sgv.OrientationW;
+                        }
                     }
                     else if (haveFace)
                     {
                         var fev = faceEyeGaze!.Value;
-                        gqx = fev.GazeX; gqy = fev.GazeY; gqz = fev.GazeZ; gqw = fev.GazeW;
+                        lqx = rqx = fev.GazeX; lqy = rqy = fev.GazeY;
+                        lqz = rqz = fev.GazeZ; lqw = rqw = fev.GazeW;
+                        gazeRecvTimeUs = fev.PcRecvTimeUs;
                     }
-                    if (gqx is { } qx && gqy is { } qy && gqz is { } qz && gqw is { } qw)
+
+                    if (lqx is { } lx && lqy is { } ly && lqz is { } lz && lqw is { } lw &&
+                        rqx is { } rx && rqy is { } ry && rqz is { } rz && rqw is { } rw)
                     {
-                        var dirX = -2.0 * (qx * qz + qw * qy);
-                        var dirY = -2.0 * (qy * qz - qw * qx);
-                        var dirZ = -(1.0 - 2.0 * (qx * qx + qy * qy));
-                        if (dirZ < -0.05)
+                        var dirL = QuatForward(lx, ly, lz, lw);
+                        var dirR = usedPerEyeGaze ? QuatForward(rx, ry, rz, rw) : dirL;
+                        if (dirL.Z < -0.05 && dirR.Z < -0.05)
                         {
                             hasLiveGaze = true;
-                            var dl = ToEyeLocalDir(dirX, dirY, dirZ, head, rightEye: false);
-                            var dr = ToEyeLocalDir(dirX, dirY, dirZ, head, rightEye: true);
-                            var tanXL = dl.Z < -0.05 ? dl.X / -dl.Z : dirX / -dirZ;
-                            var tanYL = dl.Z < -0.05 ? dl.Y / -dl.Z : dirY / -dirZ;
-                            var tanXR = dr.Z < -0.05 ? dr.X / -dr.Z : dirX / -dirZ;
-                            var tanYR = dr.Z < -0.05 ? dr.Y / -dr.Z : dirY / -dirZ;
+                            var dl = ToEyeLocalDir(dirL.X, dirL.Y, dirL.Z, head, rightEye: false);
+                            var dr = ToEyeLocalDir(dirR.X, dirR.Y, dirR.Z, head, rightEye: true);
+                            var tanXL = dl.Z < -0.05 ? dl.X / -dl.Z : dirL.X / -dirL.Z;
+                            var tanYL = dl.Z < -0.05 ? dl.Y / -dl.Z : dirL.Y / -dirL.Z;
+                            var tanXR = dr.Z < -0.05 ? dr.X / -dr.Z : dirR.X / -dirR.Z;
+                            var tanYR = dr.Z < -0.05 ? dr.Y / -dr.Z : dirR.Y / -dirR.Z;
                             (gazeXL, gazeYL) = ToNdc(tanXL, tanYL, head.FovLeft, head.FovRight, head.FovUp, head.FovDown);
                             var useRightFov = head.Fov2Right - head.Fov2Left > 1e-4f && head.Fov2Up - head.Fov2Down > 1e-4f;
                             (gazeXR, gazeYR) = useRightFov
                                 ? ToNdc(tanXR, tanYR, head.Fov2Left, head.Fov2Right, head.Fov2Up, head.Fov2Down)
                                 : ToNdc(tanXR, tanYR, head.FovLeft, head.FovRight, head.FovUp, head.FovDown);
                         }
-                    }
-                }
-                if (!hasLiveGaze && latestHead is { } hStatic &&
-                    hStatic.FovRight - hStatic.FovLeft > 1e-4f &&
-                    hStatic.FovUp - hStatic.FovDown > 1e-4f)
-                {
-                    // Center static focus on straight-ahead optical axis (nasal binocular overlap)
-                    // rather than texture center (0,0), which is shifted outward on canted/asymmetric optics.
-                    var dl = ToEyeLocalDir(0.0, 0.0, -1.0, hStatic, rightEye: false);
-                    var dr = ToEyeLocalDir(0.0, 0.0, -1.0, hStatic, rightEye: true);
-                    var tanXL = dl.Z < -0.05 ? dl.X / -dl.Z : 0.0;
-                    var tanYL = dl.Z < -0.05 ? dl.Y / -dl.Z : 0.0;
-                    var tanXR = dr.Z < -0.05 ? dr.X / -dr.Z : 0.0;
-                    var tanYR = dr.Z < -0.05 ? dr.Y / -dr.Z : 0.0;
-                    (gazeXL, gazeYL) = ToNdc(tanXL, tanYL, hStatic.FovLeft, hStatic.FovRight, hStatic.FovUp, hStatic.FovDown);
-                    var useRightFov = hStatic.Fov2Right - hStatic.Fov2Left > 1e-4f && hStatic.Fov2Up - hStatic.Fov2Down > 1e-4f;
-                    (gazeXR, gazeYR) = useRightFov
-                        ? ToNdc(tanXR, tanYR, hStatic.Fov2Left, hStatic.Fov2Right, hStatic.Fov2Up, hStatic.Fov2Down)
-                        : ToNdc(tanXR, tanYR, hStatic.FovLeft, hStatic.FovRight, hStatic.FovUp, hStatic.FovDown);
-                }
-                // Drain any in-flight focus+periph finish/send job from frame N-1 before touching
-                // encoders, payload buffers, or submitting frame N (Granite Device is single-threaded).
-                DrainViewFinish(ref sendMs);
-
-                // Periodically log per-stage GPU timestamps (DWT/Quant/Analyze/Resolve/Packing) in Debug mode.
-                if (_logLevel == StreamerLogLevel.Debug)
-                {
-                    var nowPerfTick = Stopwatch.GetTimestamp();
-                    if (_lastPerfStatsTick == 0)
-                    {
-                        _lastPerfStatsTick = nowPerfTick;
-                    }
-                    else if ((nowPerfTick - _lastPerfStatsTick) * 1000.0 / Stopwatch.Frequency >= 5000.0)
-                    {
-                        _lastPerfStatsTick = nowPerfTick;
-                        foreach (var statLine in _device.ReportPerformanceStats(reset: true))
-                            Console.WriteLine($"  gpu perf    {statLine}");
                     }
                 }
 
@@ -2053,7 +2211,90 @@ public sealed class BringUpStreamer : IDisposable
                         : $"  gpu load    PC GPU recovered (encEMA {_encodeEmaMs:0.0} ms) -> restoring quality scaler & focus chroma");
                 }
 
-                var layout = _focusStabilizer.UpdateLayout(gazeXL, gazeYL, gazeXR, gazeYR, split);
+                // Scale bounded saccade lead gently with display period (~16 ms @ 80 Hz, ~14 ms @ 90 Hz,
+                // ~11 ms @ 120 Hz); FocusStabilizer still hard-caps lead to <= 35% of tile width.
+                var saccadeLeadSec = Math.Clamp(1.3 / Math.Max(60, _targetFps), 0.011, 0.018);
+                var layout = _focusStabilizer.UpdateLayoutAdaptive(
+                    hasLiveGaze, gazeXL, gazeYL, gazeXR, gazeYR,
+                    staticXL, staticYL, staticXR, staticYR, split, dtSec,
+                    saccadeLeadSec: saccadeLeadSec);
+
+                if (hasLiveGaze && gazeXL.HasValue && gazeYL.HasValue)
+                {
+                    _diagGazeLiveFrames++;
+                    if (usedPerEyeGaze) _diagGazePerEyeFrames++;
+                    if (_focusStabilizer.LastFrameSnapped) _diagGazeSnaps++;
+                    if (_focusStabilizer.LastLeadNdc > 0.0)
+                    {
+                        _diagGazeLeadFrames++;
+                        _diagGazeLeadSumNdc += _focusStabilizer.LastLeadNdc;
+                        if (_focusStabilizer.LastLeadNdc > _diagGazeLeadMaxNdc)
+                            _diagGazeLeadMaxNdc = _focusStabilizer.LastLeadNdc;
+                    }
+                    if (gazeRecvTimeUs > 0)
+                    {
+                        var ageMs = Math.Clamp((NowUs() - gazeRecvTimeUs) / 1000.0, 0.0, 200.0);
+                        _diagGazeAgeSumMs += ageMs;
+                        if (ageMs > _diagGazeAgeMaxMs) _diagGazeAgeMaxMs = ageMs;
+                    }
+                    var lagX = gazeXL.Value - layout.FocusLeft.CenterX;
+                    var lagY = gazeYL.Value - layout.FocusLeft.CenterY;
+                    var lagNdc = Math.Sqrt(lagX * lagX + lagY * lagY);
+                    _diagGazeLagSumNdc += lagNdc;
+                    if (lagNdc > _diagGazeLagMaxNdc) _diagGazeLagMaxNdc = lagNdc;
+                }
+                else if (_focusStabilizer.IsHoldingBlink)
+                {
+                    _diagGazeBlinkHolds++;
+                }
+                else
+                {
+                    _diagGazeFallbacks++;
+                }
+
+                var nowPerfTick = Stopwatch.GetTimestamp();
+                // Emit gaze tracking health at Info (every 10 s) and Debug (every 5 s) when eye tracking is active.
+                var gazeLogIntervalMs = _logLevel == StreamerLogLevel.Debug ? 5000.0 : 10000.0;
+                if (_lastGazePerfTick == 0)
+                {
+                    _lastGazePerfTick = nowPerfTick;
+                }
+                else if ((nowPerfTick - _lastGazePerfTick) * 1000.0 / Stopwatch.Frequency >= gazeLogIntervalMs)
+                {
+                    _lastGazePerfTick = nowPerfTick;
+                    if (_diagGazeLiveFrames > 0 || _diagGazeBlinkHolds > 0)
+                    {
+                        var meanAge = _diagGazeLiveFrames > 0 ? _diagGazeAgeSumMs / _diagGazeLiveFrames : 0.0;
+                        var meanLag = _diagGazeLiveFrames > 0 ? _diagGazeLagSumNdc / _diagGazeLiveFrames : 0.0;
+                        var meanLead = _diagGazeLeadFrames > 0 ? _diagGazeLeadSumNdc / _diagGazeLeadFrames : 0.0;
+                        Console.WriteLine(
+                            $"  gaze perf   live={_diagGazeLiveFrames} perEye={_diagGazePerEyeFrames} " +
+                            $"age={meanAge:0.0}ms(max {_diagGazeAgeMaxMs:0.0}) " +
+                            $"lag={meanLag:0.000}(max {_diagGazeLagMaxNdc:0.000}) " +
+                            $"lead={meanLead:0.000}(max {_diagGazeLeadMaxNdc:0.000},n={_diagGazeLeadFrames}) " +
+                            $"snaps={_diagGazeSnaps} blinks={_diagGazeBlinkHolds} static={_diagGazeFallbacks}");
+                    }
+                    _diagGazeAgeSumMs = 0; _diagGazeAgeMaxMs = 0;
+                    _diagGazeLagSumNdc = 0; _diagGazeLagMaxNdc = 0;
+                    _diagGazeLeadSumNdc = 0; _diagGazeLeadMaxNdc = 0; _diagGazeLeadFrames = 0;
+                    _diagGazeLiveFrames = 0; _diagGazeSnaps = 0;
+                    _diagGazeBlinkHolds = 0; _diagGazeFallbacks = 0; _diagGazePerEyeFrames = 0;
+                }
+
+                // Periodically log per-stage GPU timestamps in Debug mode.
+                if (_logLevel == StreamerLogLevel.Debug)
+                {
+                    if (_lastPerfStatsTick == 0)
+                    {
+                        _lastPerfStatsTick = nowPerfTick;
+                    }
+                    else if ((nowPerfTick - _lastPerfStatsTick) * 1000.0 / Stopwatch.Frequency >= 5000.0)
+                    {
+                        _lastPerfStatsTick = nowPerfTick;
+                        foreach (var statLine in _device.ReportPerformanceStats(reset: true))
+                            Console.WriteLine($"  gpu perf    {statLine}");
+                    }
+                }
                 var eyeW = (sourceWidth / 2) & ~1;
                 var eyeH = sourceHeight & ~1;
                 var cropW = Math.Max(2, (int)Math.Round(eyeW * split.FocusSectionX) & ~1);
@@ -2140,15 +2381,19 @@ public sealed class BringUpStreamer : IDisposable
 
                 static void ConfigurePeripheralRoi(CodecEncoder encoder, int focusOffX, int focusOffY, int cw, int ch, int ew, int eh)
                 {
+                    // 3-zone peripheral RDO distribution:
+                    // 1) Focus-covered core: hard-zeroed by 0017 (coreWeight 0.02f)
+                    // 2) Border directly around focus: highest (1.00f)
+                    // 3) Outer edge: smooth gradual taper to 0.12f across outerSpan 0.30f so Zone 2 keeps the budget.
                     encoder.SetPeripheralDonutRoi(
                         focusOffX / (float)ew,
                         focusOffY / (float)eh,
                         (focusOffX + cw) / (float)ew,
                         (focusOffY + ch) / (float)eh,
-                        coreWeight: 0.04f,
+                        coreWeight: 0.02f,
                         borderWeight: 1.00f,
-                        outerWeight: 0.16f,
-                        outerSpan: 0.22f);
+                        outerWeight: 0.12f,
+                        outerSpan: 0.30f);
                 }
 
                 static void ConfigureFocusRoi(
@@ -2216,13 +2461,14 @@ public sealed class BringUpStreamer : IDisposable
                 // Rush focus views (2, 3) onto the wire unpaced so center arrives ahead of peripheral
                 // and starts decoding in overlap while peripheral packets are still in transit; apply
                 // the pacing budget strictly to peripheral views (0, 1).
+                var wirePayload = _wire.PayloadSize;
                 var periphTotalBytesBudget = Math.Max(1, periphCap * 2);
-                var periphEstData = Math.Max(1, (periphTotalBytesBudget + DatagramHeader.SafePayloadSize - 1) / DatagramHeader.SafePayloadSize);
+                var periphEstData = Math.Max(1, (periphTotalBytesBudget + wirePayload - 1) / wirePayload);
                 var periphEstTotal = frameFecGroupSize >= 2
                     ? periphEstData + (periphEstData + frameFecGroupSize - 1) / frameFecGroupSize
                     : periphEstData;
                 var focusTotalBytesBudget = Math.Max(1, focusCap * 2);
-                var focusEstData = Math.Max(1, (focusTotalBytesBudget + DatagramHeader.SafePayloadSize - 1) / DatagramHeader.SafePayloadSize);
+                var focusEstData = Math.Max(1, (focusTotalBytesBudget + wirePayload - 1) / wirePayload);
                 var focusFecGroupCopy = StreamerScheduling.ComputeViewFecGroupSize(frameFecGroupSize, isFocusView: true);
                 var focusEstTotal = focusFecGroupCopy >= 2
                     ? focusEstData + (focusEstData + focusFecGroupCopy - 1) / focusFecGroupCopy
@@ -2269,7 +2515,7 @@ public sealed class BringUpStreamer : IDisposable
                 var encodeStart = Stopwatch.GetTimestamp();
                 if (_singleViewPayloadBuffer is null || _singleViewPayloadBuffer.Length < cap)
                     _singleViewPayloadBuffer = new byte[Math.Max(cap, 65536)];
-                var encBytes = _encoder.EncodeGpuViewInto(activeGpuCanvas!, 0, 0, cap, DatagramHeader.SafePayloadSize,
+                var encBytes = _encoder.EncodeGpuViewInto(activeGpuCanvas!, 0, 0, cap, _wire.PayloadSize,
                     _singleViewPayloadBuffer, 0,
                     sourceWidth: activeGpuCanvas!.Width & ~1, sourceHeight: activeGpuCanvas.Height & ~1,
                     acquireFence: _zeroCopyFence, acquireFenceValue: zeroCopyFenceVal);
@@ -2376,13 +2622,14 @@ public sealed class BringUpStreamer : IDisposable
         }
         else
         {
-            // Peripheral views carry ~70% of wire bytes; attenuate outer-edge HF and chroma RDO weights
-            // where human peripheral acuity and lens MTF roll off, plus VBR ceiling and HF dead-zone.
+            // Concentrate peripheral RDO budget right around the focus border while tapering HF/chroma
+            // smoothly toward the outer edge (periphHfOuterScale < 0.99f keeps 0017's hard-zero
+            // hidden focus core + radial HAM lens-corner mask active).
             encoder.SetEfficiencyTuning(
-                minRdoBucket: 40,
+                minRdoBucket: 28,
                 level0HfDeadzone: 0.28f,
-                periphHfOuterScale: 0.45f,
-                periphChromaOuterScale: 0.50f);
+                periphHfOuterScale: 0.40f,
+                periphChromaOuterScale: 0.45f);
         }
     }
 
@@ -2514,14 +2761,16 @@ public sealed class BringUpStreamer : IDisposable
         IPEndPoint newClient,
         ReadOnlySpan<byte> clientPublicKey,
         ReadOnlySpan<byte> hostPrivate,
-        ReadOnlySpan<byte> hostPublic)
+        ReadOnlySpan<byte> hostPublic,
+        int videoPayloadSize = DatagramHeader.SafePayloadSize)
     {
         ArgumentNullException.ThrowIfNull(newClient);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         var nextKeys = SessionCrypto.DeriveKeys(hostPrivate, clientPublicKey, hostPublic, sessionId: 1, SessionRole.Streamer);
         var nextSession = new SecureSession(nextKeys, sessionId: 1);
-        var nextWire = new DatagramCodec(nextSession);
+        var effectivePayloadSize = Math.Clamp(videoPayloadSize, DatagramHeader.SafePayloadSize, DatagramHeader.MaxPayloadSize);
+        var nextWire = new DatagramCodec(nextSession, effectivePayloadSize);
 
         double ignoredSendMs = 0.0;
         DrainViewFinish(ref ignoredSendMs);
@@ -2618,12 +2867,13 @@ public sealed class BringUpStreamer : IDisposable
             SendSmallControlPacket(_hudControlPayload, _hudControlDatagram);
             StreamerScheduling.EncodeLogLevelControlPayload(logLevel, logSeq, _logControlPayload);
             SendSmallControlPacket(_logControlPayload, _logControlDatagram);
-            bool compOn, lumaOn, qualityTier;
+            bool compOn, lumaOn, qualityTier, smoothBuf;
             byte sharpSeq;
             lock (_settingsLock)
             {
                 compOn = _compositorFilter;
                 lumaOn = _clientLumaSharpen;
+                smoothBuf = _smoothJitterBuffer;
                 _sharpCommandSeq = StreamerScheduling.NextControlCommandSeq(_sharpCommandSeq);
                 sharpSeq = _sharpCommandSeq;
                 var activeMbps = _rateController is not null
@@ -2631,7 +2881,7 @@ public sealed class BringUpStreamer : IDisposable
                     : _configuredBitrateMbps;
                 qualityTier = activeMbps >= 100.0;
             }
-            StreamerScheduling.EncodeSharpenControlPayload(compOn, lumaOn, qualityTier, sharpSeq, _sharpControlPayload);
+            StreamerScheduling.EncodeSharpenControlPayload(compOn, lumaOn, qualityTier, sharpSeq, _sharpControlPayload, smoothBuf);
             SendSmallControlPacket(_sharpControlPayload, _sharpControlDatagram);
         }
     }
@@ -2816,7 +3066,7 @@ public sealed class BringUpStreamer : IDisposable
                 _eyePktResultBytes = _eyePktEncoder!.PacketizePreparedInto(
                     _eyePktNumPackets,
                     _eyePktCapBytes,
-                    DatagramHeader.SafePayloadSize,
+                    _wire.PayloadSize,
                     _eyePktDest!,
                     FoveatedGeometry.FoveatedViewHeaderSize);
             }
@@ -2864,10 +3114,11 @@ public sealed class BringUpStreamer : IDisposable
 
                 void finishPair(byte leftIdx, byte rightIdx, int capBytes, int fecGroup)
                 {
+                    var wirePayload = _wire.PayloadSize;
                     // Wait & release the shared batch fence sequentially on this thread so both
                     // encoders have zero shared fence state before parallel CPU packetize.
-                    var nLeft = encoders[leftIdx].WaitAndPreparePacketize(DatagramHeader.SafePayloadSize);
-                    var nRight = encoders[rightIdx].WaitAndPreparePacketize(DatagramHeader.SafePayloadSize);
+                    var nLeft = encoders[leftIdx].WaitAndPreparePacketize(wirePayload);
+                    var nRight = encoders[rightIdx].WaitAndPreparePacketize(wirePayload);
 
                     // Dispatch right-eye CPU packetize onto the persistent helper thread while
                     // this thread packetizes the left eye concurrently.
@@ -2879,7 +3130,7 @@ public sealed class BringUpStreamer : IDisposable
                     _eyePktStart.Set();
 
                     var encLeft = encoders[leftIdx].PacketizePreparedInto(
-                        nLeft, capBytes, DatagramHeader.SafePayloadSize,
+                        nLeft, capBytes, wirePayload,
                         _foveatedPayloadBuffers[leftIdx]!, FoveatedGeometry.FoveatedViewHeaderSize);
 
                     // Start sending the left eye immediately while the right eye finishes packetizing.

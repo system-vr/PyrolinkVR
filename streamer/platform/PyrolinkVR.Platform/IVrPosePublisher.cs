@@ -75,7 +75,24 @@ public interface IVrPosePublisher : IDisposable
     /// <paramref name="lastSeq"/>.
     /// </summary>
     bool TryPollHapticPulse(int hand, ref uint lastSeq, out float durationSec, out float frequencyHz, out float amplitude);
+
+    /// <summary>
+    /// Stages headset and controller battery levels to be written atomically inside the next
+    /// <see cref="Publish"/> seqlock section (pose channel v8+).
+    /// </summary>
+    void SetBattery(in VrBatterySnapshot battery) { }
 }
+
+/// <summary>
+/// Headset and controller battery snapshot (0..100, or 255 = unknown).
+/// </summary>
+public readonly record struct VrBatterySnapshot(
+    byte HeadsetPercent,
+    bool HeadsetCharging,
+    byte LeftPercent = 255,
+    bool LeftCharging = false,
+    byte RightPercent = 255,
+    bool RightCharging = false);
 
 /// <summary>
 /// The face/eye uplink to the PC OpenXR API layer and third-party consumers.

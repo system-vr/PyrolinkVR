@@ -231,11 +231,23 @@ table HapticPulse {
   amplitude:float;
 }
 
+// Live headset & controller battery levels sent on Channel::Control.
+// Percent values are 0-100; 255 (0xFF) means unknown / not available.
+table BatteryStatus {
+  headset_percent:ubyte = 255;
+  headset_charging:bool;
+  left_percent:ubyte = 255;
+  left_charging:bool;
+  right_percent:ubyte = 255;
+  right_charging:bool;
+}
+
 union ControlPayload {
   Hello,
   Settings,
   DeviceProfile,
   HapticPulse,
+  BatteryStatus,
 }
 
 table ControlMessage {

@@ -296,7 +296,7 @@ public class VrFrameChannelTests : IDisposable
     [Fact]
     public void SurvivesAConcurrentWriter()
     {
-        const int w = 128, h = 64;
+        const int w = 256, h = 128;
         var slot = CreateSlot(w, h);
         WriteFrame(slot, w, h, 1, 1, 0);
 
@@ -312,31 +312,44 @@ public class VrFrameChannelTests : IDisposable
             {
                 value = (byte)((value + 37) & 0xFF);
                 WriteFrame(slot, w, h, ++index, index, value);
-                // A seqlock promises torn-read detection, not reader progress: a writer that
-                // loops with no gap leaves a stable window only as long as its own loop-back
-                // time, which is shorter than a 32 KB copy on a dedicated core. Grant a stable
-                // window every 64 frames so "the reader makes progress" is schedulable on any
-                // core count, while the other ~63/64 frames still race the reader.
-                if ((index & 0x3F) == 0) Thread.Sleep(1);
+                // Yield (not Thread.Sleep(1), which is 15.6 ms on default Windows CI timer ticks
+                // and can phase-lock the writer and reader out of sync) so the reader makes
+                // progress while still racing the writer on every core count.
+                if ((index & 0x3F) == 0) Thread.Yield();
             }
         });
         writer.IsBackground = true;
         writer.Start();
 
         var consistent = 0;
-        var deadline = DateTime.UtcNow.AddMilliseconds(600);
-        while (DateTime.UtcNow < deadline)
+        var deadline = DateTime.UtcNow.AddMilliseconds(1500);
+        while (DateTime.UtcNow < deadline && !(consistent >= 20 && capture!.TornReads > 0))
         {
             using var frame = capture!.TryCapture(50);
             if (frame?.Codec is null) continue;
             // Every accepted frame must be a single uniform fill. A torn read would mix two.
+            // Use vectorized span scan rather than Assert.All (which runs a delegate per byte
+            // and in Debug builds spends milliseconds per frame instead of racing the writer).
             var first = frame.Codec[0];
-            Assert.All(frame.Codec, b => Assert.Equal(first, b));
+            if (frame.Codec.AsSpan().IndexOfAnyExcept(first) >= 0)
+                Assert.Fail("delivered frame contained mixed pixel bytes from a torn read");
             consistent++;
         }
 
         stop.Set();
         writer.Join(2000);
+
+        // If a heavily loaded 2-vCPU CI runner happened to time-slice the two threads sequentially
+        // with zero mid-copy overlap, deterministically verify that an in-progress (odd sequence)
+        // write is still rejected as torn and never delivered.
+        if (capture!.TornReads == 0)
+        {
+            var seq = slot.ReadUInt64(48);
+            slot.Write(48, seq + 1); // odd: write in progress
+            using var tornFrame = capture.TryCapture(0);
+            slot.Write(48, seq + 2);
+            Assert.Null(tornFrame);
+        }
 
         _output.WriteLine($"consistent frames: {consistent}, torn reads rejected: {capture!.TornReads}");
         Assert.True(consistent > 0, "the reader must make progress against a live writer");

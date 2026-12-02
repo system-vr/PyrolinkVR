@@ -28,6 +28,7 @@ public enum HostSessionState
     WaitingForHeadset,
     PreparingSteamVr,
     Streaming,
+    Recovering,
     Stopping,
     Stopped,
     Faulted,
@@ -81,7 +82,9 @@ public sealed record HostTelemetrySnapshot(
     int FoveatedPeriphWidth = 0,
     int FoveatedPeriphHeight = 0,
     int FoveatedFocusWidth = 0,
-    int FoveatedFocusHeight = 0);
+    int FoveatedFocusHeight = 0,
+    byte HeadsetBatteryPercent = 255,
+    bool HeadsetBatteryCharging = false);
 
 /// <summary>
 /// Headless host streaming orchestrator shared by both the CLI and the Avalonia GUI.
@@ -262,9 +265,18 @@ public sealed class HostSessionService : IDisposable
                 lock (_stateLock) _activeDiscovery = discovery;
                 EmitLog($"  discovery   listening on UDP {DiscoveryMessage.DefaultPort} (auto-broadcast ready)");
             }
+            else
+            {
+                EmitLog($"  discovery   LAN auto-discovery unavailable (UDP {DiscoveryMessage.DefaultPort} busy/blocked); use manual IP");
+            }
 
+            string? lastLaunchError = null;
+            var consecutiveFaults = 0;
+            var firstFaultAtMs = Environment.TickCount64;
             do
             {
+                try
+                {
                 config = config.ReloadConfig?.Invoke() ?? config;
                 var options = config.StreamerOptions;
                 var rateHz = options.FramesPerSecond > 0 ? options.FramesPerSecond : 90;
@@ -275,9 +287,12 @@ public sealed class HostSessionService : IDisposable
                 foreach (var address in LocalAddresses())
                     EmitLog($"  connect     UDP {address}:{handshake.Port}");
 
+                var waitMsg = lastLaunchError is null
+                    ? $"Broadcasting // Waiting for headset on UDP {handshake.Port}..."
+                    : $"Waiting for headset (last error: {lastLaunchError})";
                 PublishStatus(new HostSessionStatus(
                     HostSessionState.WaitingForHeadset,
-                    $"Broadcasting // Waiting for headset on UDP {handshake.Port}..."));
+                    waitMsg));
 
                 if (!WaitForHelloLoop(handshake, config.WaitIndefinitely, ct,
                     out var client, out var clientKey, out var reqHz, out var reqHeight, out var clientOptics, out var clientDevice))
@@ -341,11 +356,10 @@ public sealed class HostSessionService : IDisposable
                         EmitLog($"  {regResult.Note}");
 
                     var vrProbe = ScreenCaptureFactory.TryCreateVr(out var vrProbeReason);
-                    if (vrProbe is not null && syncResult.AnyChanged)
+                    // Only ask to restart SteamVR when actual headset optics or device profile changed
+                    // (not when only the client's resolution/Hz hint changed).
+                    if (vrProbe is not null && (syncResult.OpticsWritten || syncResult.DeviceWritten))
                     {
-                        // Restarting SteamVR closes whatever the user is running in it, so it
-                        // is asked for rather than assumed. A headless run has no one to ask
-                        // and keeps the old behaviour, which is what a scripted run expects.
                         var reason = $"SteamVR is running with a stale optics/display cache ({syncResult.Summary}).";
                         var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;
                         if (confirmed)
@@ -357,21 +371,33 @@ public sealed class HostSessionService : IDisposable
                         }
                         else
                         {
-                            EmitLog($"  {reason} Restart declined; the headset may show a distorted image.");
+                            EmitLog($"  {reason} Continuing with existing SteamVR session.");
                         }
                     }
-                    else if (vrProbe is null && regResult.NewlyRegistered && SteamVrProcesses.IsRunning())
+                    else if (vrProbe is null && SteamVrProcesses.IsRunning())
                     {
-                        var reason = "SteamVR is already running without the PyrolinkVR driver loaded.";
-                        var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;
-                        if (confirmed)
+                        // SteamVR is already running without the PyrolinkVR driver frame channel.
+                        // Give it a brief 3 s window in case it is still starting up, then offer
+                        // a SteamVR restart regardless of whether registration happened on this run.
+                        var quickDeadline = Environment.TickCount64 + 3_000;
+                        while (vrProbe is null && Environment.TickCount64 < quickDeadline && !ct.IsCancellationRequested)
                         {
-                            EmitLog($"  {reason} Restarting SteamVR...");
-                            SteamVrProcesses.Stop(ct);
+                            Thread.Sleep(250);
+                            vrProbe = ScreenCaptureFactory.TryCreateVr(out vrProbeReason);
                         }
-                        else
+                        if (vrProbe is null && SteamVrProcesses.IsRunning() && !ct.IsCancellationRequested)
                         {
-                            EmitLog($"  {reason} Restart declined.");
+                            var reason = "SteamVR is already running without the PyrolinkVR driver loaded.";
+                            var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;
+                            if (confirmed)
+                            {
+                                EmitLog($"  {reason} Restarting SteamVR...");
+                                SteamVrProcesses.Stop(ct);
+                            }
+                            else
+                            {
+                                EmitLog($"  {reason} Restart declined.");
+                            }
                         }
                     }
                     if (vrProbe is null && !ct.IsCancellationRequested)
@@ -414,15 +440,18 @@ public sealed class HostSessionService : IDisposable
                     {
                         var diagnosed = SteamVrEnvironment.DiagnoseVrFailure(vrProbeReason);
                         var err = $"VR source unavailable: {diagnosed}";
+                        lastLaunchError = diagnosed;
                         EmitLog($"  {err}");
-                        PublishStatus(new HostSessionStatus(HostSessionState.Faulted, err));
                         if (config.Continuous && !ct.IsCancellationRequested)
                         {
+                            PublishStatus(new HostSessionStatus(HostSessionState.Recovering, $"Recovering: {diagnosed}"));
                             ct.WaitHandle.WaitOne(2000);
                             continue;
                         }
+                        PublishStatus(new HostSessionStatus(HostSessionState.Faulted, err));
                         return 3;
                     }
+                    lastLaunchError = null;
                     using (vrProbe)
                     {
                         canvasWidth = vrProbe.Width & ~1;
@@ -463,13 +492,18 @@ public sealed class HostSessionService : IDisposable
                         options.Chroma444,
                         message => EmitLog($"  {message}"),
                         options.CompositorFilter,
-                        options.ClientLumaSharpen);
+                        options.ClientLumaSharpen,
+                        options.SmoothJitterBuffer);
 
                     var handedDesktop = preOpenedDesktop;
                     preOpenedDesktop = null;
+                    var videoPayloadSize = handshake.LastClientSupportsMaxPayload
+                        ? PyrolinkVR.Transport.DatagramHeader.MaxPayloadSize
+                        : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
+                    EmitLog($"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")})");
                     streamer = BringUpStreamer.Create(
                         options, client, clientKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
-                        out var note, handedDesktop);
+                        out var note, handedDesktop, videoPayloadSize);
                     if (note is not null) EmitLog($"  note        {note}");
                 }
                 catch
@@ -509,14 +543,40 @@ public sealed class HostSessionService : IDisposable
                 var stageLabel = streamer.UsesGpuEncode ? "upload" : "conv";
                 EmitLog(streamer.UsesGpuEncode
                     ? "  path        GPU (BGRA upload + GPU colour convert + GPU encode)"
-                    : "  path        CPU fallback (BGRAâ†’NV12 on CPU)");
+                    : "  path        CPU fallback (BGRA -> NV12 on CPU)");
 
-                RunStreamingLoop(streamer, handshake, options, codedWidth, codedHeight, layout, clientKey, ref clientDevice, stageLabel, ct);
+                RunStreamingLoop(streamer, handshake, options, codedWidth, codedHeight, layout, clientKey, ref clientDevice, stageLabel, config.Continuous, ct);
                 lock (_stateLock) _activeStreamer = null;
+                consecutiveFaults = 0;
 
                 if (config.Continuous && !ct.IsCancellationRequested)
                 {
                     EmitLog("  session ended; returning to auto-broadcast standby.");
+                }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (config.Continuous && !ct.IsCancellationRequested)
+                {
+                    lock (_stateLock) _activeStreamer = null;
+                    var nowMs = Environment.TickCount64;
+                    if (nowMs - firstFaultAtMs > 60_000)
+                    {
+                        consecutiveFaults = 0;
+                        firstFaultAtMs = nowMs;
+                    }
+                    if (++consecutiveFaults >= 5)
+                    {
+                        EmitLog($"error: {ex.Message} (gave up after {consecutiveFaults} consecutive faults)");
+                        PublishStatus(new HostSessionStatus(HostSessionState.Faulted, $"Error: {ex.Message}"));
+                        return 1;
+                    }
+                    lastLaunchError = ex.Message;
+                    EmitLog($"  session faulted ({ex.GetType().Name}: {ex.Message}); recovering to standby ({consecutiveFaults}/5).");
+                    PublishStatus(new HostSessionStatus(HostSessionState.Recovering, $"Recovering: {ex.Message}"));
+                    ct.WaitHandle.WaitOne(Math.Min(500 * consecutiveFaults, 5000));
                 }
             }
             while (config.Continuous && !ct.IsCancellationRequested);
@@ -585,11 +645,14 @@ public sealed class HostSessionService : IDisposable
         byte[] activeClientKey,
         ref ClientDeviceHint? knownDevice,
         string stageLabel,
+        bool continuous,
         CancellationToken ct)
     {
         using var fineTimer = FramePacer.RequestFineTimer();
         long frames = 0, totalDatagrams = 0, totalWireBytes = 0;
         long noFrame = 0;
+        long lastTrackingSeen = streamer.TrackingDatagramsSeen;
+        var lastClientActivityTick = Stopwatch.GetTimestamp();
         double captureMs = 0, convertMs = 0, encodeMs = 0;
         double gameMs = 0, driverMs = 0, handoffMs = 0, sendMs = 0;
         var lastReport = Stopwatch.GetTimestamp();
@@ -639,6 +702,7 @@ public sealed class HostSessionService : IDisposable
         {
             while (handshake.TryPollClientHello(out var nextClient, out var nextKey, out _, out _, out _, out var nextDev))
             {
+                lastClientActivityTick = Stopwatch.GetTimestamp();
                 var curSplit = streamer.CurrentViewSplit;
                 var fxPct = (byte)Math.Round(curSplit.FocusSectionX * 100);
                 var fyPct = (byte)Math.Round(curSplit.FocusSectionY * 100);
@@ -649,16 +713,19 @@ public sealed class HostSessionService : IDisposable
                 {
                     handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
                         fxPct, fyPct, ppPct, fmPct, options.Chroma444,
-                        log: null, options.CompositorFilter, options.ClientLumaSharpen);
+                        log: null, options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer);
                 }
                 else
                 {
                     handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
                         fxPct, fyPct, ppPct, fmPct, options.Chroma444,
                         message => EmitLog($"  {message}"));
-                    streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey);
+                    var resumedPayloadSize = handshake.LastClientSupportsMaxPayload
+                        ? PyrolinkVR.Transport.DatagramHeader.MaxPayloadSize
+                        : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
+                    streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey, resumedPayloadSize);
                     activeClientKey = nextKey;
-                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint}");
+                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B)");
                 }
             }
 
@@ -749,9 +816,20 @@ public sealed class HostSessionService : IDisposable
             var sinceReport = (now - lastReport) / (double)Stopwatch.Frequency;
             if (sinceReport >= 1.0)
             {
+                var curTrackingSeen = streamer.TrackingDatagramsSeen;
+                if (curTrackingSeen != lastTrackingSeen)
+                {
+                    lastTrackingSeen = curTrackingSeen;
+                    lastClientActivityTick = now;
+                }
                 if (options.Source == FrameSource.Vr && Volatile.Read(ref vrServerExited) != 0)
                 {
                     EmitLog("  SteamVR exited; stopping stream.");
+                    break;
+                }
+                if (continuous && (now - lastClientActivityTick) / (double)Stopwatch.Frequency >= 10.0)
+                {
+                    EmitLog("  headset silent for 10 s; returning to standby (SteamVR stays running).");
                     break;
                 }
                 var fps = (frames - lastFrames) / sinceReport;
@@ -845,6 +923,7 @@ public sealed class HostSessionService : IDisposable
                 totalEncodedBytes = focusPktsSum = periphPktsSum = 0;
                 poseAgeCount = fovStatCount = 0;
 
+                var batSnap = streamer.Tracking.LatestBatteryStatus;
                 TelemetryUpdated?.Invoke(new HostTelemetrySnapshot(
                     fps, meanMbps, streamer.ActiveBitrateMbps, streamer.ConfiguredBitrateMbps,
                     capMs, convMs, encMs, sMs, gMs, dMs, hMs, frames, skippedDelta,
@@ -854,7 +933,9 @@ public sealed class HostSessionService : IDisposable
                     streamer.TrackingDatagramsSeen, streamer.TrackingDatagramsRejected,
                     idle, elapsedSec, streamer.UsesGpuEncode, options.Source == FrameSource.Vr,
                     streamer.FoveatedPeriphWidth, streamer.FoveatedPeriphHeight,
-                    streamer.FoveatedFocusWidth, streamer.FoveatedFocusHeight));
+                    streamer.FoveatedFocusWidth, streamer.FoveatedFocusHeight,
+                    batSnap?.HeadsetPercent ?? (byte)255,
+                    batSnap?.HeadsetCharging ?? false));
 
                 lastReport = now;
                 lastFrames = frames;

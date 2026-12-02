@@ -1,5 +1,6 @@
 #pragma once
 
+#include "vr_icons.h"
 #include "vr_log.h"
 
 #include <algorithm>
@@ -61,6 +62,9 @@ struct DeviceSpecs {
     std::vector<std::string> left_render_candidates;
     std::vector<std::string> right_render_candidates;
     bool allow_pfd_driver_model = false;
+    IconSet hmd_icons;
+    IconSet ctrl_left_icons;
+    IconSet ctrl_right_icons;
 };
 
 inline bool contains_ci(const std::string& haystack, const std::string& needle) {
@@ -228,6 +232,89 @@ inline DeviceSpecs select_device_specs(const DeviceProfileHint& hint, bool has_p
     s.left_render_candidates = {"oculus_quest_plus_controller_left", "oculus_quest2_controller_left", "generic_controller"};
     s.right_render_candidates = {"oculus_quest_plus_controller_right", "oculus_quest2_controller_right", "generic_controller"};
     return s;
+}
+
+inline void resolve_device_icons(
+    DeviceSpecs& s,
+    const std::vector<OpenVrDriverRoot>& roots,
+    bool has_vr_resources = false,
+    bool (*vr_probe)(const char* token) = nullptr)
+{
+    switch (s.family) {
+        case ControllerFamily::PlayForDreamMR:
+            if (s.allow_pfd_driver_model) {
+                s.hmd_icons = resolve_vendor_driver_icons(
+                    "vrlink_pfd_mr", roots, /*is_hmd=*/true, /*is_right=*/false,
+                    {s.hmd_model_number, "Play For Dream MR", "PlayForDream", "PFD", "HMD"},
+                    {"pfd", "playfordream", "headset"});
+                if (s.hmd_icons.empty()) {
+                    s.hmd_icons = build_named_icon_set("vrlink_pfd_mr", "headset_pfd_mr", roots, has_vr_resources, vr_probe);
+                }
+                s.ctrl_left_icons = resolve_vendor_driver_icons(
+                    "vrlink_pfd_mr", roots, /*is_hmd=*/false, /*is_right=*/false,
+                    {s.ctrl_model_left, "Play For Dream MR (Left Controller)", "ControllerLeft", "Controller"},
+                    {"pfd", "playfordream", "left"});
+                if (s.ctrl_left_icons.empty()) {
+                    s.ctrl_left_icons = build_named_icon_set("vrlink_pfd_mr", "left_pfd_mr", roots, has_vr_resources, vr_probe);
+                }
+                s.ctrl_right_icons = resolve_vendor_driver_icons(
+                    "vrlink_pfd_mr", roots, /*is_hmd=*/false, /*is_right=*/true,
+                    {s.ctrl_model_right, "Play For Dream MR (Right Controller)", "ControllerRight", "Controller"},
+                    {"pfd", "playfordream", "right"});
+                if (s.ctrl_right_icons.empty()) {
+                    s.ctrl_right_icons = build_named_icon_set("vrlink_pfd_mr", "right_pfd_mr", roots, has_vr_resources, vr_probe);
+                }
+            }
+            if (s.hmd_icons.empty()) {
+                s.hmd_icons = build_named_icon_set("oculus", "quest_headset", roots, has_vr_resources, vr_probe);
+            }
+            if (s.ctrl_left_icons.empty()) {
+                s.ctrl_left_icons = build_named_icon_set("oculus", "rifts_left_controller", roots, has_vr_resources, vr_probe);
+            }
+            if (s.ctrl_right_icons.empty()) {
+                s.ctrl_right_icons = build_named_icon_set("oculus", "rifts_right_controller", roots, has_vr_resources, vr_probe);
+            }
+            break;
+
+        case ControllerFamily::Quest1:
+        case ControllerFamily::Quest2:
+        case ControllerFamily::QuestPro:
+        case ControllerFamily::Quest3:
+        case ControllerFamily::Quest3S:
+            s.hmd_icons = build_named_icon_set("oculus", "quest_headset", roots, has_vr_resources, vr_probe);
+            s.ctrl_left_icons = build_named_icon_set("oculus", "rifts_left_controller", roots, has_vr_resources, vr_probe);
+            s.ctrl_right_icons = build_named_icon_set("oculus", "rifts_right_controller", roots, has_vr_resources, vr_probe);
+            break;
+
+        case ControllerFamily::Pico4Ultra:
+            s.hmd_icons = build_named_icon_set("vrlink", "headset_pico4", roots, has_vr_resources, vr_probe);
+            s.ctrl_left_icons = build_named_icon_set("vrlink", "left_pico4u", roots, has_vr_resources, vr_probe);
+            if (s.ctrl_left_icons.empty()) {
+                s.ctrl_left_icons = build_named_icon_set("vrlink", "left_pico4", roots, has_vr_resources, vr_probe);
+            }
+            s.ctrl_right_icons = build_named_icon_set("vrlink", "right_pico4u", roots, has_vr_resources, vr_probe);
+            if (s.ctrl_right_icons.empty()) {
+                s.ctrl_right_icons = build_named_icon_set("vrlink", "right_pico4", roots, has_vr_resources, vr_probe);
+            }
+            break;
+
+        case ControllerFamily::Pico4:
+        case ControllerFamily::PicoNeo3:
+            s.hmd_icons = build_named_icon_set("vrlink", "headset_pico4", roots, has_vr_resources, vr_probe);
+            s.ctrl_left_icons = build_named_icon_set("vrlink", "left_pico4", roots, has_vr_resources, vr_probe);
+            s.ctrl_right_icons = build_named_icon_set("vrlink", "right_pico4", roots, has_vr_resources, vr_probe);
+            break;
+
+        case ControllerFamily::ViveFocus:
+            s.hmd_icons = build_named_icon_set("vrlink", "headset_vivefocusvision", roots, has_vr_resources, vr_probe);
+            s.ctrl_left_icons = build_named_icon_set("vrlink", "left_vivefocusvision", roots, has_vr_resources, vr_probe);
+            s.ctrl_right_icons = build_named_icon_set("vrlink", "right_vivefocusvision", roots, has_vr_resources, vr_probe);
+            break;
+
+        case ControllerFamily::GenericTouch:
+        default:
+            break;
+    }
 }
 
 inline Config load_config(const std::string& path) {

@@ -204,9 +204,30 @@ public sealed partial class MainWindow : Window
         };
 
         var restart = new Button { Content = "Restart SteamVR", Padding = new Thickness(16, 6), IsDefault = true };
-        var skip = new Button { Content = "Keep it running", Padding = new Thickness(16, 6), IsCancel = true };
+        var skip = new Button { Content = "Keep it running (8s)", Padding = new Thickness(16, 6), IsCancel = true };
         restart.Click += (_, _) => { result = true; dialog.Close(); };
         skip.Click += (_, _) => { result = false; dialog.Close(); };
+
+        // Never block the session thread indefinitely while the user is wearing the headset:
+        // default to "Keep it running" after 8 seconds so the stream can resume immediately.
+        var remainSec = 8;
+        var autoClose = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        autoClose.Tick += (_, _) =>
+        {
+            remainSec--;
+            if (remainSec <= 0)
+            {
+                autoClose.Stop();
+                result = false;
+                dialog.Close();
+            }
+            else
+            {
+                skip.Content = $"Keep it running ({remainSec}s)";
+            }
+        };
+        dialog.Closed += (_, _) => autoClose.Stop();
+        autoClose.Start();
 
         dialog.Content = new StackPanel
         {
@@ -375,6 +396,16 @@ public sealed partial class MainWindow : Window
         var comp = CompositorFilterToggle.IsChecked == true ? "on" : "off";
         var luma = ClientLumaSharpenToggle.IsChecked == true ? "on" : "off";
         _session.ApplyLiveCommand($"sharpness {comp} {luma}", out _);
+    }
+
+    private void OnSmoothJitterBufferChanged(object? sender, RoutedEventArgs e)
+    {
+        if (SmoothJitterBufferToggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = SmoothJitterBufferToggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "smooth on" : "smooth off", out _);
     }
 
     private void OnMotionBitrateChanged(object? sender, RoutedEventArgs e)
@@ -602,6 +633,11 @@ public sealed partial class MainWindow : Window
                 StatusDot.Fill = Brush.Parse("#29B6F6");
                 UpdateFoveatedResolutionBadge();
                 break;
+            case HostSessionState.Recovering:
+                ClearConnectedResolutionState();
+                SetRunningState(true, status.Summary, streamingActive: false);
+                StatusDot.Fill = Brush.Parse("#F59E0B");
+                break;
             case HostSessionState.Stopped:
             case HostSessionState.Idle:
                 ClearConnectedResolutionState();
@@ -633,7 +669,10 @@ public sealed partial class MainWindow : Window
         StatMbps.Text = Math.Abs(snap.ActiveAbrMbps - snap.ConfiguredMbps) > 5.0
             ? $"{snap.MeanMbps:F0} Mbps (ABR {snap.ActiveAbrMbps:F0})"
             : $"{snap.MeanMbps:F0} Mbps";
-        StatEnc.Text = $"{snap.EncodeMs:F1} ms";
+        StatEnc.Text = snap.UsesGpuEncode ? $"{snap.EncodeMs:F1} ms" : $"{snap.EncodeMs:F1} ms [CPU]";
+        StatEnc.Foreground = snap.UsesGpuEncode
+            ? Avalonia.Media.Brushes.White
+            : Avalonia.Media.SolidColorBrush.Parse("#F59E0B");
         StatDriver.Text = snap.IsVr ? $"{snap.DriverMs:F1} ms" : $"{snap.CaptureMs:F1} ms";
         if (snap.FoveatedPeriphWidth > 0 && snap.FoveatedFocusWidth > 0)
         {
@@ -643,6 +682,11 @@ public sealed partial class MainWindow : Window
             _activeFocusWidth = snap.FoveatedFocusWidth;
             _activeFocusHeight = snap.FoveatedFocusHeight;
             UpdateFoveatedResolutionBadge();
+        }
+        if (snap.HeadsetBatteryPercent <= 100 && !string.IsNullOrEmpty(_baseStatusText))
+        {
+            var chg = snap.HeadsetBatteryCharging ? " ⚡" : "";
+            StatusText.Text = $"{_baseStatusText}  ·  Headset {snap.HeadsetBatteryPercent}%{chg}";
         }
     }
 
@@ -732,10 +776,33 @@ public sealed partial class MainWindow : Window
 
     private void OnClearLogClick(object? sender, RoutedEventArgs e) => LogBox.Text = string.Empty;
 
+    private void OnOpenLogFolderClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "PyrolinkVR", "logs");
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = dir,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  logs        could not open log folder: {ex.Message}");
+        }
+    }
+
+    private string _baseStatusText = string.Empty;
+
     private void SetRunningState(bool running, string status, bool streamingActive = false)
     {
         StartStopButton.Content = running ? (streamingActive ? "Stop Streamer" : "Stop Broadcast") : "Start Streamer";
         StartStopButton.Background = Brush.Parse(running ? "#BE185D" : "#0891B2");
+        _baseStatusText = status;
         StatusText.Text = status;
         StatusDot.Fill = Brush.Parse(running ? "#22D3EE" : "#64748B");
 
@@ -797,6 +864,7 @@ public sealed partial class MainWindow : Window
         Chroma444Row.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         CompositorFilterRow.IsEnabled = !autoWaiting;
         ClientLumaSharpenRow.IsEnabled = !autoWaiting;
+        SmoothJitterBufferRow.IsEnabled = !autoWaiting;
         MotionBitrateRow.IsEnabled = !autoWaiting;
         DynamicPeriphRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         HudOverlayRow.IsEnabled = !autoWaiting;
@@ -982,6 +1050,7 @@ public sealed partial class MainWindow : Window
             Chroma444Toggle.IsChecked = s.Chroma444;
             CompositorFilterToggle.IsChecked = s.CompositorFilter;
             ClientLumaSharpenToggle.IsChecked = s.ClientLumaSharpen;
+            SmoothJitterBufferToggle.IsChecked = s.SmoothJitterBuffer;
             MotionBitrateToggle.IsChecked = s.MotionBitrateScaling;
             DynamicPeriphToggle.IsChecked = s.DynamicPeripheralScale;
             HudOverlayToggle.IsChecked = s.HudOverlay;
@@ -1074,6 +1143,7 @@ public sealed partial class MainWindow : Window
         Chroma444 = Chroma444Toggle.IsChecked == true,
         CompositorFilter = CompositorFilterToggle.IsChecked == true,
         ClientLumaSharpen = ClientLumaSharpenToggle.IsChecked == true,
+        SmoothJitterBuffer = SmoothJitterBufferToggle.IsChecked == true,
         MotionBitrateScaling = MotionBitrateToggle.IsChecked == true,
         DynamicPeripheralScale = DynamicPeriphToggle.IsChecked == true,
         HudOverlay = HudOverlayToggle.IsChecked == true,

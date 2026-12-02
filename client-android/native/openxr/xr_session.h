@@ -227,6 +227,9 @@ public:
     bool floor_calibrated_ = false;
     bool floor_recenter_pending_ = false;
     uint64_t last_floor_space_gen_ = 0;
+    float last_floor_raw_y_ = 0.0f;
+    bool have_last_floor_raw_y_ = false;
+    bool logged_stage_diag_ = false;
     // The pose the current frame's image was rendered for, when known. See SetLayerPose.
     XrPosef layer_pose_[2]{};
     XrFovf layer_fov_[2]{};

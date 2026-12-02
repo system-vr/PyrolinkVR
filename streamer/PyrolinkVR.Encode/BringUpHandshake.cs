@@ -72,6 +72,9 @@ public static class BringUpHandshake
     /// <summary>Extra bytes appended for <see cref="LayoutFoveated"/>: focusX%, focusY%, periph%, focusMult%, chroma444.</summary>
     public const int FoveatedStreamingExtraSize = 5;
 
+    /// <summary>UDP payload size of a full 1500 B Ethernet MTU probe (1472 + 20 IPv4 + 8 UDP = 1500).</summary>
+    public const int FullMtuProbeUdpPayloadSize = 1472;
+
     /// <summary>Magic marker (<c>'OPT1'</c> LE) and size for optional headset optics trailing <see cref="RoleClientHello"/>.</summary>
     public const int ClientOpticsMagic = 0x3154504F;
     public const int ClientOpticsExtraSize = 76;
@@ -102,13 +105,16 @@ public static class BringUpHandshake
             int width = 0, int height = 0, byte layout = LayoutMono,
             byte focusXPct = 35, byte focusYPct = 35, byte periphPct = 30, byte focusMultPct = 100,
             bool chroma444 = false,
-            bool compositorFilter = true, bool clientLumaSharpen = true)
+            bool compositorFilter = true, bool clientLumaSharpen = true,
+            bool smoothJitterBuffer = true)
         {
             byte extraFlags = (byte)(
                 (chroma444 ? 0x01 : 0) |
                 (compositorFilter ? 0x04 : 0) |
                 (clientLumaSharpen ? 0x08 : 0) |
-                0x10);
+                0x10 |
+                (smoothJitterBuffer ? 0x20 : 0) |
+                0x40);
             var need = layout == LayoutFoveated && destination.Length >= Size + FoveatedStreamingExtraSize
                 ? Size + FoveatedStreamingExtraSize
                 : (destination.Length >= Size + 1 ? Size + 1 : Size);
@@ -409,11 +415,30 @@ public sealed class BringUpHandshakeHost : IDisposable
         /// </summary>
         public X25519KeyPair OwnKeys => _ownKeys;
 
+        /// <summary>
+        /// True when the most recently accepted <see cref="BringUpHandshake.RoleClientHello"/> arrived
+        /// padded to a full 1500 B Ethernet MTU (1472 B UDP payload), confirming <see cref="DatagramHeader.MaxPayloadSize"/>
+        /// (1436 B) fits without fragmentation.
+        /// </summary>
+        public bool LastClientSupportsMaxPayload { get; private set; }
+
+    private static void ConfigureHostSocket(UdpClient socket)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // Disable SIO_UDP_CONNRESET so an ICMP Port Unreachable from a crashed/closed
+            // client socket does not poison subsequent Receive/Send calls with ConnectionReset.
+            const int SioUdpConnReset = -1744830452;
+            try { socket.Client.IOControl(SioUdpConnReset, [0], null); } catch { }
+        }
+    }
+
     /// <summary>Binds the handshake port on all interfaces.</summary>
     public static BringUpHandshakeHost Create(int port = BringUpHandshake.DefaultPort, int canvasWidth = 0, int canvasHeight = 0,
         byte layout = BringUpHandshake.LayoutMono, byte focusXPct = 35, byte focusYPct = 35, byte periphPct = 30, byte focusMultPct = 100, bool chroma444 = false)
     {
         var socket = new UdpClient(port) { EnableBroadcast = false };
+        ConfigureHostSocket(socket);
         return new BringUpHandshakeHost(socket, ((IPEndPoint)socket.Client.LocalEndPoint!).Port, SessionCrypto.GenerateKeyPair(),
             canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct, chroma444);
     }
@@ -423,6 +448,7 @@ public sealed class BringUpHandshakeHost : IDisposable
             byte layout = BringUpHandshake.LayoutMono, byte focusXPct = 35, byte focusYPct = 35, byte periphPct = 30, byte focusMultPct = 100, bool chroma444 = false)
         {
             var socket = new UdpClient(new IPEndPoint(bindAddress, port)) { EnableBroadcast = false };
+            ConfigureHostSocket(socket);
                         return new BringUpHandshakeHost(socket, ((IPEndPoint)socket.Client.LocalEndPoint!).Port, SessionCrypto.GenerateKeyPair(),
                             canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct, chroma444);
         }
@@ -474,7 +500,15 @@ public sealed class BringUpHandshakeHost : IDisposable
             if (!_socket.Client.Poll(200_000, SelectMode.SelectRead)) continue;
 
             IPEndPoint remote = new(IPAddress.Any, 0);
-            var datagram = _socket.Receive(ref remote);
+            byte[] datagram;
+            try
+            {
+                datagram = _socket.Receive(ref remote);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
+            {
+                continue;
+            }
             if (_speedTestHost.TryHandlePacket(datagram, remote)) continue;
             if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
                     out _, out _, out _, out _, out _, out var optics, out var device)) continue;
@@ -482,6 +516,7 @@ public sealed class BringUpHandshakeHost : IDisposable
             if (IsDuplicateHello(remote, publicKey)) continue;
 
             _speedTestHost.StopActive();
+            LastClientSupportsMaxPayload = datagram.Length >= BringUpHandshake.FullMtuProbeUdpPayloadSize;
             RememberAcceptedHello(remote, publicKey);
             return (remote, publicKey, reqW, reqH, optics, device);
         }
@@ -526,7 +561,15 @@ public sealed class BringUpHandshakeHost : IDisposable
             return false;
 
         IPEndPoint remote = new(IPAddress.Any, 0);
-        var datagram = _socket.Receive(ref remote);
+        byte[] datagram;
+        try
+        {
+            datagram = _socket.Receive(ref remote);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
+        {
+            return false;
+        }
         if (_speedTestHost.TryHandlePacket(datagram, remote))
             return false;
         if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
@@ -538,6 +581,7 @@ public sealed class BringUpHandshakeHost : IDisposable
             return false;
 
         _speedTestHost.StopActive();
+        LastClientSupportsMaxPayload = datagram.Length >= BringUpHandshake.FullMtuProbeUdpPayloadSize;
         RememberAcceptedHello(remote, publicKey);
         client = remote;
         clientPublicKey = publicKey;
@@ -570,7 +614,8 @@ public sealed class BringUpHandshakeHost : IDisposable
         IPEndPoint remote, int canvasWidth, int canvasHeight, byte layout,
         byte focusXPct, byte focusYPct, byte periphPct, byte focusMultPct, bool chroma444,
         Action<string>? log = null,
-        bool compositorFilter = true, bool clientLumaSharpen = true)
+        bool compositorFilter = true, bool clientLumaSharpen = true,
+        bool smoothJitterBuffer = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var replyLen = layout == BringUpHandshake.LayoutFoveated
@@ -579,8 +624,15 @@ public sealed class BringUpHandshakeHost : IDisposable
         var reply = new byte[replyLen];
         BringUpHandshake.Write(reply, BringUpHandshake.RoleHostReply, _ownKeys.PublicKey,
             canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct,
-            chroma444, compositorFilter, clientLumaSharpen);
-        _socket.Send(reply, reply.Length, remote);
+            chroma444, compositorFilter, clientLumaSharpen, smoothJitterBuffer);
+        try
+        {
+            _socket.Send(reply, reply.Length, remote);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
+        {
+            return;
+        }
         log?.Invoke($"viewer connected from {remote}");
     }
 

@@ -1029,10 +1029,9 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
     }
 
     XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
-    {
-        auto qlk = LockQueue();
-        r = xrBeginFrame(session_, &begin_info);
-    }
+    // Per OpenXR Vulkan spec, xrBeginFrame does not submit on the graphics queue; avoid
+    // contending with DecodeWorker's queue lock right before pose & gaze sampling.
+    r = xrBeginFrame(session_, &begin_info);
     if (r != XR_SUCCESS) { LOGE("xrBeginFrame: %s", XrResultString(r)); return false; }
     frame_open_ = true;
 
@@ -1194,7 +1193,27 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
                      floor_offset_, raw_y, raw_y + floor_offset_);
             }
         } else if (is_yvr_runtime_) {
-            if (raw_y >= 1.32f && floor_offset_ > 0.01f) {
+            if (!logged_stage_diag_ && reference_space_kind_ == 1 && view_space_ != XR_NULL_HANDLE) {
+                logged_stage_diag_ = true;
+                XrSpace stage_sp = XR_NULL_HANDLE;
+                XrReferenceSpaceCreateInfo sci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+                sci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+                sci.poseInReferenceSpace = {{0, 0, 0, 1}, {0, 0, 0}};
+                if (xrCreateReferenceSpace(session_, &sci, &stage_sp) == XR_SUCCESS && stage_sp != XR_NULL_HANDLE) {
+                    XrSpaceLocation sloc{XR_TYPE_SPACE_LOCATION};
+                    if (xrLocateSpace(view_space_, stage_sp, frame_state_.predictedDisplayTime, &sloc) == XR_SUCCESS &&
+                        (sloc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
+                        CLOG("floor: YVR diagnostic STAGE_y=%.3f m vs LOCAL_FLOOR_y=%.3f m",
+                             sloc.pose.position.y, raw_y);
+                    }
+                    xrDestroySpace(stage_sp);
+                }
+            }
+            const bool silent_high_settle =
+                floor_offset_ < -0.01f && have_last_floor_raw_y_ &&
+                (last_floor_raw_y_ - raw_y) > 0.25f &&
+                raw_y >= 1.30f && raw_y <= 2.00f;
+            if ((raw_y >= 1.32f && raw_y <= 2.05f && floor_offset_ > 0.01f) || silent_high_settle) {
                 floor_offset_ = 0.0f;
                 floor_calibrated_ = true;
                 floor_recenter_pending_ = false;
@@ -1205,6 +1224,13 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
                     if (off < 0.0f) off = 0.0f;
                     if (off > 1.20f) off = 1.20f;
                     floor_offset_ = off;
+                } else if (raw_y > 2.05f && raw_y < 3.50f) {
+                    // Guard against stale/un-settled YVR LOCAL_FLOOR origins reporting ~2.2-2.6 m
+                    // at wake; automatically cleared on recenter or sudden floor-settle step.
+                    float off = kNominalStandingHeight - raw_y;
+                    if (off > 0.0f) off = 0.0f;
+                    if (off < -1.20f) off = -1.20f;
+                    floor_offset_ = off;
                 } else {
                     floor_offset_ = 0.0f;
                 }
@@ -1213,6 +1239,8 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
                 CLOG("floor: YVR auto offset %+.3f m (raw_y=%.3f -> %.3f m)",
                      floor_offset_, raw_y, raw_y + floor_offset_);
             }
+            last_floor_raw_y_ = raw_y;
+            have_last_floor_raw_y_ = true;
         } else {
             floor_offset_ = 0.0f;
         }
@@ -1321,7 +1349,9 @@ bool XrSessionManager::SamplePoseAtElapsedNs(int64_t elapsed_since_wake_ns, Trac
             }
         }
     }
-    input_.ReadGaze(view_space_, target_time, out.have_gaze, out.gaze_pose);
+    if (!input_.ReadGaze(view_space_, target_time, out.have_gaze, out.gaze_pose)) {
+        out.have_gaze = trackers_.SampleEyeGazeOnly(view_space_, target_time, out.gaze_pose);
+    }
     return true;
 }
 
@@ -1487,10 +1517,14 @@ bool XrSessionManager::EndFrame(bool rendered) {
                     layer_focus_settings_.layerFlags = active_layer_flags;
                     layer_focus_.next = &layer_focus_settings_;
 
-                    // Strip compositor sharpening from Layer 0 (peripheral) only so low-res peripheral
-                    // aliasing/shimmer is never amplified, while Layer 1 (focus) keeps full sharpening.
+                    // Strip BOTH supersampling and sharpening from Layer 0 (periphery):
+                    // supersampling already-upsampled 1546x1536 peripheral content across 27 Mpx
+                    // adds no recoverable detail and collapses 90 Hz Adreno throughput; keep
+                    // QUALITY_SUPER_SAMPLING + QUALITY_SHARPENING exclusively on Layer 1 (focus).
                     const uint64_t periph_flags = active_layer_flags &
-                        ~(uint64_t(XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB) |
+                        ~(uint64_t(XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB) |
+                          uint64_t(XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB) |
+                          uint64_t(XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB) |
                           uint64_t(XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB));
                     if (periph_flags != 0) {
                         layer_settings_.layerFlags = periph_flags;
@@ -1647,6 +1681,9 @@ void XrSessionManager::Shutdown() {
     floor_calibrated_ = false;
     floor_recenter_pending_ = false;
     last_floor_space_gen_ = 0;
+    last_floor_raw_y_ = 0.0f;
+    have_last_floor_raw_y_ = false;
+    logged_stage_diag_ = false;
     logged_not_running_ = false;
     logged_first_render_ = false;
     logged_pump_fail_ = false;

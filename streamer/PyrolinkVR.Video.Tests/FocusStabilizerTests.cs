@@ -174,4 +174,75 @@ public class FocusStabilizerTests
         Assert.Equal(0.6, s.CenterX, Tol);
         Assert.Equal(0.4, s.CenterY, Tol);
     }
+
+    [Fact]
+    public void Adaptive_Deadband_HoldsSteadyOnMicroTremor()
+    {
+        var s = new FocusStabilizer();
+        s.UpdateLayoutAdaptive(true, 0.2, 0.1, 0.2, 0.1, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 1.0 / 90.0);
+
+        // Micro-jitter inside the 0.025 NDC deadband (~1.25 deg) must not move the focus tile.
+        s.UpdateLayoutAdaptive(true, 0.215, 0.105, 0.215, 0.105, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 1.0 / 90.0);
+        Assert.Equal(0.2, s.CenterX, Tol);
+        Assert.Equal(0.1, s.CenterY, Tol);
+        Assert.False(s.LastFrameSnapped);
+    }
+
+    [Fact]
+    public void Adaptive_Saccade_SnapsImmediately()
+    {
+        var s = new FocusStabilizer();
+        s.UpdateLayoutAdaptive(true, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 1.0 / 90.0);
+
+        // A 0.25 NDC (~12 deg) saccade must snap in a single frame with zero lag (and optional bounded lead).
+        var layout = s.UpdateLayoutAdaptive(true, 0.25, -0.15, 0.23, -0.15, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 1.0 / 90.0, saccadeLeadSec: 0.0);
+        Assert.True(s.LastFrameSnapped);
+        Assert.Equal(0.25, layout.FocusLeft.CenterX, 1e-6);
+        Assert.Equal(-0.15, layout.FocusLeft.CenterY, 1e-6);
+        Assert.Equal(0.23, layout.FocusRight.CenterX, 1e-6);
+    }
+
+    [Fact]
+    public void Adaptive_SaccadeLead_LeadsInFlightAndCapsInsideTile()
+    {
+        var s = new FocusStabilizer();
+        var tight = ViewSplitSettings.Default with { FocusSectionX = 0.20, FocusSectionY = 0.20 };
+        s.UpdateLayoutAdaptive(true, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, tight, dtSec: 0.0125);
+
+        // Fast horizontal saccade (0.10 NDC in 12.5 ms = 8.0 NDC/s): lead = 8.0 * 0.014 = 0.112,
+        // capped to 0.35 * 0.20 = 0.070 so the raw gaze always remains well inside the 20% tile.
+        var layout = s.UpdateLayoutAdaptive(true, 0.10, 0.0, 0.10, 0.0, 0, 0, 0, 0, tight, dtSec: 0.0125);
+        Assert.True(s.LastFrameSnapped);
+        Assert.Equal(0.070, s.LastLeadNdc, 1e-6);
+        Assert.Equal(0.170, layout.FocusLeft.CenterX, 1e-6);
+
+        // Next frame: eye lands and stops (speed drops to 0) -> lead drops to 0 immediately, no overshoot.
+        var landed = s.UpdateLayoutAdaptive(true, 0.10, 0.0, 0.10, 0.0, 0, 0, 0, 0, tight, dtSec: 0.0125);
+        Assert.Equal(0.0, s.LastLeadNdc, 1e-9);
+        Assert.True(landed.FocusLeft.CenterX < 0.170);
+    }
+
+    [Fact]
+    public void Adaptive_BlinkHold_KeepsLastGazeBrieflyThenReturnsToStatic()
+    {
+        var s = new FocusStabilizer();
+        s.UpdateLayoutAdaptive(true, 0.35, 0.20, 0.35, 0.20, 0.05, 0.0, -0.05, 0.0, ViewSplitSettings.Default, dtSec: 0.011);
+
+        // 150 ms blink (< 220 ms hold): must hold exact last gaze.
+        for (int i = 0; i < 10; i++)
+        {
+            s.UpdateLayoutAdaptive(false, null, null, null, null, 0.05, 0.0, -0.05, 0.0, ViewSplitSettings.Default, dtSec: 0.015);
+            Assert.True(s.IsHoldingBlink);
+            Assert.Equal(0.35, s.CenterX, Tol);
+            Assert.Equal(0.20, s.CenterY, Tol);
+        }
+
+        // Exceed 220 ms hold: begins smoothly returning toward static optical center.
+        for (int i = 0; i < 10; i++)
+        {
+            s.UpdateLayoutAdaptive(false, null, null, null, null, 0.05, 0.0, -0.05, 0.0, ViewSplitSettings.Default, dtSec: 0.020);
+        }
+        Assert.False(s.IsHoldingBlink);
+        Assert.True(Math.Abs(s.CenterX - 0.05) < 0.05, $"expected return toward 0.05, got {s.CenterX:F4}");
+    }
 }

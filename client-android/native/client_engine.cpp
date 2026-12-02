@@ -263,6 +263,11 @@ void ClientEngine::ResetStreamSessionState() {
     wait_period_max_ms_ = 0.0;
     wait_ms_max_ = 0.0;
     present_ms_max_ = 0.0;
+    comp_gov_tier_ = compositor_filter_ ? (compositor_quality_ ? 0 : 1) : 2;
+    comp_gov_hot_windows_ = 0;
+    comp_gov_cool_windows_ = 0;
+    defer_vortex_shutdown_ = false;
+    vortex_frame_counter_ = 0;
     gpu_decode_max_ms_ = 0.0;
     gpu_decode_sum_ms_ = 0.0;
     gpu_draw_max_ms_ = 0.0;
@@ -321,6 +326,14 @@ void ClientEngine::ResetStreamSessionState() {
     ping_rtt_ms_.store(0.0, std::memory_order_relaxed);
     ping_min_rtt_ms_.store(0.0, std::memory_order_relaxed);
     device_profile_sent_ = false;
+    battery_sent_count_ = 0;
+    last_battery_send_ms_ = 0.0;
+    last_sent_hmd_pct_ = 255;
+    last_sent_hmd_chg_ = false;
+    last_sent_left_pct_ = 255;
+    last_sent_left_chg_ = false;
+    last_sent_right_pct_ = 255;
+    last_sent_right_chg_ = false;
     {
         std::lock_guard<std::mutex> hlk(haptic_mutex_);
         pending_haptics_[0] = {};
@@ -387,9 +400,38 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
                 xr_.RequestRefreshRate(float(req_refresh_hz_));
             }
             bool xr_lost = false;
-            RunConnectSession(host, port, !auto_connect, xr_lost);
-            CleanupStreamSessionResources();
-            xr_.EndFrame(false);
+            constexpr int kMaxAutoReconnects = 2;
+            for (int attempt = 0; attempt <= kMaxAutoReconnects; ++attempt) {
+                if (attempt > 0) {
+                    if (!vortex_.is_ready()) {
+                        std::string vortex_err;
+                        if (vortex_.Init(xr_.vk_physical(), xr_.vk_device(), xr_.queue_family(),
+                                         xr_.queue(), (VkFormat)xr_.swapchain_format(),
+                                         xr_.has_foveation_fdm(), vortex_err)) {
+                            vortex_yaw_inited_ = false;
+                        }
+                    }
+                    char rmsg[96];
+                    std::snprintf(rmsg, sizeof(rmsg), "reconnecting (%d/%d)...", attempt, kMaxAutoReconnects);
+                    SetState(rmsg);
+                    CLOG("stream interrupted; %s", rmsg);
+                }
+                bool was_streaming = false;
+                const bool can_retry_after = (attempt < kMaxAutoReconnects);
+                RunConnectSession(host, port, !auto_connect, xr_lost, was_streaming,
+                                  /*suppress_disconnect_report=*/can_retry_after);
+                CleanupStreamSessionResources();
+                xr_.EndFrame(false);
+                if (stop_requested_.load() || xr_lost || xr_.session_lost()) {
+                    break;
+                }
+                // Only auto-reconnect when an active stream dropped unexpectedly; never reconnect
+                // after an intentional BYE (e.g. user selected "Exit VR" in SteamVR) or if the
+                // initial handshake itself timed out.
+                if (!was_streaming || clean_bye_received_.load()) {
+                    break;
+                }
+            }
             if (stop_requested_.load() || xr_lost || xr_.session_lost() || auto_connect) {
                 break;
             }
@@ -602,15 +644,21 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
     };
 
     own_keys_ = GenerateKeyPair();
-    uint8_t hello[kHandshakeSize + kHandshakeOpticsExtra + kHandshakeDeviceExtra];
+    // Pad the first 3 ClientHello attempts to 1472 B UDP payload (1500 B Ethernet MTU) so the host
+    // can auto-enable 1436 B video payloads on standard LANs, falling back to unpadded hello if a
+    // tunnel/VPN drops 1500 B packets.
+    constexpr size_t kMtuProbeUdpPayload = 1472;
+    constexpr size_t kRawHelloBufSize = kHandshakeSize + kHandshakeOpticsExtra + kHandshakeDeviceExtra;
+    uint8_t hello[kMtuProbeUdpPayload]{};
     size_t hello_len = kHandshakeSize;
     HandshakeDeviceProfile dev_profile = build_device_profile();
     auto rebuild_hello = [&]() {
+        std::memset(hello, 0, sizeof(hello));
         dev_profile = build_device_profile();
         if (optics.valid) {
             WriteHandshakeWithOpticsAndDevice(
                 hello, own_keys_.public_key.data(), req_refresh_hz_, req_height_, optics, dev_profile);
-            hello_len = sizeof(hello);
+            hello_len = kRawHelloBufSize;
         } else {
             WriteHandshakeWithDevice(
                 hello, own_keys_.public_key.data(), req_refresh_hz_, req_height_, dev_profile);
@@ -625,13 +673,19 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
 
     uint8_t peer_public[kKeySize];
     bool got_reply = false;
-    const double deadline = NowMs() + 45000.0;
+    const double deadline = NowMs() + 60000.0;
     double last_send_ms = 0.0;
+    int hello_attempts = 0;
     while (NowMs() < deadline && !got_reply && !stop_requested_.load()) {
         PumpVortexAudio();
         const double now = NowMs();
         if (now - last_send_ms >= 250.0) {
-            sendto(sock_, hello, hello_len, 0, (sockaddr*)&host, sizeof(host));
+            // Alternate 1472 B MTU probe (even) and unpadded hello (odd) so 1500 B LANs unlock
+            // 1436 B video payloads regardless of host startup delay while <1500 MTU tunnels
+            // still connect within 250 ms.
+            const size_t send_len = (hello_attempts % 2 == 0) ? kMtuProbeUdpPayload : hello_len;
+            sendto(sock_, hello, send_len, 0, (sockaddr*)&host, sizeof(host));
+            hello_attempts++;
             last_send_ms = now;
         }
         // Keep pumping OpenXR frames non-blockingly while waiting (e.g. while PC restarts SteamVR)
@@ -674,6 +728,9 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                     compositor_filter_ = true;
                     client_luma_sharpen_ = true;
                 }
+                // Bit 6 (0x40) marks jitter-buffer mode bit present (bit 5 = 0x20: smooth); legacy hosts default to smooth.
+                smooth_jitter_buffer_ = (extra_flags & 0x40u) != 0 ? ((extra_flags & 0x20u) != 0) : true;
+                jitter_ctrl_.SetSmoothMode(smooth_jitter_buffer_);
                 last_sharp_seq_ = 0;
                 got_reply = true;
                 break;
@@ -729,6 +786,10 @@ bool ClientEngine::InitStreamingPipeline() {
     presenter_.set_layout(pres_layout);
     presenter_.set_chroma444(chroma444_);
     presenter_.SetLumaSharpen(client_luma_sharpen_);
+    compositor_quality_ = true;
+    comp_gov_tier_ = compositor_filter_ ? 0 : 2;
+    comp_gov_hot_windows_ = 0;
+    comp_gov_cool_windows_ = 0;
     xr_.SetCompositionLayerFilter(compositor_filter_, /*quality=*/true);
     CLOG("sharpness: compositor_filter=%s client_luma_sharpen=%s",
          compositor_filter_ ? "on" : "off",
@@ -778,8 +839,11 @@ bool ClientEngine::InitStreamingPipeline() {
     return true;
 }
 
-bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool return_to_lobby, bool& out_xr_lost) {
+bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool return_to_lobby,
+                                     bool& out_xr_lost, bool& out_was_streaming, bool suppress_disconnect_report) {
     out_xr_lost = false;
+    out_was_streaming = false;
+    clean_bye_received_.store(false);
     session_return_to_lobby_ = return_to_lobby;
     ResetStreamSessionState();
 
@@ -787,6 +851,7 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     if (!ProbeAndHandshake(host_ip, port, out_xr_lost)) { session_return_to_lobby_ = false; return false; }
     if (!InitStreamingPipeline()) { session_return_to_lobby_ = false; return false; }
 
+    out_was_streaming = true;
     running_.store(true);
     SetState("streaming");
     CLOG("streaming");
@@ -881,10 +946,12 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
         err = exit_error_;
         exit_error_.clear();
     }
-    if (!err.empty()) {
-        ReportSessionFailure(err);
-    } else if (!stop_requested_.load() && !out_xr_lost) {
-        ReportSessionFailure("disconnected: session ended");
+    if (!suppress_disconnect_report || clean_bye_received_.load() || stop_requested_.load() || out_xr_lost) {
+        if (!err.empty()) {
+            ReportSessionFailure(err);
+        } else if (!stop_requested_.load() && !out_xr_lost) {
+            ReportSessionFailure("disconnected: session ended");
+        }
     }
     session_return_to_lobby_ = false;
     return true;
@@ -1116,6 +1183,7 @@ void ClientEngine::ReceiveLoop() {
                                  plaintext, plaintext_len)) {
                     if (plaintext_len >= 3 && memcmp(plaintext, "BYE", 3) == 0) {
                         CLOG("received BYE from streamer; exiting session");
+                        clean_bye_received_.store(true);
                         {
                             std::lock_guard<std::mutex> lk(exit_mutex_);
                             exit_error_ = "disconnected: SteamVR / streamer closed";
@@ -1740,12 +1808,28 @@ void ClientEngine::ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {
     const bool comp = (flags & 0x01u) != 0;
     const bool luma = (flags & 0x02u) != 0;
     const bool quality = (flags & 0x04u) != 0;
+    if ((flags & 0x10u) != 0) {
+        const bool smooth = (flags & 0x08u) != 0;
+        if (smooth != smooth_jitter_buffer_) {
+            smooth_jitter_buffer_ = smooth;
+            jitter_ctrl_.SetSmoothMode(smooth);
+            ready_keep_depth_.store(jitter_ctrl_.target_extra_depth + 1, std::memory_order_relaxed);
+            decode_worker_.SetTargetQueueDepth(jitter_ctrl_.target_extra_depth + 1, /*prime_if_expanded=*/false);
+            CLOG("jitter-buf (live): mode=%s (depth=%d)",
+                 smooth ? "smooth" : "low-latency", jitter_ctrl_.target_extra_depth);
+        }
+    }
     compositor_filter_ = comp;
+    compositor_quality_ = quality;
+    comp_gov_tier_ = comp ? (quality ? 0 : 1) : 2;
+    comp_gov_hot_windows_ = 0;
+    comp_gov_cool_windows_ = 0;
     client_luma_sharpen_ = luma;
     xr_.SetCompositionLayerFilter(comp, quality);
     presenter_.SetLumaSharpen(luma);
-    CLOG("sharpness (live): compositor_filter=%s(%s) client_luma_sharpen=%s",
-         comp ? "on" : "off", quality ? "quality" : "normal", luma ? "on" : "off");
+    CLOG("sharpness (live): compositor_filter=%s(%s) client_luma_sharpen=%s jitter_buf=%s",
+         comp ? "on" : "off", quality ? "quality" : "normal", luma ? "on" : "off",
+         smooth_jitter_buffer_ ? "smooth" : "low-latency");
 }
 
 void ClientEngine::RecordFrameArrivalTiming(uint32_t frame_index, uint64_t& out_pose_id) {
@@ -1754,9 +1838,9 @@ void ClientEngine::RecordFrameArrivalTiming(uint32_t frame_index, uint64_t& out_
     const uint64_t prev_pose =
         (decoded_frame_ == UINT32_MAX || (decoded_frame_ & 0x80000000u) != 0)
             ? 0ULL : uint64_t(decoded_frame_ & 0x00FFFFFFu);
-    // 3x-rate tracking poses (wakeup + two sub-period samples) advance pose_id by 3 per display period.
-    if (prev_pose != 0 && unpacked_pose > prev_pose + 4) {
-        frames_skipped_gap_.fetch_add((unpacked_pose - prev_pose - 3) / 3, std::memory_order_relaxed);
+    // 5x-rate tracking poses (wakeup + four sub-period samples) advance pose_id by 5 per display period.
+    if (prev_pose != 0 && unpacked_pose > prev_pose + 6) {
+        frames_skipped_gap_.fetch_add((unpacked_pose - prev_pose - 5) / 5, std::memory_order_relaxed);
     }
     out_pose_id = unpacked_pose;
     decoded_frame_ = frame_index;
@@ -1766,7 +1850,8 @@ void ClientEngine::SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_
                                     const XrFovf eye_fov[2], const XrVector3f& linear_velocity,
                                     const XrVector3f& angular_velocity, bool have_velocity,
                                     bool eyes_positioned, XrTime display_time,
-                                    bool have_gaze, const XrPosef& gaze_pose) {
+                                    bool have_gaze, const XrPosef& gaze_pose,
+                                    bool send_face_eye) {
     // Latency-matched forward prediction relative to display_time (already at wake + S), stripping
     // any temporary +k*period OpenXR compositor buffer inflation so ATW never overshoots.
     const double frame_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
@@ -2003,7 +2088,10 @@ void ClientEngine::SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_
         gaze.valid = true;
     }
     tracking_.Send(sample, &hands[0], &hands[1], have_gaze ? &gaze : nullptr);
-    if (xr_.face_eye().AnyValid()) {
+    // Only send the 360-byte PLFE packet once per display period (BeginFrame): face blendshapes
+    // refresh once per frame, and mid-pose eye gaze travels in PoseFrame above without resending
+    // stale BeginFrame PLFE gaze or wasting ~70-110 KB/s of duplicate airtime.
+    if (send_face_eye && xr_.face_eye().AnyValid()) {
         FaceEyeSample fe = xr_.face_eye();
         fe.pose_id = sample.pose_id;
         tracking_.SendFaceEye(fe);
@@ -2132,22 +2220,107 @@ void ClientEngine::SendDeviceProfileControl() {
     device_profile_sent_ = true;
 }
 
+void ClientEngine::MaybeSendBatteryStatusControl() {
+    if (sock_ < 0 || !video_peer_known_.load()) return;
+    const uint8_t hmd_pct = battery_hmd_pct_.load(std::memory_order_relaxed);
+    const bool hmd_chg = battery_hmd_chg_.load(std::memory_order_relaxed);
+    const uint8_t left_pct = battery_left_pct_.load(std::memory_order_relaxed);
+    const bool left_chg = battery_left_chg_.load(std::memory_order_relaxed);
+    const uint8_t right_pct = battery_right_pct_.load(std::memory_order_relaxed);
+    const bool right_chg = battery_right_chg_.load(std::memory_order_relaxed);
+
+    if (hmd_pct == 255 && left_pct == 255 && right_pct == 255) return;
+
+    const double now_ms = NowMs();
+    auto pct_changed = [](uint8_t a, uint8_t b) {
+        if (a == 255 || b == 255) return a != b;
+        return std::abs(int(a) - int(b)) >= 2;
+    };
+    const bool changed = pct_changed(hmd_pct, last_sent_hmd_pct_) || (hmd_chg != last_sent_hmd_chg_) ||
+                         pct_changed(left_pct, last_sent_left_pct_) || (left_chg != last_sent_left_chg_) ||
+                         pct_changed(right_pct, last_sent_right_pct_) || (right_chg != last_sent_right_chg_);
+    // Send immediately after handshake, retry at +2 s and +5 s in case of startup burst loss,
+    // then send on >=2% or charging edge, plus a 15 s steady-state heartbeat.
+    const bool initial_or_retry = (battery_sent_count_ == 0) ||
+                                  (battery_sent_count_ == 1 && (now_ms - last_battery_send_ms_) >= 2000.0) ||
+                                  (battery_sent_count_ == 2 && (now_ms - last_battery_send_ms_) >= 3000.0);
+    const bool heartbeat = (now_ms - last_battery_send_ms_) >= 15000.0;
+    if (!initial_or_retry && !changed && !heartbeat) return;
+
+    flatbuffers::FlatBufferBuilder b(128);
+    auto bs = PyrolinkVR::Protocol::CreateBatteryStatus(
+        b, hmd_pct, hmd_chg, left_pct, left_chg, right_pct, right_chg);
+    auto msg = PyrolinkVR::Protocol::CreateControlMessage(
+        b, PyrolinkVR::Protocol::ControlPayload::BatteryStatus, bs.Union());
+    b.Finish(msg);
+    const size_t fb_size = b.GetSize();
+    if (4 + fb_size > kMaxPayloadSize) return;
+
+    std::vector<uint8_t> plain(4 + fb_size);
+    std::memcpy(plain.data(), "PLCM", 4);
+    std::memcpy(plain.data() + 4, b.GetBufferPointer(), fb_size);
+
+    DatagramHeader hdr{};
+    hdr.version = kProtocolVersion;
+    hdr.channel = Channel::Control;
+    hdr.flags = 0;
+    hdr.session_id = kSessionId;
+    hdr.sequence = control_tx_seq_++;
+    hdr.frame_index = hdr.sequence;
+    std::vector<uint8_t> dgram(kDatagramHeaderSize + plain.size() + kTagSize);
+    hdr.WriteTo(dgram.data());
+    ProtectDatagram(keys_, hdr, plain.data(), plain.size(), dgram.data() + kDatagramHeaderSize);
+    sendto(sock_, dgram.data(), dgram.size(), 0, (const sockaddr*)&peer_, sizeof(peer_));
+
+    if (battery_sent_count_ == 0 || changed) {
+        CLOG("battery: sent hmd=%u%%(chg=%d) L=%u%% R=%u%%",
+             (unsigned)hmd_pct, hmd_chg ? 1 : 0, (unsigned)left_pct, (unsigned)right_pct);
+    }
+    battery_sent_count_++;
+    last_battery_send_ms_ = now_ms;
+    last_sent_hmd_pct_ = hmd_pct;
+    last_sent_hmd_chg_ = hmd_chg;
+    last_sent_left_pct_ = left_pct;
+    last_sent_left_chg_ = left_chg;
+    last_sent_right_pct_ = right_pct;
+    last_sent_right_chg_ = right_chg;
+}
+
 void ClientEngine::MaybeSendMidPose() {
     if (!video_peer_known_.load() || last_wake_ms_ <= 0.0) return;
     if (mid_pose_wake_ms_ != last_wake_ms_) {
         mid_pose_wake_ms_ = last_wake_ms_;
         sub_poses_sent_ = 0;
     }
-    if (sub_poses_sent_ >= 2) return;
+    if (sub_poses_sent_ >= 4) return;
     sub_poses_sent_++;
     const int64_t elapsed_ns = std::max<int64_t>(0, NowNs() - last_wake_ns_);
     XrSessionManager::TrackedPoseSnapshot snap{};
     if (xr_.SamplePoseAtElapsedNs(elapsed_ns, snap) && snap.have_pose) {
+        if (snap.have_gaze && xr_.have_gaze) {
+            static uint32_t mid_gaze_total = 0;
+            static uint32_t mid_gaze_changed = 0;
+            static bool mid_gaze_logged = false;
+            if (!mid_gaze_logged) {
+                mid_gaze_total++;
+                const float dq =
+                    std::abs(snap.gaze_pose.orientation.x - xr_.gaze_pose.orientation.x) +
+                    std::abs(snap.gaze_pose.orientation.y - xr_.gaze_pose.orientation.y) +
+                    std::abs(snap.gaze_pose.orientation.z - xr_.gaze_pose.orientation.z) +
+                    std::abs(snap.gaze_pose.orientation.w - xr_.gaze_pose.orientation.w);
+                if (dq > 1e-5f) mid_gaze_changed++;
+                if (mid_gaze_total >= 120) {
+                    mid_gaze_logged = true;
+                    CLOG("eye tracking: mid-pose fresh gaze %u/%u changed vs BeginFrame",
+                         mid_gaze_changed, mid_gaze_total);
+                }
+            }
+        }
+        // Never resend stale BeginFrame gaze under the mid-pose timestamp; only send fresh gaze.
         SendPoseSnapshot(snap.head_pose, snap.eye_views, snap.eye_fov,
                          snap.linear_velocity, snap.angular_velocity,
                          snap.have_velocity, snap.eyes_positioned, snap.display_time,
-                         snap.have_gaze ? snap.have_gaze : xr_.have_gaze,
-                         snap.have_gaze ? snap.gaze_pose : xr_.gaze_pose);
+                         snap.have_gaze, snap.gaze_pose, /*send_face_eye=*/false);
     }
 }
 
@@ -2281,6 +2454,11 @@ bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
 
     if (!vortex_.EndAndSubmit()) return false;
     xr_.EndFrame(true);
+    vortex_frame_counter_++;
+    if (vortex_frame_counter_ == 1 || vortex_frame_counter_ % 20 == 0) {
+        CLOG("slack-trace (vortex %u): S=%.2f ms (lobby=%d)",
+             vortex_frame_counter_, xr_.wake_slack_ms(), lobby_backdrop ? 1 : 0);
+    }
     return true;
 }
 
@@ -2312,9 +2490,9 @@ HudRuntimeInputs ClientEngine::BuildHudInputs() const {
 
 void ClientEngine::RunPreDecodeWindow(int required_views) {
     (void)required_views;
-    // Decode runs continuously on DecodeWorker; use the idle pre-wait interval for 3x-rate
-    // (~240 Hz @ 80 Hz) tracking pose sampling, periodic HUD rasterization, and rare foveated
-    // resize barriers so PC VSync always latches a <2 ms fresh pose regardless of phase offset.
+    // Decode runs continuously on DecodeWorker; use the idle pre-wait interval for 5x-rate
+    // (~400 Hz @ 80 Hz) tracking pose sampling, periodic HUD rasterization, and rare foveated
+    // resize barriers so PC VSync always latches a <1.25 ms fresh pose regardless of phase offset.
     decode_worker_.ServicePendingResize(presenter_, stop_requested_);
     if (!have_decoded_frame_ || last_wake_ms_ <= 0.0 || !xr_.IsRunning() || xr_.session_lost() ||
         !running_.load() || stop_requested_.load()) {
@@ -2340,16 +2518,16 @@ void ClientEngine::RunPreDecodeWindow(int required_views) {
         }
     };
 
-    sleep_until(last_wake_ms_ + interval_ms * 0.34);
-    if (NowMs() >= last_wake_ms_ + interval_ms * 0.28) {
-        MaybeSendMidPose();
-    }
-    if (hud_.visible()) {
-        hud_.RefreshIfDue(NowMs(), BuildHudInputs(), presenter_);
-    }
-    sleep_until(last_wake_ms_ + interval_ms * 0.68);
-    if (NowMs() >= last_wake_ms_ + interval_ms * 0.60 && NowMs() <= pre_cutoff + 0.3) {
-        MaybeSendMidPose();
+    constexpr double kMidFracs[4] = {0.20, 0.40, 0.60, 0.80};
+    for (int i = 0; i < 4; ++i) {
+        sleep_until(last_wake_ms_ + interval_ms * kMidFracs[i]);
+        const double now_m = NowMs();
+        if (now_m >= last_wake_ms_ + interval_ms * (kMidFracs[i] - 0.04) && now_m <= pre_cutoff + 0.3) {
+            MaybeSendMidPose();
+        }
+        if (i == 1 && hud_.visible()) {
+            hud_.RefreshIfDue(NowMs(), BuildHudInputs(), presenter_);
+        }
     }
     decode_worker_.ServicePendingResize(presenter_, stop_requested_);
 }
@@ -2560,6 +2738,9 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             if (wait_eligible) {
                 jitter_ctrl_.OnBurstRepeat(wait_period_ms);
                 const bool j_en = jitter_ctrl_.ConsumeJustEnabled();
+                if (j_en) {
+                    CLOG("jitter-buf: enabled extra depth (0 -> 1) after repeat burst");
+                }
                 ready_keep_depth_.store(jitter_ctrl_.target_extra_depth + 1, std::memory_order_relaxed);
                 decode_worker_.SetTargetQueueDepth(jitter_ctrl_.target_extra_depth + 1, j_en);
             }
@@ -2646,6 +2827,13 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         jitter_ctrl_.OnNewFrame(picked_pkt_gap_max_ms, period_ms, has_lead ? signed_lead_ms : 0.0);
         audio_.NotifyPacketGapMs(picked_pkt_gap_max_ms);
         const bool j_en = jitter_ctrl_.ConsumeJustEnabled();
+        const bool j_dis = jitter_ctrl_.ConsumeJustDisabled();
+        if (j_en) {
+            CLOG("jitter-buf: enabled extra depth (0 -> 1, gap=%.2f ms, lead=%.2f ms)",
+                 picked_pkt_gap_max_ms, has_lead ? signed_lead_ms : 0.0);
+        } else if (j_dis) {
+            CLOG("jitter-buf: released extra depth (1 -> 0, clean link)");
+        }
         ready_keep_depth_.store(jitter_ctrl_.target_extra_depth + 1, std::memory_order_relaxed);
         decode_worker_.SetTargetQueueDepth(jitter_ctrl_.target_extra_depth + 1, j_en);
         feedback_.RecordNewFrame(signed_lead_ms, has_lead, delivery_rtt, has_rtt, out_had_skipped,
@@ -2758,8 +2946,9 @@ void ClientEngine::ApplyEyeOpticsAndTransition() {
     }
 
     if (vortex_.is_ready()) {
-        vortex_.WaitIdle();
-        vortex_.Shutdown(/*device_wide_idle=*/false);
+        // Defer vortex GPU wait + teardown until after xrEndFrame so present 1 never stalls
+        // past the display period and pushes the OpenXR compositor into a deeper swapchain depth.
+        defer_vortex_shutdown_ = true;
     }
 }
 
@@ -3150,6 +3339,56 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         slack_count_ = 0;
         max_repeat_run_ = 0;
     }
+
+    if (rt_frames_presented_ <= 30) {
+        CLOG("slack-trace (stream %llu): S=%.2f ms cost=%.2f ms gpu_dec=%.2f gpu_draw=%.2f",
+             (unsigned long long)rt_frames_presented_, s_ms, total_ms, cur_gpu_dec, cur_gpu_draw);
+    }
+
+    if (defer_vortex_shutdown_) {
+        defer_vortex_shutdown_ = false;
+        if (vortex_.is_ready()) {
+            vortex_.WaitIdle();
+            vortex_.Shutdown(/*device_wide_idle=*/false);
+            CLOG("vortex: deferred shutdown complete after present %llu",
+                 (unsigned long long)rt_frames_presented_);
+        }
+    }
+
+    // Client-side focus-layer compositor filter auto-governor: protects against sustained Adreno
+    // compositor overload (e.g. high refresh rates or thermal throttling) by stepping the Layer-1
+    // focus filter down quality -> normal -> off, and restoring once GPU headroom recovers.
+    if (compositor_filter_ && rt_frames_presented_ >= 360 && rt_frames_presented_ % 180 == 0) {
+        const int min_tier = compositor_quality_ ? 0 : 1;
+        // Require elevated client GPU time so upstream game/Wi-Fi reprojection spikes
+        // (when gpu_dec is <1 ms) never falsely downgrade the Layer-1 focus filter.
+        const bool is_hot = (cur_gpu_dec > 6.0 || (cur_gpu_dec > 4.5 && rt_repeat_percent_ > 5.0));
+        const bool is_cool = (cur_gpu_dec < 2.5 && rt_repeat_percent_ <= 1.0);
+        if (is_hot) {
+            comp_gov_hot_windows_++;
+            comp_gov_cool_windows_ = 0;
+            if (comp_gov_hot_windows_ >= 2 && comp_gov_tier_ < 2) {
+                comp_gov_tier_++;
+                comp_gov_hot_windows_ = 0;
+                xr_.SetCompositionLayerFilter(comp_gov_tier_ < 2, comp_gov_tier_ == 0);
+                CLOG("compositor: auto-governor stepped down focus filter to %s (gpu_dec=%.2f ms, reproj=%.1f%%)",
+                     comp_gov_tier_ == 1 ? "normal" : "off", cur_gpu_dec, rt_repeat_percent_);
+            }
+        } else if (is_cool) {
+            comp_gov_cool_windows_++;
+            comp_gov_hot_windows_ = 0;
+            if (comp_gov_cool_windows_ >= 8 && comp_gov_tier_ > min_tier) {
+                comp_gov_tier_--;
+                comp_gov_cool_windows_ = 0;
+                xr_.SetCompositionLayerFilter(comp_gov_tier_ < 2, comp_gov_tier_ == 0);
+                CLOG("compositor: auto-governor restored focus filter to %s (gpu_dec=%.2f ms, reproj=%.1f%%)",
+                     comp_gov_tier_ == 0 ? "quality" : "normal", cur_gpu_dec, rt_repeat_percent_);
+            }
+        } else {
+            comp_gov_hot_windows_ = 0;
+            comp_gov_cool_windows_ = 0;
+        }
+    }
 }
 
 bool ClientEngine::StreamOnce() {
@@ -3192,6 +3431,7 @@ bool ClientEngine::StreamOnce() {
     FlushPendingHaptics();
     if (video_peer_known_.load()) {
         SendDeviceProfileControl();
+        MaybeSendBatteryStatusControl();
         FlushMicAudio();
     }
     SendSessionPingsAndFeedback();

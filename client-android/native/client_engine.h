@@ -95,13 +95,27 @@ public:
         wifi_freq_mhz_.store(freq_mhz, std::memory_order_relaxed);
         wifi_link_mbps_.store(link_mbps, std::memory_order_relaxed);
     }
+    void SetBatteryStats(int headset_pct, bool headset_charging,
+                         int left_pct, bool left_charging,
+                         int right_pct, bool right_charging) {
+        auto clamp_pct = [](int v) -> uint8_t {
+            return (v >= 0 && v <= 100) ? static_cast<uint8_t>(v) : static_cast<uint8_t>(255);
+        };
+        battery_hmd_pct_.store(clamp_pct(headset_pct), std::memory_order_relaxed);
+        battery_hmd_chg_.store(headset_charging, std::memory_order_relaxed);
+        battery_left_pct_.store(clamp_pct(left_pct), std::memory_order_relaxed);
+        battery_left_chg_.store(left_charging, std::memory_order_relaxed);
+        battery_right_pct_.store(clamp_pct(right_pct), std::memory_order_relaxed);
+        battery_right_chg_.store(right_charging, std::memory_order_relaxed);
+    }
     void Stop();
     ClientStats GetStats() const;
     bool IsRunning() const { return session_active_.load(); }
 
 private:
     void EngineMainLoop(const std::string& initial_host, int initial_port, bool auto_connect);
-    bool RunConnectSession(const std::string& host_ip, int port, bool return_to_lobby, bool& out_xr_lost);
+    bool RunConnectSession(const std::string& host_ip, int port, bool return_to_lobby,
+                           bool& out_xr_lost, bool& out_was_streaming, bool suppress_disconnect_report = false);
     bool OpenSessionSocket();
     bool ProbeAndHandshake(const std::string& host_ip, int port, bool& out_xr_lost);
     bool InitStreamingPipeline();
@@ -125,9 +139,11 @@ private:
                           const XrFovf eye_fov[2], const XrVector3f& linear_velocity,
                           const XrVector3f& angular_velocity, bool have_velocity,
                           bool eyes_positioned, XrTime display_time,
-                          bool have_gaze, const XrPosef& gaze_pose);
+                          bool have_gaze, const XrPosef& gaze_pose,
+                          bool send_face_eye = true);
     void MaybeSendMidPose();
     void SendDeviceProfileControl();
+    void MaybeSendBatteryStatusControl();
     void FlushPendingHaptics();
     void FlushMicAudio();
     bool PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd, int plane_slot,
@@ -174,7 +190,14 @@ private:
     static constexpr uint16_t kCodedHeightChroma444Flag = 0x8000u;
     static constexpr uint16_t kCodedHeightMask = 0x7FFFu;
     bool compositor_filter_ = true;
+    bool compositor_quality_ = true;
+    int comp_gov_tier_ = 0; // 0=QUALITY, 1=NORMAL, 2=off
+    int comp_gov_hot_windows_ = 0;
+    int comp_gov_cool_windows_ = 0;
+    bool defer_vortex_shutdown_ = false;
+    uint32_t vortex_frame_counter_ = 0;
     bool client_luma_sharpen_ = true;
+    bool smooth_jitter_buffer_ = true;
     uint8_t last_sharp_seq_ = 0;
     void ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq);
     static constexpr int kAssemblerSlots = 8;
@@ -441,6 +464,20 @@ private:
     std::atomic<double> ping_min_rtt_ms_{0.0};
     std::atomic<int> wifi_freq_mhz_{0};
     std::atomic<int> wifi_link_mbps_{0};
+    std::atomic<uint8_t> battery_hmd_pct_{255};
+    std::atomic<bool> battery_hmd_chg_{false};
+    std::atomic<uint8_t> battery_left_pct_{255};
+    std::atomic<bool> battery_left_chg_{false};
+    std::atomic<uint8_t> battery_right_pct_{255};
+    std::atomic<bool> battery_right_chg_{false};
+    int battery_sent_count_ = 0;
+    double last_battery_send_ms_ = 0.0;
+    uint8_t last_sent_hmd_pct_ = 255;
+    bool last_sent_hmd_chg_ = false;
+    uint8_t last_sent_left_pct_ = 255;
+    bool last_sent_left_chg_ = false;
+    uint8_t last_sent_right_pct_ = 255;
+    bool last_sent_right_chg_ = false;
 
     HudController hud_;
     LobbyPresenter lobby_;
@@ -456,6 +493,7 @@ private:
     std::atomic<bool> session_active_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> clean_bye_received_{false};
     std::atomic<bool> debug_log_{false};
     uint8_t last_log_seq_ = 0;
     void ApplyRemoteLogLevel(bool debug, uint8_t seq);

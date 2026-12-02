@@ -113,11 +113,12 @@ inline double ComputeTargetLeadMs(double period_ms, double smoothed_decode_ms, d
             min_lead,
             std::max(min_lead, max_lead));
     }
-    const double base_cushion = std::clamp(safe_period * 0.14, 1.2, 2.0) +
+    const double base_cushion = std::clamp(safe_period * 0.10, 0.8, 1.4) +
                                 std::clamp(smoothed_decode_ms, 0.0, safe_period * 0.25);
+    const double jitter_term = std::min(1.8, 1.45 * std::max(0.0, roll_std_ms));
     return std::clamp(
-        base_cushion + 2.5 * std::max(0.0, roll_std_ms) + burst_bump,
-        std::max(1.8, safe_period * 0.16),
+        base_cushion + jitter_term + burst_bump,
+        std::max(1.2, safe_period * 0.11),
         safe_period * 0.46);
 }
 
@@ -206,58 +207,99 @@ inline bool IsAssemblerSlotExpired(double first_pkt_ms, double now_ms, double pe
     return (now_ms - first_pkt_ms) > (safe_period * 3.0);
 }
 
-// Self-calibrating 0->1 extra frame jitter-buffer controller. Clean links (ethernet or steady
-// Wi-Fi with small packet gaps) stay at target_extra_depth = 0 for minimum latency; links that
-// experience sub-period RF stalls (>= 0.58 * period packet gaps or burst misses) smoothly step
-// to target_extra_depth = 1 (~1 frame cushion) to drive reprojection toward 0%.
+// Self-calibrating 0->1 extra frame jitter-buffer controller with two user-selectable modes:
+// - smooth_mode == true (default): smoothness-first; steps 0->1 on sub-period Wi-Fi RF packet
+//   gaps (>= 0.58 * period) or repeat bursts to hold ~0% reprojection on Wi-Fi, while still
+//   staying at 0 on clean Ethernet/jitter-free links and releasing after ~30 s of clean delivery.
+// - smooth_mode == false (Ultra-Low Latency): stays at 0 across benign Wi-Fi gaps and grace_wait
+//   catches for minimum latency (-11 to -12.5 ms), only engaging 1 during sustained repeat bursts
+//   (>= 4 repeats in ~1 s) and releasing after ~12 s with a 2 s post-release cooldown.
 struct AdaptiveJitterController {
+    bool smooth_mode = true;
     int target_extra_depth = 0;
     double jitter_score = 0.0;
     uint64_t clean_frames = 0;
+    uint64_t release_cooldown_frames = 0;
     bool just_enabled = false;
+    bool just_disabled = false;
 
     void Reset() {
         target_extra_depth = 0;
         jitter_score = 0.0;
         clean_frames = 0;
+        release_cooldown_frames = 0;
         just_enabled = false;
+        just_disabled = false;
+    }
+
+    void SetSmoothMode(bool smooth) {
+        if (smooth_mode == smooth) return;
+        smooth_mode = smooth;
+        jitter_score = 0.0;
+        clean_frames = 0;
+        release_cooldown_frames = 0;
+        if (!smooth && target_extra_depth > 0) {
+            target_extra_depth = 0;
+            just_disabled = true;
+        }
     }
 
     void OnNewFrame(double pkt_gap_max_ms, double period_ms, double decode_lead_ms) {
         const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
-        const bool wide_gap = pkt_gap_max_ms >= safe_period * 0.58;
-        const bool severe_gap = pkt_gap_max_ms >= safe_period * 0.72;
-        const bool tight_lead = decode_lead_ms < 0.0;
-
-        if (severe_gap) {
-            jitter_score = std::min(4.0, jitter_score + 1.5);
-            clean_frames = 0;
-        } else if (wide_gap) {
-            jitter_score = std::min(4.0, jitter_score + 1.0);
-            clean_frames = 0;
-        } else if (tight_lead) {
-            jitter_score = std::min(4.0, jitter_score + 0.5);
-            clean_frames = 0;
-        } else {
-            jitter_score = std::max(0.0, jitter_score - 0.03);
-            if (pkt_gap_max_ms < safe_period * 0.45 && decode_lead_ms >= 0.5) {
-                clean_frames++;
-            } else {
-                clean_frames = 0;
-            }
+        if (release_cooldown_frames > 0) {
+            release_cooldown_frames--;
         }
 
-        if (target_extra_depth == 0 && jitter_score >= 2.0) {
-            target_extra_depth = 1;
-            just_enabled = true;
-            clean_frames = 0;
-        } else if (target_extra_depth == 1) {
-            // Require ~30 s of continuously clean Wi-Fi before releasing back to 0 extra depth.
-            const uint64_t release_frames = uint64_t(std::clamp(30.0 / (safe_period * 0.001), 1500.0, 4500.0));
-            if (clean_frames >= release_frames) {
+        if (smooth_mode) {
+            const bool wide_gap = pkt_gap_max_ms >= safe_period * 0.58;
+            const bool severe_gap = pkt_gap_max_ms >= safe_period * 0.72;
+            const bool tight_lead = decode_lead_ms < 0.0;
+            if (severe_gap) {
+                jitter_score = std::min(4.0, jitter_score + 1.5);
+                clean_frames = 0;
+            } else if (wide_gap) {
+                jitter_score = std::min(4.0, jitter_score + 1.0);
+                clean_frames = 0;
+            } else if (tight_lead) {
+                jitter_score = std::min(4.0, jitter_score + 0.5);
+                clean_frames = 0;
+            } else {
+                jitter_score = std::max(0.0, jitter_score - 0.03);
+                if (pkt_gap_max_ms < safe_period * 0.45 && decode_lead_ms >= 0.5) {
+                    clean_frames++;
+                } else {
+                    clean_frames = 0;
+                }
+            }
+
+            if (target_extra_depth == 0 && jitter_score >= 2.0) {
+                target_extra_depth = 1;
+                just_enabled = true;
+                clean_frames = 0;
+            } else if (target_extra_depth == 1) {
+                const uint64_t release_frames = uint64_t(std::clamp(30.0 / (safe_period * 0.001), 1500.0, 4500.0));
+                if (clean_frames >= release_frames) {
+                    target_extra_depth = 0;
+                    jitter_score = 0.0;
+                    clean_frames = 0;
+                    just_disabled = true;
+                }
+            }
+            return;
+        }
+
+        // Ultra-Low Latency mode: frame was presented on time (pre-wake or caught by grace_wait).
+        jitter_score = std::max(0.0, jitter_score - 0.04);
+        clean_frames++;
+
+        if (target_extra_depth == 1) {
+            const uint64_t release_frames = uint64_t(std::clamp(12.0 / (safe_period * 0.001), 720.0, 1440.0));
+            if (clean_frames >= release_frames && jitter_score <= 0.1) {
                 target_extra_depth = 0;
                 jitter_score = 0.0;
                 clean_frames = 0;
+                release_cooldown_frames = uint64_t(std::clamp(2.0 / (safe_period * 0.001), 120.0, 240.0));
+                just_disabled = true;
             }
         }
     }
@@ -265,9 +307,21 @@ struct AdaptiveJitterController {
     void OnBurstRepeat(double period_ms) {
         const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
         (void)safe_period;
-        jitter_score = std::min(4.0, jitter_score + 1.5);
+        if (smooth_mode) {
+            jitter_score = std::min(4.0, jitter_score + 1.5);
+            clean_frames = 0;
+            if (target_extra_depth == 0 && jitter_score >= 2.0) {
+                target_extra_depth = 1;
+                just_enabled = true;
+            }
+            return;
+        }
+        if (release_cooldown_frames > 0) {
+            return;
+        }
+        jitter_score = std::min(6.0, jitter_score + 1.0);
         clean_frames = 0;
-        if (target_extra_depth == 0 && jitter_score >= 2.0) {
+        if (target_extra_depth == 0 && jitter_score >= 4.0) {
             target_extra_depth = 1;
             just_enabled = true;
         }
@@ -276,6 +330,12 @@ struct AdaptiveJitterController {
     bool ConsumeJustEnabled() {
         const bool was = just_enabled;
         just_enabled = false;
+        return was;
+    }
+
+    bool ConsumeJustDisabled() {
+        const bool was = just_disabled;
+        just_disabled = false;
         return was;
     }
 };

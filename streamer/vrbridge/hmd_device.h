@@ -178,6 +178,12 @@ public:
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, true);
 #endif
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_ContainsProximitySensor_Bool, true);
+        vr::VRProperties()->SetBoolProperty(container, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+        if (!specs_.hmd_icons.empty()) {
+            apply_icon_set_properties(container, specs_.hmd_icons, /*is_controller=*/false, /*is_right=*/false);
+            log("HMD icons applied (" + std::to_string(specs_.hmd_icons.count()) + " states, ready='" +
+                specs_.hmd_icons.ready + "')");
+        }
         vr::VRDriverInput()->CreateBooleanComponent(container, "/proximity", &proximity_);
         set_worn(true);
         push_cached_eye_to_head();
@@ -373,6 +379,59 @@ public:
         return config_.ipd;
     }
 
+    void set_battery(uint8_t percent, bool charging) {
+        if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        if (percent > 100) {
+            clear_battery();
+            return;
+        }
+        const bool first_valid = !battery_enabled_;
+        const bool pct_changed = first_valid || (percent != last_battery_pct_);
+        const bool chg_changed = first_valid || (charging != last_battery_charging_);
+        if (!pct_changed && !chg_changed) return;
+
+        const vr::PropertyContainerHandle_t c = vr::VRProperties()->TrackedDeviceToPropertyContainer(object_id_);
+        auto fire = [&](vr::ETrackedDeviceProperty prop) {
+            vr::VREvent_Data_t data{};
+            data.property.container = c;
+            data.property.prop = prop;
+            vr::VRServerDriverHost()->VendorSpecificEvent(object_id_, vr::VREvent_PropertyChanged, data, 0.0);
+        };
+        if (first_valid) {
+            vr::VRProperties()->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+            battery_enabled_ = true;
+            fire(vr::Prop_DeviceProvidesBatteryStatus_Bool);
+        }
+        if (pct_changed) {
+            vr::VRProperties()->SetFloatProperty(c, vr::Prop_DeviceBatteryPercentage_Float, float(percent) / 100.0f);
+            last_battery_pct_ = percent;
+            fire(vr::Prop_DeviceBatteryPercentage_Float);
+        }
+        if (chg_changed) {
+            vr::VRProperties()->SetBoolProperty(c, vr::Prop_DeviceIsCharging_Bool, charging);
+            last_battery_charging_ = charging;
+            fire(vr::Prop_DeviceIsCharging_Bool);
+        }
+        if (first_valid) {
+            log("HMD battery status active (" + std::to_string(percent) + "%" +
+                (charging ? ", charging" : "") + ")");
+        }
+    }
+
+    void clear_battery() {
+        if (object_id_ == vr::k_unTrackedDeviceIndexInvalid || !battery_enabled_) return;
+        const vr::PropertyContainerHandle_t c = vr::VRProperties()->TrackedDeviceToPropertyContainer(object_id_);
+        vr::VRProperties()->EraseProperty(c, vr::Prop_DeviceBatteryPercentage_Float);
+        vr::VRProperties()->SetBoolProperty(c, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
+        vr::VREvent_Data_t data{};
+        data.property.container = c;
+        data.property.prop = vr::Prop_DeviceProvidesBatteryStatus_Bool;
+        vr::VRServerDriverHost()->VendorSpecificEvent(object_id_, vr::VREvent_PropertyChanged, data, 0.0);
+        battery_enabled_ = false;
+        last_battery_pct_ = 255;
+        last_battery_charging_ = false;
+    }
+
     void set_refresh_rate(float hz) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid || hz < 20.0f) return;
         const vr::PropertyContainerHandle_t c = vr::VRProperties()->TrackedDeviceToPropertyContainer(object_id_);
@@ -435,6 +494,9 @@ private:
     float cached_refresh_hz_ = 0.0f;
     vr::HmdQuaternion_t cached_eye_rel_rot_[2] = {{1, 0, 0, 0}, {1, 0, 0, 0}};
     bool cached_eye_rot_valid_ = false;
+    bool battery_enabled_ = false;
+    uint8_t last_battery_pct_ = 255;
+    bool last_battery_charging_ = false;
 };
 
 } // namespace pyrolinkvr::bridge

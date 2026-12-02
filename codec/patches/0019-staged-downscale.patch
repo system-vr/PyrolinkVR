@@ -1,20 +1,29 @@
-# Staged <=2x anti-aliased downscale (bilinear 2x box Stage 1 + 8-tap Hann-windowed sinc Stage 2 Y, interleaved L+R) + sinc warmup
+# Staged <=2x anti-aliased RGB downscale (A: dedicated scaler_stage2 -> 0 weight misses, C: 1-plane RGBA8 intermediate + 1 3-plane Stage 2 dispatch, D: full staged pipeline warmup)
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
 index 6196417..01d2f6a 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
-@@ -946,6 +946,10 @@ struct pyrowave_encoder_opaque
+@@ -946,6 +946,11 @@ struct pyrowave_encoder_opaque
  
  	// For scaling path.
  	ImageHandle scaler_planes[3];
-+	ImageHandle staged_planes[3];
++	ImageHandle staged_plane;
 +	uint32_t staged_width = 0;
 +	uint32_t staged_height = 0;
 +	VkFormat staged_format = VK_FORMAT_UNDEFINED;
  	VideoScaler scaler;
++	VideoScaler scaler_stage2;
  	CachedScaledView scaled_view_cache[4];
  	int scaled_view_next = 0;
-@@ -1325,6 +1329,159 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
+@@ -992,6 +997,7 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
+ 	ResourceLayout layout;
+ 	Shaders<> shaders(info->device->device, layout, 0);
+ 	enc->scaler.set_program(shaders.scaler);
++	enc->scaler_stage2.set_program(shaders.scaler);
+ 
+ 	*encoder = enc;
+ 	return PYROWAVE_SUCCESS;
+@@ -1325,6 +1331,159 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
  	return pyrowave_encoder_encode_gpu_synchronous_inner(encoder, acquire, release, views, rate_control);
  }
  
@@ -43,10 +52,13 @@ index 6196417..01d2f6a 100644
 +			: src_view->get_image().get_height();
 +
 +		// Granite's 8-tap Hann-windowed sinc scaler clamps ratio at 2x; stage >2x downscales
-+		// through an intermediate half-resolution YCbCr pass (hardware bilinear 2x2 box in Stage 1
-+		// + 8-tap Hann-windowed sinc on Y in Stage 2) so deep peripheral scales (0.25-0.45x) stay
-+		// anti-aliased without paying 8-tap sinc across 4x as many Stage-1 pixels.
-+		const bool need_stage = !scaling_info.force_linear_filtering &&
++		// through a single half-resolution RGBA8 intermediate (Stage 1 on enc->scaler, Stage 2
++		// 3-plane RGB->YCbCr on enc->scaler_stage2) so:
++		//  - Each VideoScaler sees a constant (in, out) size pair -> 0 weight-table misses/frame
++		//  - Stage 2 is 1 dispatch/eye instead of 3, using proper texelFetch + 2x2 quad chroma
++		//  - Stage 1 skips dither so dark scenes are never double-dithered
++		//  - Overload (force_linear_filtering) also stages into 2x+ratio/2 bilinear passes.
++		const bool need_stage =
 +			(src_w > uint32_t(enc->width) * 2u || src_h > uint32_t(enc->height) * 2u);
 +		if (!need_stage)
 +			continue;
@@ -58,27 +70,23 @@ index 6196417..01d2f6a 100644
 +		mid_w = std::max<uint32_t>(2u, (mid_w + 1u) & ~1u);
 +		mid_h = std::max<uint32_t>(2u, (mid_h + 1u) & ~1u);
 +
-+		if (!enc->staged_planes[0] ||
++		// Always allocate the RGB intermediate as R8G8B8A8_UNORM (universally STORAGE_BIT
++		// capable, even when Stage 1's input view is an _SRGB view for hardware EOTF).
++		constexpr VkFormat kStageFmt = VK_FORMAT_R8G8B8A8_UNORM;
++		if (!enc->staged_plane ||
 +		    enc->staged_width != mid_w || enc->staged_height != mid_h ||
-+		    enc->staged_format != scaling_info.intermediate_plane_format)
++		    enc->staged_format != kStageFmt)
 +		{
-+			auto sinfo = ImageCreateInfo::immutable_2d_image(mid_w, mid_h, scaling_info.intermediate_plane_format);
++			auto sinfo = ImageCreateInfo::immutable_2d_image(mid_w, mid_h, kStageFmt);
 +			sinfo.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 +			sinfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-+			enc->staged_planes[0] = device->create_image(sinfo);
-+			if (enc->chroma == ChromaSubsampling::Chroma420)
-+			{
-+				sinfo.width = std::max<uint32_t>(1u, sinfo.width / 2u);
-+				sinfo.height = std::max<uint32_t>(1u, sinfo.height / 2u);
-+			}
-+			enc->staged_planes[1] = device->create_image(sinfo);
-+			enc->staged_planes[2] = device->create_image(sinfo);
++			enc->staged_plane = device->create_image(sinfo);
 +			enc->staged_width = mid_w;
 +			enc->staged_height = mid_h;
-+			enc->staged_format = scaling_info.intermediate_plane_format;
++			enc->staged_format = kStageFmt;
 +		}
 +
-+		if (enc->staged_planes[0] && enc->staged_planes[1] && enc->staged_planes[2])
++		if (enc->staged_plane)
 +		{
 +			staged[k] = true;
 +			any_staged = true;
@@ -91,18 +99,15 @@ index 6196417..01d2f6a 100644
 +		for (size_t k = 0; k < count; k++)
 +		{
 +			if (!staged[k]) continue;
-+			for (int i = 0; i < 3; i++)
-+			{
-+				cmd.image_barrier(*encoders[k]->staged_planes[i], VK_IMAGE_LAYOUT_UNDEFINED,
-+				                  VK_IMAGE_LAYOUT_GENERAL,
-+				                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-+				                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-+			}
++			cmd.image_barrier(*encoders[k]->staged_plane, VK_IMAGE_LAYOUT_UNDEFINED,
++			                  VK_IMAGE_LAYOUT_GENERAL,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 +		}
 +		cmd.end_barrier_batch();
 +	}
 +
-+	// Stage 1 for staged views (fast exact 2x2 hardware bilinear box pre-filter) and direct pass for non-staged views.
++	// Stage 1 for staged views (1-plane RGBA8, no dither) and direct 3-plane pass for non-staged views.
 +	for (size_t k = 0; k < count; k++)
 +	{
 +		auto *enc = encoders[k];
@@ -112,12 +117,20 @@ index 6196417..01d2f6a 100644
 +		info.input_color_space = scaling_info.input_color_space;
 +		info.output_color_space = scaling_info.output_color_space;
 +		info.crop_rect = scaling_info.crop_rect;
-+		info.skip_dither = scaling_info.skip_dither;
-+		info.force_linear_filtering = staged[k] ? true : (scaling_info.force_linear_filtering != 0);
-+		info.num_output_planes = 3;
-+		enc->scaler.set_ycbcr_chroma_midpoint(scaling_info.ycbcr_chroma_midpoint);
-+		for (int i = 0; i < 3; i++)
-+			info.output_planes[i] = staged[k] ? &enc->staged_planes[i]->get_view() : &enc->scaler_planes[i]->get_view();
++		info.skip_dither = staged[k] ? true : (scaling_info.skip_dither != 0);
++		info.force_linear_filtering = (scaling_info.force_linear_filtering != 0);
++		if (staged[k])
++		{
++			info.num_output_planes = 1;
++			info.output_planes[0] = &enc->staged_plane->get_view();
++		}
++		else
++		{
++			info.num_output_planes = 3;
++			enc->scaler.set_ycbcr_chroma_midpoint(scaling_info.ycbcr_chroma_midpoint);
++			for (int i = 0; i < 3; i++)
++				info.output_planes[i] = &enc->scaler_planes[i]->get_view();
++		}
 +		enc->scaler.rescale(cmd, info);
 +	}
 +
@@ -129,35 +142,31 @@ index 6196417..01d2f6a 100644
 +	for (size_t k = 0; k < count; k++)
 +	{
 +		if (!staged[k]) continue;
-+		for (int i = 0; i < 3; i++)
-+		{
-+			cmd.image_barrier(*encoders[k]->staged_planes[i], VK_IMAGE_LAYOUT_GENERAL,
-+			                  VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-+			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-+			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-+		}
++		cmd.image_barrier(*encoders[k]->staged_plane, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 +	}
 +	cmd.end_barrier_batch();
 +
-+	// Stage 2: 8-tap Hann-windowed sinc on Luma (Y) for anti-shimmer, hardware bilinear on Chroma (Cb/Cr).
++	// Stage 2: single 3-plane RGB->YCbCr dispatch per eye on dedicated scaler_stage2 (0 weight misses).
 +	for (size_t k = 0; k < count; k++)
 +	{
 +		if (!staged[k]) continue;
 +		auto *enc = encoders[k];
 +		const auto &scaling_info = scaling_infos[k];
 +		VideoScaler::RescaleInfo stage2 = {};
++		stage2.input = &enc->staged_plane->get_view();
 +		stage2.input_color_space = scaling_info.output_color_space;
 +		stage2.output_color_space = scaling_info.output_color_space;
 +		stage2.crop_rect = nullptr;
-+		stage2.skip_dither = scaling_info.skip_dither;
-+		stage2.num_output_planes = 1;
++		stage2.skip_dither = (scaling_info.skip_dither != 0);
++		stage2.force_linear_filtering = (scaling_info.force_linear_filtering != 0);
++		stage2.num_output_planes = 3;
 +		for (int i = 0; i < 3; i++)
-+		{
-+			stage2.force_linear_filtering = (i != 0);
-+			stage2.input = &enc->staged_planes[i]->get_view();
-+			stage2.output_planes[0] = &enc->scaler_planes[i]->get_view();
-+			enc->scaler.rescale(cmd, stage2);
-+		}
++			stage2.output_planes[i] = &enc->scaler_planes[i]->get_view();
++		enc->scaler_stage2.set_ycbcr_chroma_midpoint(scaling_info.ycbcr_chroma_midpoint);
++		enc->scaler_stage2.rescale(cmd, stage2);
 +	}
 +}
 +
@@ -174,7 +183,7 @@ index 6196417..01d2f6a 100644
  pyrowave_result
  pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
                                                 const pyrowave_gpu_sync_operation *acquire,
-@@ -1456,11 +1613,7 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+@@ -1456,11 +1604,7 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
  			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
  		}
  
@@ -187,7 +196,7 @@ index 6196417..01d2f6a 100644
  	}
  	else
  	{
-@@ -1647,22 +1800,7 @@ pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
+@@ -1647,22 +1791,7 @@ pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
  	}
  	cmd->end_barrier_batch();
  
@@ -211,7 +220,7 @@ index 6196417..01d2f6a 100644
  
  	cmd->begin_barrier_batch();
  	for (size_t k = 0; k < count; k++)
-@@ -2012,7 +2150,7 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+@@ -2012,14 +2152,66 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
  	sinfo.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
  	sinfo.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
  	sinfo.crop_rect = &crop;
@@ -220,3 +229,62 @@ index 6196417..01d2f6a 100644
  	sinfo.input = &dummy_img->get_view();
  	for (int i = 0; i < 3; i++)
  		sinfo.output_planes[i] = &encoder->scaler_planes[i]->get_view();
+ 	sinfo.num_output_planes = 3;
+ 	encoder->scaler.set_ycbcr_chroma_midpoint(0.5f);
+ 	encoder->scaler.rescale(*cmd, sinfo);
+ 
++	// Pre-compile the staged downscale pipeline variants (1-plane Stage 1 + 3-plane Stage 2,
++	// sinc & linear, plus sRGB-input variant) so the first peripheral frame and overload toggles
++	// never stall on pipeline creation.
++	auto warm_src_info = ImageCreateInfo::immutable_2d_image(64, 64, VK_FORMAT_R8G8B8A8_UNORM);
++	warm_src_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++	auto warm_src_srgb_info = ImageCreateInfo::immutable_2d_image(64, 64, VK_FORMAT_R8G8B8A8_SRGB);
++	warm_src_srgb_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++	auto warm_mid_info = ImageCreateInfo::immutable_2d_image(32, 32, VK_FORMAT_R8G8B8A8_UNORM);
++	warm_mid_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++	warm_mid_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++	auto warm_src = device->create_image(warm_src_info);
++	auto warm_src_srgb = device->create_image(warm_src_srgb_info);
++	auto warm_mid = device->create_image(warm_mid_info);
++	if (warm_src && warm_src_srgb && warm_mid)
++	{
++		cmd->image_barrier(*warm_src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		cmd->image_barrier(*warm_src_srgb, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		cmd->image_barrier(*warm_mid, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		for (int lin = 0; lin < 2; lin++)
++		{
++			VideoScaler::RescaleInfo w1 = {};
++			w1.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++			w1.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++			w1.skip_dither = true;
++			w1.force_linear_filtering = (lin != 0);
++			w1.num_output_planes = 1;
++			w1.output_planes[0] = &warm_mid->get_view();
++			w1.input = &warm_src->get_view();
++			encoder->scaler.rescale(*cmd, w1);
++			w1.input = &warm_src_srgb->get_view();
++			encoder->scaler.rescale(*cmd, w1);
++		}
++		cmd->image_barrier(*warm_mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		for (int lin = 0; lin < 2; lin++)
++		{
++			VideoScaler::RescaleInfo w2 = sinfo;
++			w2.crop_rect = nullptr;
++			w2.input = &warm_mid->get_view();
++			w2.force_linear_filtering = (lin != 0);
++			encoder->scaler_stage2.set_ycbcr_chroma_midpoint(0.5f);
++			encoder->scaler_stage2.rescale(*cmd, w2);
++		}
++	}
++
+ 	for (int i = 0; i < 3; i++)
+ 	{
+ 		cmd->image_barrier(*encoder->scaler_planes[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,

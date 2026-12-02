@@ -46,7 +46,9 @@ public:
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
         config_ = load_config(join_path(module_directory(), "pyrolinkvr.cfg"));
         const DeviceProfileHint profile_hint = load_device_profile_hint();
-        const DeviceSpecs specs = select_device_specs(profile_hint, pfd_driver_available());
+        const auto driver_roots = discover_openvr_driver_roots();
+        DeviceSpecs specs = select_device_specs(profile_hint, pfd_driver_available());
+        resolve_device_icons(specs, driver_roots, /*has_vr_resources=*/true, &vr_resources_probe_icon);
 
 #ifdef _WIN32
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -104,7 +106,11 @@ public:
         vsync_thread_ = std::thread([this] { vsync_loop(); });
 #endif
         pose_thread_ = std::thread([this] { pose_loop(); });
-        log("driver ready (profile='" + specs.hmd_model_number + "' mfg='" + specs.hmd_manufacturer + "')");
+        log("driver ready (profile='" + specs.hmd_model_number + "' mfg='" + specs.hmd_manufacturer +
+            "' icons: hmd=" + std::to_string(specs.hmd_icons.count()) +
+            " L=" + std::to_string(specs.ctrl_left_icons.count()) +
+            " R=" + std::to_string(specs.ctrl_right_icons.count()) +
+            " roots=" + std::to_string(driver_roots.size()) + ")");
         return VRInitError_None;
     }
 
@@ -291,9 +297,32 @@ private:
         const uint32_t phase_seq = *reinterpret_cast<const volatile uint32_t*>(
             pose_base_ + pyrolinkvr::kPoseOffsetPhaseSeq);
 
+        uint32_t status_flags = 0;
+        uint8_t status_hmd_pct = 255;
+        uint8_t status_left_pct = 255;
+        uint8_t status_right_pct = 255;
+        uint64_t status_battery_id = 0;
+        const uint32_t mapped_version = *reinterpret_cast<const volatile uint32_t*>(pose_base_ + 4);
+        if (mapped_version >= 8) {
+            const uint8_t* sb = pose_base_ + pyrolinkvr::kStatusRecordOffset;
+            status_flags = *reinterpret_cast<const volatile uint32_t*>(sb + pyrolinkvr::kStatusOffsetFlags);
+            status_hmd_pct = *reinterpret_cast<const volatile uint8_t*>(sb + pyrolinkvr::kStatusOffsetHmdPct);
+            status_left_pct = *reinterpret_cast<const volatile uint8_t*>(sb + pyrolinkvr::kStatusOffsetLeftPct);
+            status_right_pct = *reinterpret_cast<const volatile uint8_t*>(sb + pyrolinkvr::kStatusOffsetRightPct);
+            std::memcpy(&status_battery_id, sb + pyrolinkvr::kStatusOffsetBatteryId, sizeof(status_battery_id));
+        }
+
         const uint64_t after = *reinterpret_cast<const volatile uint64_t*>(
             pose_base_ + pyrolinkvr::kPoseOffsetSequence);
         if (after != before) return false;
+
+        latest_status_flags_ = status_flags;
+        latest_status_hmd_pct_ = status_hmd_pct;
+        latest_status_left_pct_ = status_left_pct;
+        latest_status_right_pct_ = status_right_pct;
+        latest_status_battery_id_ = status_battery_id;
+        latest_ctrl_active_[0] = hands[0].active;
+        latest_ctrl_active_[1] = hands[1].active;
 
         {
             std::lock_guard<std::mutex> lock(pose_.mutex);
@@ -731,7 +760,52 @@ private:
                 if (restarted || in_standby_.load()) {
                     projection_published = false;
                     in_standby_.store(false);
-                    if (hmd_ != nullptr) hmd_->wake_from_standby();
+                    if (hmd_ != nullptr) {
+                        hmd_->wake_from_standby();
+                        hmd_->clear_battery();
+                    }
+                    for (int i = 0; i < 2; ++i) {
+                        if (controllers_[i] != nullptr) controllers_[i]->clear_battery();
+                    }
+                    last_battery_id_ = 0;
+                }
+                if (latest_status_battery_id_ != 0 && latest_status_battery_id_ != last_battery_id_) {
+                    last_battery_id_ = latest_status_battery_id_;
+                    last_battery_time_ = std::chrono::steady_clock::now();
+                    if (hmd_ != nullptr) {
+                        if ((latest_status_flags_ & pyrolinkvr::kStatusFlagHmdValid) != 0) {
+                            hmd_->set_battery(latest_status_hmd_pct_,
+                                              (latest_status_flags_ & pyrolinkvr::kStatusFlagHmdCharging) != 0);
+                        } else {
+                            hmd_->clear_battery();
+                        }
+                    }
+                    const uint32_t valid_bits[2] = {pyrolinkvr::kStatusFlagLeftValid, pyrolinkvr::kStatusFlagRightValid};
+                    const uint32_t chg_bits[2] = {pyrolinkvr::kStatusFlagLeftCharging, pyrolinkvr::kStatusFlagRightCharging};
+                    const uint8_t pcts[2] = {latest_status_left_pct_, latest_status_right_pct_};
+                    for (int i = 0; i < 2; ++i) {
+                        if (controllers_[i] == nullptr) continue;
+                        if (latest_ctrl_active_[i] && (latest_status_flags_ & valid_bits[i]) != 0) {
+                            controllers_[i]->set_battery(pcts[i], (latest_status_flags_ & chg_bits[i]) != 0);
+                        } else {
+                            controllers_[i]->clear_battery();
+                        }
+                    }
+                }
+                for (int i = 0; i < 2; ++i) {
+                    if (controllers_[i] != nullptr && !latest_ctrl_active_[i]) {
+                        controllers_[i]->clear_battery();
+                    }
+                }
+            }
+            if (last_battery_id_ != 0) {
+                const auto age = std::chrono::steady_clock::now() - last_battery_time_;
+                if (age > std::chrono::seconds(45)) {
+                    if (hmd_ != nullptr) hmd_->clear_battery();
+                    for (int i = 0; i < 2; ++i) {
+                        if (controllers_[i] != nullptr) controllers_[i]->clear_battery();
+                    }
+                    last_battery_id_ = 0;
                 }
             }
             bool publish = false;
@@ -776,6 +850,14 @@ private:
     uint8_t* pose_base_ = nullptr;
     uint64_t last_pose_read_ = 0;
     uint32_t haptic_seq_[2] = {0, 0};
+    uint32_t latest_status_flags_ = 0;
+    uint8_t latest_status_hmd_pct_ = 255;
+    uint8_t latest_status_left_pct_ = 255;
+    uint8_t latest_status_right_pct_ = 255;
+    uint64_t latest_status_battery_id_ = 0;
+    bool latest_ctrl_active_[2] = {false, false};
+    uint64_t last_battery_id_ = 0;
+    std::chrono::steady_clock::time_point last_battery_time_{};
     bool rate_changed_ = false;
     bool logged_frame_timings_ = false;
     std::mutex ft_mutex_;

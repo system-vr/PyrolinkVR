@@ -25,6 +25,7 @@ public struct ControlMessage : IFlatbufferObject
   public PyrolinkVR.Protocol.Settings PayloadAsSettings() { return Payload<PyrolinkVR.Protocol.Settings>().Value; }
   public PyrolinkVR.Protocol.DeviceProfile PayloadAsDeviceProfile() { return Payload<PyrolinkVR.Protocol.DeviceProfile>().Value; }
   public PyrolinkVR.Protocol.HapticPulse PayloadAsHapticPulse() { return Payload<PyrolinkVR.Protocol.HapticPulse>().Value; }
+  public PyrolinkVR.Protocol.BatteryStatus PayloadAsBatteryStatus() { return Payload<PyrolinkVR.Protocol.BatteryStatus>().Value; }
 
   public static Offset<PyrolinkVR.Protocol.ControlMessage> CreateControlMessage(FlatBufferBuilder builder,
       PyrolinkVR.Protocol.ControlPayload payload_type = PyrolinkVR.Protocol.ControlPayload.NONE,

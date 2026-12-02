@@ -21,12 +21,15 @@ public class VrPoseChannelTests : IDisposable
     private const string ChannelName = @"Local\PyrolinkVR.Pose";
     private const int HeadSize = 128;
     private const int ControllerSize = 128;
-        // Must match VrPosePublisher: version 7 appends a 32-byte haptic record after the 64-byte eye record.
+        // Must match VrPosePublisher: version 8 appends a 32-byte status record after the 32-byte haptic record.
         private const int EyeRecordSize = 64;
         private const int HapticRecordSize = 32;
+        private const int StatusRecordSize = 32;
         private const int EyeRecordOffset = HeadSize + 2 * ControllerSize;
         private const int HapticRecordOffset = EyeRecordOffset + EyeRecordSize;
-        private const int ChannelSize = EyeRecordOffset + EyeRecordSize + HapticRecordSize;
+        private const int StatusRecordOffset = HapticRecordOffset + HapticRecordSize;
+        private const int V7ChannelSize = StatusRecordOffset;
+        private const int ChannelSize = StatusRecordOffset + StatusRecordSize;
     private const uint Magic = 0x50564C50;
 
     private readonly ITestOutputHelper _output;
@@ -35,14 +38,15 @@ public class VrPoseChannelTests : IDisposable
     public VrPoseChannelTests(ITestOutputHelper output) => _output = output;
 
     /// <summary>Creates the slot as the driver does, so the publisher can attach.</summary>
-    private MemoryMappedViewAccessor CreateDriverSlot()
+    private MemoryMappedViewAccessor CreateDriverSlot(uint version = 8u)
     {
-        VrSharedMemory.CreateOrOpen(ChannelName, ChannelSize, out var mapping, out var view);
+        var size = version >= 8u ? ChannelSize : V7ChannelSize;
+        VrSharedMemory.CreateOrOpen(ChannelName, size, out var mapping, out var view);
         _owned.Add(mapping);
         _owned.Add(view);
-        for (var i = 0; i < ChannelSize; i++) view.Write(i, (byte)0);
+        for (var i = 0; i < size; i++) view.Write(i, (byte)0);
         view.Write(0, Magic);
-        view.Write(4, 7u);   // must match VrPosePublisher's Version
+        view.Write(4, version);
         return view;
     }
 
@@ -396,6 +400,47 @@ public class VrPoseChannelTests : IDisposable
         Assert.True(publisher.Publish(11, 2000, 0, 1.5f, 0, 0, 0, 0, 1,
             0, 0, 0, 0, 0, 0, -1f, 1f, 1f, -1f, true, true, debugLog: false));
         Assert.Equal(0b011u, slot.ReadUInt32(52));
+    }
+
+    [Fact]
+    public void WritesBatteryStatusRecordAtV8Offsets()
+    {
+        var slot = CreateDriverSlot(version: 8u);
+        using var publisher = new VrPosePublisher();
+
+        publisher.SetBattery(new VrBatterySnapshot(
+            HeadsetPercent: 78, HeadsetCharging: true,
+            LeftPercent: 255, LeftCharging: false,
+            RightPercent: 45, RightCharging: false));
+        Assert.True(publisher.Publish(1, 1000, 0, 1.5f, 0, 0, 0, 0, 1,
+            0, 0, 0, 0, 0, 0, -1f, 1f, 1f, -1f, true, true));
+
+        // flags: bit0 hmd valid (1) | bit1 hmd charging (2) | bit4 right valid (16) = 19
+        Assert.Equal(19u, slot.ReadUInt32(StatusRecordOffset + 0));
+        Assert.Equal((byte)78, slot.ReadByte(StatusRecordOffset + 4));
+        Assert.Equal((byte)255, slot.ReadByte(StatusRecordOffset + 5));
+        Assert.Equal((byte)45, slot.ReadByte(StatusRecordOffset + 6));
+        Assert.Equal(1UL, slot.ReadUInt64(StatusRecordOffset + 8));
+
+        // Second battery update bumps monotonic battery_id inside the next Publish.
+        publisher.SetBattery(new VrBatterySnapshot(HeadsetPercent: 79, HeadsetCharging: false));
+        Assert.True(publisher.Publish(2, 2000, 0, 1.5f, 0, 0, 0, 0, 1,
+            0, 0, 0, 0, 0, 0, -1f, 1f, 1f, -1f, true, true));
+        Assert.Equal(1u, slot.ReadUInt32(StatusRecordOffset + 0));
+        Assert.Equal((byte)79, slot.ReadByte(StatusRecordOffset + 4));
+        Assert.Equal(2UL, slot.ReadUInt64(StatusRecordOffset + 8));
+    }
+
+    [Fact]
+    public void FallsBackGracefullyOnV7DriverMapping()
+    {
+        var slot = CreateDriverSlot(version: 7u);
+        using var publisher = new VrPosePublisher();
+
+        publisher.SetBattery(new VrBatterySnapshot(HeadsetPercent: 85, HeadsetCharging: true));
+        Assert.True(publisher.Publish(5, 5000, 0, 1.6f, 0, 0, 0, 0, 1,
+            0, 0, 0, 0, 0, 0, -1f, 1f, 1f, -1f, true, true));
+        Assert.Equal(5UL, slot.ReadUInt64(8));
     }
 
     public void Dispose()

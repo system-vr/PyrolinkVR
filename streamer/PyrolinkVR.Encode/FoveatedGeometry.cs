@@ -54,7 +54,8 @@ public static class FoveatedGeometry
     /// Fovea-first byte allocation: when ABR or motion scaling trims active <paramref name="frameBudgetBytes"/>
     /// below <paramref name="configuredBudgetBytes"/>, preserves the high-acuity focus view budget first
     /// (up to <paramref name="focusShareCeilingPercent"/>% of each eye's active budget) while peripheral
-    /// views absorb the reduction down to a safe floor.
+    /// views absorb the reduction down to a safe floor. At steady configured bitrate, splits proportionally
+    /// so peripheral views are not starved below their visual comfort floor.
     /// </summary>
     public static (int PeriphCap, int FocusCap) ComputeFoveatedCapsFocusFirst(
         int frameBudgetBytes, int configuredBudgetBytes, int periphW, int periphH, int focusW, int focusH,

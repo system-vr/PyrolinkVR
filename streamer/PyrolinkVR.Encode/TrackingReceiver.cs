@@ -1,4 +1,5 @@
 using Google.FlatBuffers;
+using PyrolinkVR.Platform;
 using PyrolinkVR.Protocol;
 using PyrolinkVR.Transport;
 
@@ -79,6 +80,8 @@ public sealed class TrackingReceiver
     ];
     private int _faceEyeWriteSlot;
     private ClientDeviceHint? _latestDeviceProfile;
+    private VrBatterySnapshot? _latestBatteryStatus;
+    private ulong _batteryStatusSeq;
     private long _received;
     private long _rejected;
     private long _stale;
@@ -104,6 +107,8 @@ public sealed class TrackingReceiver
             Array.Clear(_controllers);
             _latestFaceEye = null;
             _latestDeviceProfile = null;
+            _latestBatteryStatus = null;
+            _batteryStatusSeq = 0;
             _hasFeedback = false;
             _fbSuperseded = 0;
             _fbGap = 0;
@@ -161,6 +166,18 @@ public sealed class TrackingReceiver
         get { lock (SyncRoot) return _latestDeviceProfile; }
     }
 
+    /// <summary>Latest headset &amp; controller battery snapshot sent over the control channel.</summary>
+    public VrBatterySnapshot? LatestBatteryStatus
+    {
+        get { lock (SyncRoot) return _latestBatteryStatus; }
+    }
+
+    /// <summary>Monotonic count of received <c>BatteryStatus</c> control messages (includes heartbeats).</summary>
+    public ulong BatteryStatusSequence
+    {
+        get { lock (SyncRoot) return _batteryStatusSeq; }
+    }
+
     /// <summary>The newest sample for <paramref name="source"/>, or null.</summary>
     public Sample? Latest(TrackingSource source)
     {
@@ -205,7 +222,8 @@ public sealed class TrackingReceiver
         float LeftEyeX, float LeftEyeY, float LeftEyeZ, float LeftEyeW,
         float RightEyeX, float RightEyeY, float RightEyeZ, float RightEyeW,
         float LeftOpen, float RightOpen, float LeftBlink, float RightBlink,
-        byte[] RawWirePacket360)
+        byte[] RawWirePacket360,
+        long PcRecvTimeUs = 0)
     {
         public bool HasGaze => (Flags & 1) != 0;
         public bool HasSocialEyes => (Flags & 2) != 0;
@@ -271,6 +289,23 @@ public sealed class TrackingReceiver
                             dp.RuntimeName ?? string.Empty,
                             dp.InteractionProfile ?? string.Empty);
                         lock (SyncRoot) _latestDeviceProfile = dev;
+                        return true;
+                    }
+                    if (msg.PayloadType == ControlPayload.BatteryStatus)
+                    {
+                        var bs = msg.PayloadAsBatteryStatus();
+                        var snap = new VrBatterySnapshot(
+                            bs.HeadsetPercent,
+                            bs.HeadsetCharging,
+                            bs.LeftPercent,
+                            bs.LeftCharging,
+                            bs.RightPercent,
+                            bs.RightCharging);
+                        lock (SyncRoot)
+                        {
+                            _latestBatteryStatus = snap;
+                            _batteryStatusSeq++;
+                        }
                         return true;
                     }
                 }
@@ -373,7 +408,8 @@ public sealed class TrackingReceiver
                     F(p, 32), F(p, 36), F(p, 40), F(p, 44),
                     F(p, 48), F(p, 52), F(p, 56), F(p, 60),
                     F(p, 64), F(p, 68), F(p, 72), F(p, 76),
-                    rawCopy);
+                    rawCopy,
+                    pcRecvTimeUs);
                 if (!_latestFaceEye.HasValue || poseId >= _latestFaceEye.Value.PoseId)
                     _latestFaceEye = fe;
                 _received++;

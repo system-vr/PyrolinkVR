@@ -27,6 +27,7 @@ internal sealed unsafe class GpuPlane : IDisposable
     private readonly GpuContext _context;
     private readonly ulong _image;
     private readonly ulong _memory;
+    private readonly bool _hasMutableSrgbView;
         // Persistent upload staging for the in-place update path (UpdateInPlace). Created lazily
         // on the first update and kept mapped for the plane's lifetime, so refreshing a surface
         // every frame allocates nothing. Zero for one-shot planes (NV12 luma/chroma) that never
@@ -37,11 +38,12 @@ internal sealed unsafe class GpuPlane : IDisposable
         private void* _mapped;
     private bool _disposed;
 
-    private GpuPlane(GpuContext context, ulong image, ulong memory, int width, int height, int format, ulong textureCapableImage)
+    private GpuPlane(GpuContext context, ulong image, ulong memory, int width, int height, int format, ulong textureCapableImage, bool hasMutableSrgbView = false)
     {
         _context = context;
         _image = image;
         _memory = memory;
+        _hasMutableSrgbView = hasMutableSrgbView;
         Width = width;
         Height = height;
         Format = format;
@@ -216,9 +218,32 @@ internal sealed unsafe class GpuPlane : IDisposable
         };
         var createInfo = CreateInfo(width, height, format, Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | 0x00000001u);
         createInfo.PNext = (nint)(&externalInfo);
+        // Enable VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT on BGRA/RGBA UNORM textures so the scaler
+        // can sample through an _SRGB view (hardware EOTF, skipping 65% of in-shader pow() ALU),
+        // falling back cleanly to Flags = 0 if a driver rejects mutable external D3D11 images.
+        var wantsSrgbView = format is Vulkan.VK_FORMAT_B8G8R8A8_UNORM or Vulkan.VK_FORMAT_R8G8B8A8_UNORM;
+        var hasMutableSrgbView = false;
 
         ulong image = 0;
-        var result = Vulkan.vkCreateImage(context.Device, &createInfo, 0, &image);
+        var result = Vulkan.VK_SUCCESS;
+        if (wantsSrgbView)
+        {
+            createInfo.Flags = Vulkan.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            result = Vulkan.vkCreateImage(context.Device, &createInfo, 0, &image);
+            if (result == Vulkan.VK_SUCCESS)
+            {
+                hasMutableSrgbView = true;
+            }
+            else
+            {
+                createInfo.Flags = 0;
+                result = Vulkan.vkCreateImage(context.Device, &createInfo, 0, &image);
+            }
+        }
+        else
+        {
+            result = Vulkan.vkCreateImage(context.Device, &createInfo, 0, &image);
+        }
         if (result != Vulkan.VK_SUCCESS)
             throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkCreateImage (external D3D11) failed (VkResult {result})");
 
@@ -284,7 +309,7 @@ internal sealed unsafe class GpuPlane : IDisposable
             };
             context.SubmitAndWait(&RecordTransitionToShaderReadOnly, &barrier);
 
-            return new GpuPlane(context, image, imageMemory, width, height, format, image);
+            return new GpuPlane(context, image, imageMemory, width, height, format, image, hasMutableSrgbView);
         }
         catch
         {
@@ -834,14 +859,22 @@ internal sealed unsafe class GpuPlane : IDisposable
         Width = (uint)Width,
         Height = (uint)Height,
         ImageFormat = Format,
-        // An sRGB image is sampled as the equivalent UNORM so the colour conversion sees
-        // the encoded values, which is what the header says the scaling path expects.
-        ViewFormat = Format switch
-        {
-            Vulkan.VK_FORMAT_R8G8B8A8_SRGB => Vulkan.VK_FORMAT_R8G8B8A8_UNORM,
-            Vulkan.VK_FORMAT_B8G8R8A8_SRGB => Vulkan.VK_FORMAT_B8G8R8A8_UNORM,
-            _ => Format,
-        },
+        // When the image was created with MUTABLE_FORMAT_BIT (Win32 D3D11 shared UNORM textures),
+        // expose the matching _SRGB view so Granite's VideoScaler uses hardware texture-unit sRGB
+        // decode (format_is_srgb -> skips in-shader pow(x, 2.4) EOTF). Otherwise keep UNORM.
+        ViewFormat = _hasMutableSrgbView
+            ? Format switch
+            {
+                Vulkan.VK_FORMAT_B8G8R8A8_UNORM => Vulkan.VK_FORMAT_B8G8R8A8_SRGB,
+                Vulkan.VK_FORMAT_R8G8B8A8_UNORM => Vulkan.VK_FORMAT_R8G8B8A8_SRGB,
+                _ => Format,
+            }
+            : Format switch
+            {
+                Vulkan.VK_FORMAT_R8G8B8A8_SRGB => Vulkan.VK_FORMAT_R8G8B8A8_UNORM,
+                Vulkan.VK_FORMAT_B8G8R8A8_SRGB => Vulkan.VK_FORMAT_B8G8R8A8_UNORM,
+                _ => Format,
+            },
         MipLevel = 0,
         Layer = 0,
         Aspect = Vulkan.VK_IMAGE_ASPECT_COLOR_BIT,

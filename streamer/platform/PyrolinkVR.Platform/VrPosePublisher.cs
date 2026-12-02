@@ -28,14 +28,31 @@ namespace PyrolinkVR.Platform;
 public sealed class VrPosePublisher : IVrPosePublisher
 {
     private const uint Magic = 0x50564C50;  // 'PLVP'
-    private const uint Version = 7;
+    private const uint Version = 8;
+    private const uint MinVersion = 7;
     private const int HeadSize = 128;
     private const int ControllerSize = 128;
         // Version 4 appends an eye record after the controllers, so no existing offset moved.
         private const int EyeRecordOffset = HeadSize + 2 * ControllerSize;
         private const int HapticRecordOffset = EyeRecordOffset + 64;
         private const int HapticSlotSize = 16;
-        private const int ChannelSize = HapticRecordOffset + 2 * HapticSlotSize;
+        private const int StatusRecordOffset = HapticRecordOffset + 2 * HapticSlotSize;
+        private const int StatusRecordSize = 32;
+        private const int V7ChannelSize = StatusRecordOffset;
+        private const int ChannelSize = StatusRecordOffset + StatusRecordSize;
+
+        // Status record offsets (version 8); must match pose_channel.h.
+        private const int StatusFlags = 0;
+        private const int StatusHmdPct = 4;
+        private const int StatusLeftPct = 5;
+        private const int StatusRightPct = 6;
+        private const int StatusBatteryId = 8;
+        private const uint StatusFlagHmdValid = 1u << 0;
+        private const uint StatusFlagHmdCharging = 1u << 1;
+        private const uint StatusFlagLeftValid = 1u << 2;
+        private const uint StatusFlagLeftCharging = 1u << 3;
+        private const uint StatusFlagRightValid = 1u << 4;
+        private const uint StatusFlagRightCharging = 1u << 5;
 
         // Eye record offsets; must match pose_channel.h.
         private const int EyeFlags = 0;
@@ -93,6 +110,22 @@ public sealed class VrPosePublisher : IVrPosePublisher
     private readonly byte[] _headPostBuf = new byte[64];
     private readonly byte[] _eyeBuf = new byte[64];
     private readonly byte[] _ctrlBuf = new byte[112];
+    private readonly byte[] _statusBuf = new byte[StatusRecordSize];
+    private readonly object _batteryLock = new();
+    private VrBatterySnapshot _stagedBattery = new(255, false, 255, false, 255, false);
+    private ulong _stagedBatteryId;
+    private ulong _writtenBatteryId;
+    private bool _supportsStatusRecord;
+
+    /// <summary>Stages headset and controller battery levels for the next seqlock write.</summary>
+    public void SetBattery(in VrBatterySnapshot battery)
+    {
+        lock (_batteryLock)
+        {
+            _stagedBattery = battery;
+            _stagedBatteryId++;
+        }
+    }
 
     /// <summary>Poses handed to the driver.</summary>
     public long Published { get; private set; }
@@ -210,11 +243,44 @@ public sealed class VrPosePublisher : IVrPosePublisher
         BinaryPrimitives.WriteSingleLittleEndian(eye.Slice(EyeRightRot + 12, 4), eyeRightRotW);
         BinaryPrimitives.WriteSingleLittleEndian(eye.Slice(EyeRefreshHz, 4), refreshHz);
 
+        bool writeStatus = false;
+        if (_supportsStatusRecord)
+        {
+            VrBatterySnapshot bat;
+            ulong batId;
+            lock (_batteryLock)
+            {
+                bat = _stagedBattery;
+                batId = _stagedBatteryId;
+            }
+            if (batId != _writtenBatteryId)
+            {
+                var sbuf = _statusBuf.AsSpan();
+                sbuf.Clear();
+                uint sflags = 0;
+                if (bat.HeadsetPercent <= 100) sflags |= StatusFlagHmdValid;
+                if (bat.HeadsetCharging) sflags |= StatusFlagHmdCharging;
+                if (bat.LeftPercent <= 100) sflags |= StatusFlagLeftValid;
+                if (bat.LeftCharging) sflags |= StatusFlagLeftCharging;
+                if (bat.RightPercent <= 100) sflags |= StatusFlagRightValid;
+                if (bat.RightCharging) sflags |= StatusFlagRightCharging;
+                BinaryPrimitives.WriteUInt32LittleEndian(sbuf.Slice(StatusFlags, 4), sflags);
+                sbuf[StatusHmdPct] = bat.HeadsetPercent;
+                sbuf[StatusLeftPct] = bat.LeftPercent;
+                sbuf[StatusRightPct] = bat.RightPercent;
+                BinaryPrimitives.WriteUInt64LittleEndian(sbuf.Slice(StatusBatteryId, 8), batId);
+                _writtenBatteryId = batId;
+                writeStatus = true;
+            }
+        }
+
         // Odd before touching fields, even after. The driver retries a torn read.
         view.Write(OffsetSequence, _sequence + 1);
         view.WriteArray(OffsetId, _headPreBuf, 0, _headPreBuf.Length);
         view.WriteArray(OffsetLinearVelocity, _headPostBuf, 0, _headPostBuf.Length);
         view.WriteArray(EyeRecordOffset, _eyeBuf, 0, _eyeBuf.Length);
+        if (writeStatus)
+            view.WriteArray(StatusRecordOffset, _statusBuf, 0, _statusBuf.Length);
 
         _sequence += 2;
         view.Write(OffsetSequence, _sequence);
@@ -304,30 +370,46 @@ public sealed class VrPosePublisher : IVrPosePublisher
     /// </summary>
     private bool TryAttach()
     {
+        bool supportsStatus = true;
         if (!VrSharedMemory.TryOpenExisting(ChannelName, ChannelSize, writable: true,
                 out var mapping, out var view, out _) || mapping is null || view is null)
         {
-            return false;
+            // Fall back to v7 size so an older SteamVR driver still receives poses cleanly.
+            supportsStatus = false;
+            if (!VrSharedMemory.TryOpenExisting(ChannelName, V7ChannelSize, writable: true,
+                    out mapping, out view, out _) || mapping is null || view is null)
+            {
+                return false;
+            }
         }
 
-        if (view.ReadUInt32(0) != Magic || view.ReadUInt32(4) != Version)
+        var magic = view.ReadUInt32(0);
+        var mappedVersion = view.ReadUInt32(4);
+        if (magic != Magic || mappedVersion < MinVersion)
         {
             view.Dispose();
             mapping.Dispose();
             if (!_warned)
             {
                 _warned = true;
-                Console.Error.WriteLine("  pose channel exists but its header is wrong; not publishing poses");
+                Console.Error.WriteLine($"  pose channel exists but its header is wrong (v{mappedVersion}); not publishing poses");
             }
             return false;
         }
 
+        _supportsStatusRecord = supportsStatus && mappedVersion >= Version;
+        if (!_supportsStatusRecord && !_warned)
+        {
+            _warned = true;
+            Console.WriteLine($"  pose        connected to SteamVR driver v{mappedVersion} (battery status requires v{Version})");
+        }
         _mapping = mapping;
         _view = view;
         _readyEvent = VrSharedMemory.VrWakeSignal.TryOpen(ReadyEventName);
         // Continue from whatever the driver last saw rather than restarting at 0, which
         // would look like a stale sequence to a reader that kept its old value.
         _sequence = view.ReadUInt64(OffsetSequence) & ~1UL;
+        _writtenBatteryId = 0;
         Console.WriteLine("  pose        publishing to the SteamVR driver");
         return true;
     }

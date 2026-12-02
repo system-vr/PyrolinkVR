@@ -588,6 +588,22 @@ public class PacedUdpSenderTests
     }
 
     [Fact]
+    public void ComputeFoveatedCapsFocusFirst_splitsProportionallyAtSteadyConfiguredCap()
+    {
+        // At steady configured cap (e.g. 375 Mbps = 486 KB/frame), split proportionally so the
+        // peripheral view keeps ~135 KB/eye and avoids outer-ring blockiness.
+        const int budget375 = 486_000;
+        var (propPeriphCap, propFocusCap) = FoveatedGeometry.ComputeFoveatedCaps(
+            budget375, periphW: 1546, periphH: 1536, focusW: 1030, focusH: 1024);
+        var (steadyPeriphCap, steadyFocusCap) = FoveatedGeometry.ComputeFoveatedCapsFocusFirst(
+            budget375, budget375, periphW: 1546, periphH: 1536, focusW: 1030, focusH: 1024, focusShareCeilingPercent: 58);
+
+        Assert.Equal(propPeriphCap, steadyPeriphCap);
+        Assert.Equal(propFocusCap, steadyFocusCap);
+        Assert.True(steadyPeriphCap >= 130_000, $"Peripheral should keep balanced share: periph={steadyPeriphCap}");
+    }
+
+    [Fact]
     public void UpdateVrAbrStep_holdsConfiguredBitrateOnCleanLinkAndTrimsOnTrueSaturation()
     {
         var rc = new PyrolinkVR.Transport.RateController

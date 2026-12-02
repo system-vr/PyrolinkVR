@@ -280,6 +280,7 @@ class VrActivity : Activity() {
             finish()
             return
         }
+        registerBatteryReceiver()
         lobbyUi?.let { NativeBridge.updateLobbyPixels(it.bitmap) }
         handler.post(pollLoop)
     }
@@ -298,6 +299,7 @@ class VrActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        unregisterBatteryReceiver()
         handler.removeCallbacks(pollLoop)
         stopDiscovery()
         releaseWifiLock()
@@ -432,6 +434,48 @@ class VrActivity : Activity() {
         } catch (t: Throwable) {
             NativeBridge.log(this, "VrActivity: failed to acquire WifiLock: $t")
         }
+    }
+
+    private var batteryReceiver: android.content.BroadcastReceiver? = null
+
+    private fun pushBatteryFromIntent(intent: Intent?) {
+        if (intent == null) return
+        val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+        val status = intent.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+        val pct = if (level >= 0 && scale > 0) ((level * 100) / scale).coerceIn(0, 100) else -1
+        val charging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == android.os.BatteryManager.BATTERY_STATUS_FULL
+        try {
+            NativeBridge.nativeSetBatteryStats(pct, charging, -1, false, -1, false)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun registerBatteryReceiver() {
+        if (batteryReceiver != null) return
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                pushBatteryFromIntent(intent)
+            }
+        }
+        try {
+            val sticky = registerReceiver(receiver, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            batteryReceiver = receiver
+            pushBatteryFromIntent(sticky)
+        } catch (t: Throwable) {
+            NativeBridge.log(this, "VrActivity: failed to register battery receiver: $t")
+        }
+    }
+
+    private fun unregisterBatteryReceiver() {
+        batteryReceiver?.let { r ->
+            try {
+                unregisterReceiver(r)
+            } catch (_: Throwable) {
+            }
+        }
+        batteryReceiver = null
     }
 
     private fun releaseWifiLock() {

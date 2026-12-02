@@ -128,8 +128,8 @@ OpenXR passthrough.
 | Protocol | Schema with C#↔C++ round-trip conformance, verified in both directions |
 | Transport | Datagram header, XOR FEC (including burst-adapted group sizes), replay window, fragment reassembly with decode-while-streaming frontier |
 | Session security | X25519 → HKDF → AES-GCM with per-channel replay protection; LAN discovery + pairing |
-| Codec core | CDF 9/7 wavelet + dead-zone quantiser model, golden-checksummed ([reference/](./codec/reference)) |
-| Codec native | Pyrowave builds reproducibly from the pin (`scripts\build-codec.ps1` / `scripts/build-codec.sh`) with CPU-staging, Windows D3D11 zero-copy, and Linux DMA-BUF / `OPAQUE_FD` zero-copy |
+| Codec reference | CDF 9/7 wavelet + dead-zone quantiser reference model, golden-checksummed ([reference/](./codec/reference)) |
+| Codec native | Pyrowave (CDF 5/3 / LeGall 5/3 wavelet in production with `cdf53v2` compute iDWT; CDF 9/7 also supported) builds reproducibly from the pin (`scripts\build-codec.ps1` / `scripts/build-codec.sh`) with CPU-staging, Windows D3D11 zero-copy, and Linux DMA-BUF / `OPAQUE_FD` zero-copy |
 | Streamer | Frame pipeline (capture → convert → budget → encode), paced UDP sender with high-resolution timer, DSCP/QoS marking, delay-based ABR with motion scaling, WASAPI & PipeWire audio, D3D11 & Vulkan SteamVR driver bridges, OpenXR implicit eye/face layer, Avalonia tray/window dashboard |
 | Client | Android/OpenXR client: foveated-streaming Vulkan decode, present path with newest-frame selection, telemetry HUD, lobby, network speed test |
 | Installers | Inno Setup (`PyrolinkVR-<version>-setup.exe`), Debian package (`pyrolinkvr_<version>_amd64.deb`), rootless `.run` (`pyrolinkvr-<version>-linux-x64.run`), Windows & Linux portable archives (`.zip` / `.tar.gz`), Android APK (`pyrolinkvr-<version>-android.apk`), and tag-triggered GitHub Releases (`.github/workflows/release.yml`) |

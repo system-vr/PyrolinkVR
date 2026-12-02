@@ -19,6 +19,7 @@ public sealed record HeadsetProfileSettings
     public bool Chroma444 { get; init; } = true;
     public bool CompositorFilter { get; init; } = true;
     public bool ClientLumaSharpen { get; init; } = true;
+    public bool SmoothJitterBuffer { get; init; } = true;
     public bool MotionBitrateScaling { get; init; } = true;
     public bool DynamicPeripheralScale { get; init; } = true;
     public bool HudOverlay { get; init; } = false;
@@ -72,7 +73,8 @@ public sealed record HeadsetProfileSettings
             CompositorFilter: CompositorFilter,
             ClientLumaSharpen: ClientLumaSharpen,
             MotionBitrateScaling: MotionBitrateScaling,
-            DynamicPeripheralScale: DynamicPeripheralScale);
+            DynamicPeripheralScale: DynamicPeripheralScale,
+            SmoothJitterBuffer: SmoothJitterBuffer);
     }
 
     public bool ValueEquals(HeadsetProfileSettings other) =>
@@ -83,6 +85,7 @@ public sealed record HeadsetProfileSettings
         Chroma444 == other.Chroma444 &&
         CompositorFilter == other.CompositorFilter &&
         ClientLumaSharpen == other.ClientLumaSharpen &&
+        SmoothJitterBuffer == other.SmoothJitterBuffer &&
         MotionBitrateScaling == other.MotionBitrateScaling &&
         DynamicPeripheralScale == other.DynamicPeripheralScale &&
         HudOverlay == other.HudOverlay &&

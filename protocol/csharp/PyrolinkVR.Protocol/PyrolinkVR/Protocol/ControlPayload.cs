@@ -12,6 +12,7 @@ public enum ControlPayload : byte
   Settings = 2,
   DeviceProfile = 3,
   HapticPulse = 4,
+  BatteryStatus = 5,
 };
 
 
@@ -34,6 +35,9 @@ static public class ControlPayloadVerify
         break;
       case ControlPayload.HapticPulse:
         result = PyrolinkVR.Protocol.HapticPulseVerify.Verify(verifier, tablePos);
+        break;
+      case ControlPayload.BatteryStatus:
+        result = PyrolinkVR.Protocol.BatteryStatusVerify.Verify(verifier, tablePos);
         break;
       default: result = true;
         break;

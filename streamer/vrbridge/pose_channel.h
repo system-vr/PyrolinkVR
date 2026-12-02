@@ -49,8 +49,10 @@ constexpr uint32_t kPoseChannelMagic = 0x50564C50;  // 'PLVP' little-endian
 // actually runs at rather than a configured guess.
 // Version 7 appends a 32-byte driver->streamer haptic record (left + right pulses) after the
 // eye record without moving any earlier offset.
-constexpr uint32_t kPoseChannelVersion = 7;
-constexpr uint32_t kPoseChannelSize = 128 + 2 * 128 + 64 + 32;
+// Version 8 appends a 32-byte streamer->driver status record (headset + controller battery)
+// after the haptic record without moving any earlier offset.
+constexpr uint32_t kPoseChannelVersion = 8;
+constexpr uint32_t kPoseChannelSize = 128 + 2 * 128 + 64 + 32 + 32;
 
 constexpr const char* kPoseChannelName = "Local\\PyrolinkVR.Pose";
 // Signalled by the streamer whenever a new pose is written, so the driver's pose thread can
@@ -164,6 +166,33 @@ constexpr uint32_t kHapticOffsetSeq = 0;
 constexpr uint32_t kHapticOffsetDuration = 4;
 constexpr uint32_t kHapticOffsetFrequency = 8;
 constexpr uint32_t kHapticOffsetAmplitude = 12;
+
+// --- Status record (version 8, streamer -> driver) ---
+//
+// Appended after the haptic record (written inside the head seqlock by VrPosePublisher):
+//   +0   4   flags (bit 0: hmd valid, bit 1: hmd charging,
+//                   bit 2: left valid, bit 3: left charging,
+//                   bit 4: right valid, bit 5: right charging)
+//   +4   1   headset percent (0..100, 0xFF = unknown)
+//   +5   1   left controller percent (0..100, 0xFF = unknown)
+//   +6   1   right controller percent (0..100, 0xFF = unknown)
+//   +7   1   reserved
+//   +8   8   battery_id (monotonic, 0 = never written)
+//   +16  16  reserved (pad to 32 bytes)
+constexpr uint32_t kStatusRecordOffset = kHapticRecordOffset + kHapticRecordSize;
+constexpr uint32_t kStatusRecordSize = 32;
+constexpr uint32_t kStatusOffsetFlags = 0;
+constexpr uint32_t kStatusOffsetHmdPct = 4;
+constexpr uint32_t kStatusOffsetLeftPct = 5;
+constexpr uint32_t kStatusOffsetRightPct = 6;
+constexpr uint32_t kStatusOffsetBatteryId = 8;
+
+constexpr uint32_t kStatusFlagHmdValid = 1u << 0;
+constexpr uint32_t kStatusFlagHmdCharging = 1u << 1;
+constexpr uint32_t kStatusFlagLeftValid = 1u << 2;
+constexpr uint32_t kStatusFlagLeftCharging = 1u << 3;
+constexpr uint32_t kStatusFlagRightValid = 1u << 4;
+constexpr uint32_t kStatusFlagRightCharging = 1u << 5;
 
 // Button bits; must match the schema's ControllerButton and the client's enum.
 constexpr uint32_t kBtnPrimaryClick = 1u << 0;

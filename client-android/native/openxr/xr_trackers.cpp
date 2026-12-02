@@ -85,6 +85,30 @@ void XrTrackerManager::CreateTrackers(XrSession session, const XrTrackerCaps& ca
     }
 }
 
+bool XrTrackerManager::SampleEyeGazeOnly(XrSpace view_space, XrTime display_time, XrPosef& gaze_pose_out) {
+    if (eye_tracker_fb_ == XR_NULL_HANDLE || !get_eye_gazes_fb_ || view_space == XR_NULL_HANDLE) {
+        return false;
+    }
+    XrEyeGazesInfoFB gi{XR_TYPE_EYE_GAZES_INFO_FB};
+    gi.baseSpace = view_space;
+    gi.time = display_time;
+    XrEyeGazesFB gazes{XR_TYPE_EYE_GAZES_FB};
+    if (get_eye_gazes_fb_(eye_tracker_fb_, &gi, &gazes) != XR_SUCCESS ||
+        gazes.gaze[0].isValid != XR_TRUE || gazes.gaze[1].isValid != XR_TRUE) {
+        return false;
+    }
+    const auto& ql = gazes.gaze[XR_EYE_POSITION_LEFT_FB].gazePose.orientation;
+    const auto& qr = gazes.gaze[XR_EYE_POSITION_RIGHT_FB].gazePose.orientation;
+    const float dot = ql.x * qr.x + ql.y * qr.y + ql.z * qr.z + ql.w * qr.w;
+    const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
+    const float sx = ql.x + sgn * qr.x, sy = ql.y + sgn * qr.y, sz = ql.z + sgn * qr.z, sw = ql.w + sgn * qr.w;
+    const float n = std::sqrt(sx * sx + sy * sy + sz * sz + sw * sw);
+    if (n <= 1e-5f) return false;
+    gaze_pose_out.orientation = {sx / n, sy / n, sz / n, sw / n};
+    gaze_pose_out.position = {0.0f, 0.0f, 0.0f};
+    return true;
+}
+
 void XrTrackerManager::Sample(XrSpace view_space, XrTime display_time,
                               bool& have_gaze, XrPosef& gaze_pose, FaceEyeSample& face_eye) {
     if (eye_tracker_fb_ != XR_NULL_HANDLE && get_eye_gazes_fb_ && view_space != XR_NULL_HANDLE) {

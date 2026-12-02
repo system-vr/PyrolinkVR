@@ -448,11 +448,12 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK(IsAssemblerSlotExpired(100.0, 126.0, 8.33));
 
     // 5. Dynamic target lead & post-wake grace scale across low/high jitter, buffered depth, and tight/loose runtimes.
-    CHECK(ComputeTargetLeadMs(12.5, 0.9, 0.3) < 3.6);
-    CHECK_NEAR(ComputeTargetLeadMs(12.5, 0.9, 1.5), 12.5 * 0.46, 1e-6);
+    CHECK(ComputeTargetLeadMs(12.5, 0.9, 0.3) < 2.7);
+    CHECK_NEAR(ComputeTargetLeadMs(12.5, 0.9, 1.5), 3.95, 1e-6);
+    CHECK(ComputeTargetLeadMs(12.5, 0.9, 1.5) <= 12.5 * 0.46 + 1e-6);
     const double buffered_lead = ComputeTargetLeadMs(12.5, 0.9, 2.0, /*extra_buffer_frames=*/1, false);
     CHECK(buffered_lead >= 1.5 && buffered_lead <= 3.0);
-    CHECK(buffered_lead < ComputeTargetLeadMs(12.5, 0.9, 2.0, /*extra_buffer_frames=*/0, false) - 2.0);
+    CHECK(buffered_lead < ComputeTargetLeadMs(12.5, 0.9, 2.0, /*extra_buffer_frames=*/0, false) - 1.0);
     const double recovering_lead = ComputeTargetLeadMs(12.5, 0.9, 2.0, /*extra_buffer_frames=*/1, true);
     CHECK(recovering_lead > buffered_lead && recovering_lead <= 12.5 * 0.34);
     const double burst_buffered_lead = ComputeTargetLeadMs(
@@ -474,29 +475,59 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK(IsPostWakeGraceEligible(false, 6.5, 12.5, true, 2));
     CHECK(IsPostWakeGraceEligible(true, 100.0, 12.5, false, 3));
 
-    // 6. AdaptiveJitterController stays at 0 on clean Ethernet/quiet Wi-Fi, steps 0->1 when wide
-    // Wi-Fi packet-gap bursts occur, and releases 1->0 after sustained clean frames.
-    AdaptiveJitterController jitter;
+    // 6. AdaptiveJitterController:
+    //    (a) Default smooth_mode=true steps 0->1 on wide Wi-Fi packet gaps and releases after ~30 s clean.
+    AdaptiveJitterController smooth_jitter;
+    CHECK(smooth_jitter.smooth_mode);
     for (int i = 0; i < 200; ++i) {
-        jitter.OnNewFrame(2.5, kPeriodMs, 5.0);
+        smooth_jitter.OnNewFrame(2.5, kPeriodMs, 5.0);
+        CHECK(smooth_jitter.target_extra_depth == 0);
+    }
+    smooth_jitter.OnNewFrame(8.5, kPeriodMs, 3.0);
+    CHECK(smooth_jitter.target_extra_depth == 0);
+    smooth_jitter.OnNewFrame(10.0, kPeriodMs, 1.0);
+    CHECK(smooth_jitter.target_extra_depth == 1);
+    CHECK(smooth_jitter.ConsumeJustEnabled());
+    for (int i = 0; i < 2500; ++i) {
+        smooth_jitter.OnNewFrame(2.5, kPeriodMs, 5.0);
+    }
+    CHECK(smooth_jitter.target_extra_depth == 0);
+    CHECK(smooth_jitter.ConsumeJustDisabled());
+
+    //    (b) Ultra-Low Latency mode (smooth_mode=false) ignores benign packet gaps and grace_wait
+    //        catches, steps 0->1 only on sustained repeat bursts (>= 4), and releases after ~12 s
+    //        with a 2 s post-release cooldown.
+    AdaptiveJitterController jitter;
+    jitter.SetSmoothMode(false);
+    for (int i = 0; i < 200; ++i) {
+        jitter.OnNewFrame(8.5, kPeriodMs, 3.0);
         CHECK(jitter.target_extra_depth == 0);
     }
-    jitter.OnNewFrame(8.5, kPeriodMs, 3.0);
+    // Grace-caught frames (negative lead, zero repeats) must not trip buf=1.
+    for (int i = 0; i < 10; ++i) {
+        jitter.OnNewFrame(2.0, kPeriodMs, -1.2);
+        CHECK(jitter.target_extra_depth == 0);
+    }
+    // Isolated repeats below burst threshold stay at 0; 4th repeat in a burst trips 0->1.
+    jitter.OnBurstRepeat(kPeriodMs);
+    jitter.OnBurstRepeat(kPeriodMs);
+    jitter.OnBurstRepeat(kPeriodMs);
     CHECK(jitter.target_extra_depth == 0);
-    jitter.OnNewFrame(10.0, kPeriodMs, 1.0);
+    jitter.OnBurstRepeat(kPeriodMs);
     CHECK(jitter.target_extra_depth == 1);
     CHECK(jitter.ConsumeJustEnabled());
     CHECK(!jitter.ConsumeJustEnabled());
-    for (int i = 0; i < 2500; ++i) {
+    for (int i = 0; i < 960; ++i) {
         jitter.OnNewFrame(2.5, kPeriodMs, 5.0);
     }
     CHECK(jitter.target_extra_depth == 0);
-
-    AdaptiveJitterController repeat_jitter;
-    repeat_jitter.OnNewFrame(7.5, kPeriodMs, 2.0);
-    repeat_jitter.OnBurstRepeat(kPeriodMs);
-    CHECK(repeat_jitter.target_extra_depth == 1);
-    CHECK(repeat_jitter.ConsumeJustEnabled());
+    CHECK(jitter.ConsumeJustDisabled());
+    // Post-release cooldown ignores transient phase-settle repeats right after 1->0.
+    jitter.OnBurstRepeat(kPeriodMs);
+    jitter.OnBurstRepeat(kPeriodMs);
+    jitter.OnBurstRepeat(kPeriodMs);
+    jitter.OnBurstRepeat(kPeriodMs);
+    CHECK(jitter.target_extra_depth == 0);
     g_passed++;
 }
 

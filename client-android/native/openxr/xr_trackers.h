@@ -29,6 +29,7 @@ public:
     void CreateTrackers(XrSession session, const XrTrackerCaps& caps);
     void Sample(XrSpace view_space, XrTime display_time,
                 bool& have_gaze, XrPosef& gaze_pose, FaceEyeSample& sample);
+    bool SampleEyeGazeOnly(XrSpace view_space, XrTime display_time, XrPosef& gaze_pose_out);
     void Shutdown();
 
 private:

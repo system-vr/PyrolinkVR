@@ -37,9 +37,15 @@ public static class StreamerScheduling
         EncodeFlagControlPayload("LOGL"u8, (byte)level, seq, destination);
 
     public static void EncodeSharpenControlPayload(
-        bool compositorFilter, bool lumaSharpen, bool qualityTier, byte seq, Span<byte> destination)
+        bool compositorFilter, bool lumaSharpen, bool qualityTier, byte seq, Span<byte> destination,
+        bool smoothJitterBuffer = true)
     {
-        byte flags = (byte)((compositorFilter ? 0x01 : 0) | (lumaSharpen ? 0x02 : 0) | (qualityTier ? 0x04 : 0));
+        byte flags = (byte)(
+            (compositorFilter ? 0x01 : 0) |
+            (lumaSharpen ? 0x02 : 0) |
+            (qualityTier ? 0x04 : 0) |
+            (smoothJitterBuffer ? 0x08 : 0) |
+            0x10);
         EncodeFlagControlPayload("SHRP"u8, flags, seq, destination);
     }
 
@@ -129,7 +135,7 @@ public static class StreamerScheduling
     }
 
     public const double DefaultPaceScale = 0.75;
-    public const double MinPaceFloor = 0.40;
+    public const double MinPaceFloor = 0.38;
     public const double MaxPaceFloor = 0.92;
     public const double MaxPaceScale = 1.35;
     private const int PaceCleanHoldIntervals = 20;

@@ -81,6 +81,18 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeSetWifiStats(JNIEnv*, jobject,
 }
 
 JNIEXPORT void JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeSetBatteryStats(JNIEnv*, jobject,
+                                                              jint headsetPercent, jboolean headsetCharging,
+                                                              jint leftPercent, jboolean leftCharging,
+                                                              jint rightPercent, jboolean rightCharging) {
+    if (!g_engine) g_engine = std::make_unique<pyrolinkvr::ClientEngine>();
+    g_engine->SetBatteryStats(
+        (int)headsetPercent, headsetCharging != JNI_FALSE,
+        (int)leftPercent, leftCharging != JNI_FALSE,
+        (int)rightPercent, rightCharging != JNI_FALSE);
+}
+
+JNIEXPORT void JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeStart(JNIEnv* env, jobject thiz, jstring hostIp,
                                                     jint port, jint reqHeight, jint reqRefreshHz,
                                                     jobject activity) {
