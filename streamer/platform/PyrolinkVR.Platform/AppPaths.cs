@@ -45,6 +45,17 @@ public static class AppPaths
     public static string LogDirectory => Path.Combine(StateDirectory, "logs");
 
     /// <summary>
+    /// Where <see cref="SessionLogCollector"/> writes one folder per streaming session.
+    /// </summary>
+    /// <remarks>
+    /// Kept under <see cref="LogDirectory"/> so "open log folder" still lands somewhere
+    /// recognisable, but in its own subtree: the per-session bundles are the thing a user
+    /// is asked to attach to a bug report, and mixing them with the live
+    /// <c>streamer.log</c> would make the folder impossible to navigate.
+    /// </remarks>
+    public static string SessionsDirectory => Path.Combine(LogDirectory, "sessions");
+
+    /// <summary>
     /// Where the single-instance lock file lives.
     /// </summary>
     /// <remarks>

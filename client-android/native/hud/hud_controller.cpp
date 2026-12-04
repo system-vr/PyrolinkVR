@@ -95,6 +95,9 @@ void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, 
         ? inputs.rt_fps
         : (cur_win > 100.0 ? double(inputs.window_decoded) * 1000.0 / cur_win : 0.0);
     hs.repeat_percent = inputs.rt_repeat_percent;
+    hs.repeat_link_percent = inputs.rt_repeat_link_percent;
+    hs.repeat_pc_percent = inputs.rt_repeat_pc_percent;
+    hs.repeat_load_percent = inputs.rt_repeat_load_percent;
     hs.frames_dropped = inputs.rt_frames_dropped;
     hs.decoding_ms = presenter.gpu_decode_ms() > 0.0 ? presenter.gpu_decode_ms() : inputs.rt_decode_ms;
 
@@ -114,6 +117,7 @@ void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, 
     hs.eye_tracking = inputs.have_gaze;
     hs.wifi_freq_mhz = inputs.wifi_freq_mhz;
     hs.wifi_link_mbps = inputs.wifi_link_mbps;
+    hs.wifi_rssi_dbm = inputs.wifi_rssi_dbm;
 
     // Network stage combines unloaded one-way propagation (min ping / 2) with the non-overlapping
     // wire burst serialization span (excluding queued burst-delayed ping RTT and PC encode overlap).

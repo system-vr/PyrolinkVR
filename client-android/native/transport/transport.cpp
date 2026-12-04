@@ -460,6 +460,58 @@ bool FrameAssembler::IsComplete() const {
     return fragment_count_ > 0 && received_count_ == fragment_count_;
 }
 
+uint16_t FrameAssembler::ContiguousPrefixCount() const {
+    uint16_t k = 0;
+    while (k < fragment_count_ && have_[k]) {
+        k++;
+    }
+    return k;
+}
+
+size_t FrameAssembler::ContiguousPrefixBytes() const {
+    const uint16_t k = ContiguousPrefixCount();
+    size_t total = 0;
+    for (uint16_t i = 0; i < k; ++i) {
+        total += frag_lens_[i];
+    }
+    return total;
+}
+
+bool FrameAssembler::CopyContiguousPrefix(uint8_t* out, size_t& out_bytes) const {
+    out_bytes = 0;
+    const uint16_t k = ContiguousPrefixCount();
+    if (k == 0) return false;
+    const size_t stride = SlotStride();
+    const uint8_t* base = slab_.data();
+    size_t offset = 0;
+    for (uint16_t i = 0; i < k; ++i) {
+        const size_t len = frag_lens_[i];
+        memcpy(out + offset, base + (size_t)i * stride, len);
+        offset += len;
+    }
+    out_bytes = offset;
+    return true;
+}
+
+size_t TrimPyrowaveBitstreamToCompleteBlocks(const uint8_t* data, size_t len) {
+    if (!data || len < 8) return 0;
+    size_t offset = 0;
+    while (offset + 8 <= len) {
+        const uint16_t w1 = uint16_t(data[offset + 2]) | (uint16_t(data[offset + 3]) << 8);
+        const bool extended = (w1 & 0x8000u) != 0;
+        if (extended) {
+            offset += 8;
+            continue;
+        }
+        const size_t block_bytes = size_t(w1 & 0x0FFFu) * 4u;
+        if (block_bytes < 8 || offset + block_bytes > len) {
+            break;
+        }
+        offset += block_bytes;
+    }
+    return offset;
+}
+
 uint16_t FrameAssembler::MaxMissingRun() const {
     if (fragment_count_ == 0 || IsComplete()) return 0;
     uint16_t best = 0;

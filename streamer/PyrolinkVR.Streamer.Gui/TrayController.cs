@@ -33,6 +33,7 @@ internal sealed class TrayController : IDisposable
     private readonly NativeMenuItem _modeTrayItem;
     private readonly NativeMenuItem _modeWindowItem;
     private readonly NativeMenuItem _windowItem;
+    private readonly NativeMenuItem _collectLogsItem;
     private MainWindow? _window;
     private bool _disposed;
 
@@ -79,6 +80,9 @@ internal sealed class TrayController : IDisposable
         _windowItem = new NativeMenuItem("Open PyrolinkVR");
         _windowItem.Click += (_, _) => ShowWindow();
 
+        _collectLogsItem = new NativeMenuItem("Collect logs...");
+        _collectLogsItem.Click += (_, _) => CollectLogs();
+
         var quitItem = new NativeMenuItem("Quit");
         quitItem.Click += (_, _) => Quit();
 
@@ -95,6 +99,7 @@ internal sealed class TrayController : IDisposable
                     new NativeMenuItemSeparator(),
                     _windowItem,
                     _toggleItem,
+                    _collectLogsItem,
                     _autostartItem,
                     modeMenuItem,
                     new NativeMenuItemSeparator(),
@@ -202,6 +207,50 @@ internal sealed class TrayController : IDisposable
 
         StartSession();
     }
+
+    /// <summary>
+    /// Writes a bundle for the session in progress and opens the folder, so a user who
+    /// notices a problem can grab the logs without hunting through the window.
+    /// </summary>
+    /// <remarks>
+    /// Runs off the UI thread: the capture blocks while the headset sends its log, and the
+    /// tray menu must stay responsive even when the headset has stopped answering.
+    /// </remarks>
+    private async void CollectLogs()
+    {
+        if (_collectingLogs) return;
+        _collectingLogs = true;
+        _collectLogsItem.Header = "Collecting logs...";
+        _collectLogsItem.IsEnabled = false;
+        try
+        {
+            var bundle = await Task.Run(() => _session.CaptureSessionLogSnapshot());
+            if (bundle is null)
+            {
+                _window?.ReportTrayError(
+                    "No session is being recorded. Logs are collected while a headset is connected.");
+                return;
+            }
+
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = bundle.Directory,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            _window?.ReportTrayError($"Could not collect logs: {ex.Message}");
+        }
+        finally
+        {
+            _collectingLogs = false;
+            _collectLogsItem.Header = "Collect logs...";
+            _collectLogsItem.IsEnabled = true;
+        }
+    }
+
+    private bool _collectingLogs;
 
     private void ToggleAutoStart()
     {

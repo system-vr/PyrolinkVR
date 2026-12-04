@@ -211,6 +211,12 @@ public:
             for (int i = 0; i < 2; i++) { layer_pose_[i] = views[i]; layer_fov_[i] = fov[i]; }
             have_layer_pose_ = true;
         }
+        // Rendered pose of the frame whose periphery texture is currently displayed. Set only
+        // when a focus-only present reuses the previous frame's periphery; cleared by EndFrame.
+        void SetPeriphLayerPose(const XrPosef views[2], const XrFovf fov[2]) {
+            for (int i = 0; i < 2; i++) { periph_layer_pose_[i] = views[i]; periph_layer_fov_[i] = fov[i]; }
+            have_periph_layer_pose_ = true;
+        }
         // Which reference space won: 0 STAGE, 1 LOCAL_FLOOR, 2 LOCAL. Logged so a height problem
         // can be attributed to the origin rather than guessed at.
         int reference_space_kind_ = 2;
@@ -234,6 +240,9 @@ public:
     XrPosef layer_pose_[2]{};
     XrFovf layer_fov_[2]{};
     bool have_layer_pose_ = false;
+    XrPosef periph_layer_pose_[2]{};
+    XrFovf periph_layer_fov_[2]{};
+    bool have_periph_layer_pose_ = false;
     XrVector3f linear_velocity{};
     XrVector3f angular_velocity{};
     bool have_velocity = false;

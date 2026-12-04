@@ -18,6 +18,7 @@
 #include "hud/hud_controller.h"
 #include "lobby/lobby_presenter.h"
 #include "net/feedback_sender.h"
+#include "net/wifi_telemetry.h"
 #include "openxr/xr_session.h"
 #include "speedtest/speed_test_worker.h"
 #include "tracking/tracking_uplink.h"
@@ -95,6 +96,7 @@ public:
         wifi_freq_mhz_.store(freq_mhz, std::memory_order_relaxed);
         wifi_link_mbps_.store(link_mbps, std::memory_order_relaxed);
     }
+    void SetWifiStatsV2(int freq_mhz, int link_mbps, int rssi_dbm, int rx_mbps, int tx_mbps);
     void SetBatteryStats(int headset_pct, bool headset_charging,
                          int left_pct, bool left_charging,
                          int right_pct, bool right_charging) {
@@ -209,6 +211,8 @@ private:
         double pkt_gap_max_ms = 0.0;
         uint32_t fec_repairs = 0;
         uint32_t frame_kb = 0;
+        bool is_partial = false;
+        bool focus_only = false;
         std::vector<uint8_t> views[4];
         size_t view_bytes[4]{};
     };
@@ -220,6 +224,7 @@ private:
         double first_focus_pkt_ms = 0.0;
         double first_periph_pkt_ms = 0.0;
         double last_pkt_ms = 0.0;
+        int64_t last_pkt_k_ns = 0;
         double focus_ready_ms = 0.0;
         double max_pkt_gap_ms = 0.0;
         uint32_t fec_repairs = 0;
@@ -276,8 +281,21 @@ private:
     size_t periph0_decode_view_bytes_ = 0;
     std::vector<uint8_t> decode_views_[4];
     size_t decode_view_bytes_[4]{};
+    bool decode_view_is_partial_ = false;
+    bool focus_decode_is_partial_ = false;
+    int partial_wake_fd_ = -1;
+    std::atomic<bool> partial_flush_requested_{false};
+    std::atomic<uint64_t> partial_decodes_{0};
+    std::atomic<uint64_t> focus_only_decodes_{0};
+    std::atomic<uint64_t> inflight_diag_{0}; // valid|focL%|focR%|periphL prefix%|periphR prefix%
+    uint64_t partial_decodes_reported_ = 0;
+    uint64_t focus_only_decodes_reported_ = 0;
+    void RequestPartialFrameFlush();
+    bool TryFlushPartialFrameLocked(int required_views);
     bool have_decoded_frame_ = false;
     std::atomic<double> last_video_ms_{0.0};
+    std::atomic<double> last_frame_complete_ms_{0.0};
+    std::atomic<double> stream_started_ms_{0.0};
     std::atomic<double> rx_last_any_ms_{0.0};
     std::atomic<uint64_t> rx_datagrams_{0};
     std::atomic<uint64_t> rx_rejected_{0};
@@ -362,6 +380,9 @@ private:
     uint64_t newest_pose_id_ = 0;
     // The pose id of the frame currently in the planes, from the wire frame index.
     uint64_t displayed_pose_id_ = 0;
+    uint64_t periph_pose_id_ = 0;
+    std::atomic<int> consec_focus_only_{0};
+    std::atomic<bool> low_latency_mode_{false};
     bool logged_pose_match_ = false;
     // How often a presented frame was matched to the pose it was rendered from, versus
     // falling back to the live pose. The fallback is the "jumpy when I turn my head"
@@ -398,12 +419,19 @@ private:
     int64_t last_wake_ns_ = 0;
     double display_deadline_ms_ = 0.0;
     double natural_wake_slack_ms_ = 0.0;
+    double last_decode_lead_ms_ = 0.0;
+    double last_spare_raw_ms_ = 0.0;
+    double last_grace_cap_ms_ = 0.0;
     double mid_pose_wake_ms_ = 0.0;
     int sub_poses_sent_ = 0;
     uint64_t predecoded_hits_ = 0;
     uint64_t inline_decode_hits_ = 0;
     uint64_t repeat_decoding_ = 0;
     uint64_t repeat_no_frame_ = 0;
+    uint64_t repeat_link_ = 0;
+    uint64_t repeat_pc_ = 0;
+    uint64_t repeat_load_ = 0;
+    RepeatCause last_repeat_cause_ = RepeatCause::Link;
     double repeat_in_flight_age_sum_ms_ = 0.0;
     double repeat_in_flight_age_max_ms_ = 0.0;
     double wait_period_min_ms_ = 1e9;
@@ -464,6 +492,12 @@ private:
     std::atomic<double> ping_min_rtt_ms_{0.0};
     std::atomic<int> wifi_freq_mhz_{0};
     std::atomic<int> wifi_link_mbps_{0};
+    std::atomic<int> wifi_rssi_dbm_{-127};
+    std::atomic<double> wifi_period_ms_{12.5};
+    std::atomic<uint64_t> wifi_gap_hist_[4]{};
+    double wifi_window_start_ms_ = 0.0;
+    WifiTelemetryTracker wifi_telemetry_;
+    HostLagTracker host_lag_;
     std::atomic<uint8_t> battery_hmd_pct_{255};
     std::atomic<bool> battery_hmd_chg_{false};
     std::atomic<uint8_t> battery_left_pct_{255};
@@ -497,6 +531,28 @@ private:
     std::atomic<bool> debug_log_{false};
     uint8_t last_log_seq_ = 0;
     void ApplyRemoteLogLevel(bool debug, uint8_t seq);
+
+    // Client log transfer. The streamer asks with LOGR and the client answers with a
+    // numbered sequence of CLOG chunks, paced so the upload does not disturb the tracking
+    // uplink that shares this socket.
+    void HandleLogRequest(const uint8_t* payload, size_t len);
+    void HandleLogAck(const uint8_t* payload, size_t len);
+    void ServicePendingLogRequest();
+    void SendLogChunk(uint8_t request_seq, uint16_t index, uint16_t count, uint32_t total);
+    void SendControlPayload(const uint8_t* payload, size_t len);
+
+    // The request being served, or 0 when idle. Written by the receive thread and read by
+    // the frame thread, so it is atomic rather than mutex-guarded.
+    std::atomic<uint8_t> pending_log_seq_{0};
+    std::atomic<uint16_t> pending_log_next_chunk_{0};
+    std::atomic<uint16_t> pending_log_chunk_count_{0};
+    std::atomic<uint32_t> pending_log_total_{0};
+    std::atomic<uint8_t> pending_log_attempt_{0};
+    std::atomic<double> pending_log_next_send_ms_{0.0};
+    std::atomic<double> last_log_activity_ms_{0.0};
+    std::string pending_log_text_;
+    std::mutex pending_log_mutex_;
+    uint8_t last_log_request_seq_ = 0;
     // Diagnostics: logged once each so the log is self-explanatory without per-frame spam.
     bool logged_layer_ = false;
     bool logged_tracking_ = false;
@@ -506,6 +562,9 @@ private:
     uint64_t window_decoded_ = 0;
     uint64_t window_presented_ = 0;
     uint64_t window_repeated_ = 0;
+    uint64_t window_repeated_link_ = 0;
+    uint64_t window_repeated_pc_ = 0;
+    uint64_t window_repeated_load_ = 0;
     uint64_t endframe_failures_ = 0;
     uint64_t acquire_failures_ = 0;
     mutable std::mutex stats_mutex_;
@@ -520,6 +579,9 @@ private:
     double rt_fps_ = 0.0;
     double rt_present_fps_ = 0.0;
     double rt_repeat_percent_ = 0.0;
+    double rt_repeat_link_percent_ = 0.0;
+    double rt_repeat_pc_percent_ = 0.0;
+    double rt_repeat_load_percent_ = 0.0;
     bool connect_from_lobby_ = false;
 };
 

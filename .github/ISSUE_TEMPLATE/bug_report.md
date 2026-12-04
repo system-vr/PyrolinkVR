@@ -25,8 +25,18 @@ A clear, concise description of what went wrong.
 - **Actual:**
 
 ## Logs & Diagnostics
-Please see [docs/troubleshooting.md](../../docs/troubleshooting.md) for how to collect streamer, SteamVR, and headset (`client.log` / `adb logcat`) logs. Attach relevant excerpts below:
+The streamer writes one **session log bundle** per streaming session, holding the streamer
+log, the SteamVR log and the headset's log for that session. See
+[docs/troubleshooting.md](../../docs/troubleshooting.md#collecting-a-bug-report) for the
+full procedure.
+
+1. Open the **Logs** tab, pick the session from the bundle list, and click **Zip**.
+2. Attach the resulting `.zip` to this issue.
+3. Click **Copy Summary** and paste the manifest below — it is often enough on its own.
+
+Bundles live in `%LOCALAPPDATA%\PyrolinkVR\logs\sessions\`. If the streamer would not
+start at all, attach the probe log (`Downloads > pyrolinkvr-probe.log`) instead.
 
 ```text
-Paste logs here
+Paste the bundle manifest here
 ```

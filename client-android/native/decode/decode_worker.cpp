@@ -33,6 +33,7 @@ void DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_s
         reprime_cooldown_frames_ = 0;
         for (int i = 0; i < kMaxQueueDepth; ++i) queue_[i] = {};
         active_slot_ = presenter.active_decode_slot();
+        active_periph_slot_ = presenter.active_periph_slot();
         next_target_slot_ = initial_target_slot;
         next_wait_draw_seq_ = 0;
         resize_acked_ = false;
@@ -130,7 +131,12 @@ bool DecodeWorker::IsSlotQueuedLocked(int slot) const {
 
 int DecodeWorker::PickFreeSlotLocked() const {
     for (int s = 0; s < Presenter::kPlaneSlots; ++s) {
-        if (s != active_slot_ && !IsSlotQueuedLocked(s)) {
+        if (s != active_slot_ && s != active_periph_slot_ && !IsSlotQueuedLocked(s)) {
+            return s;
+        }
+    }
+    for (int s = 0; s < Presenter::kPlaneSlots; ++s) {
+        if (s != active_slot_ && s != active_periph_slot_) {
             return s;
         }
     }
@@ -210,6 +216,9 @@ bool DecodeWorker::TryConsume(DecodedFrame& out_frame, Presenter& presenter, dou
     queue_[queue_count_ - 1] = {};
     queue_count_--;
     active_slot_ = out_frame.plane_slot;
+    if (!out_frame.focus_only) {
+        active_periph_slot_ = out_frame.plane_slot;
+    }
     next_target_slot_ = PickFreeSlotLocked();
     next_wait_draw_seq_ = presenter.LastDrawSeqForSlot(next_target_slot_);
     cv_.notify_all();
@@ -466,40 +475,46 @@ void DecodeWorker::RunWorker() {
         }
 
         const double prep_start = SteadyNowMs();
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
-        if (!presenter_->BeginDecodeRecording(target_slot, cmd, wait_draw_seq)) {
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (stop_) { decode_in_flight_ = false; consume_cv_.notify_all(); break; }
-            }
-            clear_in_flight();
-            CLOG("decode_worker: BeginDecodeRecording failed (frame=%u slot=%d seq=%llu last_dec_frame=%u last_dec_slot=%d)",
-                 frame_index, target_slot, (unsigned long long)wait_draw_seq,
-                 last_decoded_frame_, last_decoded_slot_);
-            failed_count_.fetch_add(1, std::memory_order_relaxed);
-            if (ops_.on_decode_failed) ops_.on_decode_failed(frame_index);
-            continue;
-        }
-        const double prep_ms = SteadyNowMs() - prep_start;
-
-        const bool overlapped_periph1_only = overlapped_periph_only && (pre_periph0_frame == frame_index);
-        const int rec_start_view = overlapped_periph1_only ? 1 : 0;
-        const int rec_view_count = overlapped_periph1_only ? 1 : (overlapped_periph_only ? 2 : -1);
+        double prep_ms = 0.0;
         double push_ms = 0.0;
         double rec_ms = 0.0;
         bool has_focus = false;
         float focus_rects[2][4]{};
-        if (!ops_.push_and_record_decode(frame_index, cmd, target_slot, rec_start_view, rec_view_count,
-                                         push_ms, rec_ms, has_focus, focus_rects) ||
-            !presenter_->SubmitDecodeRecording()) {
-            CLOG("decode_worker: decode/submit failed (frame=%u slot=%d)", frame_index, target_slot);
-            presenter_->CancelDecodeRecording();
-            clear_in_flight();
-            pre_focus_frame = UINT32_MAX;
-            pre_focus_slot = -1;
-            failed_count_.fetch_add(1, std::memory_order_relaxed);
-            if (ops_.on_decode_failed) ops_.on_decode_failed(frame_index);
-            continue;
+        // Fresh-focus-over-stale-periphery fast path: if Stage 1 already decoded Focus L+R into
+        // pre_focus_slot, publish it immediately with 0 ms extra GPU decode.
+        const bool skip_gpu_decode = (meta.focus_only && overlapped_periph_only);
+        if (!skip_gpu_decode) {
+            VkCommandBuffer cmd = VK_NULL_HANDLE;
+            if (!presenter_->BeginDecodeRecording(target_slot, cmd, wait_draw_seq)) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (stop_) { decode_in_flight_ = false; consume_cv_.notify_all(); break; }
+                }
+                clear_in_flight();
+                CLOG("decode_worker: BeginDecodeRecording failed (frame=%u slot=%d seq=%llu last_dec_frame=%u last_dec_slot=%d)",
+                     frame_index, target_slot, (unsigned long long)wait_draw_seq,
+                     last_decoded_frame_, last_decoded_slot_);
+                failed_count_.fetch_add(1, std::memory_order_relaxed);
+                if (ops_.on_decode_failed) ops_.on_decode_failed(frame_index);
+                continue;
+            }
+            prep_ms = SteadyNowMs() - prep_start;
+
+            const bool overlapped_periph1_only = overlapped_periph_only && (pre_periph0_frame == frame_index);
+            const int rec_start_view = meta.focus_only ? 2 : (overlapped_periph1_only ? 1 : 0);
+            const int rec_view_count = meta.focus_only ? 2 : (overlapped_periph1_only ? 1 : (overlapped_periph_only ? 2 : -1));
+            if (!ops_.push_and_record_decode(frame_index, cmd, target_slot, rec_start_view, rec_view_count,
+                                             push_ms, rec_ms, has_focus, focus_rects) ||
+                !presenter_->SubmitDecodeRecording()) {
+                CLOG("decode_worker: decode/submit failed (frame=%u slot=%d)", frame_index, target_slot);
+                presenter_->CancelDecodeRecording();
+                clear_in_flight();
+                pre_focus_frame = UINT32_MAX;
+                pre_focus_slot = -1;
+                failed_count_.fetch_add(1, std::memory_order_relaxed);
+                if (ops_.on_decode_failed) ops_.on_decode_failed(frame_index);
+                continue;
+            }
         }
         if (overlapped_periph_only) {
             if (pre_focus_has_rects) {
@@ -522,6 +537,7 @@ void DecodeWorker::RunWorker() {
 
         DecodedFrame published{};
         published.valid = true;
+        published.focus_only = meta.focus_only;
         published.frame_index = frame_index;
         published.plane_slot = target_slot;
         published.ready_ms = meta.ready_ms;

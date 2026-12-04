@@ -247,11 +247,58 @@ adb shell dumpsys SurfaceFlinger --list | findstr /i "pyrolinkvr"
 
 ## Collecting a bug report
 
-When filing an issue, include:
+The streamer writes one **session log bundle** per streaming session: a folder holding
+everything needed to diagnose that session, so a bug report is one attachment instead of a
+scavenger hunt across three machines.
+
+### Where bundles live
+
+```
+%LOCALAPPDATA%\PyrolinkVR\logs\sessions\
+  20261203-214004\                  <- one folder per session
+    pyrolinkvr-client.log.txt       <- the headset's log, pulled over the wire
+    streamer.log                    <- this session's slice of the streamer log
+    vrserver.txt                    <- this session's slice of the SteamVR log
+    vrserver.previous.txt           <- the prior SteamVR run's tail, when SteamVR kept one
+    session.json                    <- machine-readable summary
+    manifest.txt                    <- human-readable summary, paste this into an issue
+  20261203-214004-snap-214530\      <- a mid-session snapshot, same layout
+```
+
+A bundle is written automatically when a session ends. **Capture Now** on the Logs tab (or
+**Collect logs...** in the tray menu) writes a snapshot without stopping the stream, which
+is what you want when something is going wrong *right now*.
+
+### Getting a bundle to attach
+
+1. Open the **Logs** tab and pick the session from the bundle list.
+2. **Zip** writes a `.zip` next to the folder — attach that.
+3. **Copy Summary** puts the manifest on the clipboard, which is usually enough for the
+   issue body on its own.
+
+Bundles are pruned to the newest 20 folders or 200 MB, whichever comes first, so old
+sessions do not accumulate. Snapshots and final bundles share that budget.
+
+### What is in a bundle
+
+- `streamer.log` is sliced by a session marker, not by byte offset, so it survives the
+  10 MB rollover.
+- `vrserver.txt` is sliced by the session's timestamp range, because SteamVR's log is
+  shared with every other VR app and is unbounded.
+- `vrserver.previous.txt` is the *prior* SteamVR run, so it is never inside the session
+  window. The tail is kept instead, and the manifest says so. It is the file to read when
+  the current run looks healthy but the problem started earlier.
+- `pyrolinkvr-client.log.txt` is the tail of the headset's log, capped at 512 KB by
+  default. The headset's log is never truncated on device, so a long-lived install can
+  hold megabytes; the tail is what explains a failure.
+- Redaction is **on** by default: user names, Steam IDs, MAC addresses and IP addresses
+  are replaced before anything is written. Turn it off on the Audio & System tab only if
+  you need the raw values, and read the bundle before you attach it.
+
+### Also include
 
 1. The device info line from probe launch (or its failure text).
 2. The exported probe log (`Downloads > pyrolinkvr-probe.log`) if startup failed.
 3. A screenshot of the full-panel decode results.
 4. The exported log after **Auto Wi-Fi ladder**.
-5. For the VR client: whether the desktop appeared, the stats line, and the exported
-   client log plus the adb outputs above.
+5. For the VR client: whether the desktop appeared, and the stats line.

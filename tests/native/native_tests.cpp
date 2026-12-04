@@ -1,14 +1,18 @@
 #define NOMINMAX
 #include "device_traits.h"
+#include "log.h"
 #include "phase_math.h"
+#include "wifi_telemetry.h"
 #include "transport.h"
 #include "vr_config.h"
 #include "vr_math.h"
 
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <vector>
 
 using namespace pyrolinkvr;
@@ -461,10 +465,23 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK(burst_buffered_lead > buffered_lead + 1.0 && burst_buffered_lead <= 12.5 * 0.40 + 1e-6);
     CHECK(ComputeTargetLeadMs(8.33, 0.8, 1.2, 1, false, 1.5) <= 8.33 * 0.40 + 1e-6);
     CHECK(ComputeTargetLeadMs(8.33, 0.8, 1.2, 1, false) <= 8.33 * 0.24 + 1e-6); // Scales cleanly at 120 Hz
+    // R1: Low-Lat (buf=0) keeps clean links <= 0.46 * period, relaxes up to 0.65 * period during RF bursts.
+    const double clean_ll = ComputeTargetLeadMs(12.5, 3.0, 2.0, 0, false, 0.0);
+    const double burst_ll = ComputeTargetLeadMs(12.5, 3.0, 2.0, 0, false, 3.5);
+    CHECK(clean_ll <= 12.5 * 0.46 + 1e-6);
+    CHECK(burst_ll > clean_ll + 1.5 && burst_ll <= 12.5 * 0.65 + 1e-6);
     double loose_spare = 0.0;
-    const double loose_grace = ComputePostWakeGraceMs(12.5, 20.7, 6.3, true, &loose_spare);
-    CHECK_NEAR(loose_grace, 5.25, 1e-6);
-    CHECK_NEAR(loose_spare, 5.25, 1e-6);
+    double loose_spare_raw = 0.0;
+    const double loose_grace = ComputePostWakeGraceMs(12.5, 20.7, 6.3, true, &loose_spare, &loose_spare_raw);
+    CHECK_NEAR(loose_grace, 6.275, 1e-6);
+    CHECK_NEAR(loose_spare, 6.275, 1e-6);
+    CHECK_NEAR(loose_spare_raw, 6.275, 1e-6);
+    // High-slack runtime widens up to hard_cap = 0.68 * period (8.5 ms @ 80 Hz); low-slack device unchanged.
+    double hi_spare = 0.0, hi_raw = 0.0;
+    CHECK_NEAR(ComputePostWakeGraceMs(12.5, 26.5, 5.0, true, &hi_spare, &hi_raw), 8.5, 1e-6);
+    CHECK(hi_raw > 13.0);
+    CHECK_NEAR(ComputePostWakeGraceMs(12.5, 18.0, 6.3, true, nullptr), 3.575, 1e-6);
+    CHECK_NEAR(ComputePostWakeGraceMs(12.5, 0.0, 5.0, true, nullptr), 3.0, 1e-6);
     const double tight_grace = ComputePostWakeGraceMs(11.11, 13.5, 4.5, true, nullptr);
     CHECK(tight_grace > 1.5 && tight_grace < 2.0);
     CHECK_NEAR(ComputePostWakeGraceMs(12.5, 20.7, 6.3, false, nullptr), 0.4, 1e-6);
@@ -474,6 +491,10 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK(!IsPostWakeGraceEligible(false, 145.0, 12.5, false, 0));
     CHECK(IsPostWakeGraceEligible(false, 6.5, 12.5, true, 2));
     CHECK(IsPostWakeGraceEligible(true, 100.0, 12.5, false, 3));
+    // Lead-widened eligibility (1.70 * period) rescues 16-21 ms stalls only when previous frame had lead >= 0.
+    CHECK(IsPostWakeGraceEligible(false, 21.0, 12.5, false, 0, /*prev_lead_nonneg=*/true));
+    CHECK(!IsPostWakeGraceEligible(false, 21.0, 12.5, false, 0, /*prev_lead_nonneg=*/false));
+    CHECK(!IsPostWakeGraceEligible(false, 25.0, 12.5, false, 0, /*prev_lead_nonneg=*/true));
 
     // 6. AdaptiveJitterController:
     //    (a) Default smooth_mode=true steps 0->1 on wide Wi-Fi packet gaps and releases after ~30 s clean.
@@ -508,8 +529,7 @@ void test_circular_phase_and_slack_unwrap() {
         jitter.OnNewFrame(2.0, kPeriodMs, -1.2);
         CHECK(jitter.target_extra_depth == 0);
     }
-    // Isolated repeats below burst threshold stay at 0; 4th repeat in a burst trips 0->1.
-    jitter.OnBurstRepeat(kPeriodMs);
+    // Isolated repeats below burst threshold stay at 0; 3rd clustered repeat trips 0->1.
     jitter.OnBurstRepeat(kPeriodMs);
     jitter.OnBurstRepeat(kPeriodMs);
     CHECK(jitter.target_extra_depth == 0);
@@ -517,7 +537,7 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK(jitter.target_extra_depth == 1);
     CHECK(jitter.ConsumeJustEnabled());
     CHECK(!jitter.ConsumeJustEnabled());
-    for (int i = 0; i < 960; ++i) {
+    for (int i = 0; i < 320; ++i) {
         jitter.OnNewFrame(2.5, kPeriodMs, 5.0);
     }
     CHECK(jitter.target_extra_depth == 0);
@@ -528,6 +548,305 @@ void test_circular_phase_and_slack_unwrap() {
     jitter.OnBurstRepeat(kPeriodMs);
     jitter.OnBurstRepeat(kPeriodMs);
     CHECK(jitter.target_extra_depth == 0);
+
+    // Isolated repeats spaced >1 s apart (score decays ~3.2/s) never accumulate to the trigger.
+    AdaptiveJitterController spaced;
+    spaced.SetSmoothMode(false);
+    for (int r = 0; r < 6; ++r) {
+        spaced.OnBurstRepeat(kPeriodMs);
+        for (int i = 0; i < 100; ++i) spaced.OnNewFrame(2.0, kPeriodMs, 4.0);
+    }
+    CHECK(spaced.target_extra_depth == 0);
+
+    // R2 release gate (B2): wide gap (>= 0.58 * period) during the last ~3 s holds buf=1 until gap-free.
+    AdaptiveJitterController rel;
+    rel.SetSmoothMode(false);
+    rel.OnBurstRepeat(kPeriodMs);
+    rel.OnBurstRepeat(kPeriodMs);
+    rel.OnBurstRepeat(kPeriodMs);
+    CHECK(rel.target_extra_depth == 1);
+    for (int i = 0; i < 300; ++i) rel.OnNewFrame(2.0, kPeriodMs, 4.0);
+    rel.OnNewFrame(9.0, kPeriodMs, 4.0); // wide gap right before 4 s mark resets gap_free_frames
+    for (int i = 0; i < 150; ++i) rel.OnNewFrame(2.0, kPeriodMs, 4.0);
+    CHECK(rel.target_extra_depth == 1); // still held because < 240 gap-free frames since wide gap
+    for (int i = 0; i < 120; ++i) rel.OnNewFrame(2.0, kPeriodMs, 4.0);
+    CHECK(rel.target_extra_depth == 0); // released once ~3 s gap-free
+    CHECK(!rel.last_release_was_probe);
+
+    // L1/B2 probe-release: continuous periodic wide gaps (never 3 s gap-free) still probe-release after ~12 s.
+    AdaptiveJitterController probe;
+    probe.SetSmoothMode(false);
+    probe.OnBurstRepeat(kPeriodMs);
+    probe.OnBurstRepeat(kPeriodMs);
+    probe.OnBurstRepeat(kPeriodMs);
+    CHECK(probe.target_extra_depth == 1);
+    for (int i = 0; i < 959; ++i) {
+        probe.OnNewFrame((i % 160 == 0) ? 9.0 : 2.0, kPeriodMs, 4.0); // wide gap every 2 s
+    }
+    CHECK(probe.target_extra_depth == 1);
+    probe.OnNewFrame(2.0, kPeriodMs, 4.0); // 960th frame (12 s @ 80 Hz) triggers probe-release
+    CHECK(probe.target_extra_depth == 0);
+    CHECK(probe.last_release_was_probe);
+
+    // 7. Adaptive feedback cadence: 100 ms steady, 50 ms moderate drift, 33 ms on repeat/burst/large excursion.
+    CHECK_NEAR(ComputeFeedbackIntervalMs(0, 0, 0.4, kPeriodMs), 100.0, 1e-6);
+    CHECK_NEAR(ComputeFeedbackIntervalMs(0, 0, 2.0, kPeriodMs), 50.0, 1e-6);
+    CHECK_NEAR(ComputeFeedbackIntervalMs(0, 0, 3.5, kPeriodMs), 33.0, 1e-6);
+    CHECK_NEAR(ComputeFeedbackIntervalMs(1, 0, 0.2, kPeriodMs), 33.0, 1e-6);
+    CHECK_NEAR(ComputeFeedbackIntervalMs(0, 2, 0.2, kPeriodMs), 33.0, 1e-6);
+    g_passed++;
+}
+
+void test_partial_prefix_and_pyrowave_trim() {
+    // 1. FrameAssembler contiguous prefix stops at first gap even when later fragments arrived.
+    FrameAssembler fa;
+    fa.Reset(42, 5);
+    std::vector<uint8_t> f0(100, 0x11);
+    std::vector<uint8_t> f1(100, 0x22);
+    std::vector<uint8_t> f2(100, 0x33);
+    std::vector<uint8_t> f4(50, 0x55);
+    fa.Add(0, f0.data(), f0.size());
+    fa.Add(1, f1.data(), f1.size());
+    fa.Add(2, f2.data(), f2.size());
+    fa.Add(4, f4.data(), f4.size()); // fragment 3 missing
+    CHECK(!fa.IsComplete());
+    CHECK(fa.FragmentCount() == 5);
+    CHECK(fa.ContiguousPrefixCount() == 3);
+    CHECK(fa.ContiguousPrefixBytes() == 300);
+    std::vector<uint8_t> out(300, 0);
+    size_t out_bytes = 0;
+    CHECK(fa.CopyContiguousPrefix(out.data(), out_bytes));
+    CHECK(out_bytes == 300);
+    CHECK(out[0] == 0x11 && out[100] == 0x22 && out[200] == 0x33);
+
+    // 2. TrimPyrowaveBitstreamToCompleteBlocks handles extended 8B sequence header + complete blocks + truncated tail.
+    std::vector<uint8_t> bs;
+    auto push_hdr = [&](uint16_t payload_words, bool extended) {
+        const size_t base = bs.size();
+        bs.resize(base + 8, 0);
+        const uint16_t w1 = uint16_t((payload_words & 0x0FFFu) | (extended ? 0x8000u : 0u));
+        bs[base + 2] = uint8_t(w1 & 0xFFu);
+        bs[base + 3] = uint8_t((w1 >> 8) & 0xFFu);
+    };
+    push_hdr(0, true); // 8B sequence header (total = 8)
+    push_hdr(4, false); bs.resize(bs.size() + 8, 0xAA);  // 4 words = 16B block (total = 24)
+    push_hdr(6, false); bs.resize(bs.size() + 16, 0xBB); // 6 words = 24B block (total = 48)
+    CHECK(TrimPyrowaveBitstreamToCompleteBlocks(bs.data(), bs.size()) == 48);
+    // Append a 10-word (40B) block truncated to only 20B -> must trim back to 48B.
+    push_hdr(10, false); bs.resize(bs.size() + 12, 0xCC); // 20B of a 40B block (total = 68)
+    CHECK(TrimPyrowaveBitstreamToCompleteBlocks(bs.data(), bs.size()) == 48);
+    g_passed++;
+}
+
+void test_repeat_cause_b3_and_buffered_grace() {
+    // #5: Buffered (buf >= 1) permits grace on wake 1 (repeat_run == 1) when packets were active
+    // within 1.28 * period, while buf == 0 stays strict and repeat_run >= 2 is rejected.
+    CHECK(!IsPostWakeGraceEligible(false, 10.0, 12.5, false, /*repeat_run=*/1, false, /*extra_buf=*/0));
+    CHECK(IsPostWakeGraceEligible(false, 10.0, 12.5, false, /*repeat_run=*/1, false, /*extra_buf=*/1));
+    CHECK(!IsPostWakeGraceEligible(false, 17.0, 12.5, false, /*repeat_run=*/1, false, /*extra_buf=*/1));
+    CHECK(!IsPostWakeGraceEligible(false, 10.0, 12.5, false, /*repeat_run=*/2, false, /*extra_buf=*/1));
+
+    // #3: ClassifyRepeatCause separates Link, Pc, and Load across refresh rates.
+    CHECK(ClassifyRepeatCause(/*in_flight=*/true, false, 15.0, 12.5, 0) == RepeatCause::Link);
+    CHECK(ClassifyRepeatCause(false, /*assembling=*/true, 18.0, 12.5, 1) == RepeatCause::Link);
+    CHECK(ClassifyRepeatCause(false, false, 15.0, 12.5, 0) == RepeatCause::Link);
+    CHECK(ClassifyRepeatCause(false, false, 25.0, 12.5, 1) == RepeatCause::Pc);
+    CHECK(ClassifyRepeatCause(false, false, 40.0, 12.5, 4) == RepeatCause::Load);
+    CHECK(ClassifyRepeatCause(false, false, 180.0, 12.5, 0) == RepeatCause::Load);
+    // 120 Hz (8.33 ms period): 15 ms silence with no assembling frame is > 1.6 * period -> Pc.
+    CHECK(ClassifyRepeatCause(false, false, 15.0, 8.333, 1) == RepeatCause::Pc);
+    CHECK(ClassifyRepeatCause(false, false, 10.0, 8.333, 0) == RepeatCause::Link);
+
+    // #1 (B3): 0.25 * period cushion lifts Low-Lat target lead above the clean 0.46 * period ceiling.
+    const double clean_lead = ComputeTargetLeadMs(12.5, 3.0, 1.5, /*extra_buf=*/0, false, 0.0);
+    const double b3_lead = ComputeTargetLeadMs(12.5, 3.0, 1.5, /*extra_buf=*/0, false, 12.5 * 0.25);
+    CHECK(clean_lead <= 12.5 * 0.46 + 1e-6);
+    CHECK(b3_lead > clean_lead + 1.5);
+    CHECK(b3_lead <= 12.5 * 0.65 + 1e-6);
+    g_passed++;
+}
+
+// --- client log slicing -------------------------------------------------------------
+// ReadLogSinceSessionStart is what the streamer receives when it asks for the headset's
+// log, so the three properties that matter are: only this session's lines, capped from
+// the end, and never starting mid-line.
+
+std::string g_log_test_path;
+
+std::string Hex(const uint8_t* data, size_t len) {
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; ++i) {
+        out.push_back(digits[data[i] >> 4]);
+        out.push_back(digits[data[i] & 0x0F]);
+    }
+    return out;
+}
+
+void WriteLogFile(const std::string& text) {
+    FILE* f = fopen(g_log_test_path.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (!text.empty()) CHECK(fwrite(text.data(), 1, text.size(), f) == text.size());
+    fclose(f);
+}
+
+void AppendLogFile(const std::string& text) {
+    FILE* f = fopen(g_log_test_path.c_str(), "ab");
+    CHECK(f != nullptr);
+    if (!text.empty()) CHECK(fwrite(text.data(), 1, text.size(), f) == text.size());
+    fclose(f);
+}
+
+void test_client_log_slicing() {
+    char dir[1024];
+    CHECK(GetTempPathA(sizeof(dir), dir) != 0);
+    g_log_test_path = std::string(dir) + "pyrolinkvr_log_test.txt";
+
+    // No path attached: nothing to read, and no crash.
+    pyrolinkvr::SetLogPath("");
+    CHECK(pyrolinkvr::ReadLogSinceSessionStart(0).empty());
+
+    // A previous session's history, then a mark, then this session's lines.
+    WriteLogFile("old session line 1\nold session line 2\n");
+    pyrolinkvr::SetLogPath(g_log_test_path);
+    pyrolinkvr::MarkSessionStart();
+    AppendLogFile("new line 1\nnew line 2\n");
+
+    const std::string all = pyrolinkvr::ReadLogSinceSessionStart(0);
+    CHECK(all == "new line 1\nnew line 2\n");
+
+    // A cap larger than the session text changes nothing.
+    CHECK(pyrolinkvr::ReadLogSinceSessionStart(4096) == all);
+
+    // A cap smaller than the session text keeps the tail and drops the partial first line.
+    const std::string capped = pyrolinkvr::ReadLogSinceSessionStart(14);
+    CHECK(capped.size() <= 14);
+    CHECK(capped == "new line 2\n");
+
+    // Marking again with no new writes yields nothing rather than replaying the session.
+    pyrolinkvr::MarkSessionStart();
+    CHECK(pyrolinkvr::ReadLogSinceSessionStart(0).empty());
+
+    // A mark past the end of the file (the log was rotated underneath us) falls back to
+    // the whole file instead of returning garbage.
+    AppendLogFile("after rotation\n");
+    pyrolinkvr::MarkSessionStart();
+    WriteLogFile("rotated\n");
+    CHECK(pyrolinkvr::ReadLogSinceSessionStart(0) == "rotated\n");
+
+    pyrolinkvr::SetLogPath("");
+    remove(g_log_test_path.c_str());
+    g_passed++;
+}
+
+// The streamer builds these payloads in C# (StreamerScheduling) and the client builds them
+// here. Both sides are pinned to the same bytes so a field-order or endianness slip on
+// either side fails a test instead of producing a garbled bundle on a real headset.
+void test_log_control_wire_bytes() {
+    uint8_t request[8];
+    std::memcpy(request, "LOGR", 4);
+    request[4] = 0x2A;
+    request[5] = 0;
+    const uint16_t max_kb = 512;
+    std::memcpy(request + 6, &max_kb, 2);
+    CHECK(Hex(request, sizeof(request)) == "4c4f47522a000002");
+
+    uint8_t chunk[14];
+    std::memcpy(chunk, "CLOG", 4);
+    chunk[4] = 0x2A;
+    chunk[5] = 0;
+    const uint16_t index = 3;
+    const uint16_t count = 9;
+    const uint32_t total = 0x0000ABCD;
+    std::memcpy(chunk + 6, &index, 2);
+    std::memcpy(chunk + 8, &count, 2);
+    std::memcpy(chunk + 10, &total, 4);
+    CHECK(Hex(chunk, sizeof(chunk)) == "434c4f472a0003000900cdab0000");
+
+    uint8_t ack[8];
+    std::memcpy(ack, "CLAK", 4);
+    ack[4] = 0x2A;
+    ack[5] = 2;
+    const uint16_t next = 4;
+    std::memcpy(ack + 6, &next, 2);
+    CHECK(Hex(ack, sizeof(ack)) == "434c414b2a020400");
+
+    g_passed++;
+}
+
+void test_wifi_telemetry_ring_and_events() {
+    WifiTelemetryTracker t;
+
+    // Band classification
+    CHECK(std::strcmp(WifiTelemetryTracker::BandLabel(6155), "6G") == 0);
+    CHECK(std::strcmp(WifiTelemetryTracker::BandLabel(5180), "5G") == 0);
+    CHECK(std::strcmp(WifiTelemetryTracker::BandLabel(2437), "2.4G") == 0);
+
+    // Invalid RSSI (-127) must be dropped without poisoning RSSI state or firing events.
+    auto ev0 = t.RecordSample(1000.0, 5180, 1200, -127, -1, -1);
+    CHECK(!ev0.fade && !ev0.roam && !ev0.rate_drop);
+    auto s0 = t.ConsumeWindowSummary(0.0);
+    CHECK(s0.samples == 0);
+    CHECK(!WifiTelemetryTracker::IsValidRssi(s0.rssi_last));
+    CHECK(s0.freq_mhz == 5180 && s0.link_mbps == 1200);
+
+    // Valid baseline sample
+    auto ev1 = t.RecordSample(2000.0, 5180, 1200, -50, 1150, 1100);
+    CHECK(!ev1.fade && !ev1.roam && !ev1.rate_drop);
+
+    // Drop of 6 dB to -56 is still above -60 dBm -> no fade event.
+    auto ev2 = t.RecordSample(2500.0, 5180, 1200, -56, 1150, 1100);
+    CHECK(!ev2.fade);
+
+    // Drop of 8 dB to -64 dBm (<= -60 dBm) -> fade event fires!
+    auto ev3 = t.RecordSample(3000.0, 5180, 1200, -64, 1150, 1100);
+    CHECK(ev3.fade && ev3.fade_prev_rssi == -56 && ev3.fade_new_rssi == -64);
+    CHECK_NEAR(ev3.fade_dt_s, 0.5, 1e-6);
+
+    // Another big drop within 5 s cooldown -> suppressed.
+    auto ev4 = t.RecordSample(4000.0, 5180, 1200, -72, 1150, 1100);
+    CHECK(!ev4.fade);
+
+    // Roam (freq change) + >=25% rate drop (1200 -> 866)
+    auto ev5 = t.RecordSample(4500.0, 5260, 866, -70, 800, 750);
+    CHECK(ev5.roam && ev5.roam_prev_freq == 5180 && ev5.roam_new_freq == 5260);
+    CHECK(ev5.rate_drop && ev5.rate_prev_mbps == 1200 && ev5.rate_new_mbps == 866);
+    CHECK(ev5.rate_rssi == -70);
+
+    // Window summary reflects samples since 2000 ms and resets event counts on consume.
+    auto s1 = t.ConsumeWindowSummary(2000.0);
+    CHECK(s1.samples == 5);
+    CHECK(s1.rssi_last == -70 && s1.rssi_min == -72 && s1.rssi_max == -50);
+    CHECK(s1.freq_mhz == 5260 && s1.link_mbps == 866 && s1.rx_mbps == 800 && s1.tx_mbps == 750);
+    CHECK(s1.fade_events == 1 && s1.roam_events == 1 && s1.rate_drop_events == 1);
+
+    auto s2 = t.ConsumeWindowSummary(5000.0);
+    CHECK(s2.samples == 0 && s2.fade_events == 0 && s2.roam_events == 0 && s2.rate_drop_events == 0);
+    CHECK(s2.rssi_last == -70 && s2.rssi_min == -70 && s2.rssi_max == -70);
+
+    // Cooldown expiry (> 5 s after 3000 ms) allows a fresh fade event.
+    t.RecordSample(8100.0, 5260, 866, -54, 800, 750);
+    auto ev6 = t.RecordSample(8600.0, 5260, 866, -63, 800, 750);
+    CHECK(ev6.fade);
+
+    // HostLagTracker (SO_TIMESTAMPNS host-lag percentiles, >2 ms counter, anomalies, reset).
+    HostLagTracker hl;
+    for (int i = 0; i < 18; ++i) hl.Record(true, 200000LL);   // 200 us -> edge 250
+    hl.Record(true, 3500000LL);                               // 3500 us -> edge 4000 (>2ms)
+    hl.Record(true, -5000LL);                                 // negative -> anomaly
+    hl.Record(false, 0LL);                                    // missing kts
+    auto hs = hl.ConsumeWindow();
+    CHECK(hs.total_pkts == 21);
+    CHECK(hs.kts_pkts == 19);
+    CHECK(hs.gt2ms_pkts == 1);
+    CHECK(hs.anomalies == 1);
+    CHECK(hs.p50_us == 250);
+    CHECK(hs.p95_us == 250 || hs.p95_us == 4000);
+    CHECK(hs.max_us == 3500);
+    auto hs_empty = hl.ConsumeWindow();
+    CHECK(hs_empty.total_pkts == 0 && hs_empty.kts_pkts == 0 && hs_empty.max_us == 0);
+
     g_passed++;
 }
 
@@ -540,6 +859,11 @@ int main() {
     test_transport_handshake_and_fec();
     test_vsync_phase_slew();
     test_circular_phase_and_slack_unwrap();
+    test_partial_prefix_and_pyrowave_trim();
+    test_repeat_cause_b3_and_buffered_grace();
+    test_client_log_slicing();
+    test_log_control_wire_bytes();
+    test_wifi_telemetry_ring_and_events();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

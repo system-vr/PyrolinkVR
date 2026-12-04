@@ -167,6 +167,18 @@ public sealed class HeadsetProfileStore
         if (combined.Contains("quest 3", StringComparison.Ordinal)) return "Quest3";
         if (combined.Contains("quest pro", StringComparison.Ordinal)) return "QuestPro";
         if (combined.Contains("quest 2", StringComparison.Ordinal)) return "Quest2";
+        if (combined.Contains("space pro", StringComparison.Ordinal) ||
+            combined.Contains("pico space", StringComparison.Ordinal) ||
+            combined.Contains("project swan", StringComparison.Ordinal))
+            return "PicoSpacePro";
+        if (combined.Contains("galaxy xr", StringComparison.Ordinal) ||
+            combined.Contains("moohan", StringComparison.Ordinal) ||
+            (combined.Contains("samsung", StringComparison.Ordinal) && combined.Contains("xr", StringComparison.Ordinal)))
+            return "SamsungGalaxyXR";
+        if (combined.Contains("steam frame", StringComparison.Ordinal) ||
+            combined.Contains("steamframe", StringComparison.Ordinal) ||
+            combined.Contains("deckard", StringComparison.Ordinal))
+            return "SteamFrame";
         if (combined.Contains("pico 4 ultra", StringComparison.Ordinal)) return "Pico4Ultra";
         if (combined.Contains("pico 4", StringComparison.Ordinal)) return "Pico4";
         if (combined.Contains("focus", StringComparison.Ordinal)) return "ViveFocus";

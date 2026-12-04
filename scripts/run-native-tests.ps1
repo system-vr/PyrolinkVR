@@ -18,12 +18,15 @@ $openxr = Join-Path $repo 'client-android\native\openxr'
 $net = Join-Path $repo 'client-android\native\net'
 $transport = Join-Path $repo 'client-android\native\transport'
 $sodiumStub = Join-Path $testDir 'sodium_stub'
+$androidStub = Join-Path $testDir 'android_stub'
+$nativeDir = Join-Path $repo 'client-android\native'
 
 $exe = Join-Path $outDir 'native_tests.exe'
-$cmd = "call `"$vcvars`" >nul && cd /d `"$testDir`" && cl /nologo /std:c++17 /EHsc /W3 /O2 " +
-       "/I`"$bridge`" /I`"$openvr`" /I`"$openxr`" /I`"$net`" /I`"$transport`" /I`"$sodiumStub`" " +
+$cmd = "call `"$vcvars`" >nul && cd /d `"$testDir`" && cl /nologo /std:c++17 /EHsc /W3 /O2 /D_CRT_SECURE_NO_WARNINGS " +
+       "/I`"$bridge`" /I`"$openvr`" /I`"$openxr`" /I`"$net`" /I`"$transport`" /I`"$sodiumStub`" /I`"$androidStub`" /I`"$nativeDir`" " +
        "/Fo`"$outDir\\`" /Fe`"$exe`" " +
-       "`"$testDir\native_tests.cpp`" `"$openxr\device_traits.cpp`" `"$transport\transport.cpp`""
+       "`"$testDir\native_tests.cpp`" `"$openxr\device_traits.cpp`" `"$transport\transport.cpp`" " +
+       "`"$nativeDir\log.cpp`""
 & $env:ComSpec /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "cl.exe (native_tests) failed with exit code $LASTEXITCODE" }
 

@@ -4,6 +4,7 @@
 // the library loads; until then, lines go to logcat only.
 #pragma once
 
+#include <cstddef>
 #include <string>
 
 namespace pyrolinkvr {
@@ -14,6 +15,16 @@ void SetLogPath(const std::string& path);
 
 // Appends a timestamped line to the log file and to logcat. printf-style.
 void LogLine(const char* fmt, ...);
+
+// Records the byte offset of the log file at the start of a streaming session, so the
+// streamer can be sent just this session's lines instead of the whole history. The file
+// is never truncated, so a long-lived install can accumulate megabytes.
+void MarkSessionStart();
+
+// Reads the log from the last MarkSessionStart() to the end, capped to the last
+// max_bytes. Returns an empty string when no log file is attached or nothing has been
+// written since the mark.
+std::string ReadLogSinceSessionStart(size_t max_bytes);
 
 } // namespace pyrolinkvr
 

@@ -79,8 +79,11 @@ public:
             focus_regions_[eye][3] = scale_y;
         }
     }
-    void SetActiveFrame(int plane_slot, const float focus_rects[2][4] = nullptr) {
+    void SetActiveFrame(int plane_slot, const float focus_rects[2][4] = nullptr, bool keep_prev_periph = false) {
         active_decode_slot_ = plane_slot;
+        if (!keep_prev_periph) {
+            active_periph_slot_ = plane_slot;
+        }
         if (focus_rects) {
             for (int e = 0; e < 2; ++e) {
                 for (int c = 0; c < 4; ++c) focus_regions_[e][c] = focus_rects[e][c];
@@ -88,6 +91,7 @@ public:
         }
     }
     int active_decode_slot() const { return active_decode_slot_; }
+    int active_periph_slot() const { return active_periph_slot_; }
     uint64_t LastDrawSeqForSlot(int plane_slot) const;
     void AbortDrawWaits();
     std::mutex& queue_mutex() { return queue_mutex_; }
@@ -177,10 +181,14 @@ public:
         double decoding_ms = 0.0;
         double bitrate_mbps = 0.0;
         double repeat_percent = 0.0;
+        double repeat_link_percent = 0.0;
+        double repeat_pc_percent = 0.0;
+        double repeat_load_percent = 0.0;
         uint64_t frames_dropped = 0;
         int target_fps = 90;
         int wifi_freq_mhz = 0;
         int wifi_link_mbps = 0;
+        int wifi_rssi_dbm = -127;
         int motion_pct = 100;
         bool foveated_streaming = false;
         bool motion_abr = false;
@@ -365,6 +373,8 @@ private:
     int decode_slot_ = 0;
     bool decode_recording_ = false;
     int decode_recording_plane_slot_ = 0;
+    int active_periph_slot_ = 0;
+    int recording_periph_slot_ = 0;
     bool decode_recording_timed_ = true;
     VkQueryPool decode_query_pool_ = VK_NULL_HANDLE;
     bool decode_slot_timed_[kDecodeSlots] = {};

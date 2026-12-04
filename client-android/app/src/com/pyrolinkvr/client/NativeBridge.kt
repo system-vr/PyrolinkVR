@@ -48,6 +48,13 @@ object NativeBridge {
     external fun nativePollSpeedTestStats(outArr: FloatArray): String
     external fun nativeSetFloorConfig(floorTargetCm: Int, isYvrDevice: Boolean)
     external fun nativeSetWifiStats(freqMhz: Int, linkSpeedMbps: Int)
+    external fun nativeSetWifiStatsV2(
+        freqMhz: Int,
+        linkSpeedMbps: Int,
+        rssiDbm: Int,
+        rxMbps: Int,
+        txMbps: Int
+    )
     external fun nativeSetBatteryStats(
         headsetPercent: Int,
         headsetCharging: Boolean,

@@ -1453,8 +1453,12 @@ bool XrSessionManager::EndFrame(bool rendered) {
             // live pose instead applies the head's motion twice -- once baked into the image
             // by SteamVR, once by the layer -- which pushes the eyes apart. The runtime
             // reprojects from this pose to the display time on its own.
-            proj_views_[i].pose = have_layer_pose_ ? layer_pose_[i] : views_[i].pose;
-            proj_views_[i].fov = have_layer_pose_ ? layer_fov_[i] : views_[i].fov;
+            proj_views_[i].pose = have_periph_layer_pose_
+                ? periph_layer_pose_[i]
+                : (have_layer_pose_ ? layer_pose_[i] : views_[i].pose);
+            proj_views_[i].fov = have_periph_layer_pose_
+                ? periph_layer_fov_[i]
+                : (have_layer_pose_ ? layer_fov_[i] : views_[i].fov);
             proj_views_[i].subImage = sub_images_[i];
             layer_views++;
         }
@@ -1500,7 +1504,7 @@ bool XrSessionManager::EndFrame(bool rendered) {
 
                 focus_proj_views_[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
                 focus_proj_views_[i].next = nullptr;
-                focus_proj_views_[i].pose = proj_views_[i].pose;
+                focus_proj_views_[i].pose = have_layer_pose_ ? layer_pose_[i] : views_[i].pose;
                 focus_proj_views_[i].fov = {fl, fr_ang, fu, fd};
                 focus_proj_views_[i].subImage = focus_sub_images_[i];
             }
@@ -1566,6 +1570,7 @@ bool XrSessionManager::EndFrame(bool rendered) {
         // Consumed: the next frame must supply its own rendered pose or fall back to the live
         // views. Leaving it set would submit a stale pose for a frame that has none.
         have_layer_pose_ = false;
+        have_periph_layer_pose_ = false;
         if (r != XR_SUCCESS) {
             LOGE("xrEndFrame: %s", XrResultString(r));
             // Only the first failure is logged in detail; a throttled loop would repeat it.

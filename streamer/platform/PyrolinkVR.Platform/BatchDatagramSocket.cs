@@ -232,8 +232,9 @@ public sealed class BatchDatagramSocket : IDisposable
 
     /// <summary>
     /// Sends a batch of contiguous datagrams on a connected UDP <see cref="Socket"/> using
-    /// <c>sendmmsg</c> on Linux (up to <see cref="MaxBatchSize"/> per syscall), falling back
-    /// cleanly to <see cref="Socket.Send(byte[], int, int, SocketFlags)"/> on other platforms.
+    /// <c>sendmmsg</c> on Linux or UDP Segmentation Offload (<c>WSASendMsg</c> + <c>UDP_SEND_MSG_SIZE</c>)
+    /// on Windows, falling back cleanly to <see cref="Socket.Send(byte[], int, int, SocketFlags)"/>
+    /// when unsupported or on other platforms.
     /// </summary>
     public static unsafe int SendConnectedBatch(
         Socket socket,
@@ -250,6 +251,11 @@ public sealed class BatchDatagramSocket : IDisposable
             var sent = SendConnectedBatchLinux(socket, buffer, offsets, lengths, startIndex, count);
             if (sent >= 0) return sent;
         }
+        else if (OperatingSystem.IsWindows() && count > 1 && Volatile.Read(ref _windowsUsoSupported) != 0)
+        {
+            var sent = SendConnectedBatchWindowsUso(socket, buffer, offsets, lengths, startIndex, count);
+            if (sent >= 0) return sent;
+        }
 
         var totalSent = 0;
         for (var i = 0; i < count; i++)
@@ -258,6 +264,208 @@ public sealed class BatchDatagramSocket : IDisposable
             if (socket.Send(buffer, offsets[idx], lengths[idx], SocketFlags.None) > 0)
                 totalSent++;
         }
+        return totalSent;
+    }
+
+    /// <summary>
+    /// Finds the longest contiguous run starting at <paramref name="startIndex"/> that satisfies
+    /// Windows UDP Segmentation Offload (USO) rules: all segments have equal length <c>L</c>
+    /// except possibly the final segment which may be shorter (<c>0 &lt; last &lt; L</c>), packets
+    /// are strictly contiguous in the backing buffer, total bytes do not exceed <paramref name="maxRunBytes"/>,
+    /// and segment count does not exceed <paramref name="maxSegments"/> (bounded to avoid Wi-Fi AP micro-bursts).
+    /// </summary>
+    internal static int FindUsoRunLength(
+        int[] offsets,
+        int[] lengths,
+        int startIndex,
+        int remaining,
+        int maxRunBytes = WindowsUsoMaxBytes,
+        int maxSegments = WindowsUsoMaxSegments)
+    {
+        if (remaining <= 0) return 0;
+        var segLen = lengths[startIndex];
+        if (remaining == 1 || segLen <= 0 || segLen > MaxDatagramSize || segLen > maxRunBytes || maxSegments <= 1)
+            return 1;
+
+        var limit = Math.Min(remaining, maxSegments);
+        var totalBytes = segLen;
+        var run = 1;
+        while (run < limit)
+        {
+            var prevIdx = startIndex + run - 1;
+            var curIdx = startIndex + run;
+            var curLen = lengths[curIdx];
+            if (curLen <= 0) break;
+            if (offsets[curIdx] != offsets[prevIdx] + lengths[prevIdx]) break;
+            if (totalBytes + curLen > maxRunBytes) break;
+
+            if (curLen == segLen)
+            {
+                totalBytes += curLen;
+                run++;
+            }
+            else if (curLen < segLen)
+            {
+                // USO permits a single shorter trailing datagram at the end of a coalesced send.
+                totalBytes += curLen;
+                run++;
+                break;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        return run;
+    }
+
+    // 1 = enabled/probing, 0 = disabled after unsupported OS/NIC error.
+    private static int _windowsUsoSupported = 1;
+    private const int WindowsUsoMaxBytes = 16000;
+    private const int WindowsUsoMaxSegments = 8;
+    private const int WinIpProtoUdp = 17;
+    private const int WinUdpSendMsgSize = 2;
+    private const int WsaEinval = 10022;
+    private const int WsaEnoprotoopt = 10042;
+    private const int WsaEopnotsupp = 10045;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinWsaBuf
+    {
+        public uint Len;
+        public nint Buf;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinWsaMsg
+    {
+        public nint Name;
+        public int NameLen;
+        public nint LpBuffers;
+        public uint DwBufferCount;
+        public WinWsaBuf Control;
+        public uint DwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WinWsaCmsgHdr
+    {
+        public nuint CmsgLen;
+        public int CmsgLevel;
+        public int CmsgType;
+    }
+
+    [DllImport("ws2_32.dll", EntryPoint = "WSASendMsg", SetLastError = true)]
+    private static extern unsafe int WinWsaSendMsg(
+        nint s,
+        WinWsaMsg* lpMsg,
+        uint dwFlags,
+        out uint lpNumberOfBytesSent,
+        nint lpOverlapped,
+        nint lpCompletionRoutine);
+
+    private static unsafe int SendConnectedBatchWindowsUso(
+        Socket socket,
+        byte[] buffer,
+        int[] offsets,
+        int[] lengths,
+        int startIndex,
+        int count)
+    {
+        var handle = socket.Handle;
+        if (handle == nint.Zero || handle == (nint)(-1))
+            return -1;
+
+        var totalSent = 0;
+        var pos = 0;
+        var cmsgHdrSize = sizeof(WinWsaCmsgHdr);
+        // WSA_CMSG_SPACE(sizeof(uint)): header aligned + 4-byte DWORD aligned to pointer size.
+        var cmsgSpace = cmsgHdrSize + IntPtr.Size;
+        byte* cmsgBuf = stackalloc byte[cmsgSpace];
+
+        fixed (byte* pBuf = buffer)
+        {
+            while (pos < count)
+            {
+                var curStart = startIndex + pos;
+                var run = Volatile.Read(ref _windowsUsoSupported) != 0
+                    ? FindUsoRunLength(offsets, lengths, curStart, count - pos)
+                    : 1;
+
+                if (run >= 2)
+                {
+                    var segLen = lengths[curStart];
+                    var totalBytes = 0;
+                    for (var k = 0; k < run; k++)
+                        totalBytes += lengths[curStart + k];
+
+                    new Span<byte>(cmsgBuf, cmsgSpace).Clear();
+                    var hdr = (WinWsaCmsgHdr*)cmsgBuf;
+                    hdr->CmsgLen = (nuint)(cmsgHdrSize + sizeof(uint));
+                    hdr->CmsgLevel = WinIpProtoUdp;
+                    hdr->CmsgType = WinUdpSendMsgSize;
+                    *(uint*)(cmsgBuf + cmsgHdrSize) = (uint)segLen;
+
+                    WinWsaBuf dataBuf = new()
+                    {
+                        Len = (uint)totalBytes,
+                        Buf = (nint)(pBuf + offsets[curStart]),
+                    };
+                    WinWsaMsg msg = new()
+                    {
+                        Name = nint.Zero,
+                        NameLen = 0,
+                        LpBuffers = (nint)(&dataBuf),
+                        DwBufferCount = 1,
+                        Control = new WinWsaBuf
+                        {
+                            Len = (uint)cmsgSpace,
+                            Buf = (nint)cmsgBuf,
+                        },
+                        DwFlags = 0,
+                    };
+
+                    int res;
+                    try
+                    {
+                        res = WinWsaSendMsg(handle, &msg, 0, out _, nint.Zero, nint.Zero);
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        Volatile.Write(ref _windowsUsoSupported, 0);
+                        res = -1;
+                    }
+
+                    if (res == 0)
+                    {
+                        totalSent += run;
+                        pos += run;
+                        continue;
+                    }
+
+                    var err = Marshal.GetLastWin32Error();
+                    if (err == WsaEinval || err == WsaEnoprotoopt || err == WsaEopnotsupp)
+                        Volatile.Write(ref _windowsUsoSupported, 0);
+
+                    // Fall back to per-datagram sends for this run so zero packets are lost.
+                    for (var k = 0; k < run; k++)
+                    {
+                        var idx = curStart + k;
+                        if (socket.Send(buffer, offsets[idx], lengths[idx], SocketFlags.None) > 0)
+                            totalSent++;
+                    }
+                    pos += run;
+                }
+                else
+                {
+                    if (socket.Send(buffer, offsets[curStart], lengths[curStart], SocketFlags.None) > 0)
+                        totalSent++;
+                    pos++;
+                }
+            }
+        }
+
         return totalSent;
     }
 

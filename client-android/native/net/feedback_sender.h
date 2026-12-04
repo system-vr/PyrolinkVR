@@ -25,7 +25,7 @@ public:
 
     // Records a repeated display period (in_flight=true means headset decode/pipeline slow,
     // false means no fresh frame arrived from link/PC).
-    void RecordRepeat(bool in_flight = false);
+    void RecordRepeat(bool in_flight = false, bool link_caused = true);
 
     // Records a freshly picked frame's signed display lead (positive=pre-wakeup,
     // negative=inside post-wakeup grace wait), optional delivery RTT, CPU decode submit time,
@@ -61,6 +61,7 @@ public:
                    float gpu_decode_ms = 0.0f, float ping_min_rtt_ms = 0.0f);
 
     double target_lead_ms() const { return target_lead_ms_; }
+    double rf_burst_cushion_ms() const { return rf_burst_cushion_ms_; }
     float last_raw_phase_err_ms() const { return last_raw_phase_err_ms_; }
     float last_adj_phase_err_ms() const { return last_adj_phase_err_ms_; }
 

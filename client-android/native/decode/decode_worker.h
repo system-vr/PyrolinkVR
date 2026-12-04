@@ -24,10 +24,12 @@ public:
         double pkt_gap_max_ms = 0.0;
         uint32_t fec_repairs = 0;
         uint32_t frame_kb = 0;
+        bool focus_only = false;
     };
 
     struct DecodedFrame {
         bool valid = false;
+        bool focus_only = false;
         uint32_t frame_index = UINT32_MAX;
         int plane_slot = 0;
         double ready_ms = 0.0;
@@ -139,6 +141,7 @@ private:
     int starved_single_streak_ = 0;
     int reprime_cooldown_frames_ = 0;
     int active_slot_ = 0;
+    int active_periph_slot_ = 0;
     int next_target_slot_ = 1;
     uint64_t next_wait_draw_seq_ = 0;
 

@@ -18,6 +18,9 @@ struct HudRuntimeInputs {
     double rt_fps = 0.0;
     double rt_present_fps = 0.0;
     double rt_repeat_percent = 0.0;
+    double rt_repeat_link_percent = 0.0;
+    double rt_repeat_pc_percent = 0.0;
+    double rt_repeat_load_percent = 0.0;
     uint64_t rt_frames_dropped = 0;
     double rt_decode_ms = 0.0;
     float xr_refresh_hz = 0.0f;
@@ -26,6 +29,7 @@ struct HudRuntimeInputs {
     bool chroma444 = false;
     int wifi_freq_mhz = 0;
     int wifi_link_mbps = 0;
+    int wifi_rssi_dbm = -127;
     double ping_rtt_ms = 0.0;
     double ping_min_rtt_ms = 0.0;
     double pose_rtt_mean_ms = 0.0;

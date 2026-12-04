@@ -464,4 +464,44 @@ public class HandshakeTests
         Assert.False(service.IsRunning);
         Assert.Equal(HostSessionState.Stopped, service.CurrentStatus.State);
     }
+
+    [Fact]
+    public void TryRead_accepts_zero_padded_1472_and_1436_ClientHello_MTU_probes_and_rejects_garbage()
+    {
+        var own = SessionCrypto.GenerateKeyPair();
+        var optics = new ClientOpticsHint(
+            [-0.824f, 0.824f, 0.785f, -0.785f],
+            [-0.824f, 0.824f, 0.785f, -0.785f],
+            [0.9994f, 0f, 0.0349f, 0f],
+            [0.9994f, 0f, -0.0349f, 0f],
+            0.0626f,
+            80f);
+        var dev = new ClientDeviceHint(
+            ControllerFamily.PlayForDreamMR, false, "Play For Dream", "PFDM MR", "pfdm", "YVR", "/interaction_profiles/oculus/touch_controller");
+
+        var raw = new byte[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + BringUpHandshake.ClientDeviceExtraSize];
+        BringUpHandshake.WriteClientHelloWithOpticsAndDevice(raw, own.PublicKey, 80, 3414, optics, dev);
+
+        foreach (var probeSize in new[] { BringUpHandshake.FullMtuProbeUdpPayloadSize, BringUpHandshake.MinMaxPayloadProbeUdpSize })
+        {
+            var padded = new byte[probeSize];
+            raw.CopyTo(padded, 0);
+            Assert.True(BringUpHandshake.TryRead(
+                padded, out var role, out var key, out _, out _, out _,
+                out _, out _, out _, out _, out _, out var parsedOpt, out var parsedDev));
+            Assert.Equal(BringUpHandshake.RoleClientHello, role);
+            Assert.Equal(own.PublicKey, key);
+            Assert.NotNull(parsedOpt);
+            Assert.NotNull(parsedDev);
+            Assert.Equal(ControllerFamily.PlayForDreamMR, parsedDev!.Value.Family);
+        }
+
+        // Non-zero trailing garbage in a padded probe must be rejected.
+        var bad = new byte[BringUpHandshake.FullMtuProbeUdpPayloadSize];
+        raw.CopyTo(bad, 0);
+        bad[^1] = 0xFF;
+        Assert.False(BringUpHandshake.TryRead(
+            bad, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out _));
+    }
 }

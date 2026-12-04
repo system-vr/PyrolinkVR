@@ -235,7 +235,7 @@ public sealed class TrackingReceiver
     public FaceEyeState? LatestFaceEye { get { lock (SyncRoot) return _latestFaceEye; } }
 
     public bool Receive(ReadOnlySpan<byte> datagram, long pcRecvTimeUs)
-        => Receive(datagram, pcRecvTimeUs, onPing: null, onAudio: null);
+        => Receive(datagram, pcRecvTimeUs, onPing: null, onAudio: null, onClientLog: null);
 
     /// <summary>
     /// Authenticates and applies one received datagram. Non-tracking channels and anything
@@ -246,7 +246,8 @@ public sealed class TrackingReceiver
         ReadOnlySpan<byte> datagram,
         long pcRecvTimeUs,
         Action<ReadOnlySpan<byte>>? onPing,
-        Action<ReadOnlySpan<byte>>? onAudio = null)
+        Action<ReadOnlySpan<byte>>? onAudio = null,
+        Action<ReadOnlySpan<byte>>? onClientLog = null)
     {
         if (!_wire.TryDecode(datagram, _payload, out var header, out var payloadLength))
         {
@@ -269,6 +270,17 @@ public sealed class TrackingReceiver
 
         if (header.Channel == Channel.Control)
         {
+            // The client's log arrives as a numbered chunk sequence. It is checked before
+            // the FlatBuffer branch because the tag is cheaper to test and the two can
+            // never be confused.
+            if (payloadLength >= 4 &&
+                _payload[0] == (byte)'C' && _payload[1] == (byte)'L' &&
+                _payload[2] == (byte)'O' && _payload[3] == (byte)'G')
+            {
+                onClientLog?.Invoke(_payload.AsSpan(0, payloadLength));
+                return false;
+            }
+
             if (payloadLength > 4 &&
                 _payload[0] == (byte)'P' && _payload[1] == (byte)'L' &&
                 _payload[2] == (byte)'C' && _payload[3] == (byte)'M')

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -151,7 +152,15 @@ class VrActivity : Activity() {
                     val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                     val info = wm?.connectionInfo
                     if (info != null) {
-                        NativeBridge.nativeSetWifiStats(info.frequency, info.linkSpeed)
+                        val rxMbps = if (Build.VERSION.SDK_INT >= 29) info.rxLinkSpeedMbps else -1
+                        val txMbps = if (Build.VERSION.SDK_INT >= 29) info.txLinkSpeedMbps else -1
+                        NativeBridge.nativeSetWifiStatsV2(
+                            info.frequency,
+                            info.linkSpeed,
+                            info.rssi,
+                            rxMbps,
+                            txMbps
+                        )
                     }
                 }
                 val summary = NativeBridge.stats()

@@ -25,6 +25,51 @@ public static class ConsoleLog
     public const long DefaultMaxBytes = 10L * 1024 * 1024;
 
     /// <summary>
+    /// Prefix of the line that delimits one streaming session inside <c>streamer.log</c>.
+    /// </summary>
+    /// <remarks>
+    /// The log is one file per process and rolls over at 10 MB, so a byte offset recorded
+    /// when a session started is worthless by the time it ends. A marker line survives the
+    /// rollover, and the collector slices from the <em>last</em> occurrence, which is the
+    /// session that just ended.
+    /// </remarks>
+    public const string SessionMarkerPrefix = "=== pyrolinkvr-session ";
+
+    /// <summary>The exact marker line written when <paramref name="sessionId"/> starts.</summary>
+    public static string SessionStartMarker(string sessionId) =>
+        $"{SessionMarkerPrefix}{sessionId} start ===";
+
+    /// <summary>The exact marker line written when <paramref name="sessionId"/> ends.</summary>
+    public static string SessionEndMarker(string sessionId) =>
+        $"{SessionMarkerPrefix}{sessionId} end ===";
+
+    /// <summary>
+    /// Writes a session boundary into the log so <see cref="SessionLogCollector"/> can
+    /// extract just this session's lines.
+    /// </summary>
+    /// <remarks>
+    /// Goes through <see cref="Console.Out"/> rather than the file directly so it lands in
+    /// the same stream as everything else and keeps its ordering. When no log is open the
+    /// line reaches the console only, and the collector falls back to the whole file.
+    /// </remarks>
+    public static void MarkSessionStart(string sessionId) =>
+        WriteSessionMarker(SessionStartMarker(sessionId));
+
+    /// <summary>Writes the matching end boundary for <paramref name="sessionId"/>.</summary>
+    public static void MarkSessionEnd(string sessionId) =>
+        WriteSessionMarker(SessionEndMarker(sessionId));
+
+    /// <summary>
+    /// Writes a session boundary line to the console, and therefore to the log.
+    /// </summary>
+    /// <remarks>
+    /// Split out from the two <c>Mark…</c> helpers so a caller that owns its own log stream
+    /// can reuse the exact line format without going through <see cref="Console.Out"/>.
+    /// </remarks>
+    public static void WriteSessionMarker(string markerLine) =>
+        Console.WriteLine(markerLine);
+
+    /// <summary>
     /// Starts mirroring stdout to <c>logs/streamer.log</c> under <see cref="AppPaths"/>.
     /// </summary>
     /// <param name="fileName">Log file name within the log directory.</param>

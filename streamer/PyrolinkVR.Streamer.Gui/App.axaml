@@ -56,5 +56,50 @@
       <Setter Property="Padding" Value="16,5" />
       <Setter Property="CornerRadius" Value="6" />
     </Style>
+    <Style Selector="Button.ToolBtn">
+      <Setter Property="Background" Value="#0E1A2B" />
+      <Setter Property="BorderBrush" Value="#1B3B55" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Foreground" Value="#CBE5F6" />
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="Padding" Value="9,4" />
+      <Setter Property="CornerRadius" Value="5" />
+    </Style>
+    <Style Selector="Button.ToolBtn:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#152940" />
+      <Setter Property="BorderBrush" Value="#22D3EE" />
+    </Style>
+    <Style Selector="Button.ToolBtn:disabled">
+      <Setter Property="Opacity" Value="0.40" />
+    </Style>
+    <Style Selector="Button.ToolBtnPrimary">
+      <Setter Property="Background" Value="#0B354C" />
+      <Setter Property="BorderBrush" Value="#00E5FF" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Foreground" Value="#ECFEFF" />
+      <Setter Property="FontSize" Value="11" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+      <Setter Property="Padding" Value="10,4" />
+      <Setter Property="CornerRadius" Value="5" />
+    </Style>
+    <Style Selector="Button.ToolBtnPrimary:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#0E4663" />
+      <Setter Property="BorderBrush" Value="#67E8F9" />
+    </Style>
+    <Style Selector="Button.ToolBtnPrimary:disabled">
+      <Setter Property="Opacity" Value="0.40" />
+    </Style>
+    <Style Selector="ListBox.BundleList ListBoxItem">
+      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="MinHeight" Value="26" />
+      <Setter Property="Margin" Value="2,1" />
+      <Setter Property="CornerRadius" Value="4" />
+    </Style>
+    <Style Selector="ListBox.BundleList ListBoxItem:pointerover /template/ ContentPresenter">
+      <Setter Property="Background" Value="#0A1F30" />
+    </Style>
+    <Style Selector="ListBox.BundleList ListBoxItem:selected /template/ ContentPresenter">
+      <Setter Property="Background" Value="#0D2B3E" />
+    </Style>
   </Application.Styles>
 </Application>

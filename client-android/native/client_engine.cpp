@@ -13,9 +13,11 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sodium.h>
 #include <sys/resource.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cerrno>
 #include <cmath>
@@ -32,7 +34,43 @@ namespace {
 double NowMs() { return SteadyNowMs(); }
 int64_t NowNs() { return SteadyNowNs(); }
 
+// Client log transfer. Must match StreamerScheduling.LogChunkHeaderSize and
+// StreamerScheduling.MaxLogChunkBytes on the streamer side.
+constexpr size_t kLogChunkHeaderSize = 14;
+constexpr size_t kLogChunkBytes = 1200;
+
+// Upper bound on chunks sent per frame. A 512 KB log is ~437 chunks, so at 90 Hz this
+// drains in well under a second while still pacing the socket at ~1 datagram per ms.
+constexpr int kLogChunksPerService = 16;
+
 } // namespace
+
+void ClientEngine::SetWifiStatsV2(int freq_mhz, int link_mbps, int rssi_dbm, int rx_mbps, int tx_mbps) {
+    if (freq_mhz > 0) wifi_freq_mhz_.store(freq_mhz, std::memory_order_relaxed);
+    if (link_mbps > 0) wifi_link_mbps_.store(link_mbps, std::memory_order_relaxed);
+    if (WifiTelemetryTracker::IsValidRssi(rssi_dbm)) {
+        wifi_rssi_dbm_.store(rssi_dbm, std::memory_order_relaxed);
+    }
+    const WifiEvents ev = wifi_telemetry_.RecordSample(
+        NowMs(), freq_mhz, link_mbps, rssi_dbm, rx_mbps, tx_mbps);
+    if (ev.fade) {
+        CLOG("  wifi event: fade  rssi %d -> %d dBm over %.1f s",
+             ev.fade_prev_rssi, ev.fade_new_rssi, ev.fade_dt_s);
+    }
+    if (ev.roam) {
+        CLOG("  wifi event: roam  freq %d -> %d MHz",
+             ev.roam_prev_freq, ev.roam_new_freq);
+    }
+    if (ev.rate_drop) {
+        if (WifiTelemetryTracker::IsValidRssi(ev.rate_rssi)) {
+            CLOG("  wifi event: rate  link %d -> %d Mb/s (rssi %d)",
+                 ev.rate_prev_mbps, ev.rate_new_mbps, ev.rate_rssi);
+        } else {
+            CLOG("  wifi event: rate  link %d -> %d Mb/s (rssi n/a)",
+                 ev.rate_prev_mbps, ev.rate_new_mbps);
+        }
+    }
+}
 
 void ClientEngine::Start(const std::string& host_ip, int port, void* application_vm,
                          void* application_activity, int req_height, int req_refresh_hz) {
@@ -64,6 +102,12 @@ void ClientEngine::StartLobby(const std::string& host_ip, int port, void* applic
     rt_fps_ = 0.0;
     rt_present_fps_ = 0.0;
     rt_repeat_percent_ = 0.0;
+    rt_repeat_link_percent_ = 0.0;
+    rt_repeat_pc_percent_ = 0.0;
+    rt_repeat_load_percent_ = 0.0;
+    window_repeated_link_ = 0;
+    window_repeated_pc_ = 0;
+    window_repeated_load_ = 0;
     if (thread_.joinable()) thread_.join();
     session_active_.store(true);
     thread_ = std::thread([this, host_ip, port, auto_connect] {
@@ -153,6 +197,7 @@ void ClientEngine::CleanupStreamSessionResources() {
         if (decoders_[v]) { pyrowave_decoder_destroy(decoders_[v]); decoders_[v] = nullptr; }
     }
     if (codec_device_) { pyrowave_device_destroy(codec_device_); codec_device_ = nullptr; }
+    if (partial_wake_fd_ >= 0) { close(partial_wake_fd_); partial_wake_fd_ = -1; }
     if (sock_ >= 0) { close(sock_); sock_ = -1; }
 }
 
@@ -161,6 +206,10 @@ void ClientEngine::Stop() {
     stop_requested_.store(true);
     StopSpeedTest(true);
     running_.store(false);
+    if (partial_wake_fd_ >= 0) {
+        const uint64_t one = 1;
+        (void)write(partial_wake_fd_, &one, sizeof(one));
+    }
     ready_cv_.notify_all();
     presenter_.AbortDrawWaits();
     decode_worker_.Stop();
@@ -207,6 +256,8 @@ void ClientEngine::ResetStreamSessionState() {
     }
     have_decoded_frame_ = false;
     last_video_ms_.store(0.0);
+    last_frame_complete_ms_.store(0.0);
+    stream_started_ms_.store(0.0);
     rx_last_any_ms_.store(0.0);
     rx_datagrams_.store(0);
     rx_rejected_.store(0);
@@ -235,6 +286,9 @@ void ClientEngine::ResetStreamSessionState() {
     last_wake_ns_ = 0;
     display_deadline_ms_ = 0.0;
     natural_wake_slack_ms_ = 0.0;
+    last_decode_lead_ms_ = 0.0;
+    last_spare_raw_ms_ = 0.0;
+    last_grace_cap_ms_ = 0.0;
     mid_pose_wake_ms_ = 0.0;
     sub_poses_sent_ = 0;
     predecoded_hits_ = 0;
@@ -257,6 +311,14 @@ void ClientEngine::ResetStreamSessionState() {
     lead_max_ms_ = -1e9;
     repeat_decoding_ = 0;
     repeat_no_frame_ = 0;
+    repeat_link_ = 0;
+    repeat_pc_ = 0;
+    repeat_load_ = 0;
+    last_repeat_cause_ = RepeatCause::Link;
+    wifi_telemetry_.Reset();
+    host_lag_.Reset();
+    for (auto& b : wifi_gap_hist_) b.store(0, std::memory_order_relaxed);
+    wifi_window_start_ms_ = NowMs();
     repeat_in_flight_age_sum_ms_ = 0.0;
     repeat_in_flight_age_max_ms_ = 0.0;
     wait_period_min_ms_ = 1e9;
@@ -302,6 +364,16 @@ void ClientEngine::ResetStreamSessionState() {
     skipped_gap_reported_ = 0;
     mailbox_overwritten_reported_ = 0;
     last_log_seq_ = 0;
+    last_log_request_seq_ = 0;
+    pending_log_seq_.store(0, std::memory_order_release);
+    pending_log_next_chunk_.store(0, std::memory_order_relaxed);
+    pending_log_chunk_count_.store(0, std::memory_order_relaxed);
+    pending_log_next_send_ms_.store(0.0, std::memory_order_relaxed);
+    last_log_activity_ms_.store(0.0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(pending_log_mutex_);
+        pending_log_text_.clear();
+    }
     debug_log_.store(false, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(exit_mutex_);
@@ -482,8 +554,19 @@ bool ClientEngine::OpenSessionSocket() {
     // --- handshake socket (also receives video) ---
     sock_ = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock_ < 0) { ReportSessionFailure("socket() failed"); return false; }
+    if (partial_wake_fd_ < 0) {
+        partial_wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    }
     int rcvbuf = 32 << 20;
     setsockopt(sock_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+#ifdef IP_MTU_DISCOVER
+    int pmtu = IP_PMTUDISC_DO;
+    setsockopt(sock_, IPPROTO_IP, IP_MTU_DISCOVER, &pmtu, sizeof(pmtu));
+#endif
+#ifdef SO_TIMESTAMPNS
+    int ts_on = 1;
+    setsockopt(sock_, SOL_SOCKET, SO_TIMESTAMPNS, &ts_on, sizeof(ts_on));
+#endif
     int ip_tos = 0xB8;
     setsockopt(sock_, IPPROTO_IP, IP_TOS, &ip_tos, sizeof(ip_tos));
     int so_prio = 6;
@@ -680,10 +763,13 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
         PumpVortexAudio();
         const double now = NowMs();
         if (now - last_send_ms >= 250.0) {
-            // Alternate 1472 B MTU probe (even) and unpadded hello (odd) so 1500 B LANs unlock
-            // 1436 B video payloads regardless of host startup delay while <1500 MTU tunnels
-            // still connect within 250 ms.
-            const size_t send_len = (hello_attempts % 2 == 0) ? kMtuProbeUdpPayload : hello_len;
+            // Tiered MTU probe: 2x 1472 B (full 1500 B Ethernet MTU), then 2x 1436 B (sub-1500
+            // PPPoE/WDS links), then alternate unpadded hello and 1472 B probe so a single random
+            // packet drop never locks a full-MTU LAN down to 1400 B.
+            static constexpr size_t kProbeSizes[4] = { kMtuProbeUdpPayload, kMtuProbeUdpPayload, 1436, 1436 };
+            const size_t send_len = (hello_attempts < 4)
+                ? kProbeSizes[hello_attempts]
+                : ((hello_attempts % 2 == 0) ? kMtuProbeUdpPayload : hello_len);
             sendto(sock_, hello, send_len, 0, (sockaddr*)&host, sizeof(host));
             hello_attempts++;
             last_send_ms = now;
@@ -730,6 +816,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                 }
                 // Bit 6 (0x40) marks jitter-buffer mode bit present (bit 5 = 0x20: smooth); legacy hosts default to smooth.
                 smooth_jitter_buffer_ = (extra_flags & 0x40u) != 0 ? ((extra_flags & 0x20u) != 0) : true;
+                low_latency_mode_.store(!smooth_jitter_buffer_, std::memory_order_relaxed);
                 jitter_ctrl_.SetSmoothMode(smooth_jitter_buffer_);
                 last_sharp_seq_ = 0;
                 got_reply = true;
@@ -844,6 +931,10 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     out_xr_lost = false;
     out_was_streaming = false;
     clean_bye_received_.store(false);
+    last_log_activity_ms_.store(0.0, std::memory_order_relaxed);
+    // Everything logged from here on belongs to this session, so the streamer can be sent
+    // just this session's lines instead of the whole accumulated history.
+    MarkSessionStart();
     session_return_to_lobby_ = return_to_lobby;
     ResetStreamSessionState();
 
@@ -1128,6 +1219,199 @@ void ClientEngine::RetireIncompleteAssemblerSlot(AssemblerSlot& slot, int requir
     slot.periph0_staged = false;
 }
 
+void ClientEngine::RequestPartialFrameFlush() {
+    partial_flush_requested_.store(true, std::memory_order_release);
+    if (partial_wake_fd_ >= 0) {
+        const uint64_t one = 1;
+        (void)write(partial_wake_fd_, &one, sizeof(one));
+    }
+}
+
+bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
+    if (layout_ != kLayoutFoveated || required_views != 4) return false;
+    const uint32_t cur_decoded = decoded_frame_.load(std::memory_order_relaxed);
+    {
+        // Snapshot the newest in-flight frame so repeat diagnostics can show exactly why a
+        // partial flush did or did not rescue it (focus completeness, periph contiguous prefix).
+        int newest = -1;
+        uint64_t newest_seq = 0;
+        for (int s = 0; s < kAssemblerSlots; ++s) {
+            const auto& sl = slots_[s];
+            if (sl.frame_index == UINT32_MAX || sl.completed || sl.frame_index == cur_decoded) continue;
+            if (newest < 0 || sl.seq_order > newest_seq) { newest = s; newest_seq = sl.seq_order; }
+        }
+        uint64_t packed = 0;
+        if (newest >= 0) {
+            const auto& sl = slots_[newest];
+            auto pct = [](uint32_t part, uint32_t total) -> uint64_t {
+                return total == 0 ? 0u : uint64_t(std::min<uint32_t>(100u, (part * 100u) / total));
+            };
+            auto view_pct = [&](int v, bool prefix) -> uint64_t {
+                if (sl.view_copied[v] || sl.views[v].IsComplete()) return 100u;
+                const uint32_t total = sl.views[v].FragmentCount();
+                return pct(prefix ? sl.views[v].ContiguousPrefixCount() : sl.views[v].received_count(), total);
+            };
+            packed = 1u | (view_pct(2, false) << 8) | (view_pct(3, false) << 16) |
+                     (view_pct(0, true) << 24) | (view_pct(1, true) << 32);
+        }
+        inflight_diag_.store(packed, std::memory_order_relaxed);
+    }
+    int best_idx = -1;
+    uint64_t best_seq = 0;
+    bool best_focus_only = false;
+    const bool allow_partial_focus = low_latency_mode_.load(std::memory_order_relaxed);
+    const bool can_focus_only = (xr_.supports_focus_layer() && have_decoded_frame_ &&
+                                 consec_focus_only_.load(std::memory_order_relaxed) < 2);
+    auto focus_prefix_usable = [&](const FrameAssembler& fa) -> bool {
+        if (!allow_partial_focus) return false;
+        const uint16_t total = fa.FragmentCount();
+        const uint16_t prefix = fa.ContiguousPrefixCount();
+        const uint16_t min_prefix = std::max<uint16_t>(2, uint16_t((uint32_t(total) * 35u + 99u) / 100u));
+        return total >= 2 && prefix >= min_prefix &&
+               fa.ContiguousPrefixBytes() > size_t(kFoveatedViewHeaderSize + 16);
+    };
+    for (int s = 0; s < kAssemblerSlots; ++s) {
+        const auto& sl = slots_[s];
+        if (sl.frame_index == UINT32_MAX || sl.completed || sl.frame_index == cur_decoded) continue;
+        // Focus L+R must be complete (Smooth), or carry a gap-free >= 35% coarse prefix (Low-Lat).
+        const bool foc2 = sl.view_copied[2] || sl.views[2].IsComplete() || focus_prefix_usable(sl.views[2]);
+        const bool foc3 = sl.view_copied[3] || sl.views[3].IsComplete() || focus_prefix_usable(sl.views[3]);
+        if (!foc2 || !foc3) continue;
+        // Each peripheral view must be complete OR have a gap-free coarse prefix (>= 10%,
+        // covering the LL base band); otherwise fall back to fresh Focus over stale Periphery.
+        bool periph_ok = true;
+        bool any_partial = (!sl.view_copied[2] && !sl.views[2].IsComplete()) ||
+                           (!sl.view_copied[3] && !sl.views[3].IsComplete());
+        for (int v = 0; v < 2; ++v) {
+            if (sl.view_copied[v] || sl.views[v].IsComplete()) continue;
+            const uint16_t total = sl.views[v].FragmentCount();
+            const uint16_t prefix = sl.views[v].ContiguousPrefixCount();
+            const uint16_t min_prefix = std::max<uint16_t>(2, uint16_t((uint32_t(total) * 10u + 99u) / 100u));
+            if (total < 2 || prefix < min_prefix ||
+                sl.views[v].ContiguousPrefixBytes() <= size_t(kFoveatedViewHeaderSize + 16)) {
+                periph_ok = false;
+                break;
+            }
+            any_partial = true;
+        }
+        const bool focus_only_candidate = (!periph_ok && can_focus_only);
+        if ((!periph_ok || !any_partial) && !focus_only_candidate) continue;
+        // Prefer a slot with partial periphery over a focus-only slot, or the newest slot of the same kind.
+        if (best_idx < 0 ||
+            (!focus_only_candidate && best_focus_only) ||
+            (focus_only_candidate == best_focus_only && sl.seq_order > best_seq)) {
+            best_idx = s;
+            best_seq = sl.seq_order;
+            best_focus_only = focus_only_candidate;
+        }
+    }
+    if (best_idx < 0) return false;
+
+    AssemblerSlot& slot = slots_[best_idx];
+    auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
+
+    // Extract complete views and trimmed contiguous prefixes for partial views
+    // (or Focus L+R only when presenting fresh Focus over the previous frame's Periphery).
+    const int start_extract = best_focus_only ? 2 : 0;
+    if (best_focus_only) {
+        slot.staged.view_bytes[0] = 0;
+        slot.staged.view_bytes[1] = 0;
+    }
+    const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+    for (int k = start_extract; k < required_views; ++k) {
+        if (slot.view_copied[k]) continue;
+        if (slot.views[k].IsComplete()) {
+            size_t taken_bytes = 0;
+            if (slot.views[k].TakeContiguous(slot.staged.views[k], taken_bytes)) {
+                slot.staged.view_bytes[k] = taken_bytes;
+            } else {
+                const size_t n = slot.views[k].ReceivedBytes();
+                slot.staged.views[k].resize(n);
+                slot.views[k].CopyTo(slot.staged.views[k].data());
+                slot.staged.view_bytes[k] = n;
+            }
+            slot.view_copied[k] = true;
+        } else {
+            const size_t raw_bytes = slot.views[k].ContiguousPrefixBytes();
+            if (raw_bytes <= size_t(kFoveatedViewHeaderSize + 16)) return false;
+            slot.staged.views[k].resize(raw_bytes);
+            size_t copied = 0;
+            if (!slot.views[k].CopyContiguousPrefix(slot.staged.views[k].data(), copied) ||
+                copied <= size_t(kFoveatedViewHeaderSize + 16)) {
+                return false;
+            }
+            // Never partial-flush across a resolution or chroma resize.
+            const uint16_t vw = read_u16(slot.staged.views[k].data() + 8);
+            const uint16_t raw_vh = read_u16(slot.staged.views[k].data() + 10);
+            const uint16_t vh = raw_vh & kCodedHeightMask;
+            if (k < 2) {
+                if (vw != periph_w_ || vh != periph_h_) return false;
+            } else {
+                const bool v444 = (raw_vh & kCodedHeightChroma444Flag) != 0;
+                if (vw != focus_w_ || vh != focus_h_ || v444 != cur_444) return false;
+            }
+            const size_t trimmed = TrimPyrowaveBitstreamToCompleteBlocks(
+                slot.staged.views[k].data() + kFoveatedViewHeaderSize,
+                copied - size_t(kFoveatedViewHeaderSize));
+            if (trimmed < 16) return false;
+            slot.staged.view_bytes[k] = size_t(kFoveatedViewHeaderSize) + trimmed;
+            slot.view_copied[k] = true;
+        }
+    }
+
+    slot.completed = true;
+    slot.focus_staged = false;
+    slot.periph0_staged = false;
+    retired_frames_.Add(slot.frame_index);
+
+    ReadyFrame rf = std::move(slot.staged);
+    rf.frame_index = slot.frame_index;
+    rf.ready_ms = NowMs();
+    rf.is_partial = true;
+    rf.focus_only = best_focus_only;
+    rf.rx_span_ms = (slot.first_pkt_ms > 0.0 && rf.ready_ms >= slot.first_pkt_ms)
+        ? (rf.ready_ms - slot.first_pkt_ms) : 0.0;
+    rf.rx_focus_ms = (slot.focus_ready_ms > 0.0 && slot.first_pkt_ms > 0.0 && slot.focus_ready_ms >= slot.first_pkt_ms)
+        ? (slot.focus_ready_ms - slot.first_pkt_ms) : rf.rx_span_ms;
+    rf.pkt_gap_max_ms = slot.max_pkt_gap_ms;
+    rf.fec_repairs = slot.fec_repairs;
+    size_t sum_bytes = 0;
+    for (int k = 0; k < required_views; ++k) sum_bytes += rf.view_bytes[k];
+    rf.frame_kb = uint32_t((sum_bytes + 512) / 1024);
+    for (int k = 0; k < required_views; ++k) {
+        slot.staged.view_bytes[k] = 0;
+        slot.view_copied[k] = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(ready_mutex_);
+        if (!ready_pool_.empty()) {
+            slot.staged = std::move(ready_pool_.front());
+            ready_pool_.pop_front();
+            for (int k = 0; k < required_views; ++k) slot.staged.view_bytes[k] = 0;
+        }
+        while (ready_queue_.size() >= 2) {
+            ReadyFrame evicted = std::move(ready_queue_.front());
+            ready_queue_.pop_front();
+            if (ready_pool_.size() < 4) ready_pool_.push_back(std::move(evicted));
+            frames_skipped_newer_++;
+        }
+        ready_queue_.push_back(std::move(rf));
+        if (pending_focus_.valid && pending_focus_.frame_index == rf.frame_index) {
+            pending_focus_.valid = false;
+        }
+        if (pending_periph0_.valid && pending_periph0_.frame_index == rf.frame_index) {
+            pending_periph0_.valid = false;
+        }
+    }
+    partial_decodes_.fetch_add(1, std::memory_order_relaxed);
+    if (best_focus_only) {
+        focus_only_decodes_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ready_cv_.notify_one();
+    decode_worker_.NotifyReadyFrame();
+    return true;
+}
+
 void ClientEngine::ReceiveLoop() {
     if (setpriority(PRIO_PROCESS, 0, -4) != 0) {
         CLOG("rx: setpriority(-4) failed: %s (%d)", std::strerror(errno), errno);
@@ -1141,6 +1425,10 @@ void ClientEngine::ReceiveLoop() {
     sockaddr_in rx_addrs[kRxBatch]{};
     iovec rx_iov[kRxBatch]{};
     mmsghdr rx_msgs[kRxBatch]{};
+#ifdef SCM_TIMESTAMPNS
+    constexpr size_t kRxCtlSpace = CMSG_SPACE(sizeof(timespec));
+    alignas(cmsghdr) uint8_t rx_ctl[kRxBatch][kRxCtlSpace]{};
+#endif
     for (int b = 0; b < kRxBatch; b++) {
         rx_iov[b].iov_base = rx_slab.data() + (size_t)b * kDatagramBufSize;
         rx_iov[b].iov_len = kDatagramBufSize;
@@ -1148,26 +1436,66 @@ void ClientEngine::ReceiveLoop() {
         rx_msgs[b].msg_hdr.msg_namelen = sizeof(sockaddr_in);
         rx_msgs[b].msg_hdr.msg_iov = &rx_iov[b];
         rx_msgs[b].msg_hdr.msg_iovlen = 1;
+#ifdef SCM_TIMESTAMPNS
+        rx_msgs[b].msg_hdr.msg_control = rx_ctl[b];
+        rx_msgs[b].msg_hdr.msg_controllen = kRxCtlSpace;
+#endif
     }
 
     while (!stop_requested_.load() && running_.load()) {
-        pollfd pfd{sock_, POLLIN, 0};
-        if (poll(&pfd, 1, 20) <= 0) continue;
+        pollfd pfds[2] = {
+            {sock_, POLLIN, 0},
+            {partial_wake_fd_, POLLIN, 0},
+        };
+        const nfds_t nfds = (partial_wake_fd_ >= 0) ? 2 : 1;
+        const int pr = poll(pfds, nfds, 20);
+        if (pr <= 0) continue;
 
+        if (nfds == 2 && (pfds[1].revents & POLLIN) != 0) {
+            uint64_t val = 0;
+            while (read(partial_wake_fd_, &val, sizeof(val)) > 0) {}
+        }
+
+        if ((pfds[0].revents & POLLIN) != 0) {
         for (int drained = 0; drained < 2048; ) {
             if (stop_requested_.load() || !running_.load()) return;
 
             for (int b = 0; b < kRxBatch; b++) {
                 rx_msgs[b].msg_hdr.msg_namelen = sizeof(sockaddr_in);
+#ifdef SCM_TIMESTAMPNS
+                rx_msgs[b].msg_hdr.msg_control = rx_ctl[b];
+                rx_msgs[b].msg_hdr.msg_controllen = kRxCtlSpace;
+#endif
             }
             const int got = recvmmsg(sock_, rx_msgs, kRxBatch, MSG_DONTWAIT, nullptr);
             if (got <= 0) break;
             drained += got;
+#ifdef SCM_TIMESTAMPNS
+            timespec batch_u_ts{};
+            clock_gettime(CLOCK_REALTIME, &batch_u_ts);
+            const int64_t batch_u_rt_ns = int64_t(batch_u_ts.tv_sec) * 1000000000LL + int64_t(batch_u_ts.tv_nsec);
+#endif
 
             for (int m = 0; m < got; m++) {
                 if (stop_requested_.load() || !running_.load()) return;
                 const ssize_t n = (ssize_t)rx_msgs[m].msg_len;
                 if (n <= 0) continue;
+                int64_t pkt_k_rt_ns = 0;
+                bool pkt_has_k = false;
+#ifdef SCM_TIMESTAMPNS
+                for (cmsghdr* c = CMSG_FIRSTHDR(&rx_msgs[m].msg_hdr); c != nullptr;
+                     c = CMSG_NXTHDR(&rx_msgs[m].msg_hdr, c)) {
+                    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
+                        c->cmsg_len >= CMSG_LEN(sizeof(timespec))) {
+                        timespec kts{};
+                        memcpy(&kts, CMSG_DATA(c), sizeof(kts));
+                        pkt_k_rt_ns = int64_t(kts.tv_sec) * 1000000000LL + int64_t(kts.tv_nsec);
+                        pkt_has_k = true;
+                        break;
+                    }
+                }
+                host_lag_.Record(pkt_has_k, pkt_has_k ? (batch_u_rt_ns - pkt_k_rt_ns) : 0);
+#endif
                 rx_last_any_ms_.store(NowMs(), std::memory_order_relaxed);
                 const uint8_t* buffer = rx_slab.data() + (size_t)m * kDatagramBufSize;
                 const sockaddr_in& from = rx_addrs[m];
@@ -1197,6 +1525,10 @@ void ClientEngine::ReceiveLoop() {
                         ApplyRemoteLogLevel(plaintext[4] != 0, plaintext[5]);
                     } else if (plaintext_len >= 6 && memcmp(plaintext, "SHRP", 4) == 0) {
                         ApplyRemoteSharpnessOptions(plaintext[4], plaintext[5]);
+                    } else if (plaintext_len >= 8 && memcmp(plaintext, "LOGR", 4) == 0) {
+                        HandleLogRequest(plaintext, plaintext_len);
+                    } else if (plaintext_len >= 8 && memcmp(plaintext, "CLAK", 4) == 0) {
+                        HandleLogAck(plaintext, plaintext_len);
                     } else if (plaintext_len >= 72 && memcmp(plaintext, "STAT", 4) == 0) {
                         hud_.OnRemoteStatPacket(plaintext, plaintext_len, presenter_);
                         ApplyRemoteLogLevel((plaintext[18] & (1u << 4)) != 0, plaintext[23]);
@@ -1242,11 +1574,19 @@ void ClientEngine::ReceiveLoop() {
                             const double prev = ping_rtt_ms_.load(std::memory_order_relaxed);
                             const double ema = (prev <= 0.0) ? rtt : (prev * 0.75 + rtt * 0.25);
                             ping_rtt_ms_.store(ema, std::memory_order_relaxed);
-                            const double cur_min = ping_min_rtt_ms_.load(std::memory_order_relaxed);
-                            const double next_min = (cur_min <= 0.0 || rtt < cur_min)
-                                ? rtt
-                                : (cur_min + std::min(0.03, (rtt - cur_min) * 0.01));
-                            ping_min_rtt_ms_.store(next_min, std::memory_order_relaxed);
+                            // W2: Avoid seeding ping floor during lobby->stream startup burst (first 2 s),
+                            // snap down immediately on any lower sample, and creep upward gently only when
+                            // samples sit persistently above the floor so unloaded path RTT stays honest.
+                            const double started_ms = stream_started_ms_.load(std::memory_order_relaxed);
+                            if (started_ms > 0.0 && (NowMs() - started_ms) >= 2000.0) {
+                                const double cur_min = ping_min_rtt_ms_.load(std::memory_order_relaxed);
+                                const double next_min = (cur_min <= 0.0 || rtt < cur_min)
+                                    ? rtt
+                                    : (rtt > cur_min + 0.5
+                                        ? (cur_min + std::min(0.015, (rtt - cur_min) * 0.005))
+                                        : cur_min);
+                                ping_min_rtt_ms_.store(next_min, std::memory_order_relaxed);
+                            }
                         }
                     }
                 }
@@ -1310,7 +1650,15 @@ void ClientEngine::ReceiveLoop() {
                 rx_retired_skips_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            rx_last_frame_idx_.store(header.frame_index, std::memory_order_relaxed);
+            {
+                const uint32_t cur_dec = decoded_frame_.load(std::memory_order_relaxed);
+                const uint32_t hdr_id = header.frame_index & 0x00FFFFFFu;
+                const uint32_t dec_id = cur_dec & 0x00FFFFFFu;
+                const int32_t delta = int32_t((hdr_id - dec_id) << 8) >> 8;
+                if (cur_dec == UINT32_MAX || (delta >= -64 && delta <= 64)) {
+                    rx_last_frame_idx_.store(header.frame_index, std::memory_order_relaxed);
+                }
+            }
 
             size_t plaintext_len = 0;
             uint8_t stack_plaintext[kMaxPayloadSize];
@@ -1372,6 +1720,7 @@ void ClientEngine::ReceiveLoop() {
                 slots_[best].first_focus_pkt_ms = (layout_ == kLayoutFoveated && v >= 2) ? pkt_now_ms : 0.0;
                 slots_[best].first_periph_pkt_ms = (layout_ == kLayoutFoveated && v < 2) ? pkt_now_ms : 0.0;
                 slots_[best].last_pkt_ms = pkt_now_ms;
+                slots_[best].last_pkt_k_ns = pkt_has_k ? pkt_k_rt_ns : 0;
                 slots_[best].focus_ready_ms = 0.0;
                 slots_[best].max_pkt_gap_ms = 0.0;
                 slots_[best].fec_repairs = 0;
@@ -1387,13 +1736,24 @@ void ClientEngine::ReceiveLoop() {
                         slots_[slot_idx].first_periph_pkt_ms = pkt_now_ms;
                     }
                 }
-                if (slots_[slot_idx].last_pkt_ms > 0.0 && pkt_now_ms > slots_[slot_idx].last_pkt_ms) {
-                    const double pkt_gap = pkt_now_ms - slots_[slot_idx].last_pkt_ms;
+                double pkt_gap = -1.0;
+                if (pkt_has_k && slots_[slot_idx].last_pkt_k_ns > 0 && pkt_k_rt_ns > slots_[slot_idx].last_pkt_k_ns) {
+                    pkt_gap = double(pkt_k_rt_ns - slots_[slot_idx].last_pkt_k_ns) * 1e-6;
+                } else if (slots_[slot_idx].last_pkt_ms > 0.0 && pkt_now_ms > slots_[slot_idx].last_pkt_ms) {
+                    pkt_gap = pkt_now_ms - slots_[slot_idx].last_pkt_ms;
+                }
+                if (pkt_gap > 0.0) {
                     if (pkt_gap > slots_[slot_idx].max_pkt_gap_ms) {
                         slots_[slot_idx].max_pkt_gap_ms = pkt_gap;
                     }
+                    const double p_ms = wifi_period_ms_.load(std::memory_order_relaxed);
+                    if (pkt_gap >= 4.0) wifi_gap_hist_[0].fetch_add(1, std::memory_order_relaxed);
+                    if (pkt_gap >= p_ms * 0.58) wifi_gap_hist_[1].fetch_add(1, std::memory_order_relaxed);
+                    if (pkt_gap >= p_ms * 0.72) wifi_gap_hist_[2].fetch_add(1, std::memory_order_relaxed);
+                    if (pkt_gap >= p_ms) wifi_gap_hist_[3].fetch_add(1, std::memory_order_relaxed);
                 }
                 slots_[slot_idx].last_pkt_ms = pkt_now_ms;
+                if (pkt_has_k) slots_[slot_idx].last_pkt_k_ns = pkt_k_rt_ns;
                 if (slots_[slot_idx].views[v].fragment_count() == 0) {
                     slots_[slot_idx].views[v].Reset(header.frame_index, header.fragment_count, view_fec_group);
                     slots_[slot_idx].view_copied[v] = false;
@@ -1509,6 +1869,9 @@ void ClientEngine::ReceiveLoop() {
                 ReadyFrame rf = std::move(slot.staged);
                 rf.frame_index = slot.frame_index;
                 rf.ready_ms = NowMs();
+                last_frame_complete_ms_.store(rf.ready_ms, std::memory_order_relaxed);
+                rf.is_partial = false;
+                rf.focus_only = false;
                 if (layout_ == kLayoutFoveated && slot.focus_ready_ms > 0.0 &&
                     slot.first_focus_pkt_ms > 0.0 && slot.first_periph_pkt_ms > 0.0 &&
                     rf.ready_ms >= slot.first_periph_pkt_ms &&
@@ -1564,6 +1927,10 @@ void ClientEngine::ReceiveLoop() {
                 decode_worker_.NotifyReadyFrame();
             }
             }
+        }
+        }
+        if (partial_flush_requested_.exchange(false, std::memory_order_acq_rel)) {
+            TryFlushPartialFrameLocked(required_views);
         }
     }
 }
@@ -1630,6 +1997,15 @@ bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t s
     out_meta.pkt_gap_max_ms = front.pkt_gap_max_ms;
     out_meta.fec_repairs = front.fec_repairs;
     out_meta.frame_kb = front.frame_kb;
+    out_meta.focus_only = front.focus_only;
+    decode_view_is_partial_ = front.is_partial;
+    if (front.focus_only && required_views == 4) {
+        focus_decode_is_partial_ = front.is_partial;
+        for (int f = 0; f < 2; ++f) {
+            focus_decode_views_[f].swap(front.views[2 + f]);
+            focus_decode_view_bytes_[f] = front.view_bytes[2 + f];
+        }
+    }
     for (int v = 0; v < required_views; v++) {
         decode_views_[v].swap(front.views[v]);
         decode_view_bytes_[v] = front.view_bytes[v];
@@ -1647,6 +2023,7 @@ bool ClientEngine::PickPendingFocus(uint32_t& out_frame_index, double& out_focus
     }
     out_frame_index = pending_focus_.frame_index;
     out_focus_ready_ms = pending_focus_.focus_ready_ms;
+    focus_decode_is_partial_ = false;
     for (int f = 0; f < 2; ++f) {
         focus_decode_views_[f].swap(pending_focus_.views[f]);
         focus_decode_view_bytes_[f] = pending_focus_.view_bytes[f];
@@ -1749,9 +2126,22 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
         }
         pyrowave_decoder_clear(decoders_[v]);
         const pyrowave_result pushed = pyrowave_decoder_push_packet(decoders_[v], ptr, len);
-        if (pushed != PYROWAVE_SUCCESS ||
-            !pyrowave_decoder_decode_is_ready(decoders_[v], /*allow_partial_frame=*/true)) {
-            CLOG("view %d push/ready failed (%d) for frame %u (%zu bytes)", v, (int)pushed, frame_index, len);
+        const bool partial_periph = (decode_view_is_partial_ && !use_focus_staging && !use_periph0_staging &&
+                                     layout_ == kLayoutFoveated && v < 2);
+        const bool partial_focus = (layout_ == kLayoutFoveated && v >= 2 &&
+                                    (use_focus_staging ? focus_decode_is_partial_ : decode_view_is_partial_));
+        const bool is_ready = partial_periph
+            ? pyrowave_decoder_decode_is_ready_with_sideband(
+                  decoders_[v], /*allow_partial_frame=*/true,
+                  /*num_pristine_bands=*/0, /*minimum_packet_ratio=*/0.02f, nullptr, 0)
+            : (partial_focus
+                ? pyrowave_decoder_decode_is_ready_with_sideband(
+                      decoders_[v], /*allow_partial_frame=*/true,
+                      /*num_pristine_bands=*/0, /*minimum_packet_ratio=*/0.05f, nullptr, 0)
+                : pyrowave_decoder_decode_is_ready(decoders_[v], /*allow_partial_frame=*/true));
+        if (pushed != PYROWAVE_SUCCESS || !is_ready) {
+            CLOG("view %d push/ready failed (%d, partial=%d/%d) for frame %u (%zu bytes)",
+                 v, (int)pushed, partial_periph ? 1 : 0, partial_focus ? 1 : 0, frame_index, len);
             return false;
         }
     }
@@ -1802,8 +2192,148 @@ void ClientEngine::ApplyRemoteLogLevel(bool debug, uint8_t seq) {
     }
 }
 
-void ClientEngine::ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {
-    if (seq == 0 || seq == last_sharp_seq_) return;
+void ClientEngine::HandleLogRequest(const uint8_t* payload, size_t len) {
+    if (len < 8) return;
+    last_log_activity_ms_.store(NowMs(), std::memory_order_relaxed);
+    const uint8_t seq = payload[4];
+    if (seq == 0 || seq == last_log_request_seq_) return;
+    last_log_request_seq_ = seq;
+
+    uint16_t max_kb = 0;
+    std::memcpy(&max_kb, payload + 6, 2);
+    const size_t max_bytes = (size_t)max_kb * 1024u;
+
+    std::string text = ReadLogSinceSessionStart(max_bytes);
+    if (text.empty()) {
+        CLOG("log request %u: nothing to send (no log file attached)", (unsigned)seq);
+        return;
+    }
+
+    const size_t chunk_count = (text.size() + kLogChunkBytes - 1) / kLogChunkBytes;
+    if (chunk_count == 0 || chunk_count > 0xFFFFu) {
+        CLOG("log request %u: %zu bytes does not fit in a chunk sequence", (unsigned)seq, text.size());
+        return;
+    }
+
+    const size_t total_bytes = text.size();
+    {
+        std::lock_guard<std::mutex> lk(pending_log_mutex_);
+        pending_log_text_ = std::move(text);
+    }
+    pending_log_total_.store((uint32_t)total_bytes, std::memory_order_relaxed);
+    pending_log_chunk_count_.store((uint16_t)chunk_count, std::memory_order_relaxed);
+    pending_log_next_chunk_.store(0, std::memory_order_relaxed);
+    pending_log_attempt_.store(0, std::memory_order_relaxed);
+    pending_log_next_send_ms_.store(0.0, std::memory_order_relaxed);
+    last_log_activity_ms_.store(NowMs(), std::memory_order_relaxed);
+    pending_log_seq_.store(seq, std::memory_order_release);
+
+    CLOG("log request %u: sending %zu bytes in %zu chunks", (unsigned)seq,
+         total_bytes, chunk_count);
+}
+
+void ClientEngine::HandleLogAck(const uint8_t* payload, size_t len) {
+    if (len < 8) return;
+    const uint8_t seq = payload[4];
+    if (seq == 0 || seq != pending_log_seq_.load(std::memory_order_acquire)) return;
+
+    uint16_t next = 0;
+    std::memcpy(&next, payload + 6, 2);
+    const uint16_t count = pending_log_chunk_count_.load(std::memory_order_relaxed);
+    if (next >= count) return;
+
+    // The streamer only asks for an index it is missing, so rewind to it. A duplicate ack
+    // for an index already sent is harmless: the streamer drops the repeat.
+    pending_log_next_chunk_.store(next, std::memory_order_relaxed);
+    pending_log_attempt_.store(payload[5], std::memory_order_relaxed);
+    pending_log_next_send_ms_.store(0.0, std::memory_order_relaxed);
+    last_log_activity_ms_.store(NowMs(), std::memory_order_relaxed);
+}
+
+void ClientEngine::ServicePendingLogRequest() {
+    const uint8_t seq = pending_log_seq_.load(std::memory_order_acquire);
+    if (seq == 0) return;
+
+    const uint16_t count = pending_log_chunk_count_.load(std::memory_order_relaxed);
+    const uint32_t total = pending_log_total_.load(std::memory_order_relaxed);
+
+    // Credit-based 1 chunk/ms pacing: a display frame arriving ~12.5 ms after the last one
+    // drains the ~12 chunks that are now due (capped at kLogChunksPerService) rather than
+    // sending only 1 chunk per display frame.
+    const double now = NowMs();
+    double due = pending_log_next_send_ms_.load(std::memory_order_relaxed);
+    if (due <= 0.0 || (now - due) > double(kLogChunksPerService)) {
+        due = now;
+    }
+    bool sent_any = false;
+    for (int sent = 0; sent < kLogChunksPerService; ++sent) {
+        const uint16_t index = pending_log_next_chunk_.load(std::memory_order_relaxed);
+        if (index >= count) {
+            pending_log_seq_.store(0, std::memory_order_release);
+            last_log_activity_ms_.store(now, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            pending_log_text_.clear();
+            return;
+        }
+        if (now < due) break;
+        due += 1.0;
+
+        SendLogChunk(seq, index, count, total);
+        pending_log_next_chunk_.store((uint16_t)(index + 1), std::memory_order_relaxed);
+        sent_any = true;
+    }
+    pending_log_next_send_ms_.store(due, std::memory_order_relaxed);
+    if (sent_any) {
+        last_log_activity_ms_.store(now, std::memory_order_relaxed);
+    }
+}
+
+void ClientEngine::SendLogChunk(uint8_t request_seq, uint16_t index, uint16_t count, uint32_t total) {
+    if (sock_ < 0 || !video_peer_known_.load()) return;
+
+    size_t offset = 0;
+    size_t length = 0;
+    {
+        std::lock_guard<std::mutex> lk(pending_log_mutex_);
+        offset = (size_t)index * kLogChunkBytes;
+        if (offset >= pending_log_text_.size()) return;
+        length = std::min((size_t)kLogChunkBytes, pending_log_text_.size() - offset);
+    }
+
+    uint8_t plain[kLogChunkHeaderSize + kLogChunkBytes];
+    std::memcpy(plain, "CLOG", 4);
+    plain[4] = request_seq;
+    plain[5] = 0;
+    std::memcpy(plain + 6, &index, 2);
+    std::memcpy(plain + 8, &count, 2);
+    std::memcpy(plain + 10, &total, 4);
+    {
+        std::lock_guard<std::mutex> lk(pending_log_mutex_);
+        std::memcpy(plain + kLogChunkHeaderSize, pending_log_text_.data() + offset, length);
+    }
+
+    SendControlPayload(plain, kLogChunkHeaderSize + length);
+}
+
+void ClientEngine::SendControlPayload(const uint8_t* payload, size_t len) {
+    if (sock_ < 0 || !video_peer_known_.load()) return;
+    if (len > kMaxPayloadSize) return;
+
+    DatagramHeader hdr{};
+    hdr.version = kProtocolVersion;
+    hdr.channel = Channel::Control;
+    hdr.flags = 0;
+    hdr.session_id = kSessionId;
+    hdr.sequence = control_tx_seq_++;
+    hdr.frame_index = hdr.sequence;
+
+    std::vector<uint8_t> dgram(kDatagramHeaderSize + len + kTagSize);
+    hdr.WriteTo(dgram.data());
+    ProtectDatagram(keys_, hdr, payload, len, dgram.data() + kDatagramHeaderSize);
+    sendto(sock_, dgram.data(), dgram.size(), 0, (const sockaddr*)&peer_, sizeof(peer_));
+}
+
+void ClientEngine::ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {    if (seq == 0 || seq == last_sharp_seq_) return;
     last_sharp_seq_ = seq;
     const bool comp = (flags & 0x01u) != 0;
     const bool luma = (flags & 0x02u) != 0;
@@ -1812,11 +2342,14 @@ void ClientEngine::ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {
         const bool smooth = (flags & 0x08u) != 0;
         if (smooth != smooth_jitter_buffer_) {
             smooth_jitter_buffer_ = smooth;
+            low_latency_mode_.store(!smooth, std::memory_order_relaxed);
             jitter_ctrl_.SetSmoothMode(smooth);
+            const bool forced_rel = jitter_ctrl_.ConsumeJustDisabled();
             ready_keep_depth_.store(jitter_ctrl_.target_extra_depth + 1, std::memory_order_relaxed);
             decode_worker_.SetTargetQueueDepth(jitter_ctrl_.target_extra_depth + 1, /*prime_if_expanded=*/false);
-            CLOG("jitter-buf (live): mode=%s (depth=%d)",
-                 smooth ? "smooth" : "low-latency", jitter_ctrl_.target_extra_depth);
+            CLOG("jitter-buf (live): mode=%s (depth=%d%s)",
+                 smooth ? "smooth" : "low-latency", jitter_ctrl_.target_extra_depth,
+                 forced_rel ? ", forced release" : "");
         }
     }
     compositor_filter_ = comp;
@@ -2470,6 +3003,9 @@ HudRuntimeInputs ClientEngine::BuildHudInputs() const {
     in.rt_fps = rt_fps_;
     in.rt_present_fps = rt_present_fps_;
     in.rt_repeat_percent = rt_repeat_percent_;
+    in.rt_repeat_link_percent = rt_repeat_link_percent_;
+    in.rt_repeat_pc_percent = rt_repeat_pc_percent_;
+    in.rt_repeat_load_percent = rt_repeat_load_percent_;
     in.rt_frames_dropped = rt_frames_dropped_;
     in.rt_decode_ms = rt_decode_ms_;
     in.xr_refresh_hz = xr_.refresh_hz();
@@ -2478,6 +3014,7 @@ HudRuntimeInputs ClientEngine::BuildHudInputs() const {
     in.chroma444 = chroma444_;
     in.wifi_freq_mhz = wifi_freq_mhz_.load(std::memory_order_relaxed);
     in.wifi_link_mbps = wifi_link_mbps_.load(std::memory_order_relaxed);
+    in.wifi_rssi_dbm = wifi_rssi_dbm_.load(std::memory_order_relaxed);
     in.ping_rtt_ms = ping_rtt_ms_.load(std::memory_order_relaxed);
     in.ping_min_rtt_ms = ping_min_rtt_ms_.load(std::memory_order_relaxed);
     in.pose_rtt_mean_ms = pose_rtt_count_ > 0
@@ -2549,8 +3086,13 @@ void ClientEngine::SendSessionPingsAndFeedback() {
                         float(presenter_.gpu_decode_ms()),
                         float(ping_min_rtt_ms_.load(std::memory_order_relaxed)));
 
-    // Send 2 Hz lightweight Ping probe to measure true Wi-Fi round-trip time for Networking latency.
-    if (last_ping_ms_ <= 0.0 || fb_now - last_ping_ms_ >= 500.0) {
+    // W3: Send 2 Hz lightweight Ping probe preferably inside the post-frame idle window (within 2.5 ms
+    // of a frame completing) so probes measure unloaded path RTT instead of AP burst serialization,
+    // with a 750 ms fallback deadline when the stream is idle or paused.
+    const double since_ping_ms = (last_ping_ms_ > 0.0) ? (fb_now - last_ping_ms_) : 1e9;
+    const double last_fc_ms = last_frame_complete_ms_.load(std::memory_order_relaxed);
+    const bool in_idle_window = (last_fc_ms > 0.0 && fb_now >= last_fc_ms && (fb_now - last_fc_ms) <= 2.5);
+    if (last_ping_ms_ <= 0.0 || (since_ping_ms >= 500.0 && (in_idle_window || since_ping_ms >= 750.0))) {
         if (sock_ >= 0) {
             last_ping_ms_ = fb_now;
             const uint64_t now_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2641,20 +3183,43 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     const double vid_age_ms = (last_vid > 0.0) ? std::max(0.0, NowMs() - last_vid) : -1.0;
     const bool wait_eligible = IsPostWakeGraceEligible(
         has_ready_queued, vid_age_ms, wait_period_ms,
-        decoded_frame_ == UINT32_MAX || rx_last != decoded_frame_, current_repeat_run_);
+        decoded_frame_ == UINT32_MAX || rx_last != decoded_frame_, current_repeat_run_,
+        /*prev_lead_nonneg=*/last_decode_lead_ms_ >= 0.0,
+        /*extra_buffer_frames=*/jitter_ctrl_.target_extra_depth);
     double spare_ms = 0.0;
+    double spare_raw_ms = 0.0;
     const double grace_wait_ms = ComputePostWakeGraceMs(
-        wait_period_ms, s_ref, post_gpu_ms, wait_eligible, &spare_ms);
+        wait_period_ms, s_ref, post_gpu_ms, wait_eligible, &spare_ms, &spare_raw_ms);
+    last_spare_raw_ms_ = spare_raw_ms;
+    last_grace_cap_ms_ = spare_ms;
     const double slack_headroom = std::clamp(wait_period_ms * 0.08, 0.6, 1.1);
     double picked_decode_wall_ms = 0.0;
     double picked_decode_done_ms = 0.0;
     double picked_rx_span_ms = 0.0;
     double picked_pkt_gap_max_ms = 0.0;
     bool planned_hold = false;
-    if (decode_worker_.TryConsume(df, presenter_, grace_wait_ms,
-                                  &repeat_in_flight, &repeat_in_flight_age_ms,
-                                  /*allow_near_miss_wait=*/wait_eligible, &consume_waited,
-                                  slack_headroom, wait_period_ms, &planned_hold)) {
+    const bool allow_partial_deadline = (layout_ == kLayoutFoveated && have_decoded_frame_);
+    const double partial_budget_ms = (allow_partial_deadline && grace_wait_ms > 2.2)
+        ? std::clamp(spare_ms * 0.25, 1.2, wait_period_ms * 0.20)
+        : 0.0;
+    const double primary_grace_ms = std::max(0.0, grace_wait_ms - partial_budget_ms);
+    bool consumed = decode_worker_.TryConsume(df, presenter_, primary_grace_ms,
+                                              &repeat_in_flight, &repeat_in_flight_age_ms,
+                                              /*allow_near_miss_wait=*/wait_eligible, &consume_waited,
+                                              slack_headroom, wait_period_ms, &planned_hold);
+    if (!consumed && allow_partial_deadline && !planned_hold && !repeat_in_flight) {
+        const double fallback_wait_ms = (partial_budget_ms > 0.0)
+            ? partial_budget_ms
+            : std::min(1.6, std::max(1.0, spare_ms));
+        RequestPartialFrameFlush();
+        bool partial_waited = false;
+        consumed = decode_worker_.TryConsume(df, presenter_, fallback_wait_ms,
+                                             &repeat_in_flight, &repeat_in_flight_age_ms,
+                                             /*allow_near_miss_wait=*/true, &partial_waited,
+                                             slack_headroom, wait_period_ms, &planned_hold);
+        if (partial_waited) consume_waited = true;
+    }
+    if (consumed) {
         natural_wake_slack_ms_ = UpdateNaturalWakeSlackMs(
             natural_wake_slack_ms_, s_cur, wait_period_ms, consume_waited);
         out_new_frame = true;
@@ -2690,6 +3255,12 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         }
         out_frame_index = df.frame_index;
         displayed_pose_id_ = df.pose_id;
+        if (!df.focus_only) {
+            periph_pose_id_ = df.pose_id;
+            consec_focus_only_.store(0, std::memory_order_relaxed);
+        } else {
+            consec_focus_only_.fetch_add(1, std::memory_order_relaxed);
+        }
         out_picked_ready_ms = df.ready_ms;
         out_push_ms = df.push_ms;
         out_prep_ms = df.prep_ms;
@@ -2702,7 +3273,7 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             stats_.frames_decoded = rt_frames_decoded_;
             stats_.decode_ms = rt_decode_ms_;
         }
-        presenter_.SetActiveFrame(df.plane_slot, df.has_focus_rects ? df.focus_rects : nullptr);
+        presenter_.SetActiveFrame(df.plane_slot, df.has_focus_rects ? df.focus_rects : nullptr, df.focus_only);
         const double begin_start = NowMs();
         out_cmd = presenter_.Begin(/*preserve_decode_timing=*/true);
         out_prep_ms += (NowMs() - begin_start);
@@ -2723,10 +3294,22 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             }
             return false;
         }
-        rt_frames_repeated_++;
+        const bool stream_silent = (vid_age_ms > 150.0);
+        const uint64_t ifd_now = inflight_diag_.load(std::memory_order_relaxed);
+        const RepeatCause rep_cause = ClassifyRepeatCause(
+            repeat_in_flight, (ifd_now & 1u) != 0, vid_age_ms, wait_period_ms, current_repeat_run_);
+        last_repeat_cause_ = rep_cause;
+        if (!planned_hold) {
+            if (rep_cause == RepeatCause::Link) repeat_link_++;
+            else if (rep_cause == RepeatCause::Pc) repeat_pc_++;
+            else repeat_load_++;
+        }
+        if (!stream_silent) {
+            rt_frames_repeated_++;
+        }
         natural_wake_slack_ms_ = UpdateNaturalWakeSlackMs(
             natural_wake_slack_ms_, s_cur, wait_period_ms, consume_waited);
-        if (!planned_hold) {
+        if (!planned_hold && !stream_silent) {
             if (repeat_in_flight) {
                 repeat_decoding_++;
                 repeat_in_flight_age_sum_ms_ += repeat_in_flight_age_ms;
@@ -2735,8 +3318,12 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             } else {
                 repeat_no_frame_++;
             }
-            if (wait_eligible) {
+            // Only engage buf=1 on link-scale repeat bursts (vid_age <= 2.5 * period), never on
+            // multi-frame PC pauses, level loads, or session wind-down silence.
+            if (vid_age_ms >= 0.0 && vid_age_ms <= wait_period_ms * 2.5) {
                 jitter_ctrl_.OnBurstRepeat(wait_period_ms);
+            }
+            {
                 const bool j_en = jitter_ctrl_.ConsumeJustEnabled();
                 if (j_en) {
                     CLOG("jitter-buf: enabled extra depth (0 -> 1) after repeat burst");
@@ -2751,15 +3338,20 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
                     const double last_vid_ts = last_vid > 0.0 ? last_vid : last_video_ms_.load();
                     const double pkt_age_ms = last_vid_ts > 0.0 ? (dnow - last_vid_ts) : -1.0;
                     const double wake_age_ms = last_wake_ms_ > 0.0 ? (dnow - last_wake_ms_) : -1.0;
-                    CLOG("[diag repeat] kind=%s in_flight=%.2fms wake_age=%.2fms last_pkt_age=%.2fms rx_last=%u dec_last=%u grace=%.2fms spare=%.2fms",
-                         repeat_in_flight ? "in_flight" : "no_frame",
+                    const char* cause_str = (rep_cause == RepeatCause::Link) ? "link"
+                        : ((rep_cause == RepeatCause::Pc) ? "pc" : "load");
+                    CLOG("[diag repeat] kind=%s cause=%s in_flight=%.2fms wake_age=%.2fms last_pkt_age=%.2fms rx_last=%u dec_last=%u grace=%.2fms spare=%.2fms spare_raw=%.2fms lead=%.2fms elig=%d | newest_frame: %s focL=%llu%% focR=%llu%% perL_prefix=%llu%% perR_prefix=%llu%%",
+                         repeat_in_flight ? "in_flight" : "no_frame", cause_str,
                          repeat_in_flight_age_ms, wake_age_ms, pkt_age_ms,
                          rx_last_frame_idx_.load(std::memory_order_relaxed), decoded_frame_.load(std::memory_order_relaxed),
-                         grace_wait_ms, spare_ms);
+                         grace_wait_ms, spare_ms, spare_raw_ms, last_decode_lead_ms_, wait_eligible ? 1 : 0,
+                         (ifd_now & 1u) ? "assembling" : "none(supply gap)",
+                         (unsigned long long)((ifd_now >> 8) & 0xFF), (unsigned long long)((ifd_now >> 16) & 0xFF),
+                         (unsigned long long)((ifd_now >> 24) & 0xFF), (unsigned long long)((ifd_now >> 32) & 0xFF));
                 }
             }
             last_repeat_wake_ms_ = last_wake_ms_;
-            feedback_.RecordRepeat(repeat_in_flight);
+            feedback_.RecordRepeat(repeat_in_flight, rep_cause == RepeatCause::Link);
         }
         {
             std::lock_guard<std::mutex> lk(stats_mutex_);
@@ -2824,7 +3416,8 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         const double gpu_spill_ms = (wake_slack_ref_ms > 0.0 && gpu_total_ms > 0.0)
             ? std::max(0.0, gpu_total_ms + compositor_pad_ms - wake_slack_ref_ms)
             : 0.0;
-        jitter_ctrl_.OnNewFrame(picked_pkt_gap_max_ms, period_ms, has_lead ? signed_lead_ms : 0.0);
+        last_decode_lead_ms_ = has_lead ? signed_lead_ms : 0.0;
+        jitter_ctrl_.OnNewFrame(picked_pkt_gap_max_ms, period_ms, last_decode_lead_ms_);
         audio_.NotifyPacketGapMs(picked_pkt_gap_max_ms);
         const bool j_en = jitter_ctrl_.ConsumeJustEnabled();
         const bool j_dis = jitter_ctrl_.ConsumeJustDisabled();
@@ -2832,7 +3425,8 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             CLOG("jitter-buf: enabled extra depth (0 -> 1, gap=%.2f ms, lead=%.2f ms)",
                  picked_pkt_gap_max_ms, has_lead ? signed_lead_ms : 0.0);
         } else if (j_dis) {
-            CLOG("jitter-buf: released extra depth (1 -> 0, clean link)");
+            CLOG("jitter-buf: released extra depth (1 -> 0, %s)",
+                 jitter_ctrl_.last_release_was_probe ? "probe" : "clean link");
         }
         ready_keep_depth_.store(jitter_ctrl_.target_extra_depth + 1, std::memory_order_relaxed);
         decode_worker_.SetTargetQueueDepth(jitter_ctrl_.target_extra_depth + 1, j_en);
@@ -2935,6 +3529,7 @@ void ClientEngine::ApplyEyeOpticsAndTransition() {
         if (elapsed >= 640.0) {
             presenter_.SetWhiteFade(0.0f);
             transition_phase_ = TransitionPhase::Streaming;
+            stream_started_ms_.store(NowMs(), std::memory_order_relaxed);
             vortex_sfx_active_.store(false, std::memory_order_release);
             CLOG("transition: live VR stream revealed");
         } else {
@@ -3032,6 +3627,8 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
         oldest_pose_id_ = 0;
         newest_pose_id_ = 0;
         displayed_pose_id_ = 0;
+        periph_pose_id_ = 0;
+        consec_focus_only_.store(0, std::memory_order_relaxed);
         CLOG("tracking space moved; pose history cleared (%llu)",
              (unsigned long long)space_generation_);
     }
@@ -3045,6 +3642,12 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
         if (found.pose_id == displayed_pose_id_) {
             pose_matches_++;
             xr_.SetLayerPose(found.views, found.fov);
+            if (periph_pose_id_ != 0 && periph_pose_id_ != displayed_pose_id_) {
+                const RenderedPose& pfound = pose_ring_[periph_pose_id_ % kPoseRingSize];
+                if (pfound.pose_id == periph_pose_id_) {
+                    xr_.SetPeriphLayerPose(pfound.views, pfound.fov);
+                }
+            }
             if (!logged_pose_match_) {
                 logged_pose_match_ = true;
                 CLOG("present: frame pose %llu matched (history %zu); layer submitted at the "
@@ -3122,8 +3725,14 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
     // frames were repeats, and hid the fact that the PC was not keeping up.
     if (new_frame) window_decoded_++;
     window_presented_++;
-    if (!new_frame) window_repeated_++;
+    if (!new_frame) {
+        window_repeated_++;
+        if (last_repeat_cause_ == RepeatCause::Link) window_repeated_link_++;
+        else if (last_repeat_cause_ == RepeatCause::Pc) window_repeated_pc_++;
+        else window_repeated_load_++;
+    }
     const double interval_ms = xr_.refresh_hz() > 0.0f ? 1000.0 / double(xr_.refresh_hz()) : 0.0;
+    if (interval_ms > 1.0) wifi_period_ms_.store(interval_ms, std::memory_order_relaxed);
     const double wait_ms = xr_.wait_ms();
     if (wait_ms > wait_ms_max_) wait_ms_max_ = wait_ms;
     if (present_ms > present_ms_max_) present_ms_max_ = present_ms;
@@ -3145,10 +3754,19 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         // useful than a raw repeat count, which grows forever and cannot be compared.
         rt_repeat_percent_ = window_presented_ > 0
             ? 100.0 * double(window_repeated_) / double(window_presented_) : 0.0;
+        rt_repeat_link_percent_ = window_presented_ > 0
+            ? 100.0 * double(window_repeated_link_) / double(window_presented_) : 0.0;
+        rt_repeat_pc_percent_ = window_presented_ > 0
+            ? 100.0 * double(window_repeated_pc_) / double(window_presented_) : 0.0;
+        rt_repeat_load_percent_ = window_presented_ > 0
+            ? 100.0 * double(window_repeated_load_) / double(window_presented_) : 0.0;
         first_frame_ms_ = now;
         window_decoded_ = 0;
         window_presented_ = 0;
         window_repeated_ = 0;
+        window_repeated_link_ = 0;
+        window_repeated_pc_ = 0;
+        window_repeated_load_ = 0;
     }
 
     const uint64_t datagrams = rx_datagrams_.load();
@@ -3187,9 +3805,10 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         // The wall-clock "decode" only covers recording the commands, so it reads near zero
         // even when the decode is the bottleneck; these two are the numbers to trust.
         CLOG("  stages: decode %.1f  present %.1f  wait %.1f ms | period %.1f ms (%.0f Hz) | "
-             "stream %.1f / display %.1f fps | reproj %.0f%%",
+             "stream %.1f / display %.1f fps | reproj %.0f%% (link %.0f%% pc %.0f%% load %.0f%%)",
              decode_ms, present_ms, wait_ms, interval_ms,
-             double(xr_.refresh_hz()), rt_fps_, rt_present_fps_, rt_repeat_percent_);
+             double(xr_.refresh_hz()), rt_fps_, rt_present_fps_, rt_repeat_percent_,
+             rt_repeat_link_percent_, rt_repeat_pc_percent_, rt_repeat_load_percent_);
         CLOG("  cpu: push %.2f  prep %.2f  rec_dec %.2f  acq %.2f  rec_eye %.2f  sub %.2f  end %.2f ms",
              push_ms, prep_ms, decode_ms, acquire_ms, rec_eye_ms, submit_ms, endframe_ms);
         CLOG("  gpu: decode %.2f  draw %.2f ms | new frames %llu, repeats %llu, dropped %llu | dgram %llu rej %llu audio %llu(ur %llu,buf %dms)",
@@ -3243,6 +3862,8 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         const uint64_t fec_now = fec_repairs_total_.load(std::memory_order_relaxed);
         const uint64_t gap_now = frames_skipped_gap_.load(std::memory_order_relaxed);
         const uint64_t mbox_ovr_now = decode_worker_.mailbox_overwritten();
+        const uint64_t part_now = partial_decodes_.load(std::memory_order_relaxed);
+        const uint64_t foc_only_now = focus_only_decodes_.load(std::memory_order_relaxed);
         if (debug_log_.load(std::memory_order_relaxed)) {
             const double wp_min = wait_period_min_ms_ < 1e8 ? wait_period_min_ms_ : 0.0;
             const double r_min = pose_rtt_min_ms_ < 1e8 ? pose_rtt_min_ms_ : 0.0;
@@ -3269,11 +3890,16 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
                  r_min, rtt_mean, pose_rtt_max_ms_, hud_lat_est, ping_rtt_ms_.load(std::memory_order_relaxed),
                  pred_mean, pred_max_ms_, l_min, lead_mean, l_max, feedback_.target_lead_ms(),
                  feedback_.last_raw_phase_err_ms(), feedback_.last_adj_phase_err_ms());
-            CLOG("  debug repeats/drops: rep_dec=%llu (in_flight %.2f/%.2f ms) rep_nofrm=%llu grace_hits=%llu pre_focus=%llu mbox_ovr=%llu buf=%d | win evicted_inc=%llu(foc=%llu,per=%llu,exp=%llu) newer=%llu fec_rep=%llu gap=%llu",
+            CLOG("  debug repeats/drops: rep_dec=%llu (in_flight %.2f/%.2f ms) rep_nofrm=%llu cause(link=%llu pc=%llu load=%llu) grace_hits=%llu pre_focus=%llu part=%llu(foc=%llu) mbox_ovr=%llu buf=%d | win evicted_inc=%llu(foc=%llu,per=%llu,exp=%llu) newer=%llu fec_rep=%llu gap=%llu",
                  (unsigned long long)repeat_decoding_, rep_age_mean, repeat_in_flight_age_max_ms_,
                  (unsigned long long)repeat_no_frame_,
+                 (unsigned long long)repeat_link_,
+                 (unsigned long long)repeat_pc_,
+                 (unsigned long long)repeat_load_,
                  (unsigned long long)grace_wait_hits_,
                  (unsigned long long)predecoded_focus_hits_,
+                 (unsigned long long)(part_now - partial_decodes_reported_),
+                 (unsigned long long)(foc_only_now - focus_only_decodes_reported_),
                  (unsigned long long)(mbox_ovr_now - mailbox_overwritten_reported_),
                  jitter_ctrl_.target_extra_depth,
                  (unsigned long long)(evicted_now - evicted_incomplete_reported_),
@@ -3284,6 +3910,37 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
                  (unsigned long long)(fec_now - fec_repairs_reported_),
                  (unsigned long long)(gap_now - skipped_gap_reported_));
         }
+        if (rt_frames_presented_ % 180 == 0) {
+            const double p_ms = interval_ms > 1.0 ? interval_ms : 12.5;
+            const WifiWindowSummary ws = wifi_telemetry_.ConsumeWindowSummary(wifi_window_start_ms_);
+            const HostLagSummary hl = host_lag_.ConsumeWindow();
+            wifi_window_start_ms_ = now;
+            const uint64_t g4 = wifi_gap_hist_[0].exchange(0, std::memory_order_relaxed);
+            const uint64_t gw = wifi_gap_hist_[1].exchange(0, std::memory_order_relaxed);
+            const uint64_t gs = wifi_gap_hist_[2].exchange(0, std::memory_order_relaxed);
+            const uint64_t gp = wifi_gap_hist_[3].exchange(0, std::memory_order_relaxed);
+            const double kts_pct = hl.total_pkts > 0 ? (100.0 * double(hl.kts_pkts) / double(hl.total_pkts)) : 0.0;
+            char rssi_buf[48];
+            if (WifiTelemetryTracker::IsValidRssi(ws.rssi_last)) {
+                snprintf(rssi_buf, sizeof(rssi_buf), "%d (min %d max %d) dBm",
+                         ws.rssi_last, ws.rssi_min, ws.rssi_max);
+            } else {
+                snprintf(rssi_buf, sizeof(rssi_buf), "n/a");
+            }
+            char rx_buf[16], tx_buf[16];
+            if (ws.rx_mbps > 0) snprintf(rx_buf, sizeof(rx_buf), "%d", ws.rx_mbps);
+            else snprintf(rx_buf, sizeof(rx_buf), "n/a");
+            if (ws.tx_mbps > 0) snprintf(tx_buf, sizeof(tx_buf), "%d", ws.tx_mbps);
+            else snprintf(tx_buf, sizeof(tx_buf), "n/a");
+            CLOG("  debug wifi: rssi %s | freq %d MHz (%s) link %d rx %s tx %s Mb/s | samples %d | gaps: >=4ms %llu, wide(>=%.2f) %llu, severe(>=%.2f) %llu, >=p %llu | fade %u roam %u rate_drop %u | host_lag p50/p95/max %.2f/%.2f/%.2f ms (>2ms %llu, kts %.0f%%)",
+                 rssi_buf, ws.freq_mhz, WifiTelemetryTracker::BandLabel(ws.freq_mhz),
+                 ws.link_mbps, rx_buf, tx_buf, ws.samples,
+                 (unsigned long long)g4, p_ms * 0.58, (unsigned long long)gw,
+                 p_ms * 0.72, (unsigned long long)gs, (unsigned long long)gp,
+                 ws.fade_events, ws.roam_events, ws.rate_drop_events,
+                 double(hl.p50_us) * 0.001, double(hl.p95_us) * 0.001, double(hl.max_us) * 0.001,
+                 (unsigned long long)hl.gt2ms_pkts, kts_pct);
+        }
         evicted_incomplete_reported_ = evicted_now;
         evict_focus_reported_ = evict_foc_now;
         evict_periph_reported_ = evict_per_now;
@@ -3292,6 +3949,8 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         fec_repairs_reported_ = fec_now;
         skipped_gap_reported_ = gap_now;
         mailbox_overwritten_reported_ = mbox_ovr_now;
+        partial_decodes_reported_ = part_now;
+        focus_only_decodes_reported_ = foc_only_now;
         pose_rtt_sum_ms_ = 0.0;
         pose_rtt_min_ms_ = 1e9;
         pose_rtt_max_ms_ = 0.0;
@@ -3304,6 +3963,9 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         inline_decode_hits_ = 0;
         repeat_decoding_ = 0;
         repeat_no_frame_ = 0;
+        repeat_link_ = 0;
+        repeat_pc_ = 0;
+        repeat_load_ = 0;
         repeat_in_flight_age_sum_ms_ = 0.0;
         repeat_in_flight_age_max_ms_ = 0.0;
         wait_period_min_ms_ = 1e9;
@@ -3341,8 +4003,9 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
     }
 
     if (rt_frames_presented_ <= 30) {
-        CLOG("slack-trace (stream %llu): S=%.2f ms cost=%.2f ms gpu_dec=%.2f gpu_draw=%.2f",
-             (unsigned long long)rt_frames_presented_, s_ms, total_ms, cur_gpu_dec, cur_gpu_draw);
+        CLOG("slack-trace (stream %llu): S=%.2f ms cost=%.2f ms gpu_dec=%.2f gpu_draw=%.2f spare_raw=%.2f grace_cap=%.2f",
+             (unsigned long long)rt_frames_presented_, s_ms, total_ms, cur_gpu_dec, cur_gpu_draw,
+             last_spare_raw_ms_, last_grace_cap_ms_);
     }
 
     if (defer_vortex_shutdown_) {
@@ -3433,6 +4096,9 @@ bool ClientEngine::StreamOnce() {
         SendDeviceProfileControl();
         MaybeSendBatteryStatusControl();
         FlushMicAudio();
+        // Served from the frame thread rather than the receive thread so the send never
+        // blocks the path that has to stay responsive to incoming video.
+        ServicePendingLogRequest();
     }
     SendSessionPingsAndFeedback();
 
@@ -3451,8 +4117,12 @@ bool ClientEngine::StreamOnce() {
         return false;
     }
     const double last_vid = last_video_ms_.load();
-    if (last_vid > 0.0 && (NowMs() - last_vid) > 4000.0) {
-        const double now_to = NowMs();
+    const double now_to = NowMs();
+    const double last_log_ms = last_log_activity_ms_.load(std::memory_order_relaxed);
+    const bool log_transfer_recent =
+        pending_log_seq_.load(std::memory_order_acquire) != 0 ||
+        (last_log_ms > 0.0 && (now_to - last_log_ms) < 2500.0);
+    if (last_vid > 0.0 && (now_to - last_vid) > 4000.0 && !log_transfer_recent) {
         const double last_any = rx_last_any_ms_.load(std::memory_order_relaxed);
         const double any_ago_ms = last_any > 0.0 ? (now_to - last_any) : -1.0;
         CLOG("video stream timed out (>4 s); exiting session (vid_dgram=%llu rej=%llu audio=%llu ctrl=%llu comp_skip=%llu ret_skip=%llu last_wire=%u any_ago=%.0fms)",

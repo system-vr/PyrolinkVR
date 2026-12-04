@@ -163,5 +163,50 @@
     "AudioOutputDeviceId": null,
     "MicTargetDeviceId": null,
     "AutoApprovePairing": false
+  },
+  "PicoSpacePro": {
+    "VrMode": true,
+    "BitrateMbps": 450,
+    "TargetFps": 0,
+    "FoveatedStreaming": true,
+    "Chroma444": false,
+    "HudOverlay": false,
+    "PeripheralMultiplier": 0.3,
+    "FocusMultiplier": 1.0,
+    "HorizontalFocusSection": 0.2,
+    "VerticalFocusSection": 0.2,
+    "AudioOutputDeviceId": null,
+    "MicTargetDeviceId": null,
+    "AutoApprovePairing": false
+  },
+  "SamsungGalaxyXR": {
+    "VrMode": true,
+    "BitrateMbps": 450,
+    "TargetFps": 0,
+    "FoveatedStreaming": true,
+    "Chroma444": false,
+    "HudOverlay": false,
+    "PeripheralMultiplier": 0.3,
+    "FocusMultiplier": 1.0,
+    "HorizontalFocusSection": 0.2,
+    "VerticalFocusSection": 0.2,
+    "AudioOutputDeviceId": null,
+    "MicTargetDeviceId": null,
+    "AutoApprovePairing": false
+  },
+  "SteamFrame": {
+    "VrMode": true,
+    "BitrateMbps": 450,
+    "TargetFps": 0,
+    "FoveatedStreaming": true,
+    "Chroma444": false,
+    "HudOverlay": false,
+    "PeripheralMultiplier": 0.45,
+    "FocusMultiplier": 1.0,
+    "HorizontalFocusSection": 0.2,
+    "VerticalFocusSection": 0.2,
+    "AudioOutputDeviceId": null,
+    "MicTargetDeviceId": null,
+    "AutoApprovePairing": false
   }
 }

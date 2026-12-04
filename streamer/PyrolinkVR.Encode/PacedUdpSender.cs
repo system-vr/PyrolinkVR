@@ -16,6 +16,7 @@ public sealed class PacedUdpSender : IDisposable
         public int[] PacketOffsets = Array.Empty<int>();
         public int[] PacketLengths = Array.Empty<int>();
         public int PacketCount;
+        public int UnpacedPrefixCount;
         public long PaceTicks;
         public long SubmitTick;
         public bool InFlight;
@@ -47,6 +48,7 @@ public sealed class PacedUdpSender : IDisposable
     private const int SlotCount = 8;
     private readonly SendDatagramDelegate _send;
     private readonly SendBatchDelegate? _sendBatch;
+    private readonly Action? _onMessageSizeError;
     private readonly SendSlot[] _slots = Enumerable.Range(0, SlotCount).Select(_ => new SendSlot()).ToArray();
     private readonly Queue<SendSlot> _queue = new(SlotCount);
     private readonly object _lock = new();
@@ -69,10 +71,14 @@ public sealed class PacedUdpSender : IDisposable
     private long _diagSubmitToSentMaxTicks;
     private long _diagPacingOverrunCount;
 
-    public PacedUdpSender(SendDatagramDelegate send, SendBatchDelegate? sendBatch = null)
+    public PacedUdpSender(
+        SendDatagramDelegate send,
+        SendBatchDelegate? sendBatch = null,
+        Action? onMessageSizeError = null)
     {
         _send = send ?? throw new ArgumentNullException(nameof(send));
         _sendBatch = sendBatch;
+        _onMessageSizeError = onMessageSizeError;
         _highResTimer = HighResolutionTimer.Create();
         _thread = new Thread(SendLoop)
         {
@@ -114,9 +120,10 @@ public sealed class PacedUdpSender : IDisposable
         throw new ObjectDisposedException(nameof(PacedUdpSender));
     }
 
-    public void Submit(SendSlot slot, int packetCount, long paceTicks)
+    public void Submit(SendSlot slot, int packetCount, long paceTicks, int unpacedPrefixCount = 0)
     {
         slot.PacketCount = packetCount;
+        slot.UnpacedPrefixCount = unpacedPrefixCount;
         slot.PaceTicks = paceTicks;
         slot.SubmitTick = Stopwatch.GetTimestamp();
         lock (_lock)
@@ -192,6 +199,7 @@ public sealed class PacedUdpSender : IDisposable
 
     private void SendLoop()
     {
+        using var _mmcss = MmcssScope.Enter("Pro Audio");
         while (true)
         {
             SendSlot? slot;
@@ -219,13 +227,51 @@ public sealed class PacedUdpSender : IDisposable
                     cursor += slot.PacketLengths[k];
                 }
                 var sent = 0;
+                var unpacedPrefix = paceTicks > 0 ? Math.Clamp(slot.UnpacedPrefixCount, 0, count) : 0;
                 var i = 0;
+                if (unpacedPrefix > 0 && unpacedPrefix < count)
+                {
+                    // Send coarse low-frequency prefix packets immediately unpaced so the headset
+                    // can always decode a softer partial frame at the display deadline if Wi-Fi stalls.
+                    try
+                    {
+                        if (_sendBatch is not null && unpacedPrefix > 1)
+                        {
+                            sent += _sendBatch(slot.Buffer, slot.PacketOffsets, slot.PacketLengths, 0, unpacedPrefix);
+                        }
+                        else
+                        {
+                            for (var j = 0; j < unpacedPrefix; j++)
+                            {
+                                if (_send(slot.Buffer, slot.PacketOffsets[j], slot.PacketLengths[j]) > 0)
+                                    sent++;
+                            }
+                        }
+                    }
+                    catch (SocketException ex)
+                    {
+                        if (ex.SocketErrorCode == SocketError.MessageSize)
+                            _onMessageSizeError?.Invoke();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        i = count;
+                    }
+                    if (i < count)
+                    {
+                        i = unpacedPrefix;
+                        sendStart = Stopwatch.GetTimestamp();
+                    }
+                }
+                var pacedOrigin = i;
+                var pacedCount = Math.Max(1, count - pacedOrigin);
                 while (i < count)
                 {
                     var now = paceTicks > 0 ? Stopwatch.GetTimestamp() : 0L;
-                    if (paceTicks > 0 && i > 0)
+                    var pacedIdx = i - pacedOrigin;
+                    if (paceTicks > 0 && pacedIdx > 0)
                     {
-                        var target = sendStart + (paceTicks * i) / count;
+                        var target = sendStart + (paceTicks * pacedIdx) / pacedCount;
                         while (now < target)
                         {
                             if (Volatile.Read(ref _stop)) break;
@@ -262,7 +308,7 @@ public sealed class PacedUdpSender : IDisposable
                     else
                     {
                         var burstCap = Math.Min(count, i + MaxCatchUpBurst);
-                        while (burstEnd < burstCap && sendStart + (paceTicks * burstEnd) / count <= now)
+                        while (burstEnd < burstCap && sendStart + (paceTicks * (burstEnd - pacedOrigin)) / pacedCount <= now)
                             burstEnd++;
                     }
                     var burstLen = burstEnd - i;
@@ -282,8 +328,10 @@ public sealed class PacedUdpSender : IDisposable
                             }
                         }
                     }
-                    catch (SocketException)
+                    catch (SocketException ex)
                     {
+                        if (ex.SocketErrorCode == SocketError.MessageSize)
+                            _onMessageSizeError?.Invoke();
                     }
                     catch (ObjectDisposedException)
                     {

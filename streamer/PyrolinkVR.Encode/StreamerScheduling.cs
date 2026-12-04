@@ -49,6 +49,116 @@ public static class StreamerScheduling
         EncodeFlagControlPayload("SHRP"u8, flags, seq, destination);
     }
 
+    /// <summary>Size of a <c>LOGR</c> payload: tag, request sequence, reserved, max KB.</summary>
+    public const int LogRequestSize = 8;
+
+    /// <summary>Size of a <c>CLOG</c> header, before the chunk data.</summary>
+    public const int LogChunkHeaderSize = 14;
+
+    /// <summary>Size of a <c>CLAK</c> payload.</summary>
+    public const int LogAckSize = 8;
+
+    /// <summary>
+    /// How much of the client log to ask for, in kilobytes. The client caps its own log at
+    /// nothing, so a long session can leave megabytes behind; the tail is what matters.
+    /// </summary>
+    public const ushort DefaultLogRequestKb = 512;
+
+    /// <summary>
+    /// Largest chunk the client may put in one <c>CLOG</c>.
+    /// </summary>
+    /// <remarks>
+    /// A control datagram is fragmented by <see cref="DatagramCodec.SingleFragmented"/>, so
+    /// the chunk has to leave room for the datagram header, the fragment header and the
+    /// authentication tag. 1200 B keeps the whole datagram inside one 1500 B MTU even with
+    /// the larger of the two payload sizes.
+    /// </remarks>
+    public const int MaxLogChunkBytes = 1200;
+
+    /// <summary>
+    /// Asks the client to send its log.
+    /// </summary>
+    /// <param name="requestSeq">
+    /// Identifies this request. Every <c>CLOG</c> the client sends carries it back, so a
+    /// chunk from a request that has already been superseded can be discarded instead of
+    /// corrupting the bundle.
+    /// </param>
+    /// <param name="maxKb">How much of the log to send, from the end.</param>
+    /// <param name="destination">At least <see cref="LogRequestSize"/> bytes.</param>
+    public static void EncodeLogRequestPayload(byte requestSeq, ushort maxKb, Span<byte> destination)
+    {
+        "LOGR"u8.CopyTo(destination);
+        destination[4] = requestSeq;
+        destination[5] = 0;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(destination[6..], maxKb);
+    }
+
+    /// <summary>
+    /// Writes the header of one <c>CLOG</c> chunk. The caller appends the data after it.
+    /// </summary>
+    public static void EncodeLogChunkHeader(
+        byte requestSeq,
+        ushort chunkIndex,
+        ushort chunkCount,
+        uint totalBytes,
+        Span<byte> destination)
+    {
+        "CLOG"u8.CopyTo(destination);
+        destination[4] = requestSeq;
+        destination[5] = 0;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(destination[6..], chunkIndex);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(destination[8..], chunkCount);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(destination[10..], totalBytes);
+    }
+
+    /// <summary>
+    /// Acknowledges a chunk so the client can pace itself and retransmit a lost one.
+    /// </summary>
+    /// <param name="requestSeq">The request being acknowledged.</param>
+    /// <param name="nextExpected">The chunk index the streamer wants next.</param>
+    /// <param name="attempt">How many times this index has been asked for, starting at 1.</param>
+    public static void EncodeLogAckPayload(byte requestSeq, ushort nextExpected, byte attempt, Span<byte> destination)
+    {
+        "CLAK"u8.CopyTo(destination);
+        destination[4] = requestSeq;
+        destination[5] = attempt;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(destination[6..], nextExpected);
+    }
+
+    /// <summary>One parsed <c>CLOG</c> chunk.</summary>
+    public readonly record struct LogChunk(
+        byte RequestSeq,
+        ushort ChunkIndex,
+        ushort ChunkCount,
+        uint TotalBytes,
+        int DataOffset,
+        int DataLength);
+
+    /// <summary>
+    /// Parses a <c>CLOG</c> payload, rejecting anything that could not have been produced by
+    /// <see cref="EncodeLogChunkHeader"/>.
+    /// </summary>
+    public static bool TryParseLogChunk(ReadOnlySpan<byte> payload, out LogChunk chunk)
+    {
+        chunk = default;
+        if (payload.Length < LogChunkHeaderSize) return false;
+        if (payload[0] != (byte)'C' || payload[1] != (byte)'L' || payload[2] != (byte)'O' || payload[3] != (byte)'G')
+            return false;
+
+        var chunkIndex = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(payload[6..]);
+        var chunkCount = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(payload[8..]);
+        var totalBytes = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(payload[10..]);
+
+        // A zero count, an index past the end, or a chunk larger than the agreed maximum is
+        // a malformed or hostile datagram rather than a lost one.
+        if (chunkCount == 0 || chunkIndex >= chunkCount) return false;
+        var dataLength = payload.Length - LogChunkHeaderSize;
+        if (dataLength > MaxLogChunkBytes) return false;
+
+        chunk = new LogChunk(payload[4], chunkIndex, chunkCount, totalBytes, LogChunkHeaderSize, dataLength);
+        return true;
+    }
+
     /// <summary>
     /// Selects the active XOR FEC group size from the latest feedback interval: multi-packet
     /// burst losses (&gt;= 2 consecutive missing fragments) switch to compact 5-fragment groups,
@@ -160,7 +270,9 @@ public static class StreamerScheduling
 
         var linkLoss = lossCount > 0 || maxBurstLoss > 0 || rejectedDelta > 0;
         var severe = linkLoss || queueDelayMs >= 22.0;
-        var mild = fecRepairedDelta > 0 || queueDelayMs >= 8.0;
+        // Mild AP queue-delay threshold (4 ms) reacts before Wi-Fi AP queues deepen and stretch
+        // rx_span on lower-MCS routers, while staying completely inactive on clean Ethernet/6 GHz.
+        var mild = fecRepairedDelta > 0 || queueDelayMs >= 4.0;
 
         if (severe)
         {
@@ -194,7 +306,7 @@ public static class StreamerScheduling
                 return Math.Max(1.0, current - 0.04);
             return current;
         }
-        if (cleanStreak >= PaceCleanHoldIntervals && queueDelayMs < 8.0)
+        if (cleanStreak >= PaceCleanHoldIntervals && queueDelayMs < 4.0)
         {
             if (cleanStreak >= 28 && (cleanStreak - 28) % 4 == 0 && floorScale > MinPaceFloor)
                 floorScale = Math.Max(MinPaceFloor, floorScale - 0.01);

@@ -49,6 +49,12 @@ public readonly struct DatagramHeader : IEquatable<DatagramHeader>
     /// </summary>
     public const int MaxPayloadSize = 1436;
 
+    /// <summary>
+    /// Maximum video fragment payload when XOR FEC parity packets (which prepend a 2-byte XOR length
+    /// header) may be emitted: 1434 + 2 (FEC prefix) + 20 (header) + 16 (GCM tag) + 28 (IPv4+UDP) = 1500 B.
+    /// </summary>
+    public const int MaxFecPayloadSize = MaxPayloadSize - 2;
+
     public byte Version { get; init; }
     public Channel Channel { get; init; }
     public DatagramFlags Flags { get; init; }

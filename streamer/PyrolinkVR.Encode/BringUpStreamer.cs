@@ -146,6 +146,10 @@ public sealed class BringUpStreamer : IDisposable
     private readonly int _canvasHeight;
     private byte[] _bgraBuffer;
     private readonly byte[]?[] _foveatedPayloadBuffers = new byte[4][];
+    private byte[] _periphScratchBufL = Array.Empty<byte>();
+    private byte[] _periphScratchBufR = Array.Empty<byte>();
+    private int[] _periphScratchLensL = Array.Empty<int>();
+    private int[] _periphScratchLensR = Array.Empty<int>();
     private readonly (byte ViewIndex, byte[] Payload, int Length)[] _foveatedPayloadsScratch = new (byte, byte[], int)[4];
     private readonly PacedUdpSender _pacedSender;
     private readonly byte[] _datagram = new byte[DatagramHeader.MaxPayloadSize + DatagramHeader.Size + SessionCrypto.TagSize];
@@ -264,6 +268,17 @@ public sealed class BringUpStreamer : IDisposable
     private byte _logCommandSeq;
     private readonly byte[] _logControlPayload = new byte[6];
     private readonly byte[] _logControlDatagram = new byte[6 + DatagramHeader.Size + SessionCrypto.TagSize];
+    private readonly ClientLogAssembly _clientLog = new();
+    private readonly object _clientLogLock = new();
+    private readonly object _logAckLock = new();
+    private volatile bool _clientLogAbort;
+    private readonly byte[] _logRequestPayload = new byte[StreamerScheduling.LogRequestSize];
+    private readonly byte[] _logRequestDatagram = new byte[StreamerScheduling.LogRequestSize + DatagramHeader.Size + SessionCrypto.TagSize];
+    private readonly byte[] _logAckPayload = new byte[StreamerScheduling.LogAckSize];
+    private readonly byte[] _logAckDatagram = new byte[StreamerScheduling.LogAckSize + DatagramHeader.Size + SessionCrypto.TagSize];
+    private byte _logRequestSeq;
+    private int _logAckAttempt;
+    private long _lastOooLogAckTick;
     private bool _compositorFilter = true;
     private bool _clientLumaSharpen = true;
     private bool _smoothJitterBuffer = true;
@@ -462,6 +477,22 @@ public sealed class BringUpStreamer : IDisposable
     private void SendSmallControlPacket(ReadOnlySpan<byte> payload, byte[] datagram)
     {
         if (_disposed || _options.Source != FrameSource.Vr) return;
+        SendControlPayload(payload, datagram);
+    }
+
+    /// <summary>
+    /// Sends a control datagram regardless of the capture source.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="SendSmallControlPacket"/> is gated on <see cref="FrameSource.Vr"/> because
+    /// the HUD, log-level and sharpness commands only mean something to a headset that is
+    /// rendering a VR view. The log request is not in that category: a desktop-mirror
+    /// session has the same client, the same log and the same need to collect it, so it
+    /// must not inherit the gate.
+    /// </remarks>
+    private void SendControlPayload(ReadOnlySpan<byte> payload, byte[] datagram)
+    {
+        if (_disposed) return;
         int wireLen;
         lock (_wireSendLock)
         {
@@ -539,10 +570,139 @@ public sealed class BringUpStreamer : IDisposable
         SendSmallControlPacket(_sharpControlPayload, _sharpControlDatagram);
     }
 
+    /// <summary>
+    /// Asks the headset for its log and waits for the chunks to arrive.
+    /// </summary>
+    /// <param name="timeout">How long to wait before giving up.</param>
+    /// <param name="maxKb">How much of the log to ask for, from the end.</param>
+    /// <returns>The log text, or null when the headset did not answer in time.</returns>
+    /// <remarks>
+    /// <para>
+    /// Blocking on purpose. The only two callers are the end of a session and an explicit
+    /// user request, and both need the text before they can write a bundle. The wait is
+    /// bounded and the tracking thread keeps pumping throughout, so a headset that has
+    /// already gone away costs the timeout and nothing else.
+    /// </para>
+    /// <para>
+    /// Must be called before <c>BYE</c> is sent: the client handles <c>BYE</c> first and
+    /// returns, so a request that arrives afterwards is never read.
+    /// </para>
+    /// <para>
+    /// Serialised, because a snapshot request from the UI can overlap the final request at
+    /// teardown. The second caller waits for the first rather than interleaving two
+    /// transfers on one assembly buffer.
+    /// </para>
+    /// </remarks>
+    public string? RequestClientLog(TimeSpan timeout, ushort maxKb = StreamerScheduling.DefaultLogRequestKb)
+    {
+        if (_disposed) return null;
+
+        lock (_clientLogLock)
+        {
+            if (_disposed) return null;
+            _clientLogAbort = false;
+
+            byte seq;
+            lock (_settingsLock)
+            {
+                _logRequestSeq = StreamerScheduling.NextControlCommandSeq(_logRequestSeq);
+                seq = _logRequestSeq;
+                _logAckAttempt = 0;
+            }
+
+            _clientLog.Begin(seq);
+            StreamerScheduling.EncodeLogRequestPayload(seq, maxKb, _logRequestPayload);
+            SendControlPayload(_logRequestPayload, _logRequestDatagram);
+
+            var deadline = Environment.TickCount64 + (long)Math.Max(0, timeout.TotalMilliseconds);
+            var lastNudge = Environment.TickCount64;
+            var requestRetries = 0;
+            while (Environment.TickCount64 < deadline)
+            {
+                if (_clientLog.IsComplete) break;
+                if (_disposed || _clientLogAbort) break;
+
+                // A lost LOGR or lost chunk would otherwise stall the transfer until the timeout.
+                // Re-ask every 250 ms, a bounded number of times, so a headset that has genuinely
+                // gone away is not spammed.
+                var now = Environment.TickCount64;
+                if (now - lastNudge >= 250)
+                {
+                    lastNudge = now;
+                    var missing = _clientLog.NextMissing();
+                    if (missing is not null && _logAckAttempt < 8)
+                    {
+                        _logAckAttempt++;
+                        SendLogAck(seq, missing.Value, (byte)_logAckAttempt);
+                    }
+                    else if (_clientLog.ReceivedCount == 0 && requestRetries < 3)
+                    {
+                        requestRetries++;
+                        SendControlPayload(_logRequestPayload, _logRequestDatagram);
+                    }
+                }
+                Thread.Sleep(5);
+            }
+
+            var text = _clientLog.TryTakeText();
+            if (text is null)
+            {
+                _clientLog.Fail(_clientLog.ReceivedCount == 0
+                    ? "the headset did not send its log"
+                    : $"the headset sent {_clientLog.ReceivedCount} of {_clientLog.ChunkCount} log chunks");
+                _clientLog.Reset();
+            }
+            return text;
+        }
+    }
+
+    /// <summary>
+    /// Stops a <see cref="RequestClientLog"/> that is still waiting, so teardown is not held
+    /// up by a headset that has already stopped answering.
+    /// </summary>
+    public void AbortClientLogRequest() => _clientLogAbort = true;
+
+    /// <summary>Why the last <see cref="RequestClientLog"/> produced nothing, or null.</summary>
+    public string? ClientLogFailure => _clientLog.Failure;
+
+    /// <summary>
+    /// Handles one <c>CLOG</c> chunk from the tracking thread.
+    /// </summary>
+    internal void HandleClientLogChunk(ReadOnlySpan<byte> payload)
+    {
+        if (!StreamerScheduling.TryParseLogChunk(payload, out var chunk)) return;
+        if (!_clientLog.Accept(chunk, payload)) return;
+
+        // Only speak up when the chunk was not the one we were waiting for. The client
+        // paces itself at one chunk per millisecond, and an ack resets that timer, so
+        // acknowledging every chunk in order would throttle the transfer to one chunk per
+        // frame instead of letting it run at the paced rate.
+        var next = _clientLog.NextMissing();
+        if (next is not null && next.Value != chunk.ChunkIndex + 1)
+        {
+            var nowTick = Environment.TickCount64;
+            if (nowTick - Interlocked.Read(ref _lastOooLogAckTick) >= 50)
+            {
+                Interlocked.Exchange(ref _lastOooLogAckTick, nowTick);
+                SendLogAck(chunk.RequestSeq, next.Value, attempt: 0);
+            }
+        }
+    }
+
+    private void SendLogAck(byte requestSeq, ushort nextExpected, byte attempt)
+    {
+        // Called from the tracking thread (a gap was seen) and from the requesting thread
+        // (a nudge after 250 ms), so the shared payload buffer needs a lock.
+        lock (_logAckLock)
+        {
+            StreamerScheduling.EncodeLogAckPayload(requestSeq, nextExpected, attempt, _logAckPayload);
+            SendControlPayload(_logAckPayload, _logAckDatagram);
+        }
+    }
+
     /// <summary>Applies a newline-delimited live control command (e.g. from GUI stdin).</summary>
     public bool ApplyLiveCommand(string? command, out string? summary)
-    {
-        summary = null;
+    {        summary = null;
         if (string.IsNullOrWhiteSpace(command)) return false;
         var parts = command.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2) return false;
@@ -831,7 +991,8 @@ public sealed class BringUpStreamer : IDisposable
                 _trackingBuffer.AsSpan(0, received),
                 NowUs(),
                 onPing: EchoPing,
-                onAudio: HandleClientAudio))
+                onAudio: HandleClientAudio,
+                onClientLog: p => HandleClientLogChunk(p)))
         {
             TrackingDatagramsRejected++;
         }
@@ -1270,7 +1431,8 @@ public sealed class BringUpStreamer : IDisposable
                                 _trackingLoopBuffer.AsSpan(0, received),
                                 NowUs(),
                                 onPing: EchoPing,
-                                onAudio: HandleClientAudio))
+                                onAudio: HandleClientAudio,
+                                onClientLog: p => HandleClientLogChunk(p)))
                         {
                             TrackingDatagramsRejected++;
                         }
@@ -1455,7 +1617,8 @@ public sealed class BringUpStreamer : IDisposable
         _pacedSender = new PacedUdpSender(
             (buffer, offset, length) => _socket.Client.Send(buffer, offset, length, SocketFlags.None),
             (buffer, offsets, lengths, startIndex, count) =>
-                BatchDatagramSocket.SendConnectedBatch(_socket.Client, buffer, offsets, lengths, startIndex, count));
+                BatchDatagramSocket.SendConnectedBatch(_socket.Client, buffer, offsets, lengths, startIndex, count),
+            OnPacerMessageSizeError);
         _tracking = new TrackingReceiver(wire);
         if (options.Source == FrameSource.Vr)
         {
@@ -2679,7 +2842,8 @@ public sealed class BringUpStreamer : IDisposable
         int payloadLength,
         int fecGroupSize,
         ref long remainingFramePaceTicks,
-        ref int remainingFrameDatagrams)
+        ref int remainingFrameDatagrams,
+        int unpacedPrefixPackets = 0)
     {
         var maxFrags = _wire.FragmentCountWithFec(payloadLength, fecGroupSize);
         var maxBytes = _wire.FragmentedSizeWithFec(payloadLength, fecGroupSize);
@@ -2698,6 +2862,7 @@ public sealed class BringUpStreamer : IDisposable
                 fecGroupSize);
         }
         var paceTicks = 0L;
+        var unpacedPrefix = 0;
         if (viewIndex < 2)
         {
             var denom = Math.Max(writtenCount, remainingFrameDatagrams);
@@ -2705,8 +2870,208 @@ public sealed class BringUpStreamer : IDisposable
                 remainingFramePaceTicks, 0L, writtenCount, denom);
             remainingFramePaceTicks = Math.Max(0L, remainingFramePaceTicks - paceTicks);
             remainingFrameDatagrams = Math.Max(0, remainingFrameDatagrams - writtenCount);
+            if (unpacedPrefixPackets > 0 && writtenCount >= 4)
+            {
+                var withFec = unpacedPrefixPackets + (fecGroupSize > 0 ? unpacedPrefixPackets / fecGroupSize : 0);
+                // Cap unpaced peripheral prefix to 12 datagrams (~16 KB) so the coarse LL base band
+                // lands early without dumping a large micro-burst onto the Wi-Fi AP queue.
+                unpacedPrefix = Math.Clamp(withFec, 0, Math.Min(12, writtenCount / 4));
+            }
         }
-        _pacedSender.Submit(slot, writtenCount, paceTicks);
+        _pacedSender.Submit(slot, writtenCount, paceTicks, unpacedPrefix);
+        _fragmentsSent = _pacedSender.SentCount;
+        _fragmentsRejected = _pacedSender.RejectedCount;
+        return writtenCount;
+    }
+
+    /// <summary>
+    /// Combines encrypted Left and Right peripheral datagram streams into a single send slot:
+    /// 1) Both eyes' coarse LL prefixes unpaced (capped at 12 packets total),
+    /// 2) Interleaved L/R coarse-to-mid bands up to 30% of each eye so both eyes pass the
+    ///    client's 20% deadline partial-decode threshold together,
+    /// 3) Remainder of Periph L (preserving Android Stage 1b overlapped GPU pre-decode),
+    /// 4) Remainder of Periph R.
+    /// Preserves strict per-view fragment order.
+    /// </summary>
+    public static int InterleavePeripheralDatagrams(
+        byte[] leftBuf, int[] leftLens, int leftCount, int unpacedL,
+        byte[] rightBuf, int[] rightLens, int rightCount, int unpacedR,
+        byte[] destBuf, int[] destLens, out int unpacedPrefix)
+    {
+        var pL = Math.Clamp(unpacedL, 0, Math.Min(6, leftCount / 4));
+        var pR = Math.Clamp(unpacedR, 0, Math.Min(6, rightCount / 4));
+        var targetL = Math.Min(leftCount, Math.Max(pL, (leftCount * 30 + 99) / 100));
+        var targetR = Math.Min(rightCount, Math.Max(pR, (rightCount * 30 + 99) / 100));
+
+        var lOff = 0;
+        var rOff = 0;
+        var dOff = 0;
+        var dIdx = 0;
+
+        void CopyL(int idx)
+        {
+            var len = leftLens[idx];
+            Buffer.BlockCopy(leftBuf, lOff, destBuf, dOff, len);
+            lOff += len;
+            dOff += len;
+            destLens[dIdx++] = len;
+        }
+        void CopyR(int idx)
+        {
+            var len = rightLens[idx];
+            Buffer.BlockCopy(rightBuf, rOff, destBuf, dOff, len);
+            rOff += len;
+            dOff += len;
+            destLens[dIdx++] = len;
+        }
+
+        var iL = 0;
+        var iR = 0;
+        while (iL < pL) CopyL(iL++);
+        while (iR < pR) CopyR(iR++);
+        unpacedPrefix = pL + pR;
+
+        while (iL < targetL || iR < targetR)
+        {
+            if (iL < targetL) CopyL(iL++);
+            if (iR < targetR) CopyR(iR++);
+        }
+        while (iL < leftCount) CopyL(iL++);
+        while (iR < rightCount) CopyR(iR++);
+        return dIdx;
+    }
+
+    /// <summary>
+    /// Interleaves encrypted Focus L and Focus R datagrams round-robin (<c>L, R, L, R, ...</c>)
+    /// into a single unpaced send slot while preserving strict per-view fragment order. Ensures
+    /// both focus eyes reach identical completion percentages during mid-focus Wi-Fi stalls so
+    /// the client's Low-Lat partial-focus rescue can decode both eyes symmetrically.
+    /// </summary>
+    public static int InterleaveFocusDatagrams(
+        byte[] leftBuf, int[] leftLens, int leftCount,
+        byte[] rightBuf, int[] rightLens, int rightCount,
+        byte[] destBuf, int[] destLens)
+    {
+        var lOff = 0;
+        var rOff = 0;
+        var dOff = 0;
+        var dIdx = 0;
+        var iL = 0;
+        var iR = 0;
+        while (iL < leftCount || iR < rightCount)
+        {
+            if (iL < leftCount)
+            {
+                var len = leftLens[iL++];
+                Buffer.BlockCopy(leftBuf, lOff, destBuf, dOff, len);
+                lOff += len;
+                dOff += len;
+                destLens[dIdx++] = len;
+            }
+            if (iR < rightCount)
+            {
+                var len = rightLens[iR++];
+                Buffer.BlockCopy(rightBuf, rOff, destBuf, dOff, len);
+                rOff += len;
+                dOff += len;
+                destLens[dIdx++] = len;
+            }
+        }
+        return dIdx;
+    }
+
+    private int SendFoveatedFocusPair(
+        uint wireFrameIndex,
+        byte[] leftPayload, int leftPayloadLength,
+        byte[] rightPayload, int rightPayloadLength,
+        int fecGroupSize)
+    {
+        var maxFragsL = _wire.FragmentCountWithFec(leftPayloadLength, fecGroupSize);
+        var maxBytesL = _wire.FragmentedSizeWithFec(leftPayloadLength, fecGroupSize);
+        var maxFragsR = _wire.FragmentCountWithFec(rightPayloadLength, fecGroupSize);
+        var maxBytesR = _wire.FragmentedSizeWithFec(rightPayloadLength, fecGroupSize);
+
+        if (_periphScratchBufL.Length < maxBytesL) _periphScratchBufL = new byte[maxBytesL];
+        if (_periphScratchBufR.Length < maxBytesR) _periphScratchBufR = new byte[maxBytesR];
+        if (_periphScratchLensL.Length < maxFragsL) _periphScratchLensL = new int[maxFragsL];
+        if (_periphScratchLensR.Length < maxFragsR) _periphScratchLensR = new int[maxFragsR];
+
+        int countL, countR;
+        lock (_wireSendLock)
+        {
+            countL = _wire.FragmentsWithFec(
+                leftPayload.AsSpan(0, leftPayloadLength),
+                PyrolinkVR.Protocol.Channel.Video,
+                wireFrameIndex, 2,
+                _periphScratchBufL, _periphScratchLensL, 0, fecGroupSize);
+            countR = _wire.FragmentsWithFec(
+                rightPayload.AsSpan(0, rightPayloadLength),
+                PyrolinkVR.Protocol.Channel.Video,
+                wireFrameIndex, 3,
+                _periphScratchBufR, _periphScratchLensR, 0, fecGroupSize);
+        }
+
+        var slot = _pacedSender.AcquireSlot(maxBytesL + maxBytesR, countL + countR);
+        var writtenCount = InterleaveFocusDatagrams(
+            _periphScratchBufL, _periphScratchLensL, countL,
+            _periphScratchBufR, _periphScratchLensR, countR,
+            slot.Buffer, slot.PacketLengths);
+
+        _pacedSender.Submit(slot, writtenCount, 0L, 0);
+        _fragmentsSent = _pacedSender.SentCount;
+        _fragmentsRejected = _pacedSender.RejectedCount;
+        return writtenCount;
+    }
+
+    private int SendFoveatedPeripheralPair(
+        uint wireFrameIndex,
+        byte[] leftPayload, int leftPayloadLength, int critLeftPackets,
+        byte[] rightPayload, int rightPayloadLength, int critRightPackets,
+        int fecGroupSize,
+        ref long remainingFramePaceTicks,
+        ref int remainingFrameDatagrams)
+    {
+        var maxFragsL = _wire.FragmentCountWithFec(leftPayloadLength, fecGroupSize);
+        var maxBytesL = _wire.FragmentedSizeWithFec(leftPayloadLength, fecGroupSize);
+        var maxFragsR = _wire.FragmentCountWithFec(rightPayloadLength, fecGroupSize);
+        var maxBytesR = _wire.FragmentedSizeWithFec(rightPayloadLength, fecGroupSize);
+
+        if (_periphScratchBufL.Length < maxBytesL) _periphScratchBufL = new byte[maxBytesL];
+        if (_periphScratchBufR.Length < maxBytesR) _periphScratchBufR = new byte[maxBytesR];
+        if (_periphScratchLensL.Length < maxFragsL) _periphScratchLensL = new int[maxFragsL];
+        if (_periphScratchLensR.Length < maxFragsR) _periphScratchLensR = new int[maxFragsR];
+
+        int countL, countR;
+        lock (_wireSendLock)
+        {
+            countL = _wire.FragmentsWithFec(
+                leftPayload.AsSpan(0, leftPayloadLength),
+                PyrolinkVR.Protocol.Channel.Video,
+                wireFrameIndex, 0,
+                _periphScratchBufL, _periphScratchLensL, 0, fecGroupSize);
+            countR = _wire.FragmentsWithFec(
+                rightPayload.AsSpan(0, rightPayloadLength),
+                PyrolinkVR.Protocol.Channel.Video,
+                wireFrameIndex, 1,
+                _periphScratchBufR, _periphScratchLensR, 0, fecGroupSize);
+        }
+
+        var totalCount = countL + countR;
+        var slot = _pacedSender.AcquireSlot(maxBytesL + maxBytesR, totalCount);
+        var critLWithFec = critLeftPackets + (fecGroupSize > 0 ? critLeftPackets / fecGroupSize : 0);
+        var critRWithFec = critRightPackets + (fecGroupSize > 0 ? critRightPackets / fecGroupSize : 0);
+        var writtenCount = InterleavePeripheralDatagrams(
+            _periphScratchBufL, _periphScratchLensL, countL, critLWithFec,
+            _periphScratchBufR, _periphScratchLensR, countR, critRWithFec,
+            slot.Buffer, slot.PacketLengths, out var unpacedPrefix);
+
+        var denom = Math.Max(writtenCount, remainingFrameDatagrams);
+        var paceTicks = StreamerScheduling.ComputeRemainingFramePaceTicks(
+            remainingFramePaceTicks, 0L, writtenCount, denom);
+        remainingFramePaceTicks = Math.Max(0L, remainingFramePaceTicks - paceTicks);
+        remainingFrameDatagrams = Math.Max(0, remainingFrameDatagrams - writtenCount);
+
+        _pacedSender.Submit(slot, writtenCount, paceTicks, unpacedPrefix);
         _fragmentsSent = _pacedSender.SentCount;
         _fragmentsRejected = _pacedSender.RejectedCount;
         return writtenCount;
@@ -2912,7 +3277,8 @@ public sealed class BringUpStreamer : IDisposable
         _statMbpsSum += effectiveMbps;
         _statSamples++;
 
-        var totalWork = Math.Max(0.0, rttPcWorkMs >= 0.0 ? rttPcWorkMs : (gameMs + encodeMs));
+        var maxPcWorkMs = Math.Max(20.0, (1000.0 / Math.Max(30, _targetFps)) * 2.5);
+        var totalWork = Math.Clamp(rttPcWorkMs >= 0.0 ? rttPcWorkMs : (gameMs + encodeMs), 0.0, maxPcWorkMs);
         lock (_settingsLock)
         {
             if (_smoothedPcWorkMs <= 0.0)
@@ -2997,6 +3363,21 @@ public sealed class BringUpStreamer : IDisposable
         }
     }
 
+    private int _mtuFallbackLogged;
+
+    private void OnPacerMessageSizeError()
+    {
+        lock (_wireSendLock)
+        {
+            if (_disposed || _wire.PayloadSize <= DatagramHeader.SafePayloadSize) return;
+            _wire = new DatagramCodec(_session, DatagramHeader.SafePayloadSize);
+        }
+        if (Interlocked.Exchange(ref _mtuFallbackLogged, 1) == 0)
+        {
+            Console.WriteLine($"  mtu         local EMSGSIZE on >{DatagramHeader.SafePayloadSize} B payload; fell back to {DatagramHeader.SafePayloadSize} B");
+        }
+    }
+
     private void SendBye()
     {
         try
@@ -3005,7 +3386,11 @@ public sealed class BringUpStreamer : IDisposable
             var bye = "BYE"u8;
             var needed = _wire.FragmentedSize(bye.Length);
             var packet = new byte[needed];
-            _wire.Fragments(bye, PyrolinkVR.Protocol.Channel.Control, (uint)_frameIndex, 0, packet);
+            lock (_wireSendLock)
+            {
+                if (_disposed) return;
+                _wire.Fragments(bye, PyrolinkVR.Protocol.Channel.Control, (uint)_frameIndex, 0, packet);
+            }
             for (var i = 0; i < 3; i++)
             {
                 _socket.Send(packet);
@@ -3119,6 +3504,8 @@ public sealed class BringUpStreamer : IDisposable
                     // encoders have zero shared fence state before parallel CPU packetize.
                     var nLeft = encoders[leftIdx].WaitAndPreparePacketize(wirePayload);
                     var nRight = encoders[rightIdx].WaitAndPreparePacketize(wirePayload);
+                    var critLeft = leftIdx < 2 ? encoders[leftIdx].ComputeCriticalPackets(1, wirePayload) : 0;
+                    var critRight = rightIdx < 2 ? encoders[rightIdx].ComputeCriticalPackets(1, wirePayload) : 0;
 
                     // Dispatch right-eye CPU packetize onto the persistent helper thread while
                     // this thread packetizes the left eye concurrently.
@@ -3133,23 +3520,45 @@ public sealed class BringUpStreamer : IDisposable
                         nLeft, capBytes, wirePayload,
                         _foveatedPayloadBuffers[leftIdx]!, FoveatedGeometry.FoveatedViewHeaderSize);
 
-                    // Start sending the left eye immediately while the right eye finishes packetizing.
-                    var sendT0 = Stopwatch.GetTimestamp();
-                    SendFoveatedView(wireFrame, leftIdx, _foveatedPayloadBuffers[leftIdx]!,
-                        FoveatedGeometry.FoveatedViewHeaderSize + encLeft, fecGroup, ref remPace, ref remDgrams);
-                    tSendMs += Elapsed(sendT0);
-
-                    _eyePktDone.Wait();
-                    if (_eyePktException is { } rex)
+                    if (leftIdx < 2)
                     {
-                        _eyePktException = null;
-                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rex).Throw();
+                        // Wait for right-eye packetize (~0.1 ms, already running in parallel) so we can
+                        // interleave both peripheral eyes' coarse bands ahead of the paced HF tail.
+                        _eyePktDone.Wait();
+                        if (_eyePktException is { } rex)
+                        {
+                            _eyePktException = null;
+                            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rex).Throw();
+                        }
+                        var encRight = _eyePktResultBytes;
+                        var sendT = Stopwatch.GetTimestamp();
+                        SendFoveatedPeripheralPair(
+                            wireFrame,
+                            _foveatedPayloadBuffers[leftIdx]!, FoveatedGeometry.FoveatedViewHeaderSize + encLeft, critLeft,
+                            _foveatedPayloadBuffers[rightIdx]!, FoveatedGeometry.FoveatedViewHeaderSize + encRight, critRight,
+                            fecGroup, ref remPace, ref remDgrams);
+                        tSendMs += Elapsed(sendT);
                     }
-                    var encRight = _eyePktResultBytes;
-                    var sendT1 = Stopwatch.GetTimestamp();
-                    SendFoveatedView(wireFrame, rightIdx, _foveatedPayloadBuffers[rightIdx]!,
-                        FoveatedGeometry.FoveatedViewHeaderSize + encRight, fecGroup, ref remPace, ref remDgrams);
-                    tSendMs += Elapsed(sendT1);
+                    else
+                    {
+                        // Wait for right-eye parallel packetize (~0.08 ms) so Focus L+R can be
+                        // interleaved round-robin into one unpaced slot, keeping both focus eyes
+                        // symmetric if a mid-focus Wi-Fi stall hits.
+                        _eyePktDone.Wait();
+                        if (_eyePktException is { } rex)
+                        {
+                            _eyePktException = null;
+                            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rex).Throw();
+                        }
+                        var encRight = _eyePktResultBytes;
+                        var sendT = Stopwatch.GetTimestamp();
+                        SendFoveatedFocusPair(
+                            wireFrame,
+                            _foveatedPayloadBuffers[leftIdx]!, FoveatedGeometry.FoveatedViewHeaderSize + encLeft,
+                            _foveatedPayloadBuffers[rightIdx]!, FoveatedGeometry.FoveatedViewHeaderSize + encRight,
+                            fecGroup);
+                        tSendMs += Elapsed(sendT);
+                    }
                 }
 
                 finishPair(2, 3, _vfFocusCap, _vfFocusFec);

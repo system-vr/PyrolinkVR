@@ -94,9 +94,16 @@ void FeedbackSender::RecordBurstLossRun(uint16_t run) {
     }
 }
 
-void FeedbackSender::RecordRepeat(bool in_flight) {
+void FeedbackSender::RecordRepeat(bool in_flight, bool link_caused) {
     repeat_count_++;
     if (in_flight) decode_repeat_count_++;
+    // B3: Immediately raise the transient RF-burst lead cushion on the first link-caused repeat
+    // instead of waiting for pkt_gap_max_ms after the burst clears, lifting lead absorption right
+    // away while decaying cleanly back to 0 on clean frames.
+    if (link_caused) {
+        const double safe_period = last_period_ms_ > 0.0 ? last_period_ms_ : 12.5;
+        rf_burst_cushion_ms_ = std::max(rf_burst_cushion_ms_, safe_period * 0.25);
+    }
 }
 
 void FeedbackSender::RecordNewFrame(double lead_ms, bool has_lead, double delivery_rtt_ms, bool has_rtt,
@@ -121,7 +128,7 @@ void FeedbackSender::RecordNewFrame(double lead_ms, bool has_lead, double delive
     // (> 45% of display period) and smoothly decay it back to 0 on clean Ethernet/Wi-Fi frames.
     const double burst_thresh_ms = safe_period * 0.45;
     if (pkt_gap_max_ms > burst_thresh_ms) {
-        const double desired = std::min(safe_period * 0.16, (pkt_gap_max_ms - burst_thresh_ms) * 0.45);
+        const double desired = std::min(safe_period * 0.30, (pkt_gap_max_ms - burst_thresh_ms) * 0.60);
         rf_burst_cushion_ms_ = std::max(rf_burst_cushion_ms_, desired);
     } else if (pkt_gap_max_ms <= safe_period * 0.35 && repeat_count_ == 0 && rf_burst_cushion_ms_ > 0.0) {
         rf_burst_cushion_ms_ = std::max(0.0, rf_burst_cushion_ms_ - safe_period * 0.0004);
@@ -220,7 +227,14 @@ void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer,
                                uint64_t cur_superseded, uint64_t cur_dropped, uint64_t cur_fec_repairs,
                                float gpu_decode_ms, float ping_min_rtt_ms) {
     if (last_feedback_ms_ <= 0.0) last_feedback_ms_ = now_ms;
-    if ((now_ms - last_feedback_ms_) < 100.0 || sock < 0) return;
+    if (sock < 0) return;
+    const double period_check_ms = refresh_hz > 0.0f ? (1000.0 / double(refresh_hz)) : last_period_ms_;
+    const double latest_abs_err = has_window_min_lead_
+        ? std::fabs(FoldPeriodSignedMs(window_min_lead_ms_ - target_lead_ms_, period_check_ms))
+        : std::fabs(double(last_adj_phase_err_ms_));
+    const double due_ms = ComputeFeedbackIntervalMs(
+        repeat_count_, max_burst_loss_.load(std::memory_order_relaxed), latest_abs_err, period_check_ms);
+    if ((now_ms - last_feedback_ms_) < due_ms) return;
     last_feedback_ms_ = now_ms;
 
     const uint32_t sup_delta = uint32_t(std::min<uint64_t>(UINT32_MAX, cur_superseded - last_superseded_));

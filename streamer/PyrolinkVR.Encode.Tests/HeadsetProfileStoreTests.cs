@@ -220,6 +220,96 @@ public class HeadsetProfileStoreTests
     }
 
     [Fact]
+    public void GlobalStreamerSettings_defaults_keep_collection_on_and_zipping_off()
+    {
+        var settings = GlobalStreamerSettings.Default;
+        Assert.True(settings.AutoCollectSessionLogs);
+        Assert.False(settings.AutoZipSessionLogs);
+        Assert.True(settings.RedactSessionLogs);
+        Assert.Equal(20, settings.SessionLogRetentionCount);
+        Assert.Equal(200, settings.SessionLogRetentionMb);
+        Assert.Equal(512, settings.ClientLogMaxKb);
+    }
+
+    [Fact]
+    public void GlobalStreamerSettings_projects_onto_collector_options()
+    {
+        var settings = new GlobalStreamerSettings
+        {
+            AutoZipSessionLogs = true,
+            RedactSessionLogs = false,
+            SessionLogRetentionCount = 7,
+            SessionLogRetentionMb = 3,
+            ClientLogMaxKb = 64,
+        };
+
+        var options = settings.ToCollectorOptions("0.95");
+
+        Assert.True(options.AutoZip);
+        Assert.False(options.Redact);
+        Assert.Equal(7, options.RetentionCount);
+        Assert.Equal(3L * 1024 * 1024, options.RetentionBytes);
+        Assert.Equal(64 * 1024, options.ClientLogMaxBytes);
+        Assert.Equal("0.95", options.StreamerVersion);
+    }
+
+    [Fact]
+    public void GlobalStreamerSettings_clamps_a_zero_retention_to_something_usable()
+    {
+        // A zero here would otherwise mean "delete everything", including the bundle that
+        // was just written.
+        var options = new GlobalStreamerSettings
+        {
+            SessionLogRetentionMb = 0,
+            ClientLogMaxKb = 0,
+        }.ToCollectorOptions();
+
+        Assert.True(options.RetentionBytes > 0);
+        Assert.True(options.ClientLogMaxBytes > 0);
+    }
+
+    [Fact]
+    public void HostSessionService_snapshot_returns_null_when_no_session_is_running()
+    {
+        using var service = new HostSessionService();
+        Assert.Null(service.CaptureSessionLogSnapshot());
+    }
+
+    [Fact]
+    public void HostSessionService_exposes_the_collector_for_listing()
+    {
+        using var service = new HostSessionService();
+        Assert.NotNull(service.SessionLogs);
+        Assert.Same(service.SessionLogs, service.SessionLogs);
+        Assert.NotNull(service.SessionLogs.SessionsDirectory);
+    }
+
+    [Fact]
+    public void HostSessionService_keeps_the_collector_when_settings_change()
+    {
+        using var service = new HostSessionService();
+        var before = service.SessionLogs;
+
+        service.GlobalSettings = new GlobalStreamerSettings { AutoZipSessionLogs = true };
+
+        // Swapping the collector would drop the active session id, so a session in
+        // progress would never get its bundle.
+        Assert.Same(before, service.SessionLogs);
+    }
+
+    [Fact]
+    public void HostSessionService_keeps_the_active_session_when_settings_change()
+    {
+        using var service = new HostSessionService();
+        var collector = service.SessionLogs;
+        var id = collector.BeginSession("s1");
+
+        service.GlobalSettings = new GlobalStreamerSettings { AutoZipSessionLogs = true };
+
+        Assert.Equal(id, service.SessionLogs.ActiveSessionId);
+    }
+
+    [Fact]
     public void HostSessionStatus_and_FormatSourceLabel_preserve_resolved_profile_key()
     {
         var status = new HostSessionStatus(
@@ -241,5 +331,46 @@ public class HeadsetProfileStoreTests
 
         var congestedNetRtt = StreamerScheduling.ComputeAdjustedNetworkRttMs(feedbackRttMs: 52.0, pcRenderPlusEncodeMs: 12.1);
         Assert.True(congestedNetRtt - menuNetRtt > 15.0);
+    }
+
+    [Fact]
+    public void Distributed_default_profiles_resolve_PicoSpacePro_SamsungGalaxyXR_and_SteamFrame()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+
+            var pico = store.ResolveForHeadset(new ClientDeviceHint(
+                ControllerFamily.Generic, false, "Pico", "PICO Space Pro", "swan", "PICO OpenXR", ""), out var picoKey);
+            Assert.Equal("PicoSpacePro", picoKey);
+            Assert.Equal(HeadsetProfileSource.DistributedDefault, pico.Source);
+            Assert.Equal(450, pico.Settings.BitrateMbps);
+            Assert.Equal(0.3, pico.Settings.PeripheralMultiplier, 3);
+            Assert.Equal(1.0, pico.Settings.FocusMultiplier, 3);
+
+            var galaxy = store.ResolveForHeadset(new ClientDeviceHint(
+                ControllerFamily.Generic, false, "Samsung", "Galaxy XR", "moohan", "Android XR", ""), out var galaxyKey);
+            Assert.Equal("SamsungGalaxyXR", galaxyKey);
+            Assert.Equal(HeadsetProfileSource.DistributedDefault, galaxy.Source);
+            Assert.Equal(450, galaxy.Settings.BitrateMbps);
+            Assert.Equal(0.3, galaxy.Settings.PeripheralMultiplier, 3);
+            Assert.Equal(1.0, galaxy.Settings.FocusMultiplier, 3);
+
+            var frame = store.ResolveForHeadset(new ClientDeviceHint(
+                ControllerFamily.Generic, false, "Valve", "Steam Frame", "deckard", "SteamVR OpenXR", ""), out var frameKey);
+            Assert.Equal("SteamFrame", frameKey);
+            Assert.Equal(HeadsetProfileSource.DistributedDefault, frame.Source);
+            Assert.Equal(450, frame.Settings.BitrateMbps);
+            Assert.Equal(0.45, frame.Settings.PeripheralMultiplier, 3);
+            Assert.Equal(1.0, frame.Settings.FocusMultiplier, 3);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
     }
 }

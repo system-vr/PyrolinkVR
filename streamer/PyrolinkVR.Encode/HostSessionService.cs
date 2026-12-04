@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using PyrolinkVR.Codec;
 using PyrolinkVR.Platform;
 using PyrolinkVR.Protocol;
@@ -94,14 +95,183 @@ public sealed record HostTelemetrySnapshot(
 public sealed class HostSessionService : IDisposable
 {
     private readonly object _stateLock = new();
+    private readonly object _logLock = new();
     private CancellationTokenSource? _cts;
     private Task<int>? _runTask;
     private BringUpStreamer? _activeStreamer;
     private DiscoveryResponder? _activeDiscovery;
+    private SessionLogCollector? _logCollector;
     private volatile StreamerLogLevel _logLevel = StreamerLogLevel.Info;
     private bool _disposed;
 
     public StreamerLogLevel LogLevel => _logLevel;
+
+    /// <summary>
+    /// Settings that govern session log collection. Read when a session starts, so a change
+    /// takes effect on the next session rather than mid-bundle.
+    /// </summary>
+    public GlobalStreamerSettings GlobalSettings
+    {
+        get => _globalSettings;
+        set
+        {
+            _globalSettings = value ?? GlobalStreamerSettings.Default;
+            // Options are only read when a bundle is written, so they can be swapped in
+            // place. Rebuilding the collector would drop the active session id and the
+            // session in progress would never get its bundle.
+            lock (_logLock) _logCollector?.UpdateOptions(CreateOptions(_globalSettings));
+        }
+    }
+
+    private GlobalStreamerSettings _globalSettings = GlobalStreamerSettings.Default;
+
+    /// <summary>
+    /// The collector that writes one folder of logs per streaming session.
+    /// </summary>
+    /// <remarks>
+    /// Exposed so the UI can list, open and zip bundles without knowing where they live.
+    /// Safe to call at any time: the collector is created on first use and its directory is
+    /// fixed, so listing works even before the first session has run.
+    /// </remarks>
+    public SessionLogCollector SessionLogs
+    {
+        get
+        {
+            lock (_logLock)
+                return _logCollector ??= CreateCollector(_globalSettings);
+        }
+    }
+
+    /// <summary>
+    /// Writes a bundle for the session in progress without ending it.
+    /// </summary>
+    /// <returns>The bundle, or null when no session is being recorded.</returns>
+    /// <remarks>
+    /// <para>
+    /// The user asks for this when something is going wrong right now, so it must not
+    /// disturb the stream: the collector only reads files and writes a folder.
+    /// </para>
+    /// <para>
+    /// Blocks for up to <see cref="SnapshotClientLogTimeout"/> while the headset sends its
+    /// log, so callers on a UI thread should run it on a background task.
+    /// </para>
+    /// </remarks>
+    public SessionLogBundle? CaptureSessionLogSnapshot()
+    {
+        SessionLogCollector collector;
+        lock (_logLock)
+        {
+            if (_logCollector is null) return null;
+            collector = _logCollector;
+        }
+        if (collector.ActiveSessionId is null) return null;
+
+        var (text, note) = CaptureClientLog(SnapshotClientLogTimeout);
+        var bundle = collector.CaptureSnapshot(clientLogText: text, clientLogNote: note);
+        if (bundle is not null)
+            EmitLog($"  logs        snapshot {bundle.Directory}");
+        return bundle;
+    }
+
+    /// <summary>How long a mid-session snapshot waits for the headset's log.</summary>
+    private static readonly TimeSpan SnapshotClientLogTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>How long the end of a session waits for the headset's log.</summary>
+    private static readonly TimeSpan FinalClientLogTimeout = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Pulls the headset's log from the live stream, if there is one.
+    /// </summary>
+    /// <returns>The log text and the note to record when it is missing.</returns>
+    /// <remarks>
+    /// Must run while the streamer is still alive: the client handles <c>BYE</c> first and
+    /// returns, so a request sent after teardown begins is never read.
+    /// </remarks>
+    private (string? Text, string Note) CaptureClientLog(TimeSpan timeout)
+    {
+        BringUpStreamer? streamer;
+        lock (_stateLock) streamer = _activeStreamer;
+        if (streamer is null) return (null, ClientLogUnavailableNote);
+
+        try
+        {
+            var text = streamer.RequestClientLog(timeout);
+            if (text is not null) return (text, string.Empty);
+            return (null, streamer.ClientLogFailure ?? ClientLogUnavailableNote);
+        }
+        catch (Exception ex)
+        {
+            return (null, $"the headset's log could not be read ({ex.Message})");
+        }
+    }
+
+    private const string ClientLogUnavailableNote =
+        "the headset did not send its log (client log transfer needs a matching client build)";
+
+    private static SessionLogCollectorOptions CreateOptions(GlobalStreamerSettings settings) =>
+        settings.ToCollectorOptions(StreamerVersion);
+
+    private static SessionLogCollector CreateCollector(GlobalStreamerSettings settings) =>
+        new(CreateOptions(settings));
+
+    /// <summary>The streamer's own version, recorded in each bundle's <c>session.json</c>.</summary>
+    public static string? StreamerVersion { get; } =
+        typeof(HostSessionService).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? typeof(HostSessionService).Assembly.GetName().Version?.ToString();
+
+    private void BeginSessionLogs()
+    {
+        // The marker is written even when auto-collection is off. It costs one line in
+        // streamer.log, and without it a manual "Capture Now" would have no session
+        // boundary to slice from and would produce an empty bundle.
+        try
+        {
+            var collector = SessionLogs;
+            var id = collector.BeginSession();
+            if (_globalSettings.AutoCollectSessionLogs)
+                EmitLog($"  logs        session {id} -> {Path.Combine(collector.SessionsDirectory, id)}");
+        }
+        catch (Exception ex)
+        {
+            // A session that cannot be recorded must still stream.
+            EmitLog($"  logs        could not start session log collection: {ex.Message}");
+        }
+    }
+
+    private void EndSessionLogs()
+    {
+        SessionLogCollector collector;
+        lock (_logLock)
+        {
+            if (_logCollector is null) return;
+            collector = _logCollector;
+        }
+        if (collector.ActiveSessionId is null) return;
+
+        // With auto-collection off the marker is still written, so the session has to be
+        // closed out; only the bundle is skipped.
+        if (!_globalSettings.AutoCollectSessionLogs)
+        {
+            collector.AbandonSession();
+            return;
+        }
+
+        try
+        {
+            // The streamer is still alive here: RunStreamingLoop has returned but the
+            // BringUpStreamer has not been disposed, so BYE has not gone out and the client
+            // is still reading the control channel.
+            var (text, note) = CaptureClientLog(FinalClientLogTimeout);
+            var bundle = collector.EndSession(clientLogText: text, clientLogNote: note);
+            if (bundle is not null)
+                EmitLog($"  logs        session bundle {bundle.Directory}");
+        }
+        catch (Exception ex)
+        {
+            EmitLog($"  logs        could not write the session log bundle: {ex.Message}");
+        }
+    }
 
     /// <summary>
     /// Updates the global diagnostic log level for both standby/future sessions and any active stream.
@@ -277,6 +447,9 @@ public sealed class HostSessionService : IDisposable
             {
                 try
                 {
+                // One bundle per connection attempt, so a bring-up that never reaches the
+                // headset still leaves its logs behind.
+                BeginSessionLogs();
                 config = config.ReloadConfig?.Invoke() ?? config;
                 var options = config.StreamerOptions;
                 var rateHz = options.FramesPerSecond > 0 ? options.FramesPerSecond : 90;
@@ -338,7 +511,11 @@ public sealed class HostSessionService : IDisposable
                     if (reqHeight > 0 || reqHz > 0)
                         EmitLog($"  client req  height={reqHeight} hz={reqHz}");
                     if (clientOptics.HasValue)
-                        EmitLog($"  client opt  ipd={clientOptics.Value.IpdMeters:F4}m hz={clientOptics.Value.RefreshHz:F0} ({syncResult.Summary})");
+                    {
+                        var fl = clientOptics.Value.FovLeft;
+                        const double r2d = 180.0 / Math.PI;
+                        EmitLog($"  client opt  ipd={clientOptics.Value.IpdMeters:F4}m hz={clientOptics.Value.RefreshHz:F0} fovL=({fl[0] * r2d:F1},{fl[1] * r2d:F1},{fl[2] * r2d:F1},{fl[3] * r2d:F1})deg ({syncResult.Summary})");
+                    }
                     if (clientDevice.HasValue)
                         EmitLog($"  headset     {clientDevice.Value.Manufacturer} {clientDevice.Value.Model} ({OpticsCacheSync.FamilyWireName(clientDevice.Value.Family)}) [{clientDevice.Value.InteractionProfile}]");
 
@@ -498,7 +675,7 @@ public sealed class HostSessionService : IDisposable
                     var handedDesktop = preOpenedDesktop;
                     preOpenedDesktop = null;
                     var videoPayloadSize = handshake.LastClientSupportsMaxPayload
-                        ? PyrolinkVR.Transport.DatagramHeader.MaxPayloadSize
+                        ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
                     EmitLog($"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")})");
                     streamer = BringUpStreamer.Create(
@@ -577,6 +754,16 @@ public sealed class HostSessionService : IDisposable
                     EmitLog($"  session faulted ({ex.GetType().Name}: {ex.Message}); recovering to standby ({consecutiveFaults}/5).");
                     PublishStatus(new HostSessionStatus(HostSessionState.Recovering, $"Recovering: {ex.Message}"));
                     ct.WaitHandle.WaitOne(Math.Min(500 * consecutiveFaults, 5000));
+                }
+                finally
+                {
+                    // Runs on every exit from the attempt, including the fault and cancel
+                    // paths, because those are the sessions whose logs matter most. When the
+                    // streamer was created, RunStreamingLoop's own finally has already ended
+                    // the session while the streamer was still alive to answer for its log,
+                    // so this is a no-op; it only does the work when bring-up failed before
+                    // the streamer existed.
+                    EndSessionLogs();
                 }
             }
             while (config.Continuous && !ct.IsCancellationRequested);
@@ -721,7 +908,7 @@ public sealed class HostSessionService : IDisposable
                         fxPct, fyPct, ppPct, fmPct, options.Chroma444,
                         message => EmitLog($"  {message}"));
                     var resumedPayloadSize = handshake.LastClientSupportsMaxPayload
-                        ? PyrolinkVR.Transport.DatagramHeader.MaxPayloadSize
+                        ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
                     streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey, resumedPayloadSize);
                     activeClientKey = nextKey;
@@ -961,6 +1148,12 @@ public sealed class HostSessionService : IDisposable
         {
             vrMonitorCts.Cancel();
             try { vrMonitorTask?.Wait(500); } catch { }
+
+            // The streamer is still alive here: RunStreamingLoop has returned but the caller
+            // has not disposed it yet, so BYE has not gone out and the client is still
+            // reading the control channel. This is the last point where its log can be
+            // pulled, and it runs on every exit path including faults and cancellation.
+            EndSessionLogs();
         }
     }
 

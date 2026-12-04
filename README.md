@@ -22,7 +22,8 @@ Pre-built release artifacts are attached to GitHub Releases (`v*` tags):
      driver and OpenXR layer.
    - **Portable (no install):** Extract `PyrolinkVR-<version>-win-x64-portable.zip` and run
      `PyrolinkVR.exe` directly. For optional SteamVR VR mode, close SteamVR and run
-     `vrdriver\pyrolinkvr\install-driver.ps1`.
+     `vrdriver\pyrolinkvr\install-driver.ps1` (if PowerShell blocks the script, run
+     `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first).
 3. Launch **PyrolinkVR**, open **PyrolinkVR** on your headset, and tap **Connect**.
 
 ### Linux — Portable / No-Install Archives (`-portable.zip` / `-portable.tar.gz`)

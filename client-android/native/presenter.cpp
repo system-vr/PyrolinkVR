@@ -68,7 +68,9 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     dual_chroma_supported_ = !fragment_path_ && DeviceSupportsDualChroma(physical_);
     for (int s = 0; s < kPlaneSlots; ++s) plane_layout_[s] = VK_IMAGE_LAYOUT_UNDEFINED;
     active_decode_slot_ = 0;
+    active_periph_slot_ = 0;
     recording_plane_slot_ = 0;
+    recording_periph_slot_ = 0;
     for (int i = 0; i < kFlightSlots; i++) slot_sampled_[i] = -1;
     if (direct_fdm_ && (foveation_fdm_ || layout_ != Layout::Foveated)) {
         direct_fdm_ = false;
@@ -978,8 +980,9 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
 
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    const int eye_slot = periph_only ? recording_periph_slot_ : recording_plane_slot_;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
-                            &eye_descriptor_sets_[recording_plane_slot_][eye & 1], 0, nullptr);
+                            &eye_descriptor_sets_[eye_slot][eye & 1], 0, nullptr);
 
     float uv_offset_x = 0.0f;
     float uv_scale_x = 1.0f;
@@ -1307,6 +1310,7 @@ VkCommandBuffer Presenter::Begin(bool preserve_decode_timing) {
     if (recording_) return cmd_;
     if (!AcquireCommandSlot()) return VK_NULL_HANDLE;
     recording_plane_slot_ = active_decode_slot_;
+    recording_periph_slot_ = active_periph_slot_;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS) return VK_NULL_HANDLE;
@@ -1639,9 +1643,14 @@ bool Presenter::SubmitAndWait() {
         if (seq > slot_last_draw_seq_[recording_plane_slot_]) {
             slot_last_draw_seq_[recording_plane_slot_] = seq;
         }
+        if (recording_periph_slot_ != recording_plane_slot_ &&
+            seq > slot_last_draw_seq_[recording_periph_slot_]) {
+            slot_last_draw_seq_[recording_periph_slot_] = seq;
+        }
     }
     if (slot_decoded_[current_]) {
         active_decode_slot_ = recording_plane_slot_;
+        active_periph_slot_ = recording_plane_slot_;
         plane_layout_[recording_plane_slot_] = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
     }
     if (flight_count_ == 0) oldest_ = current_;
@@ -2010,7 +2019,9 @@ void Presenter::Shutdown() {
     flight_count_ = 0;
     oldest_ = 0;
     active_decode_slot_ = 0;
+    active_periph_slot_ = 0;
     recording_plane_slot_ = 0;
+    recording_periph_slot_ = 0;
     if (focus_hud_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, focus_hud_pipeline_, nullptr); focus_hud_pipeline_ = VK_NULL_HANDLE; }
     if (hud_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, hud_pipeline_, nullptr); hud_pipeline_ = VK_NULL_HANDLE; }
     if (pipeline_cache_ != VK_NULL_HANDLE) { vkDestroyPipelineCache(device_, pipeline_cache_, nullptr); pipeline_cache_ = VK_NULL_HANDLE; }
@@ -2442,8 +2453,16 @@ void Presenter::UpdateHud(const HudStats& s) {
     else if (s.wifi_freq_mhz >= 4900) band_str = "5 GHz";
     else if (s.wifi_freq_mhz >= 2400) band_str = "2.4 GHz";
     char wifi_hdr[48];
-    if (s.wifi_link_mbps > 0) snprintf(wifi_hdr, sizeof(wifi_hdr), "%s | %d Mbps", band_str, s.wifi_link_mbps);
-    else snprintf(wifi_hdr, sizeof(wifi_hdr), "%s | -- Mbps", band_str);
+    const bool rssi_ok = (s.wifi_rssi_dbm != -127 && s.wifi_rssi_dbm >= -120 && s.wifi_rssi_dbm <= 0);
+    if (s.wifi_link_mbps > 0 && rssi_ok) {
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm | %dM", band_str, s.wifi_rssi_dbm, s.wifi_link_mbps);
+    } else if (s.wifi_link_mbps > 0) {
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s | %d Mbps", band_str, s.wifi_link_mbps);
+    } else if (rssi_ok) {
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm | --", band_str, s.wifi_rssi_dbm);
+    } else {
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s | -- Mbps", band_str);
+    }
     const int wh_w = (int)std::strlen(wifi_hdr) * 11 - 1;
     const int wh_x = std::max(286, 286 + (292 - (18 + wh_w)) / 2 + 18);
     draw_wifi(wh_x - 18, 14, kCyan);
@@ -2510,6 +2529,17 @@ void Presenter::UpdateHud(const HudStats& s) {
 
     const uint32_t rep_col = s.repeat_percent > 10.0 ? kBad : (s.repeat_percent > 2.5 ? kWarn : kWhite);
     draw_text_scaled(kL_X, 114, "REPROJ", kMuted, 1);
+    char rep_sub[32];
+    if (s.repeat_load_percent >= 0.5) {
+        snprintf(rep_sub, sizeof(rep_sub), "L%.0f P%.0f LD%.0f",
+                 s.repeat_link_percent, s.repeat_pc_percent, s.repeat_load_percent);
+    } else {
+        snprintf(rep_sub, sizeof(rep_sub), "L%.0f P%.0f",
+                 s.repeat_link_percent, s.repeat_pc_percent);
+    }
+    const uint32_t rep_sub_col = (s.repeat_link_percent >= 0.5 || s.repeat_pc_percent >= 0.5 || s.repeat_load_percent >= 0.5)
+        ? kCyan : kMuted;
+    draw_text_scaled(kL_X, 126, rep_sub, rep_sub_col, 1);
     snprintf(val, sizeof(val), "%.0f%%", s.repeat_percent);
     draw_right(kL_R, 123, val, rep_col);
 

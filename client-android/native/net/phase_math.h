@@ -99,8 +99,8 @@ inline double ComputeTargetLeadMs(double period_ms, double smoothed_decode_ms, d
                                   int extra_buffer_frames = 0, bool recovering_single_queue = false,
                                   double rf_burst_cushion_ms = 0.0) {
     const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
-    const double burst_bump = std::clamp(rf_burst_cushion_ms, 0.0, safe_period * 0.16);
     if (extra_buffer_frames > 0) {
+        const double burst_bump = std::clamp(rf_burst_cushion_ms, 0.0, safe_period * 0.16);
         const double base_cushion = std::clamp(safe_period * 0.10, 0.9, 1.5) +
                                     std::clamp(smoothed_decode_ms * 0.5, 0.0, safe_period * 0.10);
         const double recovery_bump = recovering_single_queue
@@ -113,38 +113,81 @@ inline double ComputeTargetLeadMs(double period_ms, double smoothed_decode_ms, d
             min_lead,
             std::max(min_lead, max_lead));
     }
+    // In Ultra-Low Latency (buf=0), keep clean links tightly clamped at 0.46 * period, but allow
+    // measured RF-burst cushion (up to 0.30 * period) to relax the ceiling up to 0.65 * period
+    // so Wi-Fi stall tails are absorbed at ~+2-3 ms instead of jumping to buf=1 (+12.5 ms).
+    const double burst_bump = std::clamp(rf_burst_cushion_ms, 0.0, safe_period * 0.30);
     const double base_cushion = std::clamp(safe_period * 0.10, 0.8, 1.4) +
                                 std::clamp(smoothed_decode_ms, 0.0, safe_period * 0.25);
     const double jitter_term = std::min(1.8, 1.45 * std::max(0.0, roll_std_ms));
+    const double max_lead = (burst_bump > 0.0) ? (safe_period * 0.65) : (safe_period * 0.46);
     return std::clamp(
         base_cushion + jitter_term + burst_bump,
         std::max(1.2, safe_period * 0.11),
-        safe_period * 0.46);
+        max_lead);
 }
 
 // Permits post-wake compositor-slack wait either when packets of a newer frame arrived recently,
-// or on wake 0 of a transient RF pause (current_repeat_run == 0, last packet within 1.28 * period)
+// or on wake 0 of a transient RF pause (current_repeat_run == 0, last packet within 1.28 * period,
+// widened to 1.70 * period when the previous frame completed with non-negative decode lead),
+// or on wake 1 while buffered (extra_buffer_frames > 0, last packet within 1.28 * period),
 // without stalling repeatedly during PC pauses or half-rate rendering.
 inline bool IsPostWakeGraceEligible(bool has_ready_queued, double vid_age_ms, double wait_period_ms,
-                                    bool rx_differs_from_decoded, uint64_t current_repeat_run) {
+                                    bool rx_differs_from_decoded, uint64_t current_repeat_run,
+                                    bool prev_lead_nonneg = false, int extra_buffer_frames = 0) {
     if (has_ready_queued) return true;
     if (vid_age_ms < 0.0 || !std::isfinite(vid_age_ms)) return false;
     const double safe_period = wait_period_ms > 0.0 ? wait_period_ms : 12.5;
     if (rx_differs_from_decoded && vid_age_ms <= safe_period * 0.72) return true;
-    return current_repeat_run == 0 && vid_age_ms <= safe_period * 1.28;
+    if (current_repeat_run == 0 && prev_lead_nonneg && vid_age_ms <= safe_period * 1.70) return true;
+    if (current_repeat_run == 0 && vid_age_ms <= safe_period * 1.28) return true;
+    return extra_buffer_frames > 0 && current_repeat_run <= 1 && vid_age_ms <= safe_period * 1.28;
+}
+
+// Categorizes a display-period repeat frame by primary cause so telemetry, HUD, and RF-burst
+// reactions distinguish link/decode late arrivals from PC supply stalls and level-load pauses.
+enum class RepeatCause : uint8_t {
+    Link = 0, // RF/Wi-Fi jitter or decode still in-flight
+    Pc   = 1, // PC game/encode supply gap (no newer frame assembling, moderate packet silence)
+    Load = 2, // Level load / pause / session wind-down (long silence or sustained multi-frame stall)
+};
+
+inline RepeatCause ClassifyRepeatCause(bool repeat_in_flight, bool newest_assembling,
+                                       double vid_age_ms, double period_ms,
+                                       uint64_t current_repeat_run) {
+    const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
+    if (vid_age_ms > 150.0 ||
+        (!repeat_in_flight && !newest_assembling && current_repeat_run >= 4 && vid_age_ms > safe_period * 2.5)) {
+        return RepeatCause::Load;
+    }
+    if (repeat_in_flight || newest_assembling) {
+        return RepeatCause::Link;
+    }
+    if (vid_age_ms >= 0.0 && vid_age_ms <= safe_period * 1.6) {
+        return RepeatCause::Link;
+    }
+    return RepeatCause::Pc;
 }
 
 // Dynamically bounds post-wake frame wait inside remaining OpenXR compositor slack so late
 // Wi-Fi bursts are absorbed without exceeding the compositor buffer guard (+1 period jump).
+// Scales up to 0.68 * period (<= 9.0 ms) on high-slack runtimes while preserving the legacy
+// 0.42 * period (<= 5.5 ms) floor on low-slack devices.
 inline double ComputePostWakeGraceMs(double wait_period_ms, double s_ref_ms, double post_gpu_ms,
-                                     bool wait_eligible, double* out_spare_ms = nullptr) {
+                                     bool wait_eligible, double* out_spare_ms = nullptr,
+                                     double* out_spare_raw_ms = nullptr) {
     const double safe_period = wait_period_ms > 0.0 ? wait_period_ms : 12.5;
     const double compositor_guard_ms = std::max(4.0, safe_period * 0.65);
-    const double max_grace = std::clamp(safe_period * 0.42, 1.4, 5.5);
-    const double spare_ms = (s_ref_ms > 0.0)
-        ? std::clamp(s_ref_ms - post_gpu_ms - compositor_guard_ms, 0.8, max_grace)
+    const double hard_cap = std::clamp(safe_period * 0.68, 1.4, 9.0);
+    const double legacy_cap = std::clamp(safe_period * 0.42, 1.4, 5.5);
+    const double spare_raw_ms = (s_ref_ms > 0.0)
+        ? (s_ref_ms - post_gpu_ms - compositor_guard_ms)
         : (safe_period * 0.24);
+    const double max_grace = std::clamp(spare_raw_ms, 0.8,
+                                        std::max(legacy_cap, std::min(spare_raw_ms, hard_cap)));
+    const double spare_ms = std::clamp(spare_raw_ms, 0.8, max_grace);
     if (out_spare_ms) *out_spare_ms = spare_ms;
+    if (out_spare_raw_ms) *out_spare_raw_ms = spare_raw_ms;
     return wait_eligible ? std::clamp(spare_ms, 0.8, max_grace) : 0.4;
 }
 
@@ -219,17 +262,21 @@ struct AdaptiveJitterController {
     int target_extra_depth = 0;
     double jitter_score = 0.0;
     uint64_t clean_frames = 0;
+    uint64_t gap_free_frames = 0;
     uint64_t release_cooldown_frames = 0;
     bool just_enabled = false;
     bool just_disabled = false;
+    bool last_release_was_probe = false;
 
     void Reset() {
         target_extra_depth = 0;
         jitter_score = 0.0;
         clean_frames = 0;
+        gap_free_frames = 0;
         release_cooldown_frames = 0;
         just_enabled = false;
         just_disabled = false;
+        last_release_was_probe = false;
     }
 
     void SetSmoothMode(bool smooth) {
@@ -237,6 +284,7 @@ struct AdaptiveJitterController {
         smooth_mode = smooth;
         jitter_score = 0.0;
         clean_frames = 0;
+        gap_free_frames = 0;
         release_cooldown_frames = 0;
         if (!smooth && target_extra_depth > 0) {
             target_extra_depth = 0;
@@ -291,14 +339,28 @@ struct AdaptiveJitterController {
         // Ultra-Low Latency mode: frame was presented on time (pre-wake or caught by grace_wait).
         jitter_score = std::max(0.0, jitter_score - 0.04);
         clean_frames++;
+        if (pkt_gap_max_ms >= safe_period * 0.58) {
+            gap_free_frames = 0;
+        } else {
+            gap_free_frames++;
+        }
 
         if (target_extra_depth == 1) {
-            const uint64_t release_frames = uint64_t(std::clamp(12.0 / (safe_period * 0.001), 720.0, 1440.0));
-            if (clean_frames >= release_frames && jitter_score <= 0.1) {
+            // B2: Shortened Low-Lat release (~4 s clean + ~3 s gap-free, or ~12 s probe) cuts
+            // buffered duty by ~3x after isolated micro-stalls while Smooth stays at 30 s.
+            const uint64_t release_frames = uint64_t(std::clamp(4.0 / (safe_period * 0.001), 240.0, 480.0));
+            const uint64_t min_gap_free = uint64_t(std::clamp(3.0 / (safe_period * 0.001), 180.0, 360.0));
+            const uint64_t probe_frames = uint64_t(std::clamp(12.0 / (safe_period * 0.001), 720.0, 1440.0));
+            const bool clean_release = (clean_frames >= release_frames && gap_free_frames >= min_gap_free && jitter_score <= 0.1);
+            const bool probe_release = (!clean_release && clean_frames >= probe_frames && jitter_score <= 0.1);
+            if (clean_release || probe_release) {
                 target_extra_depth = 0;
                 jitter_score = 0.0;
                 clean_frames = 0;
-                release_cooldown_frames = uint64_t(std::clamp(2.0 / (safe_period * 0.001), 120.0, 240.0));
+                gap_free_frames = 0;
+                last_release_was_probe = probe_release;
+                const double cd_sec = probe_release ? 1.0 : 2.0;
+                release_cooldown_frames = uint64_t(std::clamp(cd_sec / (safe_period * 0.001), 60.0, 240.0));
                 just_disabled = true;
             }
         }
@@ -321,7 +383,9 @@ struct AdaptiveJitterController {
         }
         jitter_score = std::min(6.0, jitter_score + 1.0);
         clean_frames = 0;
-        if (target_extra_depth == 0 && jitter_score >= 4.0) {
+        // Score decays ~3.2/s (0.04/frame @ 80 Hz), so 3 repeats must cluster within ~1 s: real
+        // PC supply hitches engage depth-1 one repeat sooner while isolated misses never do.
+        if (target_extra_depth == 0 && jitter_score >= 3.0) {
             target_extra_depth = 1;
             just_enabled = true;
         }
@@ -339,5 +403,20 @@ struct AdaptiveJitterController {
         return was;
     }
 };
+
+// Selects adaptive feedback send interval: steady links stay at 100 ms (10 Hz), moderate phase
+// drift tightens to 50 ms (20 Hz), and repeats / burst losses / large phase excursions fire
+// at 33 ms (30 Hz) so PC ABR and phase steering react ~3x faster without tripping multi-tick ABR filters.
+inline double ComputeFeedbackIntervalMs(uint64_t repeat_count, uint16_t max_burst_loss,
+                                        double latest_abs_phase_err_ms, double period_ms) {
+    const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
+    if (repeat_count > 0 || max_burst_loss >= 2 || latest_abs_phase_err_ms >= safe_period * 0.25) {
+        return 33.0;
+    }
+    if (latest_abs_phase_err_ms >= safe_period * 0.12) {
+        return 50.0;
+    }
+    return 100.0;
+}
 
 } // namespace pyrolinkvr

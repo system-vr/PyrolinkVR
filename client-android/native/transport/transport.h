@@ -187,6 +187,10 @@ public:
     void CommitDirectData(uint16_t fragment_index, size_t len);
     void CommitDirectParity(uint16_t group_index, size_t len);
     bool IsComplete() const;
+    uint16_t FragmentCount() const { return fragment_count_; }
+    uint16_t ContiguousPrefixCount() const;
+    size_t ContiguousPrefixBytes() const;
+    bool CopyContiguousPrefix(uint8_t* out, size_t& out_bytes) const;
     uint16_t MaxMissingRun() const;
     size_t ReceivedBytes() const { return received_bytes_; }
     // Copies the reassembled bitstream into out (must hold ReceivedBytes()).
@@ -229,5 +233,10 @@ private:
     std::vector<uint16_t> parity_xor_lens_;
     std::vector<uint8_t> have_parity_;
 };
+
+// Trims a truncated PyroWave bitstream prefix to the end of the last complete
+// 8-byte-header-delimited wavelet block so pyrowave_decoder_push_packet() accepts
+// it cleanly with zero parse errors and treats missing tail HF bands as zero.
+size_t TrimPyrowaveBitstreamToCompleteBlocks(const uint8_t* data, size_t len);
 
 } // namespace pyrolinkvr

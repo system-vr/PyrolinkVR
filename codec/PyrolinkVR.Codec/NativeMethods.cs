@@ -121,6 +121,11 @@ internal static unsafe partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int EncoderComputeNumPackets(nint encoder, nuint packetBoundary, out nuint numPackets);
 
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_encoder_compute_num_critical_packets")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int EncoderComputeNumCriticalPackets(
+        nint encoder, int bands, nuint packetBoundary, nuint paddingSize, out nuint numPackets);
+
     [LibraryImport(LibraryName, EntryPoint = "pyrowave_encoder_packetize")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int EncoderPacketize(

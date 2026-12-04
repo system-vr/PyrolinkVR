@@ -76,6 +76,49 @@ public class SteamVrEnvironmentTests
     }
 
     [Fact]
+    public void TryParseVrServerTimestamp_ReadsTheSteamVrLinePrefix()
+    {
+        Assert.True(SteamVrEnvironment.TryParseVrServerTimestamp(
+            "Wed Nov 25 19:00:00 2026.100 - Initializing vrserver", out var ts));
+        Assert.Equal(new DateTime(2026, 11, 25, 19, 0, 0, 100), ts);
+    }
+
+    [Fact]
+    public void TryParseVrServerTimestamp_ReadsTheYearBeforeTheTime()
+    {
+        // Current SteamVR writes the year before the time. Getting this wrong makes every
+        // line unparseable, so the whole vrserver.txt is silently dropped from the bundle.
+        Assert.True(SteamVrEnvironment.TryParseVrServerTimestamp(
+            "Wed Dec 02 2026 12:20:43.887 [Info] - [vrserver] Graceful exit", out var ts));
+        Assert.Equal(new DateTime(2026, 12, 2, 12, 20, 43, 887), ts);
+    }
+
+    [Fact]
+    public void TryParseVrServerTimestamp_ReadsTheYearBeforeTheTimeWithASpacePaddedDay()
+    {
+        Assert.True(SteamVrEnvironment.TryParseVrServerTimestamp(
+            "Thu Nov  5 2026 09:01:02.250 [Info] - driver loaded", out var ts));
+        Assert.Equal(new DateTime(2026, 11, 5, 9, 1, 2, 250), ts);
+    }
+
+    [Fact]
+    public void TryParseVrServerTimestamp_HandlesASpacePaddedDayOfMonth()
+    {
+        // SteamVR pads single-digit days with a space, so the prefix is not fixed width.
+        Assert.True(SteamVrEnvironment.TryParseVrServerTimestamp(
+            "Thu Nov  5 09:01:02 2026.250 - driver loaded", out var ts));
+        Assert.Equal(new DateTime(2026, 11, 5, 9, 1, 2, 250), ts);
+    }
+
+    [Fact]
+    public void TryParseVrServerTimestamp_RejectsLinesWithoutATimestamp()
+    {
+        Assert.False(SteamVrEnvironment.TryParseVrServerTimestamp("not a timestamp", out _));
+        Assert.False(SteamVrEnvironment.TryParseVrServerTimestamp("", out _));
+        Assert.False(SteamVrEnvironment.TryParseVrServerTimestamp(null, out _));
+    }
+
+    [Fact]
     public void ParseVdfLibraryPaths_ReadsLinuxAndWindowsPaths()
     {
         const string vdf = """

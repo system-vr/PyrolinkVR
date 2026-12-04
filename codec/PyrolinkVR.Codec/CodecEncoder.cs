@@ -564,6 +564,20 @@ public sealed class CodecEncoder : IDisposable
     }
 
     /// <summary>
+    /// Computes how many leading packets cover the first <paramref name="bands"/> coarse wavelet bands
+    /// for the most recently encoded frame (after <see cref="WaitAndPreparePacketize"/>).
+    /// Returns 0 if the encoder cannot compute a critical count.
+    /// </summary>
+    public int ComputeCriticalPackets(int bands, int packetBoundary)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (bands <= 0 || packetBoundary <= 0) return 0;
+        var rc = NativeMethods.EncoderComputeNumCriticalPackets(
+            _handle, bands, (nuint)packetBoundary, 0, out var numCritical);
+        return rc == 0 ? (int)numCritical : 0;
+    }
+
+    /// <summary>
     /// Packetizes a view whose GPU fence was already waited and released via
     /// <see cref="WaitAndPreparePacketize"/> into <paramref name="destination"/>.
     /// Safe to run concurrently across distinct <see cref="CodecEncoder"/> instances once

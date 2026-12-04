@@ -109,6 +109,7 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
 
     private void CaptureLoop()
     {
+        using var _mmcss = MmcssScope.Enter("Pro Audio");
         var initHr = CoInitializeEx(nint.Zero, 0);
         var didInit = initHr >= 0;
 

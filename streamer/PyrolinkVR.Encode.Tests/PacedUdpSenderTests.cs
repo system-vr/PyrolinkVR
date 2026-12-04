@@ -409,8 +409,10 @@ public class PacedUdpSenderTests
         scale = StreamerScheduling.UpdateAdaptivePaceScale(scale, ref floor, ref cleanStreak, 0, 0, 0, 0, 1.0);
         Assert.Equal(StreamerScheduling.DefaultPaceScale - 0.01, scale, 4);
 
-        // Moderate queue delay (e.g. 12 ms) with ZERO loss and ZERO FEC repairs stays capped <= 1.00.
-        var noLossScale = StreamerScheduling.UpdateAdaptivePaceScale(scale, ref floor, ref cleanStreak, 0, 0, 0, 0, 12.0);
+        // Moderate queue delay (e.g. 5 ms mild threshold, or 12 ms) with ZERO loss stays capped <= 1.00.
+        var mildScale = StreamerScheduling.UpdateAdaptivePaceScale(scale, ref floor, ref cleanStreak, 0, 0, 0, 0, 5.0);
+        Assert.True(mildScale > scale && mildScale <= 1.00);
+        var noLossScale = StreamerScheduling.UpdateAdaptivePaceScale(mildScale, ref floor, ref cleanStreak, 0, 0, 0, 0, 12.0);
         Assert.InRange(noLossScale, floor, 1.00);
 
         // Extreme AP queue delay (>= 22 ms) widens above 1.0 and ratchets session floor up.
@@ -771,5 +773,117 @@ public class PacedUdpSenderTests
                 rxSpanMs: 4.5, pktGapMaxMs: 1.5);
         }
         Assert.Equal(600_000_000.0, rc.CurrentBps);
+    }
+
+    [Fact]
+    public void PacedUdpSender_UnpacedPrefix_SendsCoarsePrefixImmediatelyAndPacesTail()
+    {
+        var batches = new List<(int Start, int Count)>();
+        using var sender = new PacedUdpSender(
+            send: (_, _, len) => len,
+            sendBatch: (_, _, _, start, count) =>
+            {
+                batches.Add((start, count));
+                return count;
+            });
+
+        const int total = 20;
+        const int prefix = 6;
+        var slot = sender.AcquireSlot(total * 64, total);
+        for (var i = 0; i < total; i++) slot.PacketLengths[i] = 64;
+        var paceTicks = (long)(Stopwatch.Frequency * 0.004);
+        sender.Submit(slot, total, paceTicks, unpacedPrefixCount: prefix);
+        sender.Flush(2000);
+
+        Assert.Equal(total, sender.SentCount);
+        Assert.NotEmpty(batches);
+        Assert.Equal((0, prefix), batches[0]);
+    }
+
+    [Fact]
+    public void InterleavePeripheralDatagrams_SendsBothCoarsePrefixesFirstThenInterleavesThenFinishesLeftFirst()
+    {
+        // 20 packets per eye, 4 bytes each: [eyeId (0 or 1), pktIdx, 0, 0]
+        const int n = 20;
+        var leftBuf = new byte[n * 4];
+        var rightBuf = new byte[n * 4];
+        var leftLens = new int[n];
+        var rightLens = new int[n];
+        for (var i = 0; i < n; i++)
+        {
+            leftLens[i] = 4; rightLens[i] = 4;
+            leftBuf[i * 4] = 0; leftBuf[i * 4 + 1] = (byte)i;
+            rightBuf[i * 4] = 1; rightBuf[i * 4 + 1] = (byte)i;
+        }
+
+        var destBuf = new byte[n * 2 * 4];
+        var destLens = new int[n * 2];
+        var written = BringUpStreamer.InterleavePeripheralDatagrams(
+            leftBuf, leftLens, n, unpacedL: 4,
+            rightBuf, rightLens, n, unpacedR: 4,
+            destBuf, destLens, out var unpacedPrefix);
+
+        Assert.Equal(n * 2, written);
+        Assert.Equal(8, unpacedPrefix); // 4 L + 4 R
+
+        // Verify strict per-eye ordering and that both eyes pass 20% (pkt >= 4) within the first 12 packets.
+        var nextL = 0;
+        var nextR = 0;
+        var leftDoneAt = -1;
+        for (var k = 0; k < written; k++)
+        {
+            var eye = destBuf[k * 4];
+            var idx = destBuf[k * 4 + 1];
+            if (eye == 0)
+            {
+                Assert.Equal(nextL++, idx);
+                if (nextL == n) leftDoneAt = k;
+            }
+            else
+            {
+                Assert.Equal(1, eye);
+                Assert.Equal(nextR++, idx);
+            }
+            if (k == 11)
+            {
+                // By packet 12 (30% of total), both eyes already have >= 6 packets (30%).
+                Assert.True(nextL >= 6 && nextR >= 6);
+            }
+        }
+        Assert.Equal(n, nextL);
+        Assert.Equal(n, nextR);
+        // Left finishes well before right (preserving Stage 1b overlapped GPU pre-decode).
+        Assert.True(leftDoneAt < written - 5);
+    }
+
+    [Fact]
+    public void InterleaveFocusDatagrams_AlternatesLeftAndRightPreservingPerEyeOrder()
+    {
+        const int nL = 10, nR = 8;
+        var leftBuf = new byte[nL * 4];
+        var rightBuf = new byte[nR * 4];
+        var leftLens = new int[nL];
+        var rightLens = new int[nR];
+        for (var i = 0; i < nL; i++) { leftLens[i] = 4; leftBuf[i * 4] = 2; leftBuf[i * 4 + 1] = (byte)i; }
+        for (var i = 0; i < nR; i++) { rightLens[i] = 4; rightBuf[i * 4] = 3; rightBuf[i * 4 + 1] = (byte)i; }
+
+        var destBuf = new byte[(nL + nR) * 4];
+        var destLens = new int[nL + nR];
+        var written = BringUpStreamer.InterleaveFocusDatagrams(
+            leftBuf, leftLens, nL, rightBuf, rightLens, nR, destBuf, destLens);
+
+        Assert.Equal(nL + nR, written);
+        var nextL = 0;
+        var nextR = 0;
+        for (var k = 0; k < written; k++)
+        {
+            var eye = destBuf[k * 4];
+            var idx = destBuf[k * 4 + 1];
+            if (eye == 2) Assert.Equal(nextL++, idx);
+            else { Assert.Equal(3, eye); Assert.Equal(nextR++, idx); }
+            if (k == 9) Assert.True(nextL == 5 && nextR == 5);
+        }
+        Assert.Equal(nL, nextL);
+        Assert.Equal(nR, nextR);
     }
 }

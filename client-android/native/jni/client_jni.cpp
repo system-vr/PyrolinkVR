@@ -81,6 +81,15 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeSetWifiStats(JNIEnv*, jobject,
 }
 
 JNIEXPORT void JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeSetWifiStatsV2(JNIEnv*, jobject,
+                                                             jint freqMhz, jint linkSpeedMbps,
+                                                             jint rssiDbm, jint rxMbps, jint txMbps) {
+    if (g_engine) {
+        g_engine->SetWifiStatsV2((int)freqMhz, (int)linkSpeedMbps, (int)rssiDbm, (int)rxMbps, (int)txMbps);
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeSetBatteryStats(JNIEnv*, jobject,
                                                               jint headsetPercent, jboolean headsetCharging,
                                                               jint leftPercent, jboolean leftCharging,

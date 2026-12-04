@@ -75,6 +75,9 @@ public static class BringUpHandshake
     /// <summary>UDP payload size of a full 1500 B Ethernet MTU probe (1472 + 20 IPv4 + 8 UDP = 1500).</summary>
     public const int FullMtuProbeUdpPayloadSize = 1472;
 
+    /// <summary>Minimum padded ClientHello UDP payload that proves 1436 B video datagrams fit without fragmentation.</summary>
+    public const int MinMaxPayloadProbeUdpSize = 1436;
+
     /// <summary>Magic marker (<c>'OPT1'</c> LE) and size for optional headset optics trailing <see cref="RoleClientHello"/>.</summary>
     public const int ClientOpticsMagic = 0x3154504F;
     public const int ClientOpticsExtraSize = 76;
@@ -261,16 +264,22 @@ public static class BringUpHandshake
             chroma444 = false;
             clientOptics = null;
             clientDevice = null;
-            if (datagram.Length != Size && datagram.Length != Size + 1 &&
+            if (datagram.Length < Size || datagram.Length > FullMtuProbeUdpPayloadSize) return false;
+            if (datagram[0] != Magic || datagram[1] != Version) return false;
+
+            role = datagram[2];
+            if (role != RoleClientHello && role != RoleHostReply) return false;
+
+            var isPaddedMtuProbe = role == RoleClientHello &&
+                                   datagram.Length >= MinMaxPayloadProbeUdpSize &&
+                                   datagram.Length <= FullMtuProbeUdpPayloadSize;
+            if (!isPaddedMtuProbe &&
+                datagram.Length != Size && datagram.Length != Size + 1 &&
                 datagram.Length != Size + 4 && datagram.Length != Size + FoveatedStreamingExtraSize &&
                 datagram.Length != Size + ClientOpticsExtraSize &&
                 datagram.Length != Size + ClientDeviceExtraSize &&
                 datagram.Length != Size + ClientOpticsExtraSize + ClientDeviceExtraSize)
                 return false;
-            if (datagram[0] != Magic || datagram[1] != Version) return false;
-
-            role = datagram[2];
-            if (role != RoleClientHello && role != RoleHostReply) return false;
 
             publicKey = datagram.Slice(3, SessionCrypto.KeySize).ToArray();
             width = BinaryPrimitives.ReadInt32LittleEndian(datagram[(3 + SessionCrypto.KeySize)..]);
@@ -290,18 +299,15 @@ public static class BringUpHandshake
                 if (datagram.Length == Size + FoveatedStreamingExtraSize)
                     chroma444 = (datagram[Size + 4] & 0x01) != 0;
             }
-            else if (datagram.Length == Size + ClientOpticsExtraSize ||
-                     datagram.Length == Size + ClientDeviceExtraSize ||
-                     datagram.Length == Size + ClientOpticsExtraSize + ClientDeviceExtraSize)
+            else if (datagram.Length > Size)
             {
                 if (role != RoleClientHello) return false;
                 int cursor = Size;
-                if (datagram.Length == Size + ClientOpticsExtraSize ||
-                    datagram.Length == Size + ClientOpticsExtraSize + ClientDeviceExtraSize)
+                if (cursor + ClientOpticsExtraSize <= datagram.Length &&
+                    BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(cursor, 4)) == ClientOpticsMagic)
                 {
                     var ext = datagram.Slice(cursor, ClientOpticsExtraSize);
                     cursor += ClientOpticsExtraSize;
-                    if (BinaryPrimitives.ReadInt32LittleEndian(ext) != ClientOpticsMagic) return false;
                     var fov0 = new float[4];
                     var fov1 = new float[4];
                     var rl = new float[4];
@@ -326,10 +332,11 @@ public static class BringUpHandshake
                     if (n0 < 0.25f || n1 < 0.25f) return false;
                     clientOptics = new ClientOpticsHint(fov0, fov1, rl, rr, ipd, hz);
                 }
-                if (cursor < datagram.Length)
+                if (cursor + ClientDeviceExtraSize <= datagram.Length &&
+                    BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(cursor, 4)) == ClientDeviceMagic)
                 {
                     var dev = datagram.Slice(cursor, ClientDeviceExtraSize);
-                    if (BinaryPrimitives.ReadInt32LittleEndian(dev) != ClientDeviceMagic) return false;
+                    cursor += ClientDeviceExtraSize;
                     var rawFamily = dev[4];
                     var family = Enum.IsDefined(typeof(ControllerFamily), rawFamily)
                         ? (ControllerFamily)rawFamily
@@ -342,6 +349,14 @@ public static class BringUpHandshake
                         ReadUtf8Fixed(dev.Slice(88, 32)),
                         ReadUtf8Fixed(dev.Slice(120, 48)),
                         ReadUtf8Fixed(dev.Slice(168, 48)));
+                }
+                if (cursor < datagram.Length)
+                {
+                    if (!isPaddedMtuProbe) return false;
+                    for (int i = cursor; i < datagram.Length; i++)
+                    {
+                        if (datagram[i] != 0) return false;
+                    }
                 }
             }
             // An unknown layout must not be silently treated as stereo or mono: either guess

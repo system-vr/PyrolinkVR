@@ -13,7 +13,47 @@ public sealed record GlobalStreamerSettings
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public StreamerLogLevel LogLevel { get; init; } = StreamerLogLevel.Info;
 
+    /// <summary>
+    /// Write a log bundle for every streaming session, without being asked.
+    /// </summary>
+    /// <remarks>
+    /// On by default. The session that needs diagnosing is the one that just went wrong,
+    /// and by then the user is in no state to go looking for a menu item. The bundles are
+    /// small, capped and pruned, so keeping them costs little.
+    /// </remarks>
+    public bool AutoCollectSessionLogs { get; init; } = true;
+
+    /// <summary>Also write a <c>.zip</c> next to every bundle.</summary>
+    /// <remarks>
+    /// Off by default: the folder is the canonical form and can be read without unzipping,
+    /// and an archive is one click away when the user actually wants to attach it.
+    /// </remarks>
+    public bool AutoZipSessionLogs { get; init; }
+
+    /// <summary>How many bundles to keep, snapshots and finals counted together.</summary>
+    public int SessionLogRetentionCount { get; init; } = 20;
+
+    /// <summary>Total size the bundle directory may reach before the oldest are dropped.</summary>
+    public int SessionLogRetentionMb { get; init; } = 200;
+
+    /// <summary>How much of the headset's log to keep, from the end.</summary>
+    public int ClientLogMaxKb { get; init; } = 512;
+
+    /// <summary>Replace account names, LAN addresses and serials before writing.</summary>
+    public bool RedactSessionLogs { get; init; } = true;
+
     public static GlobalStreamerSettings Default { get; } = new();
+
+    /// <summary>Projects these settings onto the collector's options.</summary>
+    public SessionLogCollectorOptions ToCollectorOptions(string? streamerVersion = null) => new()
+    {
+        Redact = RedactSessionLogs,
+        RetentionCount = SessionLogRetentionCount,
+        RetentionBytes = Math.Max(1, SessionLogRetentionMb) * 1024L * 1024L,
+        ClientLogMaxBytes = Math.Max(1, ClientLogMaxKb) * 1024,
+        AutoZip = AutoZipSessionLogs,
+        StreamerVersion = streamerVersion,
+    };
 }
 
 /// <summary>

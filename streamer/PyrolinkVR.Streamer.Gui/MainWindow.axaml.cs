@@ -26,6 +26,12 @@ internal sealed record GameChoice(int AppId, string Label)
     public override string ToString() => Label;
 }
 
+/// <summary>One row in the session bundle list on the Logs tab.</summary>
+internal sealed record BundleRow(SessionLogBundle Bundle, string KindGlyph, string DisplayName, string SizeText)
+{
+    public override string ToString() => DisplayName;
+}
+
 public sealed partial class MainWindow : Window
 {
     private const string AutoProfileSelectionKey = "__auto__";
@@ -93,6 +99,7 @@ public sealed partial class MainWindow : Window
         if (_ownsSession)
             _session.SetLogLevel(_globalSettings.Load().LogLevel);
         LogLevelCombo.SelectedIndex = _session.LogLevel == StreamerLogLevel.Debug ? 1 : 0;
+            LoadGlobalSettingsIntoControls();
         UpdateLabels();
         WireStandbyConfigHandlers();
         _initializing = false;
@@ -442,8 +449,90 @@ public sealed partial class MainWindow : Window
     {
         if (LogLevelCombo is null || _initializing) return;
         var level = SelectedLogLevel;
-        _globalSettings.Save(new GlobalStreamerSettings { LogLevel = level });
+        UpdateGlobalSettings(s => s with { LogLevel = level });
         _session.SetLogLevel(level);
+    }
+
+    /// <summary>
+    /// Applies a change to the persisted global settings and pushes the result into the
+    /// session, so the collector picks up the new options on the next session.
+    /// </summary>
+    /// <remarks>
+    /// Read-modify-write rather than saving a fresh record: the settings file holds several
+    /// independent options, and saving a record built from one control would reset the rest
+    /// to their defaults.
+    /// </remarks>
+    private void UpdateGlobalSettings(Func<GlobalStreamerSettings, GlobalStreamerSettings> change)
+    {
+        var updated = change(_globalSettings.Load());
+        _globalSettings.Save(updated);
+        _session.GlobalSettings = updated;
+    }
+
+    private void OnCollectSessionLogsChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_initializing) return;
+        UpdateGlobalSettings(s => s with { AutoCollectSessionLogs = CollectSessionLogsToggle.IsChecked == true });
+    }
+
+    private void OnRedactSessionLogsChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_initializing) return;
+        UpdateGlobalSettings(s => s with { RedactSessionLogs = RedactSessionLogsToggle.IsChecked == true });
+    }
+
+    private void OnAutoZipSessionLogsChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_initializing) return;
+        UpdateGlobalSettings(s => s with { AutoZipSessionLogs = AutoZipSessionLogsToggle.IsChecked == true });
+    }
+
+    private void OnSessionLogRetentionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || SessionLogRetentionCombo is null) return;
+        var count = SessionLogRetentionCombo.SelectedIndex switch
+        {
+            0 => 10,
+            2 => 50,
+            3 => 100,
+            _ => 20,
+        };
+        UpdateGlobalSettings(s => s with { SessionLogRetentionCount = count });
+    }
+
+    private void OnClientLogSizeChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || ClientLogSizeCombo is null) return;
+        var kb = ClientLogSizeCombo.SelectedIndex switch
+        {
+            0 => 256,
+            2 => 1024,
+            _ => 512,
+        };
+        UpdateGlobalSettings(s => s with { ClientLogMaxKb = kb });
+    }
+
+    /// <summary>Reflects the persisted settings into the controls without re-saving them.</summary>
+    private void LoadGlobalSettingsIntoControls()
+    {
+        var settings = _globalSettings.Load();
+        _session.GlobalSettings = settings;
+        CollectSessionLogsToggle.IsChecked = settings.AutoCollectSessionLogs;
+        RedactSessionLogsToggle.IsChecked = settings.RedactSessionLogs;
+        AutoZipSessionLogsToggle.IsChecked = settings.AutoZipSessionLogs;
+        SessionLogRetentionCombo.SelectedIndex = settings.SessionLogRetentionCount switch
+        {
+            <= 10 => 0,
+            <= 20 => 1,
+            <= 50 => 2,
+            _ => 3,
+        };
+        ClientLogSizeCombo.SelectedIndex = settings.ClientLogMaxKb switch
+        {
+            <= 256 => 0,
+            <= 512 => 1,
+            _ => 2,
+        };
     }
 
     private void UpdateLabels()
@@ -758,6 +847,7 @@ public sealed partial class MainWindow : Window
         AudioSystemTabPanel.IsVisible = tag == "audio";
         GamesTabPanel.IsVisible = tag == "games";
         LogsTabPanel.IsVisible = tag == "logs";
+        if (tag == "logs") RefreshBundleList();
 
         var tabs = new[]
         {
@@ -780,9 +870,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "PyrolinkVR", "logs");
+            var dir = AppPaths.LogDirectory;
             Directory.CreateDirectory(dir);
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
             {
@@ -793,6 +881,187 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             LogLine($"  logs        could not open log folder: {ex.Message}");
+        }
+    }
+
+    // --- session log bundles ---------------------------------------------------------
+
+    private IReadOnlyList<SessionLogBundle> _bundles = [];
+
+    private SessionLogBundle? SelectedBundle =>
+        (SessionBundleList.SelectedItem as BundleRow)?.Bundle;
+
+    private void OnRefreshBundlesClick(object? sender, RoutedEventArgs e) => RefreshBundleList();
+
+    /// <summary>
+    /// Re-reads the bundle directory. Cheap enough to call on every tab switch: it is a
+    /// directory listing plus one small JSON read per bundle.
+    /// </summary>
+    private void RefreshBundleList()
+    {
+        var previous = SelectedBundle?.Directory;
+        try
+        {
+            _bundles = _session.SessionLogs.ListBundles();
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  logs        could not list session bundles: {ex.Message}");
+            _bundles = [];
+        }
+
+        var rows = new List<BundleRow>(_bundles.Count);
+        foreach (var bundle in _bundles)
+        {
+            var name = Path.GetFileName(bundle.Directory);
+            var size = DirectorySizeText(bundle.Directory);
+            rows.Add(new BundleRow(
+                bundle,
+                bundle.IsSnapshot ? "SNAP" : "END",
+                name,
+                size));
+        }
+
+        SessionBundleList.ItemsSource = rows;
+        SessionBundleCountText.Text = rows.Count == 1 ? "1 saved" : $"{rows.Count} saved";
+        SessionBundleEmptyText.IsVisible = rows.Count == 0;
+        if (previous is not null)
+        {
+            var match = rows.FirstOrDefault(r =>
+                string.Equals(r.Bundle.Directory, previous, StringComparison.OrdinalIgnoreCase));
+            if (match is not null) SessionBundleList.SelectedItem = match;
+        }
+        if (SessionBundleList.SelectedItem is null && rows.Count > 0)
+            SessionBundleList.SelectedItem = rows[0];
+
+        UpdateBundleButtons();
+    }
+
+    private static string DirectorySizeText(string directory)
+    {
+        try
+        {
+            if (!Directory.Exists(directory)) return "--";
+            var bytes = Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+                .Sum(f => new FileInfo(f).Length);
+            return bytes >= 1024 * 1024
+                ? $"{bytes / (1024.0 * 1024.0):0.0} MB"
+                : $"{Math.Max(1, bytes / 1024)} KB";
+        }
+        catch
+        {
+            return "--";
+        }
+    }
+
+    private void UpdateBundleButtons()
+    {
+        var hasSelection = SelectedBundle is not null;
+        OpenBundleButton.IsEnabled = hasSelection;
+        ZipBundleButton.IsEnabled = hasSelection;
+        CopyBundleButton.IsEnabled = hasSelection;
+        SnapshotLogsButton.IsEnabled = _session.IsRunning;
+    }
+
+    private void OnSessionBundleSelectionChanged(object? sender, SelectionChangedEventArgs e) =>
+        UpdateBundleButtons();
+
+    private async void OnCaptureSnapshotClick(object? sender, RoutedEventArgs e)
+    {
+        // The capture blocks while the headset sends its log, so it must not run on the UI
+        // thread: the window would freeze for the whole timeout on an unresponsive headset.
+        SnapshotLogsButton.IsEnabled = false;
+        SnapshotLogsButton.Content = "Capturing...";
+        try
+        {
+            var bundle = await Task.Run(() => _session.CaptureSessionLogSnapshot());
+            if (bundle is null)
+            {
+                LogLine("  logs        no session is being recorded, so there is nothing to snapshot");
+            }
+            else
+            {
+                LogLine($"  logs        snapshot written to {bundle.Directory}");
+                RefreshBundleList();
+                SelectBundle(bundle.Directory);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  logs        snapshot failed: {ex.Message}");
+        }
+        finally
+        {
+            SnapshotLogsButton.Content = "Capture Now";
+            UpdateBundleButtons();
+        }
+    }
+
+    private void SelectBundle(string directory)
+    {
+        if (SessionBundleList.ItemsSource is not IEnumerable<BundleRow> rows) return;
+        var match = rows.FirstOrDefault(r =>
+            string.Equals(r.Bundle.Directory, directory, StringComparison.OrdinalIgnoreCase));
+        if (match is not null) SessionBundleList.SelectedItem = match;
+    }
+
+    private void OnOpenBundleClick(object? sender, RoutedEventArgs e)
+    {
+        var bundle = SelectedBundle;
+        if (bundle is null) return;
+        try
+        {
+            Directory.CreateDirectory(bundle.Directory);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = bundle.Directory,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  logs        could not open bundle: {ex.Message}");
+        }
+    }
+
+    private void OnZipBundleClick(object? sender, RoutedEventArgs e)
+    {
+        var bundle = SelectedBundle;
+        if (bundle is null) return;
+        try
+        {
+            var zip = _session.SessionLogs.ZipBundle(bundle);
+            if (zip is null)
+            {
+                LogLine("  logs        could not write the zip");
+                return;
+            }
+            LogLine($"  logs        wrote {zip}");
+            RefreshBundleList();
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  logs        could not write the zip: {ex.Message}");
+        }
+    }
+
+    private async void OnCopyBundleSummaryClick(object? sender, RoutedEventArgs e)
+    {
+        var bundle = SelectedBundle;
+        if (bundle is null) return;
+        try
+        {
+            var manifest = Path.Combine(bundle.Directory, SessionLogCollector.ManifestFileName);
+            var text = File.Exists(manifest)
+                ? await File.ReadAllTextAsync(manifest)
+                : $"session {bundle.SessionId}\n{bundle.Directory}";
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            if (clipboard is not null) await clipboard.SetTextAsync(text);
+            LogLine("  logs        bundle summary copied to the clipboard");
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  logs        could not copy the summary: {ex.Message}");
         }
     }
 
@@ -807,6 +1076,7 @@ public sealed partial class MainWindow : Window
         StatusDot.Fill = Brush.Parse(running ? "#22D3EE" : "#64748B");
 
         ApplyControlLockState(running, streamingActive);
+        UpdateBundleButtons();
 
         if (!running || !streamingActive)
         {

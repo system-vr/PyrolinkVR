@@ -627,33 +627,7 @@ public static class SteamVrEnvironment
 
     private static string? ReadLatestVrServerDiagnostic()
     {
-        var candidates = new List<string>();
-        foreach (var cfgDir in GetOpenVrConfigDirectories())
-        {
-            var vrpath = Path.Combine(cfgDir, "openvrpaths.vrpath");
-            if (!File.Exists(vrpath)) continue;
-            try
-            {
-                var doc = JsonNode.Parse(File.ReadAllText(vrpath));
-                if (doc?["log"] is JsonArray arr)
-                {
-                    foreach (var item in arr)
-                    {
-                        var dir = item?.GetValue<string>();
-                        if (!string.IsNullOrWhiteSpace(dir))
-                            candidates.Add(Path.Combine(dir, "vrserver.txt"));
-                    }
-                }
-            }
-            catch
-            {
-            }
-        }
-
-        foreach (var root in SteamLocator.FindRoots())
-            candidates.Add(Path.Combine(root, "logs", "vrserver.txt"));
-
-        foreach (var path in candidates.Where(File.Exists).OrderByDescending(File.GetLastWriteTimeUtc))
+        foreach (var path in FindVrServerLogPaths())
         {
             try
             {
@@ -671,6 +645,109 @@ public static class SteamVrEnvironment
         }
         return null;
     }
+
+    /// <summary>
+    /// Every <c>vrserver.txt</c> SteamVR may be writing, newest first.
+    /// </summary>
+    /// <remarks>
+    /// SteamVR records its log directory in <c>openvrpaths.vrpath</c>, but that file is
+    /// written by the runtime and can be missing or stale, so the Steam library roots are
+    /// searched as well. Only paths that exist are returned; the ordering is by write time
+    /// because a machine with several Steam libraries has several logs and only the one
+    /// being appended to belongs to the run that just ended.
+    /// </remarks>
+    public static IReadOnlyList<string> FindVrServerLogPaths() =>
+        FindVrServerLogs("vrserver.txt");
+
+    /// <summary>
+    /// Every <c>vrserver.previous.txt</c> SteamVR may have left behind, newest first.
+    /// </summary>
+    /// <remarks>
+    /// SteamVR rotates the previous run's log to this name. It is not documented and not
+    /// always present, so callers must treat an empty result as normal rather than as an
+    /// error.
+    /// </remarks>
+    public static IReadOnlyList<string> FindVrServerPreviousLogPaths() =>
+        FindVrServerLogs("vrserver.previous.txt");
+
+    private static IReadOnlyList<string> FindVrServerLogs(string fileName)
+    {
+        var candidates = new List<string>();
+        foreach (var cfgDir in GetOpenVrConfigDirectories())
+        {
+            var vrpath = Path.Combine(cfgDir, "openvrpaths.vrpath");
+            if (!File.Exists(vrpath)) continue;
+            try
+            {
+                var doc = JsonNode.Parse(File.ReadAllText(vrpath));
+                if (doc?["log"] is JsonArray arr)
+                {
+                    foreach (var item in arr)
+                    {
+                        var dir = item?.GetValue<string>();
+                        if (!string.IsNullOrWhiteSpace(dir))
+                            candidates.Add(Path.Combine(dir, fileName));
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        foreach (var root in SteamLocator.FindRoots())
+            candidates.Add(Path.Combine(root, "logs", fileName));
+
+        return candidates
+            .Where(File.Exists)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Parses the timestamp that prefixes every <c>vrserver.txt</c> line.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// SteamVR writes <c>Wed Dec 02 2026 12:20:43.887 [Info] - message</c>: an abbreviated
+    /// day name, an abbreviated month, a day of month, the year, a time, and a fractional
+    /// part after a dot. Older builds put the year after the time instead, so both orders
+    /// are accepted. The day of month is space-padded rather than zero-padded, which the
+    /// <c>d</c> format specifier handles on its own.
+    /// </para>
+    /// <para>
+    /// The day name is culture-dependent, so the invariant culture is required. The year is
+    /// taken as-is rather than inferred: a log that spans New Year would otherwise be
+    /// sliced wrongly, and SteamVR does write the year.
+    /// </para>
+    /// </remarks>
+    public static bool TryParseVrServerTimestamp(string? line, out DateTime timestamp)
+    {
+        timestamp = default;
+        if (string.IsNullOrWhiteSpace(line)) return false;
+
+        // The timestamp is a fixed-width prefix; anything shorter cannot hold one.
+        const int PrefixLength = 28;
+        var text = line.Length > PrefixLength ? line[..PrefixLength] : line;
+
+        return DateTime.TryParseExact(
+            text,
+            VrServerTimestampFormats,
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AllowWhiteSpaces,
+            out timestamp);
+    }
+
+    private static readonly string[] VrServerTimestampFormats =
+    [
+        // Current SteamVR: year before the time.
+        "ddd MMM d yyyy HH:mm:ss.fff",
+        "ddd MMM dd yyyy HH:mm:ss.fff",
+        // Older builds: year after the time.
+        "ddd MMM d HH:mm:ss yyyy.fff",
+        "ddd MMM dd HH:mm:ss yyyy.fff",
+    ];
 
     private static string? FindExecutableInPath(string name)
     {
