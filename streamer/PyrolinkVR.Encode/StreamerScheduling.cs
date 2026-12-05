@@ -888,6 +888,34 @@ public static class StreamerScheduling
     }
 
     /// <summary>
+    /// Resolves effective PC game frame time: prefers SteamVR's reported GPU render time,
+    /// except when DX12/OpenXR hook mods (e.g. Luke Ross AER) report only a tiny D3D11
+    /// submit-shim GPU time (&lt; 45% of frame period) while actual pose-to-submit age
+    /// proves the game is multi-frame stalled (&gt; 1.6x frame period).
+    /// </summary>
+    public static double ResolveEffectiveGameMs(
+        bool hasDriverGameGpuMs,
+        double driverGameGpuMs,
+        double poseToSubMs,
+        double periodMs)
+    {
+        var safePeriod = periodMs > 0.0 ? periodMs : 12.5;
+        if (hasDriverGameGpuMs && double.IsFinite(driverGameGpuMs) && driverGameGpuMs >= 0.0)
+        {
+            if (double.IsFinite(poseToSubMs) &&
+                poseToSubMs > safePeriod * 1.6 &&
+                driverGameGpuMs < safePeriod * 0.45)
+            {
+                return Math.Min(poseToSubMs, 250.0);
+            }
+            return driverGameGpuMs;
+        }
+        if (double.IsFinite(poseToSubMs) && poseToSubMs > 0.0 && poseToSubMs <= 250.0)
+            return poseToSubMs;
+        return 0.0;
+    }
+
+    /// <summary>
     /// Excludes smoothed PC game-render + encode work from client pose delivery RTT so heavier
     /// GPU scenes do not trigger false Wi-Fi congestion, max pacing floors, or WMM teardown.
     /// </summary>
@@ -1042,15 +1070,20 @@ public static class StreamerScheduling
         var airtimeNearFull = rxSpanMs >= safePeriod * 0.78;
         var clientRepeatingFromLoad = !withinPcStallCooldown && clientRepeats >= 2 &&
                                       (airtimeSaturated || queueDelay > effDelayThresholdMs * 0.8 || lossFrames > 0);
+        // During a PC-side render/pose stall, residual poseAge-to-EMA lag leaks into queueDelay
+        // even on a completely clean Wi-Fi link. Do not cut bitrate on queueDelay alone unless
+        // actual packet loss or Wi-Fi airtime saturation corroborates link congestion.
+        var pcStallUnconfirmed = withinPcStallCooldown && lossFrames == 0 && !airtimeSaturated;
+        var delayTrigger = !pcStallUnconfirmed && queueDelay > effDelayThresholdMs;
 
-        if (queueDelay > effDelayThresholdMs || (airtimeSaturated && (clientRepeats > 0 || queueDelay > moderateQueueDelayMs)) || clientRepeatingFromLoad)
+        if (delayTrigger || (airtimeSaturated && (clientRepeats > 0 || queueDelay > moderateQueueDelayMs)) || clientRepeatingFromLoad)
             delayStreak++;
         else
             delayStreak = 0;
 
         var delayCongested = delayStreak >= 2;
         var lossCongested = lossFrames >= 2;
-        if (queueDelay > effDelayThresholdMs || lossFrames > 0 || (airtimeSaturated && (clientRepeats > 0 || queueDelay > moderateQueueDelayMs)) || clientRepeatingFromLoad)
+        if (delayTrigger || lossFrames > 0 || (airtimeSaturated && (clientRepeats > 0 || queueDelay > moderateQueueDelayMs)) || clientRepeatingFromLoad)
         {
             if (!delayCongested && !lossCongested)
                 return false;
@@ -1082,8 +1115,11 @@ public static class StreamerScheduling
             var gapDominatedStall = pktGapMaxMs > safePeriod * 0.55 && pktGapMaxMs > rxSpanMs * 0.45;
             // Ratchet the learned throughput ceiling on real packet loss, genuine near-full
             // non-gap-dominated airtime saturation (>= 78% of frame period), or repeated cuts
-            // within a 30 s window (prevents perpetual sawtoothing back into 50+ ms stalls).
-            var throughputSaturated = lossCongested || (!gapDominatedStall && airtimeNearFull) || repeatedCutsInWindow;
+            // within a 30 s window when airtime is non-trivial (never trap ceiling on a low-airtime
+            // zero-loss link).
+            var lowAirtimeLink = rxSpanMs > 0.0 && rxSpanMs < safePeriod * 0.45;
+            var throughputSaturated = lossCongested ||
+                                      (!gapDominatedStall && (airtimeNearFull || (repeatedCutsInWindow && !lowAirtimeLink)));
             var prev = rateController.CurrentBps;
             if (rateController.Update(effDelay, lossPct, throughputSaturated) < prev)
             {
@@ -1110,8 +1146,9 @@ public static class StreamerScheduling
             return false;
         }
 
-        // Only hold recovery when Wi-Fi airtime is genuinely near saturation (>= 78%) or frames are lost.
-        if (airtimeNearFull || lossFrames > 0)
+        // Only hold recovery when Wi-Fi airtime is genuinely near saturation (>= 78%), frames are lost,
+        // or a PC render/pose stall is leaking uncorroborated queueDelay (hold steady; neither cut nor ramp).
+        if (airtimeNearFull || lossFrames > 0 || (pcStallUnconfirmed && queueDelay > effDelayThresholdMs))
             return false;
 
         var airtimeHeadroom = rxSpanMs > 0.0

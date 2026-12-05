@@ -147,7 +147,7 @@ public sealed class RateController
         {
             var clampedHeadroom = Math.Clamp(headroomRatio, 0.0, 1.0);
             var soakIntervalsBeforeProbe = (int)Math.Round(120.0 - 85.0 * clampedHeadroom);
-            var probeMultiplier = 0.40 + 0.60 * clampedHeadroom;
+            var probeMultiplier = 0.40 + 1.60 * clampedHeadroom;
             if (_soakCleanIntervals >= soakIntervalsBeforeProbe)
             {
                 _learnedCeilingBps = Math.Min(MaxBps, _learnedCeilingBps + AdditiveIncreaseBps * probeMultiplier);

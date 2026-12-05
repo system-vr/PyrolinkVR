@@ -4,6 +4,16 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.97
+
+ABR PC-stall gating and DX12/OpenXR game-timing accuracy.
+
+- **ABR PC-stall gating & fast recovery:**
+  - Uncapped `_smoothedPcWorkMs` (up to `500 ms` with faster downward decay) and extended PC-stall cooldown detection to `poseAgeCapMs > 2× period`, preventing heavy DX12/OpenXR frame render times and level-load hitches from leaking into Wi-Fi `qDelay` and triggering false bitrate cuts on clean 6 GHz links.
+  - Gated uncorroborated zero-loss `queueDelay` cuts during PC stalls, stopped `repeatedCutsInWindow` from trapping `_learnedCeilingBps` on zero-loss low-airtime links, and sped up high-headroom `RateController` recovery.
+- **Accurate DX12/OpenXR game timing:**
+  - Added `ResolveEffectiveGameMs` so DX12/OpenXR hook mods that report only a tiny D3D11 submit-shim GPU time fall back to `poseToSubMs` when multi-frame stalled, surfacing the true game frame cadence in telemetry and the HUD.
+
 ## 0.96
 
 Low-latency Wi-Fi resilience, deadline partial decode, session log bundles, passive Wi-Fi radio-link instrumentation, and new headset profiles.

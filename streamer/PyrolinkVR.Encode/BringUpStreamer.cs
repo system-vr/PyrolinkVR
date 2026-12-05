@@ -1054,14 +1054,14 @@ public sealed class BringUpStreamer : IDisposable
                 var queueDelay = (effFbRttMs > 0.0 && _minFeedbackRttMs > 0.0)
                     ? Math.Max(0.0, effFbRttMs - _minFeedbackRttMs)
                     : 0.0;
-                _paceScale = StreamerScheduling.UpdateAdaptivePaceScale(
-                    _paceScale, ref _paceScaleFloor, ref _paceCleanStreak,
-                    lossCount, fecRepairedDelta, rejectedDelta, maxBurstLoss, queueDelay);
-
                 var withinStallCooldown = StreamerScheduling.IsWithinPcStallCooldown(
                     nowTick, Volatile.Read(ref _lastPcStallTick), Stopwatch.Frequency);
                 var holdCongestion = StreamerScheduling.ShouldHoldCongestionOnStall(
                     withinStallCooldown, lossCount, fecRepairedDelta, rejectedDelta);
+                _paceScale = StreamerScheduling.UpdateAdaptivePaceScale(
+                    _paceScale, ref _paceScaleFloor, ref _paceCleanStreak,
+                    lossCount, fecRepairedDelta, rejectedDelta, maxBurstLoss,
+                    holdCongestion ? 0.0 : queueDelay);
                 if (OperatingSystem.IsWindows())
                 {
                     qosAction = StreamerScheduling.UpdateQosState(
@@ -1926,28 +1926,25 @@ public sealed class BringUpStreamer : IDisposable
                     // (matching tools like fpsVR). Only fall back to pose-arrival -> SubmitLayer
                     // wall time when driver frame timings are unavailable, because wall time also
                     // includes VSync and running-start queueing slack.
-                    if (vrCapture.LastHasGameGpuMs)
+                    var framePeriodMs = 1000.0 / Math.Max(30, _targetFps);
+                    var resolvedGameMs = StreamerScheduling.ResolveEffectiveGameMs(
+                        vrCapture.LastHasGameGpuMs, vrCapture.LastGameGpuMs, poseToSubMs, framePeriodMs);
+                    if (resolvedGameMs > 0.0 || vrCapture.LastHasGameGpuMs)
                     {
-                        gameMs = vrCapture.LastGameGpuMs;
+                        gameMs = resolvedGameMs;
                         _lastValidGameMs = gameMs;
                         _lastGameMsSampleTick = Stopwatch.GetTimestamp();
                     }
                     else if (vrCapture.LastSubmitTimeUs > 0 && poseRecvUs > 0)
                     {
                         var deltaUs = (long)vrCapture.LastSubmitTimeUs - poseRecvUs;
-                        if (deltaUs >= 0 && deltaUs <= 250_000)
-                        {
-                            gameMs = deltaUs / 1000.0;
-                            _lastValidGameMs = gameMs;
-                            _lastGameMsSampleTick = Stopwatch.GetTimestamp();
-                        }
-                        else if (deltaUs > 250_000 && _lastGameMsSampleTick > 0 &&
-                                 (Stopwatch.GetTimestamp() - _lastGameMsSampleTick) * 1000.0 / Stopwatch.Frequency < 1000.0)
+                        if (deltaUs > 250_000 && _lastGameMsSampleTick > 0 &&
+                            (Stopwatch.GetTimestamp() - _lastGameMsSampleTick) * 1000.0 / Stopwatch.Frequency < 1000.0)
                         {
                             gameMs = _lastValidGameMs;
                         }
                     }
-                    if (gameMs > (1000.0 / Math.Max(30, _targetFps)) * 1.5)
+                    if (gameMs > framePeriodMs * 1.5 || poseAgeCapMs > framePeriodMs * 2.0)
                     {
                         Volatile.Write(ref _lastPcStallTick, Stopwatch.GetTimestamp());
                     }
@@ -3277,7 +3274,9 @@ public sealed class BringUpStreamer : IDisposable
         _statMbpsSum += effectiveMbps;
         _statSamples++;
 
-        var maxPcWorkMs = Math.Max(20.0, (1000.0 / Math.Max(30, _targetFps)) * 2.5);
+        // Allow tracking full PC frame-production latency (including heavy DX12/OpenXR mods and
+        // level-load hitches up to the 500 ms poseAge clamp) so PC stalls do not leak into Wi-Fi qDelay.
+        const double maxPcWorkMs = 500.0;
         var totalWork = Math.Clamp(rttPcWorkMs >= 0.0 ? rttPcWorkMs : (gameMs + encodeMs), 0.0, maxPcWorkMs);
         lock (_settingsLock)
         {
@@ -3287,10 +3286,11 @@ public sealed class BringUpStreamer : IDisposable
             }
             else
             {
-                // Track large compositor/pipeline depth transitions (~+/-1 frame) quickly in both
-                // directions so launching or recovering from a queued scene never corrupts _minFeedbackRttMs
-                // or inflates Wi-Fi qDelay.
-                var alpha = Math.Abs(totalWork - _smoothedPcWorkMs) > 2.5 ? 0.35 : 0.15;
+                // Track large compositor/pipeline depth transitions quickly in both directions
+                // (and decay promptly once a stall clears) so scene transitions never corrupt
+                // _minFeedbackRttMs or manufacture phantom Wi-Fi qDelay.
+                var delta = totalWork - _smoothedPcWorkMs;
+                var alpha = delta < -2.5 ? 0.45 : (delta > 2.5 ? 0.35 : 0.15);
                 _smoothedPcWorkMs = _smoothedPcWorkMs * (1.0 - alpha) + totalWork * alpha;
             }
         }

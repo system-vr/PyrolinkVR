@@ -776,6 +776,91 @@ public class PacedUdpSenderTests
     }
 
     [Fact]
+    public void UpdateVrAbrStep_holdsBitrateDuringPcStallOnCleanLinkButCutsOnCorroboratedCongestion()
+    {
+        var rc = new PyrolinkVR.Transport.RateController
+        {
+            MaxBps = 450_000_000.0,
+            MinBps = 120_000_000.0,
+            CurrentBps = 450_000_000.0,
+            DelayThresholdMs = 12.0,
+            DecreaseFactor = 0.85,
+            AdditiveIncreaseBps = 5_000_000.0,
+            IncreaseHoldIntervals = 2,
+        };
+        double minRtt = 6.0;
+        var streak = 0;
+        long lastCut = 0;
+        var t0 = Stopwatch.GetTimestamp();
+
+        // Cyberpunk-style PC render/load stall: huge apparent qDelay (200 ms) from poseAge lag,
+        // but 0 loss and tiny rxSpan (1.8 ms on 6 GHz) while withinPcStallCooldown is active -> 0 cuts.
+        for (var i = 0; i < 10; i++)
+        {
+            Assert.False(StreamerScheduling.UpdateVrAbrStep(
+                rc, ref minRtt, ref streak, ref lastCut, t0, 5000.0 + i * 100.0, 206.0f, 0u, periodMs: 12.5,
+                clientRepeats: 0u, rxSpanMs: 1.8, pktGapMaxMs: 4.0, withinPcStallCooldown: true));
+        }
+        Assert.Equal(450_000_000.0, rc.CurrentBps);
+        Assert.Equal(0.0, rc.LearnedCeilingBps);
+
+        // Real packet loss during a PC stall still cuts immediately.
+        Assert.True(StreamerScheduling.UpdateVrAbrStep(
+            rc, ref minRtt, ref streak, ref lastCut, t0, 6500.0, 18.0f, lossFrames: 2u, periodMs: 12.5,
+            clientRepeats: 0u, rxSpanMs: 2.0, pktGapMaxMs: 4.0, withinPcStallCooldown: true));
+        Assert.True(rc.CurrentBps < 450_000_000.0);
+
+        // Real Wi-Fi airtime saturation (> 72% of 12.5 ms) during a PC stall still cuts after 2 intervals.
+        rc.SetCeilingBps(450_000_000.0);
+        streak = 0;
+        lastCut = 0;
+        minRtt = 6.0;
+        Assert.False(StreamerScheduling.UpdateVrAbrStep(
+            rc, ref minRtt, ref streak, ref lastCut, t0, 7000.0, 22.0f, 0u, periodMs: 12.5,
+            clientRepeats: 1u, rxSpanMs: 9.8, pktGapMaxMs: 2.5, withinPcStallCooldown: true));
+        Assert.True(StreamerScheduling.UpdateVrAbrStep(
+            rc, ref minRtt, ref streak, ref lastCut, t0, 7100.0, 22.0f, 0u, periodMs: 12.5,
+            clientRepeats: 1u, rxSpanMs: 9.8, pktGapMaxMs: 2.5, withinPcStallCooldown: true));
+        Assert.True(rc.CurrentBps < 450_000_000.0);
+
+        // Repeated cuts on a zero-loss low-airtime link must not permanently trap LearnedCeilingBps.
+        rc.SetCeilingBps(450_000_000.0);
+        streak = 0;
+        lastCut = 0;
+        minRtt = 6.0;
+        Assert.False(StreamerScheduling.UpdateVrAbrStep(
+            rc, ref minRtt, ref streak, ref lastCut, t0, 8000.0, 30.0f, 0u, periodMs: 12.5,
+            clientRepeats: 0u, rxSpanMs: 2.0, pktGapMaxMs: 1.5, withinPcStallCooldown: false,
+            repeatedCutsInWindow: true));
+        Assert.True(StreamerScheduling.UpdateVrAbrStep(
+            rc, ref minRtt, ref streak, ref lastCut, t0, 8100.0, 30.0f, 0u, periodMs: 12.5,
+            clientRepeats: 0u, rxSpanMs: 2.0, pktGapMaxMs: 1.5, withinPcStallCooldown: false,
+            repeatedCutsInWindow: true));
+        Assert.Equal(0.0, rc.LearnedCeilingBps);
+    }
+
+    [Fact]
+    public void ResolveEffectiveGameMs_usesPoseToSubWhenDx12HookHidesTrueRenderTime()
+    {
+        // Normal native VR game at 80 Hz: trust SteamVR GPU timing.
+        Assert.Equal(1.5, StreamerScheduling.ResolveEffectiveGameMs(
+            hasDriverGameGpuMs: true, driverGameGpuMs: 1.5, poseToSubMs: 5.0, periodMs: 12.5), 3);
+
+        // GPU-bound native VR game: driver GPU time already reflects heavy load -> trust it.
+        Assert.Equal(18.0, StreamerScheduling.ResolveEffectiveGameMs(
+            hasDriverGameGpuMs: true, driverGameGpuMs: 18.0, poseToSubMs: 28.0, periodMs: 12.5), 3);
+
+        // DX12/OpenXR mod (e.g. Cyberpunk VR Mod): driver only sees 1.8 ms submit shim while
+        // pose-to-submit age is 36.4 ms (> 1.6x period) -> surface real 36.4 ms frame cadence.
+        Assert.Equal(36.4, StreamerScheduling.ResolveEffectiveGameMs(
+            hasDriverGameGpuMs: true, driverGameGpuMs: 1.8, poseToSubMs: 36.4, periodMs: 12.5), 3);
+
+        // Clamps extreme level-load stalls at 250 ms.
+        Assert.Equal(250.0, StreamerScheduling.ResolveEffectiveGameMs(
+            hasDriverGameGpuMs: true, driverGameGpuMs: 0.9, poseToSubMs: 500.0, periodMs: 12.5), 3);
+    }
+
+    [Fact]
     public void PacedUdpSender_UnpacedPrefix_SendsCoarsePrefixImmediatelyAndPacesTail()
     {
         var batches = new List<(int Start, int Count)>();
