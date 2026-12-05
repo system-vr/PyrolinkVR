@@ -190,7 +190,8 @@ private:
     uint8_t focus_mult_pct_ = 100;
     std::atomic<bool> chroma444_{false};
     static constexpr uint16_t kCodedHeightChroma444Flag = 0x8000u;
-    static constexpr uint16_t kCodedHeightMask = 0x7FFFu;
+    static constexpr uint16_t kCodedHeightSkipFlag = 0x4000u;
+    static constexpr uint16_t kCodedHeightMask = 0x3FFFu;
     bool compositor_filter_ = true;
     bool compositor_quality_ = true;
     int comp_gov_tier_ = 0; // 0=QUALITY, 1=NORMAL, 2=off
@@ -213,6 +214,7 @@ private:
         uint32_t frame_kb = 0;
         bool is_partial = false;
         bool focus_only = false;
+        bool skip_all = false;
         std::vector<uint8_t> views[4];
         size_t view_bytes[4]{};
     };
@@ -287,9 +289,11 @@ private:
     std::atomic<bool> partial_flush_requested_{false};
     std::atomic<uint64_t> partial_decodes_{0};
     std::atomic<uint64_t> focus_only_decodes_{0};
+    std::atomic<uint64_t> skip_frames_honored_{0};
     std::atomic<uint64_t> inflight_diag_{0}; // valid|focL%|focR%|periphL prefix%|periphR prefix%
     uint64_t partial_decodes_reported_ = 0;
     uint64_t focus_only_decodes_reported_ = 0;
+    uint64_t skip_frames_honored_reported_ = 0;
     void RequestPartialFrameFlush();
     bool TryFlushPartialFrameLocked(int required_views);
     bool have_decoded_frame_ = false;

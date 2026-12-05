@@ -49,6 +49,7 @@ constexpr const char* kFrameChannelEventName = "Local\\PyrolinkVR.FrameReady";
 constexpr uint32_t kFrameFlagZeroCopy = 0x80000000u;
 constexpr uint32_t kFrameFlagFenceSync = 0x40000000u;
 constexpr uint32_t kFrameFlagGameGpuValid = 0x20000000u;
+constexpr uint32_t kFrameFlagDuplicate = 0x10000000u;
 constexpr uint32_t kFrameGameGpuShift = 8;
 constexpr uint32_t kFrameGameGpuMask = 0x00FFFF00u;
 constexpr uint32_t kFrameTargetMask = 0x000000FFu;

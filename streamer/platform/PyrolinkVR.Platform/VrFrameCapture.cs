@@ -39,6 +39,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
     private const uint ZeroCopyFlag = 0x80000000u;
     private const uint FenceSyncFlag = 0x40000000u;
     private const uint GameGpuValidFlag = 0x20000000u;
+    private const uint DuplicateFlag = 0x10000000u;
     private const int GameGpuShift = 8;
 
     public const string FenceHandleName = VrZeroCopy.FenceHandleName;
@@ -117,6 +118,9 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
 
     /// <summary>Shared D3D11 fence value to wait on in Vulkan before encoding the zero-copy slot, or 0 if unused.</summary>
     public ulong LastFenceValue { get; private set; }
+
+    /// <summary>True when the driver flagged this frame as a deterministic single-layer duplicate re-publish.</summary>
+    public bool LastIsDuplicate { get; private set; }
 
     /// <inheritdoc/>
     public int LinuxSemaphoreFd => _linuxTargets?.SemaphoreFd ?? -1;
@@ -346,6 +350,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
             LastIsZeroCopy = isZeroCopy;
             LastZeroCopySlot = isZeroCopy ? (int)(reserved0 & 0xFFu) : 0;
             LastFenceValue = hasFenceSync ? fenceVal : 0UL;
+            LastIsDuplicate = (reserved0 & DuplicateFlag) != 0;
         return true;
     }
 

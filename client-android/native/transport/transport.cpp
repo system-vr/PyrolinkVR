@@ -219,7 +219,7 @@ void WriteDeviceBlock(uint8_t* dst, const HandshakeDeviceProfile& p) {
     StoreU32(dst, kClientDeviceMagic);
     dst[4] = p.family;
     dst[5] = p.prefer_stage_space ? 1 : 0;
-    dst[6] = 0;
+    dst[6] = 0x01;  // kClientCapSkipFrames: honors foveated skip-view headers
     dst[7] = 0;
     WriteFixedCString(dst + 8, 32, p.manufacturer);
     WriteFixedCString(dst + 40, 48, p.model);

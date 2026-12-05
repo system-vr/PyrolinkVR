@@ -504,4 +504,50 @@ public class HandshakeTests
             bad, out _, out _, out _, out _, out _,
             out _, out _, out _, out _, out _, out _, out _));
     }
+
+    [Fact]
+    public void Skip_frame_capability_bit_and_foveated_skip_header_round_trip()
+    {
+        var own = SessionCrypto.GenerateKeyPair();
+        var optics = new ClientOpticsHint(
+            [-0.824f, 0.824f, 0.785f, -0.785f],
+            [-0.824f, 0.824f, 0.785f, -0.785f],
+            [0.9994f, 0f, 0.0349f, 0f],
+            [0.9994f, 0f, -0.0349f, 0f],
+            0.0626f,
+            80f);
+        var dev = new ClientDeviceHint(
+            ControllerFamily.PlayForDreamMR, false, "Play For Dream", "PFDM MR", "pfdm", "YVR", "/interaction_profiles/oculus/touch_controller");
+        var raw = new byte[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + BringUpHandshake.ClientDeviceExtraSize];
+        BringUpHandshake.WriteClientHelloWithOpticsAndDevice(raw, own.PublicKey, 80, 3414, optics, dev);
+
+        // Legacy client (DEV1 +6 == 0) -> SupportsSkipFrames is false.
+        Assert.True(BringUpHandshake.TryRead(
+            raw, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out var legacyDev));
+        Assert.False(legacyDev!.Value.SupportsSkipFrames);
+
+        // S1-capable client sets DEV1 +6 bit 0 -> SupportsSkipFrames is true.
+        raw[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + 6] = BringUpHandshake.ClientCapSkipFrames;
+        Assert.True(BringUpHandshake.TryRead(
+            raw, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out var capDev));
+        Assert.True(capDev!.Value.SupportsSkipFrames);
+
+        // Foveated header bit 14 (skip) and bit 15 (chroma444) round-trip cleanly alongside 14-bit heights.
+        Span<byte> hdr = stackalloc byte[FoveatedGeometry.FoveatedViewHeaderSize];
+        FoveatedGeometry.WriteFoveatedHeader(hdr, 120, 240, 1030, 1024, 1030, 1024, chroma444: true, skip: true);
+        var rawH = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(10, 2));
+        var decodedH = FoveatedGeometry.DecodeCodedHeight(rawH, out var c444, out var skip);
+        Assert.Equal((ushort)1024, decodedH);
+        Assert.True(c444);
+        Assert.True(skip);
+
+        FoveatedGeometry.WriteFoveatedHeader(hdr, 0, 0, 1546, 1536, 1546, 1536, chroma444: false, skip: true);
+        rawH = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(10, 2));
+        decodedH = FoveatedGeometry.DecodeCodedHeight(rawH, out c444, out skip);
+        Assert.Equal((ushort)1536, decodedH);
+        Assert.False(c444);
+        Assert.True(skip);
+    }
 }

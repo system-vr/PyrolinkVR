@@ -421,6 +421,49 @@ void DecodeWorker::RunWorker() {
             continue;
         }
 
+        if (meta.skip_all) {
+            if (last_decoded_slot_ < 0) {
+                continue;
+            }
+            const double dec_q_ms = (meta.ready_ms > 0.0) ? std::max(0.0, SteadyNowMs() - meta.ready_ms) : 0.0;
+            uint64_t pose_id = 0;
+            if (ops_.record_frame_arrival) {
+                ops_.record_frame_arrival(frame_index, pose_id);
+            }
+            last_decoded_frame_ = frame_index;
+            DecodedFrame published{};
+            published.valid = true;
+            published.focus_only = false;
+            published.skip_all = true;
+            published.frame_index = frame_index;
+            published.plane_slot = last_decoded_slot_;
+            published.ready_ms = meta.ready_ms;
+            published.rx_span_ms = meta.rx_span_ms;
+            published.rx_focus_ms = meta.rx_focus_ms;
+            published.pkt_gap_max_ms = meta.pkt_gap_max_ms;
+            published.fec_repairs = meta.fec_repairs;
+            published.frame_kb = meta.frame_kb;
+            published.dec_q_ms = dec_q_ms;
+            published.had_skipped = had_skipped;
+            published.decode_done_ms = SteadyNowMs();
+            published.pose_id = pose_id;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (stop_) { consume_cv_.notify_all(); break; }
+                if (queue_count_ >= target_queue_depth_) {
+                    mailbox_overwritten_.fetch_add(1, std::memory_order_relaxed);
+                    published.had_skipped = true;
+                    for (int i = 1; i < queue_count_; ++i) queue_[i - 1] = queue_[i];
+                    if (queue_count_ > 0) queue_count_--;
+                }
+                if (queue_count_ < kMaxQueueDepth) {
+                    queue_[queue_count_++] = published;
+                }
+                consume_cv_.notify_all();
+            }
+            continue;
+        }
+
         const bool use_pre_focus = (pre_focus_frame == frame_index && pre_focus_slot >= 0);
         const double dec_q_ms = (meta.ready_ms > 0.0) ? std::max(0.0, SteadyNowMs() - meta.ready_ms) : 0.0;
         std::chrono::steady_clock::time_point dec_wall_start;

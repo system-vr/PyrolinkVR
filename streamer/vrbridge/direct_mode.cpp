@@ -387,6 +387,21 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         context_->Flush();
     }
 
+    // Tier-1 deterministic duplicate detection: vrcompositor re-presented the exact same
+    // single-layer eye textures, bounds, and matched pose (no overlay layer active).
+    const bool is_dup = (layers == 1 && prev_pub_layers_ == 1 &&
+        frame_pose_id_ != 0 && frame_pose_id_ == prev_pub_pose_id_ &&
+        submitted_layers_[0][0].hTexture == prev_pub_tex_[0] &&
+        submitted_layers_[0][1].hTexture == prev_pub_tex_[1] &&
+        std::memcmp(&submitted_layers_[0][0].bounds, &prev_pub_bounds_[0], sizeof(vr::VRTextureBounds_t)) == 0 &&
+        std::memcmp(&submitted_layers_[0][1].bounds, &prev_pub_bounds_[1], sizeof(vr::VRTextureBounds_t)) == 0);
+    prev_pub_layers_ = layers;
+    prev_pub_pose_id_ = frame_pose_id_;
+    prev_pub_tex_[0] = submitted_layers_[0][0].hTexture;
+    prev_pub_tex_[1] = submitted_layers_[0][1].hTexture;
+    prev_pub_bounds_[0] = submitted_layers_[0][0].bounds;
+    prev_pub_bounds_[1] = submitted_layers_[0][1].bounds;
+
     if (zero_copy_ && fval > 0 && !fallback_busy_.load(std::memory_order_acquire)) {
         const uint64_t pres_us = now_us();
         if (submit_time_us_ > 0 && pres_us >= submit_time_us_) {
@@ -394,7 +409,7 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         }
         const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
         publisher_->publish_zero_copy(static_cast<uint32_t>(target_index_), ++frames_,
-                                      frame_pose_id_, submit_time_us_, fval, game_gpu);
+                                      frame_pose_id_, submit_time_us_, fval, game_gpu, is_dup);
         published_++;
         target_index_ = (target_index_ + 1) % kTargets;
         return;
@@ -408,6 +423,7 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         pending_pose_ = frame_pose_id_;
         pending_submit_us_ = submit_time_us_;
         pending_fence_value_ = fval;
+        pending_is_dup_ = is_dup;
         have_pending_ = true;
         fallback_busy_.store(true, std::memory_order_release);
     }
@@ -419,6 +435,7 @@ void DirectMode::publish_loop() {
     while (publish_running_) {
         int slot = -1;
         uint64_t frame = 0, pose = 0, submit_us = 0, fence_val = 0;
+        bool is_dup = false;
         {
             std::unique_lock<std::mutex> lock(publish_mutex_);
             if (!have_pending_) fallback_busy_.store(false, std::memory_order_release);
@@ -429,6 +446,7 @@ void DirectMode::publish_loop() {
             pose = pending_pose_;
             submit_us = pending_submit_us_;
             fence_val = pending_fence_value_;
+            is_dup = pending_is_dup_;
             have_pending_ = false;
         }
         if (slot < 0) continue;
@@ -443,14 +461,14 @@ void DirectMode::publish_loop() {
             }
             if (!publish_running_) break;
             const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
-            publisher_->publish_zero_copy(static_cast<uint32_t>(slot), frame, pose, submit_us, fence_val, game_gpu);
+            publisher_->publish_zero_copy(static_cast<uint32_t>(slot), frame, pose, submit_us, fence_val, game_gpu, is_dup);
             published_++;
             continue;
         }
         if (staging_[slot] == nullptr) continue;
         context_->CopyResource(staging_[slot], targets_[slot]);
         const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
-        publisher_->publish(context_, staging_[slot], frame, pose, submit_us, game_gpu);
+        publisher_->publish(context_, staging_[slot], frame, pose, submit_us, game_gpu, is_dup);
         published_++;
     }
     fallback_busy_.store(false, std::memory_order_release);

@@ -116,6 +116,10 @@ private:
     bool logged_missing_eye_ = false;
     bool logged_no_eyes_ = false;
     bool logged_pose_match_ = false;
+    int prev_pub_layers_ = 0;
+    uint64_t prev_pub_pose_id_ = 0;
+    vr::SharedTextureHandle_t prev_pub_tex_[2] = {};
+    vr::VRTextureBounds_t prev_pub_bounds_[2] = {};
 
     std::mutex publish_mutex_;
     std::mutex post_present_mutex_;
@@ -127,6 +131,7 @@ private:
     std::atomic<bool> fallback_busy_{false};
     int pending_slot_ = -1;
     uint64_t pending_frame_ = 0, pending_pose_ = 0, pending_submit_us_ = 0, pending_fence_value_ = 0;
+    bool pending_is_dup_ = false;
     uint64_t overwritten_ = 0;
     std::atomic<uint64_t> published_{0};
     std::atomic<uint64_t> pose_matched_{0};

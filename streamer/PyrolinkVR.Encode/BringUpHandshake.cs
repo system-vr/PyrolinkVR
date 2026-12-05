@@ -27,7 +27,8 @@ public readonly record struct ClientDeviceHint(
     string Model,
     string Device,
     string RuntimeName,
-    string InteractionProfile);
+    string InteractionProfile,
+    bool SupportsSkipFrames = false);
 
 /// <summary>
 /// A deliberately minimal key exchange so the streamer and viewer can find each other
@@ -85,6 +86,8 @@ public static class BringUpHandshake
     /// <summary>Magic marker (<c>'DEV1'</c> LE) and size for optional headset device profile trailing <see cref="RoleClientHello"/>.</summary>
     public const int ClientDeviceMagic = 0x31564544;
     public const int ClientDeviceExtraSize = 216;
+    /// <summary>Bit 0 of <c>DEV1</c> reserved capability byte (+6): client honors foveated skip-view headers.</summary>
+    public const byte ClientCapSkipFrames = 0x01;
 
     public const byte RoleClientHello = 1;
     public const byte RoleHostReply = 2;
@@ -348,7 +351,8 @@ public static class BringUpHandshake
                         ReadUtf8Fixed(dev.Slice(40, 48)),
                         ReadUtf8Fixed(dev.Slice(88, 32)),
                         ReadUtf8Fixed(dev.Slice(120, 48)),
-                        ReadUtf8Fixed(dev.Slice(168, 48)));
+                        ReadUtf8Fixed(dev.Slice(168, 48)),
+                        SupportsSkipFrames: (dev[6] & ClientCapSkipFrames) != 0);
                 }
                 if (cursor < datagram.Length)
                 {

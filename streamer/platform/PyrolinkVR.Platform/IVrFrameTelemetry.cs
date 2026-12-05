@@ -44,6 +44,9 @@ public interface IVrFrameTelemetry
     /// <summary>Shared D3D11 fence value to wait on before encoding the zero-copy slot, or 0.</summary>
     ulong LastFenceValue { get; }
 
+    /// <summary>True when the driver verified this frame is a deterministic single-layer compositor re-publish of the previous eye textures, bounds, and pose.</summary>
+    bool LastIsDuplicate => false;
+
     /// <summary>
     /// Shared Linux OPAQUE_FD timeline semaphore descriptor for GPU-to-GPU VR sync, or -1 when unavailable.
     /// </summary>

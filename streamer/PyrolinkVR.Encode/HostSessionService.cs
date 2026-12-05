@@ -677,10 +677,11 @@ public sealed class HostSessionService : IDisposable
                     var videoPayloadSize = handshake.LastClientSupportsMaxPayload
                         ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
-                    EmitLog($"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")})");
+                    var clientSupportsSkipFrames = clientDevice?.SupportsSkipFrames == true;
+                    EmitLog($"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}");
                     streamer = BringUpStreamer.Create(
                         options, client, clientKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
-                        out var note, handedDesktop, videoPayloadSize);
+                        out var note, handedDesktop, videoPayloadSize, clientSupportsSkipFrames);
                     if (note is not null) EmitLog($"  note        {note}");
                 }
                 catch
@@ -857,7 +858,14 @@ public sealed class HostSessionService : IDisposable
         int fovStatCount = 0;
         long lastDeliveredTick = 0;
         long lastTraceTick = 0;
-
+        // S0 skip-frame instrumentation: a "dup" is a delivered slot whose pose identity equals the
+        // previous slot's, i.e. the compositor re-published the last submitted frame. These are
+        // re-encoded and re-sent at the full byte cap today. Counts only; no behavior change.
+        ulong lastSlotPoseId = 0;
+        long dupSlots = 0, skipSlots = 0, dupWireBytes = 0, dupInRunSlots = 0, dupRun = 0, dupRunMax = 0;
+        long dupTotalSlots = 0, skipTotalSlots = 0, dupTotalWireBytes = 0, dupTotalDelivered = 0, dupTotalWire = 0;
+        long dupTotalRunMax = 0;
+        var codecAcctTicks = 0;
         var vrServerExited = 0;
         using var vrMonitorCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task? vrMonitorTask = null;
@@ -910,9 +918,10 @@ public sealed class HostSessionService : IDisposable
                     var resumedPayloadSize = handshake.LastClientSupportsMaxPayload
                         ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
-                    streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey, resumedPayloadSize);
+                    var resumedSkipFrames = nextDev?.SupportsSkipFrames == true;
+                    streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey, resumedPayloadSize, resumedSkipFrames);
                     activeClientKey = nextKey;
-                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B)");
+                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B, skip-frame {(resumedSkipFrames ? "on" : "off")})");
                 }
             }
 
@@ -943,6 +952,29 @@ public sealed class HostSessionService : IDisposable
                 frames++;
                 totalDatagrams += stats.Value.Datagrams;
                 totalWireBytes += stats.Value.WireBytes;
+                dupTotalDelivered++;
+                dupTotalWire += stats.Value.WireBytes;
+                if (stats.Value.Skipped)
+                {
+                    skipSlots++;
+                    skipTotalSlots++;
+                }
+                if (stats.Value.PoseId != 0 && stats.Value.PoseId == lastSlotPoseId)
+                {
+                    dupSlots++;
+                    dupTotalSlots++;
+                    dupWireBytes += stats.Value.WireBytes;
+                    dupTotalWireBytes += stats.Value.WireBytes;
+                    dupRun++;
+                    if (dupRun >= 4) dupInRunSlots++;
+                    if (dupRun > dupRunMax) dupRunMax = dupRun;
+                    if (dupRun > dupTotalRunMax) dupTotalRunMax = dupRun;
+                }
+                else
+                {
+                    dupRun = 0;
+                }
+                lastSlotPoseId = stats.Value.PoseId;
                 captureMs += stats.Value.CaptureMs;
                 convertMs += stats.Value.ConvertMs;
                 encodeMs += stats.Value.EncodeMs;
@@ -1101,7 +1133,21 @@ public sealed class HostSessionService : IDisposable
                         $"(rep {fbDiag.FecRepaired},burst {fbDiag.MaxBurstLoss}) cRep {fbDiag.ClientRepeats} " +
                         $"rxSpan {fbDiag.RxSpanMeanMs:F1}ms gap {fbDiag.PktGapMaxMs:F1}ms abrCut {fbDiag.AbrCuts} " +
                         $"phaseErr {fbDiag.PhaseErrMs:+0.00;-0.00;0.00}ms#{fbDiag.PhaseSeq} mot {fbDiag.MotionScale:F2}");
+                    var dupMbps = dupWireBytes * 8.0 / sinceReport / 1e6;
+                    EmitLog(
+                        $"        debug skip: skip {skipSlots} dup {dupSlots}/{windowFrames} slots ({100.0 * dupSlots / windowFrames:F0}%) " +
+                        $"{dupMbps:F0} of {meanMbps:F0} Mbps | in-run>=4 {dupInRunSlots} runMax {dupRunMax} | " +
+                        $"session skip {skipTotalSlots} dup {dupTotalSlots}/{dupTotalDelivered} ({(dupTotalDelivered > 0 ? 100.0 * dupTotalSlots / dupTotalDelivered : 0.0):F1}% slots, " +
+                        $"{(dupTotalWire > 0 ? 100.0 * dupTotalWireBytes / dupTotalWire : 0.0):F1}% bytes) runMax {dupTotalRunMax}");
+                    if (++codecAcctTicks >= 8)
+                    {
+                        codecAcctTicks = 0;
+                        foreach (var codecLine in streamer.TakeCodecAccountingReport())
+                            foreach (var part in codecLine.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                                EmitLog($"        debug codec: {part}");
+                    }
                 }
+                dupSlots = skipSlots = dupWireBytes = dupInRunSlots = dupRunMax = 0;
                 maxGameMs = maxDriverMs = maxHandoffMs = maxCaptureMs = 0;
                 maxConvertMs = maxEncodeMs = maxSendMs = maxFrameGapMs = 0;
                 poseAgeSumMs = poseAgeMaxMs = 0;

@@ -388,6 +388,8 @@ void ClientEngine::ResetStreamSessionState() {
     evict_expired_.store(0);
     frames_skipped_newer_.store(0);
     frames_skipped_gap_.store(0);
+    skip_frames_honored_.store(0);
+    skip_frames_honored_reported_ = 0;
     current_repeat_run_ = 0;
     max_repeat_run_ = 0;
     pose_rtt_sum_ms_ = 0.0;
@@ -1811,8 +1813,11 @@ void ClientEngine::ReceiveLoop() {
                 const uint16_t fh3 = raw_fh3 & kCodedHeightMask;
                 const bool f444_2 = (raw_fh2 & kCodedHeightChroma444Flag) != 0;
                 const bool f444_3 = (raw_fh3 & kCodedHeightChroma444Flag) != 0;
+                const bool fskip_2 = (raw_fh2 & kCodedHeightSkipFlag) != 0;
+                const bool fskip_3 = (raw_fh3 & kCodedHeightSkipFlag) != 0;
                 const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
-                if (fw2 == focus_w_ && fh2 == focus_h_ && fw3 == focus_w_ && fh3 == focus_h_ &&
+                if (!fskip_2 && !fskip_3 &&
+                    fw2 == focus_w_ && fh2 == focus_h_ && fw3 == focus_w_ && fh3 == focus_h_ &&
                     f444_2 == cur_444 && f444_3 == cur_444) {
                     slot.focus_staged = true;
                     const double now_focus_ms = NowMs();
@@ -1839,8 +1844,10 @@ void ClientEngine::ReceiveLoop() {
                 slot.staged.view_bytes[0] >= (size_t)kFoveatedViewHeaderSize) {
                 auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
                 const uint16_t pw0 = read_u16(slot.staged.views[0].data() + 8);
-                const uint16_t ph0 = read_u16(slot.staged.views[0].data() + 10) & kCodedHeightMask;
-                if (pw0 == periph_w_ && ph0 == periph_h_) {
+                const uint16_t raw_ph0 = read_u16(slot.staged.views[0].data() + 10);
+                const uint16_t ph0 = raw_ph0 & kCodedHeightMask;
+                const bool pskip0 = (raw_ph0 & kCodedHeightSkipFlag) != 0;
+                if (!pskip0 && pw0 == periph_w_ && ph0 == periph_h_) {
                     slot.periph0_staged = true;
                     {
                         std::lock_guard<std::mutex> lk(ready_mutex_);
@@ -1872,6 +1879,18 @@ void ClientEngine::ReceiveLoop() {
                 last_frame_complete_ms_.store(rf.ready_ms, std::memory_order_relaxed);
                 rf.is_partial = false;
                 rf.focus_only = false;
+                bool all_skip = (layout_ == kLayoutFoveated && required_views == 4);
+                if (all_skip) {
+                    auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
+                    for (int k = 0; k < required_views; k++) {
+                        if (rf.view_bytes[k] != size_t(kFoveatedViewHeaderSize) ||
+                            (read_u16(rf.views[k].data() + 10) & kCodedHeightSkipFlag) == 0) {
+                            all_skip = false;
+                            break;
+                        }
+                    }
+                }
+                rf.skip_all = all_skip;
                 if (layout_ == kLayoutFoveated && slot.focus_ready_ms > 0.0 &&
                     slot.first_focus_pkt_ms > 0.0 && slot.first_periph_pkt_ms > 0.0 &&
                     rf.ready_ms >= slot.first_periph_pkt_ms &&
@@ -1998,7 +2017,13 @@ bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t s
     out_meta.fec_repairs = front.fec_repairs;
     out_meta.frame_kb = front.frame_kb;
     out_meta.focus_only = front.focus_only;
+    out_meta.skip_all = front.skip_all;
     decode_view_is_partial_ = front.is_partial;
+    if (front.skip_all) {
+        skip_frames_honored_.fetch_add(1, std::memory_order_relaxed);
+        if (ready_pool_.size() < 4) ready_pool_.push_back(std::move(front));
+        return true;
+    }
     if (front.focus_only && required_views == 4) {
         focus_decode_is_partial_ = front.is_partial;
         for (int f = 0; f < 2; ++f) {
@@ -3197,6 +3222,7 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     double picked_decode_done_ms = 0.0;
     double picked_rx_span_ms = 0.0;
     double picked_pkt_gap_max_ms = 0.0;
+    bool picked_skip_all = false;
     bool planned_hold = false;
     const bool allow_partial_deadline = (layout_ == kLayoutFoveated && have_decoded_frame_);
     const double partial_budget_ms = (allow_partial_deadline && grace_wait_ms > 2.2)
@@ -3230,19 +3256,22 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         picked_decode_done_ms = df.decode_done_ms;
         picked_rx_span_ms = df.rx_span_ms;
         picked_pkt_gap_max_ms = df.pkt_gap_max_ms;
-        hud_rx_span_ema_ms_ = (hud_rx_span_ema_ms_ <= 0.0)
-            ? df.rx_span_ms
-            : (hud_rx_span_ema_ms_ * 0.90 + df.rx_span_ms * 0.10);
-        decode_wall_sum_ms_ += df.decode_wall_ms;
-        if (df.decode_wall_ms > decode_wall_max_ms_) decode_wall_max_ms_ = df.decode_wall_ms;
-        rx_span_sum_ms_ += df.rx_span_ms;
-        if (df.rx_span_ms > rx_span_max_ms_) rx_span_max_ms_ = df.rx_span_ms;
-        rx_focus_sum_ms_ += df.rx_focus_ms;
-        if (df.rx_focus_ms > rx_focus_max_ms_) rx_focus_max_ms_ = df.rx_focus_ms;
-        if (df.pkt_gap_max_ms > rx_pkt_gap_max_ms_) rx_pkt_gap_max_ms_ = df.pkt_gap_max_ms;
-        dec_q_sum_ms_ += df.dec_q_ms;
-        if (df.dec_q_ms > dec_q_max_ms_) dec_q_max_ms_ = df.dec_q_ms;
-        stage_count_++;
+        picked_skip_all = df.skip_all;
+        if (!df.skip_all) {
+            hud_rx_span_ema_ms_ = (hud_rx_span_ema_ms_ <= 0.0)
+                ? df.rx_span_ms
+                : (hud_rx_span_ema_ms_ * 0.90 + df.rx_span_ms * 0.10);
+            decode_wall_sum_ms_ += df.decode_wall_ms;
+            if (df.decode_wall_ms > decode_wall_max_ms_) decode_wall_max_ms_ = df.decode_wall_ms;
+            rx_span_sum_ms_ += df.rx_span_ms;
+            if (df.rx_span_ms > rx_span_max_ms_) rx_span_max_ms_ = df.rx_span_ms;
+            rx_focus_sum_ms_ += df.rx_focus_ms;
+            if (df.rx_focus_ms > rx_focus_max_ms_) rx_focus_max_ms_ = df.rx_focus_ms;
+            if (df.pkt_gap_max_ms > rx_pkt_gap_max_ms_) rx_pkt_gap_max_ms_ = df.pkt_gap_max_ms;
+            dec_q_sum_ms_ += df.dec_q_ms;
+            if (df.dec_q_ms > dec_q_max_ms_) dec_q_max_ms_ = df.dec_q_ms;
+            stage_count_++;
+        }
         if (df.rx_span_ms > 14.0 && debug_log_.load(std::memory_order_relaxed)) {
             const double dnow = NowMs();
             if (dnow - last_diag_log_ms_ >= 1000.0) {
@@ -3366,7 +3395,7 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         presenter_.WriteDrawStart(out_cmd);
     }
 
-    if (out_new_frame) {
+    if (out_new_frame && !picked_skip_all) {
         const double period_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
         const double anchor_ms = UnwrapDisplayWakeAnchorMs(
             display_deadline_ms_, s_cur, natural_wake_slack_ms_, period_ms, last_wake_ms_);
@@ -3864,6 +3893,7 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         const uint64_t mbox_ovr_now = decode_worker_.mailbox_overwritten();
         const uint64_t part_now = partial_decodes_.load(std::memory_order_relaxed);
         const uint64_t foc_only_now = focus_only_decodes_.load(std::memory_order_relaxed);
+        const uint64_t skip_hon_now = skip_frames_honored_.load(std::memory_order_relaxed);
         if (debug_log_.load(std::memory_order_relaxed)) {
             const double wp_min = wait_period_min_ms_ < 1e8 ? wait_period_min_ms_ : 0.0;
             const double r_min = pose_rtt_min_ms_ < 1e8 ? pose_rtt_min_ms_ : 0.0;
@@ -3890,7 +3920,7 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
                  r_min, rtt_mean, pose_rtt_max_ms_, hud_lat_est, ping_rtt_ms_.load(std::memory_order_relaxed),
                  pred_mean, pred_max_ms_, l_min, lead_mean, l_max, feedback_.target_lead_ms(),
                  feedback_.last_raw_phase_err_ms(), feedback_.last_adj_phase_err_ms());
-            CLOG("  debug repeats/drops: rep_dec=%llu (in_flight %.2f/%.2f ms) rep_nofrm=%llu cause(link=%llu pc=%llu load=%llu) grace_hits=%llu pre_focus=%llu part=%llu(foc=%llu) mbox_ovr=%llu buf=%d | win evicted_inc=%llu(foc=%llu,per=%llu,exp=%llu) newer=%llu fec_rep=%llu gap=%llu",
+            CLOG("  debug repeats/drops: rep_dec=%llu (in_flight %.2f/%.2f ms) rep_nofrm=%llu cause(link=%llu pc=%llu load=%llu) grace_hits=%llu pre_focus=%llu part=%llu(foc=%llu) skip=%llu mbox_ovr=%llu buf=%d | win evicted_inc=%llu(foc=%llu,per=%llu,exp=%llu) newer=%llu fec_rep=%llu gap=%llu",
                  (unsigned long long)repeat_decoding_, rep_age_mean, repeat_in_flight_age_max_ms_,
                  (unsigned long long)repeat_no_frame_,
                  (unsigned long long)repeat_link_,
@@ -3900,6 +3930,7 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
                  (unsigned long long)predecoded_focus_hits_,
                  (unsigned long long)(part_now - partial_decodes_reported_),
                  (unsigned long long)(foc_only_now - focus_only_decodes_reported_),
+                 (unsigned long long)(skip_hon_now - skip_frames_honored_reported_),
                  (unsigned long long)(mbox_ovr_now - mailbox_overwritten_reported_),
                  jitter_ctrl_.target_extra_depth,
                  (unsigned long long)(evicted_now - evicted_incomplete_reported_),
@@ -3951,6 +3982,7 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         mailbox_overwritten_reported_ = mbox_ovr_now;
         partial_decodes_reported_ = part_now;
         focus_only_decodes_reported_ = foc_only_now;
+        skip_frames_honored_reported_ = skip_hon_now;
         pose_rtt_sum_ms_ = 0.0;
         pose_rtt_min_ms_ = 1e9;
         pose_rtt_max_ms_ = 0.0;

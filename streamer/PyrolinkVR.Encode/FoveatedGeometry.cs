@@ -75,11 +75,16 @@ public static class FoveatedGeometry
     }
 
     public const ushort CodedHeightChroma444Flag = 0x8000;
-    public const ushort CodedHeightMask = 0x7FFF;
+    public const ushort CodedHeightSkipFlag = 0x4000;
+    public const ushort CodedHeightMask = 0x3FFF;
 
-    public static ushort DecodeCodedHeight(ushort rawCodedHeight, out bool chroma444)
+    public static ushort DecodeCodedHeight(ushort rawCodedHeight, out bool chroma444) =>
+        DecodeCodedHeight(rawCodedHeight, out chroma444, out _);
+
+    public static ushort DecodeCodedHeight(ushort rawCodedHeight, out bool chroma444, out bool skip)
     {
         chroma444 = (rawCodedHeight & CodedHeightChroma444Flag) != 0;
+        skip = (rawCodedHeight & CodedHeightSkipFlag) != 0;
         return (ushort)(rawCodedHeight & CodedHeightMask);
     }
 
@@ -91,10 +96,12 @@ public static class FoveatedGeometry
         ushort height,
         ushort codedWidth,
         ushort codedHeight,
-        bool chroma444 = false)
+        bool chroma444 = false,
+        bool skip = false)
     {
         var effCodedH = (ushort)(((codedHeight == 0 ? height : codedHeight) & CodedHeightMask)
-            | (chroma444 ? CodedHeightChroma444Flag : 0));
+            | (chroma444 ? CodedHeightChroma444Flag : 0)
+            | (skip ? CodedHeightSkipFlag : 0));
         BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(0, 2), offsetX);
         BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(2, 2), offsetY);
         BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(4, 2), width);
@@ -112,11 +119,12 @@ public static class FoveatedGeometry
         ushort height,
         ushort codedWidth = 0,
         ushort codedHeight = 0,
-        bool chroma444 = false)
+        bool chroma444 = false,
+        bool skip = false)
     {
         if (buffer is null || buffer.Length < minBytes)
             buffer = new byte[minBytes];
-        WriteFoveatedHeader(buffer.AsSpan(0, FoveatedViewHeaderSize), offsetX, offsetY, width, height, codedWidth, codedHeight, chroma444);
+        WriteFoveatedHeader(buffer.AsSpan(0, FoveatedViewHeaderSize), offsetX, offsetY, width, height, codedWidth, codedHeight, chroma444, skip);
     }
 
     public static void EnsureFoveatedPayloadBuffer(

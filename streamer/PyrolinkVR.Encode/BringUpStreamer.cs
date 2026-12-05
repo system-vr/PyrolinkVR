@@ -285,6 +285,17 @@ public sealed class BringUpStreamer : IDisposable
     private byte _sharpCommandSeq;
     private readonly byte[] _sharpControlPayload = new byte[6];
     private readonly byte[] _sharpControlDatagram = new byte[6 + DatagramHeader.Size + SessionCrypto.TagSize];
+    // S1 Tier-1 skip-frame coding state (all-4-views skip on deterministic compositor re-publishes).
+    private const int MaxConsecutiveSkipFrames = 30;
+    private bool _clientSupportsSkipFrames;
+    private bool _hasSentRealFoveatedFrame;
+    private int _consecSkipFrames;
+    private int _lastRealPeriphW, _lastRealPeriphH, _lastRealFocusW, _lastRealFocusH;
+    private bool _lastRealFocusChroma444;
+    private int _lastRealHdrOffLX, _lastRealHdrOffLY, _lastRealHdrOffRX, _lastRealHdrOffRY;
+    private int _lastRealHdrCropW, _lastRealHdrCropH;
+    private readonly byte[] _skipScratchBuf = new byte[4 * (FoveatedGeometry.FoveatedViewHeaderSize + DatagramHeader.Size + SessionCrypto.TagSize)];
+    private readonly int[] _skipScratchLens = new int[4];
     private long _diagFeedbackCount;
     private double _diagQDelaySumMs;
     private double _diagQDelayMaxMs;
@@ -1518,7 +1529,8 @@ public sealed class BringUpStreamer : IDisposable
                 int FocusDatagrams = 0,
                 int PeriphDatagrams = 0,
                 uint WireFrameIndex = 0,
-                ulong PoseId = 0);
+                ulong PoseId = 0,
+                bool Skipped = false);
 
     /// <summary>
         /// Picks a coded size that leaves room for the rest of the frame, from a MEASURED encode cost.
@@ -1580,9 +1592,11 @@ public sealed class BringUpStreamer : IDisposable
         int canvasWidth,
                 int canvasHeight,
                 int targetFps,
-                CodecEncoder[]? foveatedEncoders = null)
+                CodecEncoder[]? foveatedEncoders = null,
+                bool clientSupportsSkipFrames = false)
     {
                 _targetFps = targetFps;
+        _clientSupportsSkipFrames = clientSupportsSkipFrames;
         _options = options;
         _capture = capture;
         _device = device;
@@ -1715,7 +1729,8 @@ public sealed class BringUpStreamer : IDisposable
             ReadOnlySpan<byte> hostPublic,
             out string? note,
             ScreenCaptureSelection? preOpenedSelection = null,
-            int videoPayloadSize = DatagramHeader.SafePayloadSize)
+            int videoPayloadSize = DatagramHeader.SafePayloadSize,
+            bool clientSupportsSkipFrames = false)
         {
         ArgumentNullException.ThrowIfNull(client);
                                 if (options.BitrateMbps <= 0) throw new ArgumentOutOfRangeException(nameof(options), "bitrate must be positive");
@@ -1851,7 +1866,8 @@ public sealed class BringUpStreamer : IDisposable
             var effectivePayloadSize = Math.Clamp(videoPayloadSize, DatagramHeader.SafePayloadSize, DatagramHeader.MaxPayloadSize);
             var streamer = new BringUpStreamer(
                 options, capture, device, encoder, canvas, session,
-                            new DatagramCodec(session, effectivePayloadSize), socket, canvasWidth, canvasHeight, targetFps, foveatedEncoders);
+                            new DatagramCodec(session, effectivePayloadSize), socket, canvasWidth, canvasHeight, targetFps, foveatedEncoders,
+                            clientSupportsSkipFrames);
 
             device = null!;
             encoder = null;
@@ -1896,9 +1912,11 @@ public sealed class BringUpStreamer : IDisposable
                 // Which pose this image was rendered for. Only the VR capture knows; a desktop mirror
                 // has no pose, so it keeps the frame ordinal and the client presents at the live pose.
                 double gameMs = 0, driverMs = 0, handoffMs = 0, poseAgeCapMs = 0, poseToSubMs = 0;
+                bool isDriverDuplicate = false;
                 if (_capture is IVrFrameTelemetry vrCapture)
                 {
                     _framePoseId = vrCapture.LastPoseId;
+                    isDriverDuplicate = vrCapture.LastIsDuplicate;
                     long poseRecvUs = 0;
                     if (vrCapture.LastPoseId != 0 &&
                         _tracking.TryGetHeadRecvTimeUs(vrCapture.LastPoseId, out var matchedRecvUs))
@@ -2588,6 +2606,81 @@ public sealed class BringUpStreamer : IDisposable
                 var hdrOffRY = eyeH == hdrEyeH ? focusOffRY : (int)Math.Round(focusOffRY * (double)hdrEyeH / eyeH);
                 var hdrCropW = eyeW == hdrEyeW ? cropW : Math.Max(2, (int)Math.Round(cropW * (double)hdrEyeW / eyeW));
                 var hdrCropH = eyeH == hdrEyeH ? cropH : Math.Max(2, (int)Math.Round(cropH * (double)hdrEyeH / eyeH));
+
+                // S1 Tier-1 all-4-views skip-frame coding: when the driver verified this slot is a
+                // deterministic single-layer compositor re-publish of identical eye textures/bounds/pose,
+                // and view extents/chroma/focus-crop rects have not moved, skip GPU encode & packetize
+                // entirely and emit 4 tiny header-only skip datagrams (~192 B total vs ~700 KB).
+                var canTier1Skip =
+                    _clientSupportsSkipFrames &&
+                    _hasSentRealFoveatedFrame &&
+                    isDriverDuplicate &&
+                    _consecSkipFrames < MaxConsecutiveSkipFrames &&
+                    periphW == _lastRealPeriphW && periphH == _lastRealPeriphH &&
+                    focusW == _lastRealFocusW && focusH == _lastRealFocusH &&
+                    focusIsChroma444 == _lastRealFocusChroma444 &&
+                    hdrOffLX == _lastRealHdrOffLX && hdrOffLY == _lastRealHdrOffLY &&
+                    hdrOffRX == _lastRealHdrOffRX && hdrOffRY == _lastRealHdrOffRY &&
+                    hdrCropW == _lastRealHdrCropW && hdrCropH == _lastRealHdrCropH;
+                if (canTier1Skip)
+                {
+                    DrainViewFinish(ref sendMs);
+                    var skipWireFrame = WireFrameIndex.NextWireFrameIndex(_framePoseId, _frameIndex, ref _lastWirePoseId, ref _dupIndex);
+                    _lastWireFrameIndex = skipWireFrame;
+                    var skipSendStart = Stopwatch.GetTimestamp();
+                    var skipDatagrams = SendFoveatedSkipFrame(
+                        skipWireFrame,
+                        (ushort)periphW, (ushort)periphH,
+                        (ushort)hdrOffLX, (ushort)hdrOffLY,
+                        (ushort)hdrOffRX, (ushort)hdrOffRY,
+                        (ushort)hdrCropW, (ushort)hdrCropH,
+                        (ushort)focusW, (ushort)focusH,
+                        focusIsChroma444);
+                    sendMs += Elapsed(skipSendStart);
+                    _consecSkipFrames++;
+                    const int skipPayloadBytes = 4 * FoveatedGeometry.FoveatedViewHeaderSize;
+                    var skipWireBytes = skipPayloadBytes + (long)skipDatagrams * (DatagramHeader.Size + SessionCrypto.TagSize);
+                    MaybeSendTelemetryStat(gameMs, driverMs + handoffMs, activeMbps,
+                        poseAgeCapMs > 0.0 ? poseAgeCapMs : (gameMs + driverMs + handoffMs));
+                    _frameIndex++;
+                    return new Stats(
+                        Frames: 1,
+                        Datagrams: skipDatagrams,
+                        WireBytes: skipWireBytes,
+                        CaptureMs: captureMs,
+                        BlitMs: _capture.BlitMs,
+                        GetDIBitsMs: _capture.ReadbackMs,
+                        ConvertMs: convertMs,
+                        EncodeMs: 0.0,
+                        SendMs: sendMs,
+                        EncodedBytes: skipPayloadBytes,
+                        GameMs: gameMs,
+                        DriverMs: driverMs,
+                        HandoffMs: handoffMs,
+                        PoseAgeCapMs: poseAgeCapMs,
+                        PoseToSubMs: poseToSubMs,
+                        EncFocusMs: 0.0,
+                        FocusDatagrams: 2,
+                        PeriphDatagrams: 2,
+                        WireFrameIndex: skipWireFrame,
+                        PoseId: _framePoseId,
+                        Skipped: true);
+                }
+
+                _hasSentRealFoveatedFrame = true;
+                _consecSkipFrames = 0;
+                _lastRealPeriphW = periphW;
+                _lastRealPeriphH = periphH;
+                _lastRealFocusW = focusW;
+                _lastRealFocusH = focusH;
+                _lastRealFocusChroma444 = focusIsChroma444;
+                _lastRealHdrOffLX = hdrOffLX;
+                _lastRealHdrOffLY = hdrOffLY;
+                _lastRealHdrOffRX = hdrOffRX;
+                _lastRealHdrOffRY = hdrOffRY;
+                _lastRealHdrCropW = hdrCropW;
+                _lastRealHdrCropH = hdrCropH;
+
                 FoveatedGeometry.EnsureFoveatedPayloadCapacity(ref _foveatedPayloadBuffers[0], FoveatedGeometry.FoveatedViewHeaderSize + periphCap, 0, 0, (ushort)periphW, (ushort)periphH, (ushort)periphW, (ushort)periphH);
                 FoveatedGeometry.EnsureFoveatedPayloadCapacity(ref _foveatedPayloadBuffers[1], FoveatedGeometry.FoveatedViewHeaderSize + periphCap, 0, 0, (ushort)periphW, (ushort)periphH, (ushort)periphW, (ushort)periphH);
                 FoveatedGeometry.EnsureFoveatedPayloadCapacity(ref _foveatedPayloadBuffers[2], FoveatedGeometry.FoveatedViewHeaderSize + focusCap, (ushort)hdrOffLX, (ushort)hdrOffLY, (ushort)hdrCropW, (ushort)hdrCropH, (ushort)focusW, (ushort)focusH, chroma444: focusIsChroma444);
@@ -2977,6 +3070,57 @@ public sealed class BringUpStreamer : IDisposable
         return dIdx;
     }
 
+    private int SendFoveatedSkipFrame(
+        uint wireFrameIndex,
+        ushort periphW, ushort periphH,
+        ushort focusOffLX, ushort focusOffLY,
+        ushort focusOffRX, ushort focusOffRY,
+        ushort focusCropW, ushort focusCropH,
+        ushort focusW, ushort focusH,
+        bool focusChroma444)
+    {
+        Span<byte> hdr = stackalloc byte[FoveatedGeometry.FoveatedViewHeaderSize];
+        var dOff = 0;
+        var dIdx = 0;
+        var slot = _pacedSender.AcquireSlot(_skipScratchBuf.Length, 4);
+        lock (_wireSendLock)
+        {
+            // View order: focus L (2), focus R (3), periph L (0), periph R (1).
+            for (var step = 0; step < 4; step++)
+            {
+                byte viewIdx = step switch { 0 => 2, 1 => 3, 2 => 0, _ => 1 };
+                if (viewIdx < 2)
+                {
+                    FoveatedGeometry.WriteFoveatedHeader(
+                        hdr, 0, 0, periphW, periphH, periphW, periphH, chroma444: false, skip: true);
+                }
+                else
+                {
+                    var ox = viewIdx == 2 ? focusOffLX : focusOffRX;
+                    var oy = viewIdx == 2 ? focusOffLY : focusOffRY;
+                    FoveatedGeometry.WriteFoveatedHeader(
+                        hdr, ox, oy, focusCropW, focusCropH, focusW, focusH, chroma444: focusChroma444, skip: true);
+                }
+                var cnt = _wire.FragmentsWithFec(
+                    hdr,
+                    PyrolinkVR.Protocol.Channel.Video,
+                    wireFrameIndex, viewIdx,
+                    _skipScratchBuf, _skipScratchLens, 0, 0);
+                if (cnt == 1)
+                {
+                    var len = _skipScratchLens[0];
+                    Buffer.BlockCopy(_skipScratchBuf, 0, slot.Buffer, dOff, len);
+                    dOff += len;
+                    slot.PacketLengths[dIdx++] = len;
+                }
+            }
+        }
+        _pacedSender.Submit(slot, dIdx, 0L, 0);
+        _fragmentsSent = _pacedSender.SentCount;
+        _fragmentsRejected = _pacedSender.RejectedCount;
+        return dIdx;
+    }
+
     private int SendFoveatedFocusPair(
         uint wireFrameIndex,
         byte[] leftPayload, int leftPayloadLength,
@@ -3124,7 +3268,8 @@ public sealed class BringUpStreamer : IDisposable
         ReadOnlySpan<byte> clientPublicKey,
         ReadOnlySpan<byte> hostPrivate,
         ReadOnlySpan<byte> hostPublic,
-        int videoPayloadSize = DatagramHeader.SafePayloadSize)
+        int videoPayloadSize = DatagramHeader.SafePayloadSize,
+        bool clientSupportsSkipFrames = false)
     {
         ArgumentNullException.ThrowIfNull(newClient);
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -3156,6 +3301,9 @@ public sealed class BringUpStreamer : IDisposable
             _lastWirePoseId = 0;
             _lastWireFrameIndex = 0;
             _dupIndex = 0;
+            _clientSupportsSkipFrames = clientSupportsSkipFrames;
+            _hasSentRealFoveatedFrame = false;
+            _consecSkipFrames = 0;
             lock (_settingsLock)
             {
                 _minFeedbackRttMs = 0;
@@ -3400,6 +3548,77 @@ public sealed class BringUpStreamer : IDisposable
         catch { /* best-effort */ }
     }
 
+    // E0 codec byte accounting (debug log level only). Once a second per view class the finished
+    // peripheral/focus bitstreams are copied and parsed on the thread pool, entirely off the frame
+    // path, so the log shows where real-game bytes go and what a per-sub-block adaptive entropy
+    // coder would save. Read-only: nothing here touches the bitstream.
+    private readonly PyrolinkVR.Codec.BitstreamAccount _codecAcctPeriph = new();
+    private readonly PyrolinkVR.Codec.BitstreamAccount _codecAcctFocus = new();
+    private readonly long[] _codecAcctLastTick = new long[2];
+    private int _codecAcctInFlight;
+
+    private void SampleCodecAccounting(byte leftIdx, byte rightIdx, int encLeft, int encRight)
+    {
+        if (_logLevel != StreamerLogLevel.Debug || Volatile.Read(ref _codecAcctInFlight) != 0)
+            return;
+        var cls = leftIdx < 2 ? 0 : 1;
+        var now = Stopwatch.GetTimestamp();
+        if (_codecAcctLastTick[cls] != 0 &&
+            (now - _codecAcctLastTick[cls]) * 1000.0 / Stopwatch.Frequency < 1000.0)
+            return;
+        var left = _foveatedPayloadBuffers[leftIdx];
+        var right = _foveatedPayloadBuffers[rightIdx];
+        if (left is null || right is null || encLeft <= 0 || encRight <= 0)
+            return;
+        _codecAcctLastTick[cls] = now;
+
+        var pool = System.Buffers.ArrayPool<byte>.Shared;
+        var lbuf = pool.Rent(encLeft);
+        var rbuf = pool.Rent(encRight);
+        Buffer.BlockCopy(left, FoveatedGeometry.FoveatedViewHeaderSize, lbuf, 0, encLeft);
+        Buffer.BlockCopy(right, FoveatedGeometry.FoveatedViewHeaderSize, rbuf, 0, encRight);
+        var account = cls == 0 ? _codecAcctPeriph : _codecAcctFocus;
+        Interlocked.Exchange(ref _codecAcctInFlight, 1);
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                account.Add(lbuf.AsSpan(0, encLeft));
+                account.Add(rbuf.AsSpan(0, encRight));
+            }
+            catch
+            {
+                // Diagnostics only.
+            }
+            finally
+            {
+                pool.Return(lbuf);
+                pool.Return(rbuf);
+                Interlocked.Exchange(ref _codecAcctInFlight, 0);
+            }
+        });
+    }
+
+    /// <summary>
+    /// Returns the accumulated codec byte-accounting report for the peripheral and focus views and
+    /// resets the counters, or an empty list when nothing was sampled (not at debug log level).
+    /// </summary>
+    public IReadOnlyList<string> TakeCodecAccountingReport()
+    {
+        var lines = new List<string>(2);
+        if (_codecAcctPeriph.Streams > 0)
+        {
+            lines.Add(_codecAcctPeriph.FormatReport("periph"));
+            _codecAcctPeriph.Reset();
+        }
+        if (_codecAcctFocus.Streams > 0)
+        {
+            lines.Add(_codecAcctFocus.FormatReport("focus"));
+            _codecAcctFocus.Reset();
+        }
+        return lines;
+    }
+
     private void EnsureViewFinishWorkersStarted()
     {
         if (_viewFinishThread is not null)
@@ -3531,6 +3750,7 @@ public sealed class BringUpStreamer : IDisposable
                             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rex).Throw();
                         }
                         var encRight = _eyePktResultBytes;
+                        SampleCodecAccounting(leftIdx, rightIdx, encLeft, encRight);
                         var sendT = Stopwatch.GetTimestamp();
                         SendFoveatedPeripheralPair(
                             wireFrame,
@@ -3551,6 +3771,7 @@ public sealed class BringUpStreamer : IDisposable
                             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rex).Throw();
                         }
                         var encRight = _eyePktResultBytes;
+                        SampleCodecAccounting(leftIdx, rightIdx, encLeft, encRight);
                         var sendT = Stopwatch.GetTimestamp();
                         SendFoveatedFocusPair(
                             wireFrame,

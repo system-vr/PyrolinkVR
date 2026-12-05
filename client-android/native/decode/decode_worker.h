@@ -25,11 +25,13 @@ public:
         uint32_t fec_repairs = 0;
         uint32_t frame_kb = 0;
         bool focus_only = false;
+        bool skip_all = false;
     };
 
     struct DecodedFrame {
         bool valid = false;
         bool focus_only = false;
+        bool skip_all = false;
         uint32_t frame_index = UINT32_MAX;
         int plane_slot = 0;
         double ready_ms = 0.0;

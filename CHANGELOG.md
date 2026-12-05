@@ -4,6 +4,18 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.98
+
+Skip-frame coding for duplicate compositor slots, plus skip-frame and entropy-coder measurement.
+
+- **Skip-frame coding for duplicate slots:**
+  - The SteamVR driver (`DirectMode::Present`) now sets `kFrameFlagDuplicate` when `vrcompositor` re-presents identical single-layer eye textures, bounds, and pose with no overlay active.
+  - When negotiated via `DEV1` capability bit 0 (`ClientCapSkipFrames`) and view extents/chroma/eye-tracked focus crop rects are unchanged, the streamer skips GPU encode and packetize entirely and sends 4 header-only skip datagrams (~192 B total vs ~700 KB, capped at 30 consecutive skips before a refresh).
+  - The Android client honors all-4-skip frames by reusing its last decoded slot with 0 ms GPU decode and excluding skip frames from `phase_err`/`lead`/ABR timing so arrival consistency stays flat.
+- **Diagnostics (no behavior change) — skip-frame & entropy-coder measurement:**
+  - Added `debug skip:` streamer log line counting duplicate compositor re-publish slots per second/session, their wire-byte share, and max duplicate run length.
+  - Added read-only `BitstreamAccount` parser reporting byte breakdown (headers, code words, QScale, raw bitplanes, signs, padding), per-bitplane byte entropy, ballot and code-word+QScale entropy, and estimated savings of per-sub-block adaptive coding (significance bitmap + Elias-gamma / Rice-1 with raw fallback). Emitted as `debug codec:` lines every ~8 s at debug log level (sampled off the frame path) and via `PyrolinkVR.Codec.Bench --bitstream`.
+
 ## 0.97
 
 ABR PC-stall gating and DX12/OpenXR game-timing accuracy.

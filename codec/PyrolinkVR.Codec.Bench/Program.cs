@@ -28,11 +28,15 @@ string? canvasArg = null;
 int frames = DefaultFrames, warmup = DefaultWarmup, mbps = DefaultMbps, packetBytes = DefaultPacketBytes;
 var gpuPath = true;
 var noise = false;
+var accountBitstream = false;
 
 for (var i = 0; i < args.Length; i++)
 {
     switch (args[i])
     {
+        case "--bitstream":
+            accountBitstream = true;
+            break;
         case "--canvas" when i + 1 < args.Length:
             canvasArg = args[++i];
             break;
@@ -155,6 +159,7 @@ using (device)
             var roundTripTimes = new double[frames];
             var encodedSizes = new long[frames];
             var packetCounts = new int[frames];
+            var account = accountBitstream ? new BitstreamAccount() : null;
             long freq = Stopwatch.Frequency;
 
             for (var n = -warmup; n < frames; n++)
@@ -182,6 +187,7 @@ using (device)
                 roundTripTimes[n] = (t3 - t0) * 1000.0 / freq;
                 encodedSizes[n] = frame.TotalBytes;
                 packetCounts[n] = frame.Packets.Length;
+                account?.Add(frame.Bytes.AsSpan(0, checked((int)frame.TotalBytes)));
             }
         }
 
@@ -197,6 +203,13 @@ using (device)
     Console.WriteLine();
     Console.WriteLine($"  encoded: mean {meanSize:N0} B ({bpp:F2} bpp of {width * height / 1e6:F1} Mpx), {meanPackets:F0} packets/frame, cap {frameBudgetBytes:N0} B");
     Console.WriteLine($"  throughput at p50: encode {1000 / Percentile(encodeTimes, 50):F1} fps, decode {1000 / Percentile(decodeTimes, 50):F1} fps (budget at {FrameRate} Hz: {1000.0 / FrameRate:F2} ms/frame)");
+        if (account is not null)
+        {
+            Console.WriteLine();
+            Console.WriteLine("  E0 bitstream accounting (read-only; the synthetic frame is not game content,");
+            Console.WriteLine("  so use the streamer's 'debug codec:' log lines for real-content numbers):");
+            Console.WriteLine("  " + account.FormatReport($"{canvasName} @ {mbps} Mbps"));
+        }
         if (canvas is not null)
             Console.WriteLine("  note: the encode row includes packetisation, which codec/gpu-encode-bench times separately; " +
                               "it allocates a cap-sized buffer and fills it each frame, so this row runs above the harness's pure-encode figure.");
