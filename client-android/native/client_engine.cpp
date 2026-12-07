@@ -1157,8 +1157,16 @@ bool ClientEngine::InitCodec(std::string& error) {
     codec_info_.queue_lock_callback = [](void* u) { static_cast<Presenter*>(u)->LockQueue(); };
     codec_info_.queue_unlock_callback = [](void* u) { static_cast<Presenter*>(u)->UnlockQueue(); };
 
+    const VkInstanceCreateInfo* ici = xr_.vk_instance_create_info();
+    const VkDeviceCreateInfo* dci = xr_.vk_device_create_info();
+    CLOG("InitCodec: creating pyrowave device (instApi=0x%x, devExts=%u, queueFamily=%u)",
+         (ici && ici->pApplicationInfo) ? ici->pApplicationInfo->apiVersion : 0u,
+         dci ? dci->enabledExtensionCount : 0u,
+         xr_.queue_family());
+
     pyrowave_result r = pyrowave_create_device(&codec_info_, &codec_device_);
     if (r != PYROWAVE_SUCCESS) {
+        CLOG("InitCodec: pyrowave_create_device failed (%d) — see [Granite] lines in logcat", (int)r);
         error = "codec device create failed (" + std::to_string((int)r) + ")"; return false;
     }
 
@@ -1201,7 +1209,11 @@ bool ClientEngine::InitCodec(std::string& error) {
         di.fragment_path = false;
         di.wavelet = PYROWAVE_WAVELET_CDF53;
         r = pyrowave_decoder_create(&di, &decoders_[0]);
-        if (r != PYROWAVE_SUCCESS) { error = "decoder create failed"; return false; }
+        if (r != PYROWAVE_SUCCESS) {
+            CLOG("InitCodec: pyrowave_decoder_create(%dx%d, 444=%d) failed (%d)",
+                 di.width, di.height, (int)chroma444_, (int)r);
+            error = "decoder create failed (" + std::to_string((int)r) + ")"; return false;
+        }
         if (pyrowave_decoder_set_cdf53v2(decoders_[0], v2_mode) != PYROWAVE_SUCCESS) {
             if (pyrowave_decoder_set_cdf53v2(decoders_[0], fallback_mode) == PYROWAVE_SUCCESS) {
                 CLOG("decoder: set_cdf53v2(%d) unavailable, fell back to mode %d", v2_mode, fallback_mode);

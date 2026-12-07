@@ -1,0 +1,95 @@
+# Forward Granite ERROR/WARN logs during pyrowave_create_device and pyrowave_decoder_create
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 1111111..2222222 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -11,6 +11,11 @@
+ #include "logging.hpp"
+ #include "slangmosh_scaler.hpp"
+ #include "scaler.hpp"
++#ifdef __ANDROID__
++#include <android/log.h>
++#endif
++#include <cstdio>
++#include <cstring>
+ 
+ using namespace Granite;
+ using namespace Vulkan;
+@@ -30,6 +35,34 @@ struct NullLogger : Util::LoggingInterface
+ 
+ static NullLogger null_logger;
+ 
++struct PyroInitLogger : Util::LoggingInterface
++{
++	bool log_info;
++	explicit PyroInitLogger(bool include_info) : log_info(include_info) {}
++
++	bool log(const char *tag, const char *fmt, va_list va) override
++	{
++		const bool is_err = tag && std::strstr(tag, "ERROR") != nullptr;
++		const bool is_warn = tag && std::strstr(tag, "WARN") != nullptr;
++		if (!is_err && !is_warn && !log_info)
++			return true;
++
++		char buf[1024];
++		std::vsnprintf(buf, sizeof(buf), fmt, va);
++#ifdef __ANDROID__
++		const int prio = is_err ? ANDROID_LOG_ERROR : (is_warn ? ANDROID_LOG_WARN : ANDROID_LOG_INFO);
++		__android_log_print(prio, "PyrolinkClient", "[Granite] %s%s", tag ? tag : "", buf);
++#else
++		if (is_err || is_warn)
++			std::fprintf(stderr, "[Granite] %s%s", tag ? tag : "", buf);
++#endif
++		return true;
++	}
++};
++
++static PyroInitLogger g_pyro_error_logger(false);
++static PyroInitLogger g_pyro_decoder_init_logger(true);
++
+ extern "C" {
+ void pyrowave_get_api_version(uint32_t *major, uint32_t *minor, uint32_t *patch)
+ {
+@@ -187,7 +220,7 @@ static std::mutex global_device_lock;
+ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info, pyrowave_device *out_device)
+ {
+ 	// TODO: Find a better way to do this.
+-	Util::set_thread_logging_interface(&null_logger);
++	Util::set_thread_logging_interface(&g_pyro_error_logger);
+ 
+ 	// Safety against concurrent device creations since we're setting global function pointer state here.
+ 	std::lock_guard<std::mutex> holder{global_device_lock};
+@@ -253,12 +286,24 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info,
+ 
+ 	if (!dev->context.init_instance(nullptr, 0))
+ 	{
++#ifdef __ANDROID__
++		__android_log_print(ANDROID_LOG_ERROR, "PyrolinkClient",
++		                    "pyrowave_create_device: Granite context.init_instance() failed");
++#else
++		std::fprintf(stderr, "pyrowave_create_device: Granite context.init_instance() failed\n");
++#endif
+ 		delete dev;
+ 		return PYROWAVE_ERROR_NO_VULKAN;
+ 	}
+ 
+ 	if (!dev->context.init_device(info->physical_device, VK_NULL_HANDLE, nullptr, 0))
+ 	{
++#ifdef __ANDROID__
++		__android_log_print(ANDROID_LOG_ERROR, "PyrolinkClient",
++		                    "pyrowave_create_device: Granite context.init_device() failed");
++#else
++		std::fprintf(stderr, "pyrowave_create_device: Granite context.init_device() failed\n");
++#endif
+ 		delete dev;
+ 		return PYROWAVE_ERROR_NO_VULKAN;
+ 	}
+@@ -2303,7 +2348,7 @@ bool pyrowave_decoder_device_prefers_fragment_path(pyrowave_device device)
+ pyrowave_result
+ pyrowave_decoder_create(const pyrowave_decoder_create_info *info, pyrowave_decoder *decoder)
+ {
+-	Util::set_thread_logging_interface(&null_logger);
++	Util::set_thread_logging_interface(&g_pyro_decoder_init_logger);
+ 	if (!info->device)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 

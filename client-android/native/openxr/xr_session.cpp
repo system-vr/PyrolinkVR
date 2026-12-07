@@ -519,10 +519,15 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
         vk_device_extensions_.push_back(name);
     };
 
+    const bool has_16bit_ext = has_dev_ext(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
     const bool has_8bit_ext = has_dev_ext(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
     const bool has_fp16_ext = has_dev_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
     const bool has_timeline_ext = has_dev_ext(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     const bool has_driver_props_ext = has_dev_ext(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
+    const bool has_renderpass2_ext = has_dev_ext(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+    const bool has_img_fmt_list_ext = has_dev_ext(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+    const bool has_multiview_ext = has_dev_ext(VK_KHR_MULTIVIEW_EXTENSION_NAME);
+    const bool has_maint2_ext = has_dev_ext(VK_KHR_MAINTENANCE2_EXTENSION_NAME);
     const bool has_sync2_ext = has_dev_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     const bool has_subgroup_ext = has_dev_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     const bool dev_has_fdm_ext = has_dev_ext(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
@@ -639,19 +644,27 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
         chain_enable(vk11_features_);
         chain_enable(vk12_features_);
     } else {
-        if (has_driver_props_ext) {
-            add_dev_ext(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
-        }
-        vk_16bit_features_.storageBuffer16BitAccess = can_storage16;
+        // Granite inspects vk_device_info_.ppEnabledExtensionNames when wrapping an existing
+        // VkDevice on Vulkan 1.1; VK_KHR_create_renderpass2 is a hard requirement (context.cpp)
+        // and VK_KHR_16bit_storage is required for Granite to read storageBuffer16BitAccess.
+        if (has_driver_props_ext) add_dev_ext(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
+        if (has_multiview_ext) add_dev_ext(VK_KHR_MULTIVIEW_EXTENSION_NAME);
+        if (has_maint2_ext) add_dev_ext(VK_KHR_MAINTENANCE2_EXTENSION_NAME);
+        if (has_renderpass2_ext) add_dev_ext(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+        if (has_img_fmt_list_ext) add_dev_ext(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+        if (has_16bit_ext) add_dev_ext(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
+        vk_16bit_features_ = supported_16bit;
+        vk_16bit_features_.pNext = nullptr;
         chain_enable(vk_16bit_features_);
         if (can_storage8 && has_8bit_ext) {
             add_dev_ext(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
             vk_8bit_features_.storageBuffer8BitAccess = VK_TRUE;
             chain_enable(vk_8bit_features_);
         }
-        if (can_fp16 && has_fp16_ext) {
+        if ((can_fp16 || supported_fp16_int8.shaderInt8) && has_fp16_ext) {
             add_dev_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
-            vk_fp16_int8_features_.shaderFloat16 = VK_TRUE;
+            vk_fp16_int8_features_.shaderFloat16 = can_fp16;
+            vk_fp16_int8_features_.shaderInt8 = supported_fp16_int8.shaderInt8;
             chain_enable(vk_fp16_int8_features_);
         }
         if (can_timeline && has_timeline_ext) {
@@ -659,6 +672,11 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
             vk_timeline_features_.timelineSemaphore = VK_TRUE;
             chain_enable(vk_timeline_features_);
         }
+        CLOG("vk11 exts avail: rp2=%d mv=%d m2=%d fmtlist=%d drvprops=%d 16b=%d 8b=%d fp16=%d tl=%d sync2=%d sg=%d",
+             (int)has_renderpass2_ext, (int)has_multiview_ext, (int)has_maint2_ext,
+             (int)has_img_fmt_list_ext, (int)has_driver_props_ext, (int)has_16bit_ext,
+             (int)has_8bit_ext, (int)has_fp16_ext, (int)has_timeline_ext,
+             (int)has_sync2_ext, (int)has_subgroup_ext);
     }
 
     if (is_vk13) {
@@ -705,6 +723,15 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     vk_device_info_.pQueueCreateInfos = &vk_queue_info_;
     vk_device_info_.enabledExtensionCount = (uint32_t)vk_device_extensions_.size();
     vk_device_info_.ppEnabledExtensionNames = vk_device_extensions_.empty() ? nullptr : vk_device_extensions_.data();
+
+    {
+        std::string ext_list;
+        for (size_t i = 0; i < vk_device_extensions_.size(); ++i) {
+            if (i > 0) ext_list += ", ";
+            ext_list += vk_device_extensions_[i];
+        }
+        CLOG("vk_device_info: %u exts [%s]", vk_device_info_.enabledExtensionCount, ext_list.c_str());
+    }
 
     XrVulkanDeviceCreateInfoKHR vdci{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
     vdci.systemId = system_id_;

@@ -4,6 +4,17 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.101
+
+Quest Pro (`Adreno 650` / Vulkan 1.1) `InitCodec (-5)` fix and Granite/Vulkan diagnostic logging.
+
+- **Quest Pro Vulkan 1.1 `InitCodec` fix:**
+  - Enabled `VK_KHR_create_renderpass2`, `VK_KHR_multiview`, `VK_KHR_maintenance2`, `VK_KHR_image_format_list`, and `VK_KHR_16bit_storage` in `vk_device_info_.ppEnabledExtensionNames` when running on Vulkan `< 1.2` in `xr_session.cpp`, satisfying Granite's hard Vulkan 1.1 device-wrapping requirements.
+  - Preserved all supported `VkPhysicalDevice16BitStorageFeatures` fields and `shaderInt8` alongside `shaderFloat16` in `vk_fp16_int8_features_`.
+- **Codec & Vulkan diagnostics:**
+  - Added `0023-log-device-create-errors.patch` (`pyrowave_c.cpp`) to forward Granite `[ERROR]`/`[WARN]` logs (and decoder init `[INFO]`) to Android `logcat` (`PyrolinkClient`) and desktop `stderr` instead of swallowing them in `&null_logger`.
+  - Added Vulkan 1.1 extension availability, `vk_device_info` extension list, and `InitCodec` failure logging in `xr_session.cpp` and `client_engine.cpp`.
+
 ## 0.100
 
 Quest Pro (`Adreno 650` / Vulkan 1.1) compatibility, network latency & bandwidth optimizations, and reconnect security hardening.
