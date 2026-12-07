@@ -748,7 +748,8 @@ bool VortexRenderer::BeginFrame() {
 
 bool VortexRenderer::RecordEye(uint32_t eye, VkImage eye_image, uint32_t width, uint32_t height,
                                VkImage fdm_image, const PushConstants& push,
-                               const OverlayQuad* overlays, uint32_t overlay_count) {
+                               const OverlayQuad* overlays, uint32_t overlay_count,
+                               bool black_void) {
     if (!recording_ || eye_image == VK_NULL_HANDLE) return false;
     if (!EnsureOffscreenTarget(slot_, eye, width, height)) return false;
 
@@ -801,24 +802,26 @@ bool VortexRenderer::RecordEye(uint32_t eye, VkImage eye_image, uint32_t width, 
     const OffscreenTarget& off = offscreen_[slot_][eye & 1u];
 
     // Pass 1: Render heavy procedural cyber-vortex into capped low-res offscreen texture.
-    VkRenderPassBeginInfo off_rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    off_rbi.renderPass = offscreen_render_pass_;
-    off_rbi.framebuffer = off.framebuffer;
-    off_rbi.renderArea = {{0, 0}, {off.width, off.height}};
-    vkCmdBeginRenderPass(cmd, &off_rbi, VK_SUBPASS_CONTENTS_INLINE);
+    if (!black_void) {
+        VkRenderPassBeginInfo off_rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        off_rbi.renderPass = offscreen_render_pass_;
+        off_rbi.framebuffer = off.framebuffer;
+        off_rbi.renderArea = {{0, 0}, {off.width, off.height}};
+        vkCmdBeginRenderPass(cmd, &off_rbi, VK_SUBPASS_CONTENTS_INLINE);
 
-    VkViewport off_vp{0.0f, 0.0f, (float)off.width, (float)off.height, 0.0f, 1.0f};
-    VkRect2D off_sc{{0, 0}, {off.width, off.height}};
-    vkCmdSetViewport(cmd, 0, 1, &off_vp);
-    vkCmdSetScissor(cmd, 0, 1, &off_sc);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    vkCmdPushConstants(cmd, pipeline_layout_,
-                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0, sizeof(push), &push);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
-    vkCmdEndRenderPass(cmd);
+        VkViewport off_vp{0.0f, 0.0f, (float)off.width, (float)off.height, 0.0f, 1.0f};
+        VkRect2D off_sc{{0, 0}, {off.width, off.height}};
+        vkCmdSetViewport(cmd, 0, 1, &off_vp);
+        vkCmdSetScissor(cmd, 0, 1, &off_sc);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+        vkCmdPushConstants(cmd, pipeline_layout_,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(push), &push);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+    }
 
-    // Pass 2: Bilinearly upscale onto full OpenXR eye swapchain image (fast 1-sample fragment pass).
+    // Pass 2: Bilinearly upscale onto full OpenXR eye swapchain image (or clear to black void).
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = render_pass_;
     rbi.framebuffer = fb;
@@ -829,10 +832,19 @@ bool VortexRenderer::RecordEye(uint32_t eye, VkImage eye_image, uint32_t width, 
     VkRect2D sc{{0, 0}, {width, height}};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &sc);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline_layout_,
-                            0, 1, &off.descriptor_set, 0, nullptr);
-    vkCmdDraw(cmd, 3, 1, 0, 0);
+    if (black_void) {
+        VkClearAttachment clr{};
+        clr.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        clr.colorAttachment = 0;
+        clr.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        VkClearRect rect{{{0, 0}, {width, height}}, 0, 1};
+        vkCmdClearAttachments(cmd, 1, &clr, 1, &rect);
+    } else {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline_layout_,
+                                0, 1, &off.descriptor_set, 0, nullptr);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+    }
 
     if (overlays && overlay_count > 0 && ui_pipeline_ != VK_NULL_HANDLE && panel_uploaded_) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipeline_);

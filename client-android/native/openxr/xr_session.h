@@ -60,6 +60,14 @@ public:
         const VkInstanceCreateInfo* vk_instance_create_info() const { return &vk_instance_info_; }
         const VkDeviceCreateInfo* vk_device_create_info() const { return &vk_device_info_; }
         int64_t swapchain_format() const { return swapchain_format_; }
+        bool IsSpaceWarpSupported() const { return has_fb_space_warp_ && sw_mv_width_ > 0 && sw_mv_height_ > 0; }
+        uint32_t space_warp_mv_width() const { return sw_mv_width_; }
+        uint32_t space_warp_mv_height() const { return sw_mv_height_; }
+        void SetRuntimeSpaceWarpState(bool active, const XrPosef& app_space_delta_pose) {
+            reproj_runtime_active_ = active && IsSpaceWarpSupported();
+            reproj_app_space_delta_pose_ = app_space_delta_pose;
+        }
+        bool AcquireSpaceWarpImages(uint32_t eye, VkImage& out_mv_img, VkImageView& out_mv_view, VkImage& out_depth_img);
         bool has_foveation_fdm() const { return has_foveation_fdm_; }
         bool has_nonsub_fdm() const { return has_nonsub_fdm_; }
         bool has_layer_settings() const { return has_layer_settings_; }
@@ -251,9 +259,16 @@ public:
     // not at a configured guess: the headset can be set to 80 Hz while the driver assumes 90,
     // and the mismatch shows up as a wrong refresh rate in SteamVR and uneven frame pacing.
     XrDuration predicted_display_period = 0;
-    /// <summary>The headset's refresh rate in Hz, or 0 before the first frame.</summary>
+    /// <summary>The headset's refresh rate in Hz, or 0 before a valid frame period is known.</summary>
     float refresh_hz() const {
-        return predicted_display_period > 0 ? 1e9f / float(predicted_display_period) : 0.0f;
+        if (predicted_display_period > 0) {
+            const float hz = 1e9f / float(predicted_display_period);
+            if (hz >= 59.0f && hz <= 145.0f) return hz;
+        }
+        if (current_refresh_hz_ >= 59.0f && current_refresh_hz_ <= 145.0f) {
+            return current_refresh_hz_;
+        }
+        return 0.0f;
     }
 
 private:
@@ -285,6 +300,17 @@ private:
     bool has_fb_foveation_config_ = false;
     bool has_fb_foveation_vulkan_ = false;
     bool has_fb_swapchain_update_ = false;
+    bool has_fb_space_warp_ = false;
+    uint32_t sw_mv_width_ = 0;
+    uint32_t sw_mv_height_ = 0;
+    XrSwapchain sw_mv_swapchain_[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    XrSwapchain sw_depth_swapchain_[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    std::vector<XrSwapchainImageVulkanKHR> sw_mv_images_[2];
+    std::vector<VkImageView> sw_mv_views_[2];
+    std::vector<XrSwapchainImageVulkanKHR> sw_depth_images_[2];
+    bool sw_frame_acquired_[2] = {false, false};
+    bool reproj_runtime_active_ = false;
+    XrPosef reproj_app_space_delta_pose_{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     bool has_vk_fdm_ = false;
     bool has_foveation_fdm_ = false;
     bool has_nonsub_fdm_ = false;
@@ -301,6 +327,7 @@ private:
     PFN_xrUpdateSwapchainFB update_swapchain_fb_ = nullptr;
     XrFoveationProfileFB foveation_profile_ = XR_NULL_HANDLE;
     float pending_refresh_hz_ = 0.0f;
+    float current_refresh_hz_ = 0.0f;
     int refresh_attempts_ = 0;
     void ApplyPendingRefreshRate();
     void ReadHands();

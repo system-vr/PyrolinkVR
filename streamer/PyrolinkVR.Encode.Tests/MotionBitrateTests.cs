@@ -259,4 +259,74 @@ public class MotionBitrateTests
         Assert.False(fastLinear);
         Assert.True(StreamerScheduling.ShouldEnableFocusChroma444(true, 450.0, pcGpuOverloaded: overloaded));
     }
+
+    [Fact]
+    public void UpdatePcGpuLoadState_DoesNotDegradeSolelyOnHighGameMs()
+    {
+        double ema = 0.0, overHold = 0.0, recHold = 0.0;
+        bool overloaded = false;
+        bool fastLinear = false;
+
+        // DCS-like 60 FPS on 90 Hz (16.5 ms gameMs) with healthy 1.8 ms encoder must NOT degrade.
+        for (int i = 0; i < 90 * 3; i++)
+            fastLinear = StreamerScheduling.UpdatePcGpuLoadState(1.8, 16.5, 90, 1.0 / 90.0, ref ema, ref overHold, ref recHold, ref overloaded);
+
+        Assert.False(fastLinear);
+        Assert.False(overloaded);
+
+        // Actual encoder pressure (5.5 ms on 90 Hz = 49.5% of 11.1 ms) engages fast-linear.
+        for (int i = 0; i < 90; i++)
+            fastLinear = StreamerScheduling.UpdatePcGpuLoadState(5.5, 16.5, 90, 1.0 / 90.0, ref ema, ref overHold, ref recHold, ref overloaded);
+
+        Assert.True(fastLinear);
+    }
+
+    [Fact]
+    public void ComputeSaccadeLeadSec_AdaptsToGameCadenceAndClamps()
+    {
+        // Full 90 Hz cadence: ~15-16 ms
+        var leadFull = StreamerScheduling.ComputeSaccadeLeadSec(90, effectiveGameMs: 8.0, smoothedEncodeMs: 1.5, smoothedNetworkRttMs: 4.0);
+        Assert.InRange(leadFull, 0.014, 0.017);
+
+        // DCS @ 60 FPS on 90 Hz (16.6 ms): rises to ~23-24 ms
+        var leadDcs = StreamerScheduling.ComputeSaccadeLeadSec(90, effectiveGameMs: 16.6, smoothedEncodeMs: 2.0, smoothedNetworkRttMs: 6.0);
+        Assert.InRange(leadDcs, 0.022, 0.025);
+
+        // Extreme stall clamps at 32 ms
+        var leadClamped = StreamerScheduling.ComputeSaccadeLeadSec(90, effectiveGameMs: 50.0, smoothedEncodeMs: 5.0, smoothedNetworkRttMs: 10.0);
+        Assert.Equal(0.032, leadClamped, 6);
+    }
+
+    [Fact]
+    public void HalfRateCadenceController_RespectsModesAndAutoHysteresis()
+    {
+        var ctrl = new StreamerScheduling.HalfRateCadenceController();
+
+        // Off never locks
+        for (int i = 0; i < 180; i++)
+            Assert.False(ctrl.Update(MotionReprojectionMode.Off, 90, 16.5, 1.0 / 90.0));
+
+        // On locks immediately
+        Assert.True(ctrl.Update(MotionReprojectionMode.On, 90, 5.0, 1.0 / 90.0));
+        ctrl.Reset();
+
+        // Auto engages after ~1.5s of DCS-like 16.5 ms frames on 90 Hz (11.1 ms period)
+        bool locked = false;
+        for (int i = 0; i < 90; i++) // 1.0s -> not yet locked
+            locked = ctrl.Update(MotionReprojectionMode.Auto, 90, 16.5, 1.0 / 90.0);
+        Assert.False(locked);
+
+        for (int i = 0; i < 60; i++) // +0.67s -> past 1.5s threshold
+            locked = ctrl.Update(MotionReprojectionMode.Auto, 90, 16.5, 1.0 / 90.0);
+        Assert.True(locked);
+
+        // Auto stays locked for 2s of clean frames, then disengages after 4s
+        for (int i = 0; i < 180; i++)
+            locked = ctrl.Update(MotionReprojectionMode.Auto, 90, 6.0, 1.0 / 90.0);
+        Assert.True(locked);
+
+        for (int i = 0; i < 200; i++)
+            locked = ctrl.Update(MotionReprojectionMode.Auto, 90, 6.0, 1.0 / 90.0);
+        Assert.False(locked);
+    }
 }

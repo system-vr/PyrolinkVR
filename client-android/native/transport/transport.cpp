@@ -6,6 +6,63 @@
 #include <algorithm>
 
 namespace pyrolinkvr {
+
+void AppendIdn1Trailer(std::vector<uint8_t>& hello_buf,
+                       const uint8_t ephemeral_x25519_pk[32],
+                       const uint8_t ed25519_pk[32],
+                       const uint8_t ed25519_sk[64]) {
+    static constexpr char kDomain[] = "pyrolinkvr-idn1-v1";
+    uint8_t msg[18 + 32];
+    std::memcpy(msg, kDomain, 18);
+    std::memcpy(msg + 18, ephemeral_x25519_pk, 32);
+
+    uint8_t sig[64]{};
+#ifdef crypto_sign_BYTES
+    crypto_sign_detached(sig, nullptr, msg, sizeof(msg), ed25519_sk);
+#else
+    (void)ed25519_sk;
+#endif
+
+    hello_buf.insert(hello_buf.end(), {'I', 'D', 'N', '1'});
+    hello_buf.insert(hello_buf.end(), ed25519_pk, ed25519_pk + 32);
+    hello_buf.insert(hello_buf.end(), sig, sig + 64);
+}
+
+bool LoadOrCreateIdentityKeypair(const std::string& key_path,
+                                 uint8_t pub_out[32],
+                                 uint8_t sec_out[64]) {
+    if (key_path.empty()) return false;
+#ifdef crypto_sign_BYTES
+    if (FILE* f = std::fopen(key_path.c_str(), "rb")) {
+        const size_t n = std::fread(sec_out, 1, 64, f);
+        std::fclose(f);
+        if (n == 64 && crypto_sign_ed25519_sk_to_pk(pub_out, sec_out) == 0) {
+            return true;
+        }
+    }
+    if (crypto_sign_keypair(pub_out, sec_out) != 0) return false;
+    const std::string tmp_path = key_path + ".tmp";
+    FILE* f = std::fopen(tmp_path.c_str(), "wb");
+    if (!f) return false;
+    const size_t written = std::fwrite(sec_out, 1, 64, f);
+    std::fflush(f);
+    std::fclose(f);
+    if (written != 64) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    if (std::rename(tmp_path.c_str(), key_path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+#else
+    std::memset(pub_out, 0xA5, 32);
+    std::memset(sec_out, 0x5A, 64);
+    return true;
+#endif
+}
+
 namespace {
 
 // Little-endian loads/stores: the wire is LE regardless of host endianness.
@@ -252,7 +309,7 @@ bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
         len != kHandshakeSize + 4 && len != kHandshakeSize + kHandshakeFoveatedExtra) return false;
     if (data[0] != kHandshakeMagic || data[1] != kHandshakeVersion) return false;
     role = data[2];
-    if (role != kRoleClientHello && role != kRoleHostReply) return false;
+    if (role != kRoleClientHello && role != kRoleHostReply && role != kRolePairingPending) return false;
     memcpy(public_key, data + 3, kKeySize);
     width = (int)LoadU32(data + 3 + kKeySize);
     height = (int)LoadU32(data + 3 + kKeySize + 4);

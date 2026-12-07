@@ -173,12 +173,12 @@ var enableAudio = hostMode && !args.Contains("--no-audio");
 options = options with { FramesPerSecond = fps, BitrateMbps = mbps, Source = source, FoveatedStreaming = foveatedStreaming, ViewSplit = viewSplit, Chroma444 = chroma444, EnableAudio = enableAudio, LogLevel = logLevel };
 
 return hostMode
-    ? RunHostWithService(options, bindAddress, port)
+    ? RunHostWithService(options, bindAddress, port, args)
     : RunLoopback(options, seconds, rateHz);
 
 // ---------------------------------------------------------------------------------
 
-static int RunHostWithService(StreamerOptions options, IPAddress bindAddress, int port)
+static int RunHostWithService(StreamerOptions options, IPAddress bindAddress, int port, string[] args)
 {
     // The tray app is the normal way to run the streamer, and it holds the discovery and
     // handshake ports for as long as it is resident. Without this check the second process
@@ -229,8 +229,14 @@ static int RunHostWithService(StreamerOptions options, IPAddress bindAddress, in
         controlThread.Start();
     }
 
+    var allowInsecureAutoApprove = args.Contains("--allow-insecure-auto-approve", StringComparer.OrdinalIgnoreCase);
+    if (allowInsecureAutoApprove)
+    {
+        Console.Error.WriteLine("[SECURITY WARNING] --allow-insecure-auto-approve is enabled. Any LAN device can pair and connect.");
+    }
+
     return service.RunBlocking(
-        new HostSessionConfig(options, bindAddress, port, AutoApprovePairing: true),
+        new HostSessionConfig(options, bindAddress, port, AutoApprovePairing: allowInsecureAutoApprove),
         cts.Token);
 }
 

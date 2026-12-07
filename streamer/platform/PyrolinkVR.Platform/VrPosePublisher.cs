@@ -276,12 +276,14 @@ public sealed class VrPosePublisher : IVrPosePublisher
 
         // Odd before touching fields, even after. The driver retries a torn read.
         view.Write(OffsetSequence, _sequence + 1);
+        Interlocked.MemoryBarrier();
         view.WriteArray(OffsetId, _headPreBuf, 0, _headPreBuf.Length);
         view.WriteArray(OffsetLinearVelocity, _headPostBuf, 0, _headPostBuf.Length);
         view.WriteArray(EyeRecordOffset, _eyeBuf, 0, _eyeBuf.Length);
         if (writeStatus)
             view.WriteArray(StatusRecordOffset, _statusBuf, 0, _statusBuf.Length);
 
+        Interlocked.MemoryBarrier();
         _sequence += 2;
         view.Write(OffsetSequence, _sequence);
         try { _readyEvent?.Set(); } catch (ObjectDisposedException) { }

@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using Org.BouncyCastle.Math.EC.Rfc8032;
 using PyrolinkVR.Protocol;
 using PyrolinkVR.Transport;
 
@@ -88,9 +90,13 @@ public static class BringUpHandshake
     public const int ClientDeviceExtraSize = 216;
     /// <summary>Bit 0 of <c>DEV1</c> reserved capability byte (+6): client honors foveated skip-view headers.</summary>
     public const byte ClientCapSkipFrames = 0x01;
+    /// <summary>Bit 1 of <c>DEV1</c> reserved capability byte (+6): client supports headset-side Motion Reprojection (REPR).</summary>
+    public const byte ClientCapMotionReprojection = 0x02;
 
     public const byte RoleClientHello = 1;
     public const byte RoleHostReply = 2;
+    /// <summary>Sent by the host while an unapproved headset is awaiting user pairing confirmation on the PC.</summary>
+    public const byte RolePairingPending = 3;
 
     /// <summary>One image for both eyes (desktop mirror).</summary>
     public const byte LayoutMono = 0;
@@ -100,6 +106,20 @@ public static class BringUpHandshake
 
     /// <summary>Four coded views per frame: peripheral left/right + focus left/right.</summary>
     public const byte LayoutFoveated = 2;
+
+    /// <summary>
+    /// Clamps a client-reported OpenXR refresh rate to a sane VR range (59–145 Hz),
+    /// falling back to the requested refresh rate or <paramref name="defaultHz"/> when
+    /// a runtime (such as Valve Lepton) reports 0 or an out-of-range value like 24 Hz.
+    /// </summary>
+    public static float SanitizeRefreshRateHz(float reportedHz, int requestedHz, float defaultHz = 72f)
+    {
+        if (float.IsFinite(reportedHz) && reportedHz >= 59f && reportedHz <= 145f)
+            return reportedHz;
+        if (requestedHz >= 60 && requestedHz <= 144)
+            return requestedHz;
+        return defaultHz;
+    }
 
     /// <summary>Writes one handshake datagram into <paramref name="destination"/>.</summary>
         /// <remarks>
@@ -250,10 +270,52 @@ public static class BringUpHandshake
         /// <summary>
         /// Parses a handshake datagram including optional foveated streaming splits, chroma flag, client optics, and device profile.
         /// </summary>
+        public readonly record struct ClientIdentity(
+            string DeviceIdBase64,
+            byte[] Ed25519PublicKey,
+            string FingerprintHex);
+
+        public const int Idn1TrailerSize = 4 + 32 + 64;
+        private static ReadOnlySpan<byte> Idn1Magic => "IDN1"u8;
+        private static ReadOnlySpan<byte> Idn1Domain => "pyrolinkvr-idn1-v1"u8;
+
+        private static bool TryParseAndVerifyIdn1(
+            ReadOnlySpan<byte> trailer,
+            ReadOnlySpan<byte> clientEphemeralX25519PubKey,
+            out ClientIdentity identity)
+        {
+            identity = default;
+            if (trailer.Length < Idn1TrailerSize || !trailer[..4].SequenceEqual(Idn1Magic))
+                return false;
+
+            var pubKey = trailer.Slice(4, 32).ToArray();
+            var signature = trailer.Slice(36, 64).ToArray();
+
+            var message = new byte[Idn1Domain.Length + 32];
+            Idn1Domain.CopyTo(message);
+            clientEphemeralX25519PubKey.CopyTo(message.AsSpan(Idn1Domain.Length));
+
+            if (!Ed25519.Verify(signature, 0, pubKey, 0, message, 0, message.Length))
+                return false;
+
+            var deviceId = PairingStore.ComputeDeviceId(pubKey);
+            var fingerprint = Convert.ToHexString(SHA256.HashData(pubKey))[..8];
+            identity = new ClientIdentity(deviceId, pubKey, fingerprint);
+            return true;
+        }
+
         public static bool TryRead(
             ReadOnlySpan<byte> datagram, out byte role, out byte[] publicKey, out int width, out int height,
             out byte layout, out byte focusXPct, out byte focusYPct, out byte periphPct, out byte focusMultPct,
-            out bool chroma444, out ClientOpticsHint? clientOptics, out ClientDeviceHint? clientDevice)
+            out bool chroma444, out ClientOpticsHint? clientOptics, out ClientDeviceHint? clientDevice) =>
+            TryRead(datagram, out role, out publicKey, out width, out height, out layout, out focusXPct, out focusYPct,
+                out periphPct, out focusMultPct, out chroma444, out clientOptics, out clientDevice, out _);
+
+        public static bool TryRead(
+            ReadOnlySpan<byte> datagram, out byte role, out byte[] publicKey, out int width, out int height,
+            out byte layout, out byte focusXPct, out byte focusYPct, out byte periphPct, out byte focusMultPct,
+            out bool chroma444, out ClientOpticsHint? clientOptics, out ClientDeviceHint? clientDevice,
+            out ClientIdentity? clientIdentity)
         {
             role = 0;
             publicKey = [];
@@ -267,11 +329,12 @@ public static class BringUpHandshake
             chroma444 = false;
             clientOptics = null;
             clientDevice = null;
+            clientIdentity = null;
             if (datagram.Length < Size || datagram.Length > FullMtuProbeUdpPayloadSize) return false;
             if (datagram[0] != Magic || datagram[1] != Version) return false;
 
             role = datagram[2];
-            if (role != RoleClientHello && role != RoleHostReply) return false;
+            if (role != RoleClientHello && role != RoleHostReply && role != RolePairingPending) return false;
 
             var isPaddedMtuProbe = role == RoleClientHello &&
                                    datagram.Length >= MinMaxPayloadProbeUdpSize &&
@@ -281,7 +344,11 @@ public static class BringUpHandshake
                 datagram.Length != Size + 4 && datagram.Length != Size + FoveatedStreamingExtraSize &&
                 datagram.Length != Size + ClientOpticsExtraSize &&
                 datagram.Length != Size + ClientDeviceExtraSize &&
-                datagram.Length != Size + ClientOpticsExtraSize + ClientDeviceExtraSize)
+                datagram.Length != Size + ClientOpticsExtraSize + ClientDeviceExtraSize &&
+                datagram.Length != Size + Idn1TrailerSize &&
+                datagram.Length != Size + ClientOpticsExtraSize + Idn1TrailerSize &&
+                datagram.Length != Size + ClientDeviceExtraSize + Idn1TrailerSize &&
+                datagram.Length != Size + ClientOpticsExtraSize + ClientDeviceExtraSize + Idn1TrailerSize)
                 return false;
 
             publicKey = datagram.Slice(3, SessionCrypto.KeySize).ToArray();
@@ -354,6 +421,14 @@ public static class BringUpHandshake
                         ReadUtf8Fixed(dev.Slice(168, 48)),
                         SupportsSkipFrames: (dev[6] & ClientCapSkipFrames) != 0);
                 }
+                if (cursor + Idn1TrailerSize <= datagram.Length &&
+                    datagram.Slice(cursor, 4).SequenceEqual(Idn1Magic))
+                {
+                    if (!TryParseAndVerifyIdn1(datagram.Slice(cursor, Idn1TrailerSize), publicKey, out var verifiedId))
+                        return false;
+                    clientIdentity = verifiedId;
+                    cursor += Idn1TrailerSize;
+                }
                 if (cursor < datagram.Length)
                 {
                     if (!isPaddedMtuProbe) return false;
@@ -388,7 +463,8 @@ public sealed class BringUpHandshakeHost : IDisposable
         private readonly byte _periphPct;
         private readonly byte _focusMultPct;
         private readonly bool _chroma444;
-        private readonly UdpSpeedTestHost _speedTestHost = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<IPAddress, long> _authorizedSpeedTestPeers = new();
+        private readonly UdpSpeedTestHost _speedTestHost;
         private bool _disposed;
 
         /// <summary>
@@ -421,6 +497,18 @@ public sealed class BringUpHandshakeHost : IDisposable
             _periphPct = periphPct;
             _focusMultPct = focusMultPct;
             _chroma444 = chroma444;
+            _speedTestHost = new UdpSpeedTestHost(IsAuthorizedSpeedTestPeer);
+        }
+
+        private bool IsAuthorizedSpeedTestPeer(IPAddress ip)
+        {
+            if (IPAddress.IsLoopback(ip)) return true;
+            if (_authorizedSpeedTestPeers.TryGetValue(ip, out var atMs))
+            {
+                if (Environment.TickCount64 - atMs <= 300_000) return true;
+                _authorizedSpeedTestPeers.TryRemove(ip, out _);
+            }
+            return false;
         }
 
         /// <summary>Sets an optional log callback for standby LAN speed test runs.</summary>
@@ -568,7 +656,17 @@ public sealed class BringUpHandshakeHost : IDisposable
         out int reqWidth,
         out int reqHeight,
         out ClientOpticsHint? optics,
-        out ClientDeviceHint? device)
+        out ClientDeviceHint? device) =>
+        TryPollClientHello(out client, out clientPublicKey, out reqWidth, out reqHeight, out optics, out device, out _);
+
+    public bool TryPollClientHello(
+        out IPEndPoint client,
+        out byte[] clientPublicKey,
+        out int reqWidth,
+        out int reqHeight,
+        out ClientOpticsHint? optics,
+        out ClientDeviceHint? device,
+        out BringUpHandshake.ClientIdentity? identity)
     {
         client = null!;
         clientPublicKey = Array.Empty<byte>();
@@ -576,6 +674,7 @@ public sealed class BringUpHandshakeHost : IDisposable
         reqHeight = 0;
         optics = null;
         device = null;
+        identity = null;
         if (_disposed || !_socket.Client.Poll(0, SelectMode.SelectRead))
             return false;
 
@@ -592,7 +691,7 @@ public sealed class BringUpHandshakeHost : IDisposable
         if (_speedTestHost.TryHandlePacket(datagram, remote))
             return false;
         if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
-                out _, out _, out _, out _, out _, out optics, out device))
+                out _, out _, out _, out _, out _, out optics, out device, out identity))
             return false;
         if (role != BringUpHandshake.RoleClientHello)
             return false;
@@ -626,6 +725,8 @@ public sealed class BringUpHandshakeHost : IDisposable
         _lastAcceptedClient = remote;
         _lastAcceptedKey = publicKey;
         _lastAcceptedAtMs = Environment.TickCount64;
+        var ip = remote.Address.IsIPv4MappedToIPv6 ? remote.Address.MapToIPv4() : remote.Address;
+        _authorizedSpeedTestPeers[ip] = _lastAcceptedAtMs;
     }
 
     /// <summary>Sends <see cref="BringUpHandshake.RoleHostReply"/> to <paramref name="remote"/>.</summary>
@@ -653,6 +754,24 @@ public sealed class BringUpHandshakeHost : IDisposable
             return;
         }
         log?.Invoke($"viewer connected from {remote}");
+    }
+
+    /// <summary>
+    /// Notifies <paramref name="remote"/> that its handshake was received and the PC streamer is
+    /// waiting for the user to accept the pairing prompt on the PC screen.
+    /// </summary>
+    public void SendPairingPending(IPEndPoint remote)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var reply = new byte[BringUpHandshake.Size];
+        BringUpHandshake.Write(reply, BringUpHandshake.RolePairingPending, _ownKeys.PublicKey, 0, 0, BringUpHandshake.LayoutMono);
+        try
+        {
+            _socket.Send(reply, reply.Length, remote);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
+        {
+        }
     }
 
     public void Dispose()

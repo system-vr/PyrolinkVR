@@ -4,6 +4,22 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.99
+
+Motion Reprojection (`REPR`), Steam Frame (`Valve Lepton`) compatibility, in-VR pairing prompt, and black-void lobby mode.
+
+- **Motion Reprojection (`REPR`), Optical Flow & Shimmering Reduction:**
+  - Added live **Motion Reprojection** (defaulting to `Auto`, with `Off / Auto / Always On`) and **Reprojection Backend** (`Auto / OpenXR SpaceWarp / Optical Flow / Half-Rate Lock`) controls in the streamer GUI, using the encrypted `REPR` control packet and `HalfRateCadenceController` with a `1.4×` per-frame byte cap and `±3%` per-frame bit-budget hysteresis.
+  - Added a 2-level coarse-to-fine Vulkan compute optical-flow pass (`optical_flow.comp`, ±36 px peripheral search, confidence-in-alpha) with double-buffered motion-vector textures, accumulated warp across consecutive repeats, and proper focus-layer UV mapping in `yuv2rgb.frag`.
+  - Decoupled peripheral downscale quality from `gameMs`, scaled eye-tracked saccade lead with actual game/half-rate frame cadence, locked a clean 1-vsync hold on intentional half-rate repeat vsyncs (eliminating partial-periphery flashing and focus/periphery split-pose misalignment), and suppressed false link-repeat penalties on expected half-rate intermediate frames.
+- **Steam Frame (`Valve Lepton`) compatibility & connection diagnostics:**
+  - Clamped out-of-range runtime refresh rates (such as `24 Hz`) to valid VR bounds (`59–145 Hz`) on both the Android client and PC streamer so SteamVR's optics cache and stream cadence are never poisoned.
+  - Added first-class `SteamFrame` / `Valve Lepton` device traits (`device_traits.cpp`) and automatic profile matching (`HeadsetProfileStore`), fixed reconnect endpoint tracking in `BringUpStreamer.ResumeClient`, and surfaced actionable `No video packets received (check PC firewall)` / `pose none` diagnostics.
+- **In-VR UX & Performance HUD:**
+  - Added an in-VR **"PAIRING REQUIRED — Accept Pairing on Your PC"** prompt (`RolePairingPending`) so headset users see when the PC streamer is waiting for pairing approval.
+  - Added **`M-REPR`** mode and active status (`OFF`, `AUTO:OFF`, `AUTO:ON`, `ON`) to the in-VR performance HUD.
+  - Added a persistent **`ANIMATION: ON / OFF`** toggle in the VR lobby footer to replace the Vortex tunnel, ambient audio, and transition flash with a clean black void while keeping live stream audio intact.
+
 ## 0.98
 
 Skip-frame coding for duplicate compositor slots, plus skip-frame and entropy-coder measurement.

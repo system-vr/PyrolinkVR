@@ -97,6 +97,16 @@ public sealed class ClientLogAssembly
         lock (_lock)
         {
             if (!_started || chunk.RequestSeq != _requestSeq) return false;
+            const int MaxChunksPerUpload = 2048;
+            const uint MaxTotalBytesPerUpload = 4 * 1024 * 1024;
+            const int MaxChunkSize = 1200;
+            if (chunk.ChunkCount == 0 || chunk.ChunkCount > MaxChunksPerUpload ||
+                chunk.TotalBytes > MaxTotalBytesPerUpload ||
+                chunk.TotalBytes > (ulong)chunk.ChunkCount * MaxChunkSize)
+            {
+                _failure = "the headset sent an oversized log transfer header";
+                return false;
+            }
 
             // The first chunk fixes the shape of the transfer. A later chunk that disagrees
             // means the client restarted the request without telling us, so the safest

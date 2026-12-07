@@ -24,6 +24,8 @@ class VrLobbyUi(
     initialResHeight: Int,
     initialRefreshHz: Int,
     initialFloorCm: Int,
+    initialTurnOffAnimation: Boolean = false,
+    private val onTurnOffAnimationChanged: (Boolean) -> Unit = {},
     private val onConnect: (host: String, resHeight: Int, refreshHz: Int, floorCm: Int) -> Unit,
     private val onOptionChanged: (resHeight: Int, refreshHz: Int, floorCm: Int) -> Unit,
     private val onRecenter: () -> Unit,
@@ -54,6 +56,8 @@ class VrLobbyUi(
     private val discoveredHosts = LinkedHashMap<String, String>() // ip -> name
     private var statusText: String = "SYSTEM READY // Point controller and pull Trigger to connect"
     private var statusIsError: Boolean = false
+    private var turnOffAnimation: Boolean = initialTurnOffAnimation
+    private var pairingPendingHost: String? = null
     private var editingIp: Boolean = false
     private var ipDraft: String = initialHost
     private var dirty: Boolean = true
@@ -82,6 +86,12 @@ class VrLobbyUi(
         if (statusText == msg && statusIsError == isError) return
         statusText = msg
         statusIsError = isError
+        dirty = true
+    }
+
+    fun setPairingPending(host: String?) {
+        if (pairingPendingHost == host) return
+        pairingPendingHost = host
         dirty = true
     }
 
@@ -129,8 +139,71 @@ class VrLobbyUi(
     fun renderIfDirty(): Boolean {
         if (!dirty) return false
         dirty = false
-        draw()
+        val pairHost = pairingPendingHost
+        if (pairHost != null) {
+            drawPairingPending(pairHost)
+        } else {
+            draw()
+        }
         return true
+    }
+
+    private fun drawPairingPending(host: String) {
+        hitBoxes.clear()
+        canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+
+        val card = RectF(150f, 140f, WIDTH - 150f, HEIGHT - 140f)
+        drawChamferPanel(
+            card, 28f,
+            Color.parseColor("#F20C1628"),
+            Color.parseColor("#F5070E1A"),
+            Color.parseColor("#FBBF24")
+        )
+
+        // Top warning badge
+        val badge = RectF(WIDTH * 0.5f - 175f, 188f, WIDTH * 0.5f + 175f, 236f)
+        btnFillPaint.color = Color.parseColor("#332206")
+        btnStrokePaint.color = Color.parseColor("#FBBF24")
+        btnStrokePaint.strokeWidth = 2.5f
+        canvas.drawRoundRect(badge, 12f, 12f, btnFillPaint)
+        canvas.drawRoundRect(badge, 12f, 12f, btnStrokePaint)
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.typeface = monoBold
+        textPaint.textSize = 22f
+        textPaint.color = Color.parseColor("#FDE68A")
+        canvas.drawText("PAIRING REQUIRED", badge.centerX(), 220f, textPaint)
+
+        // Headline
+        textPaint.typeface = sansBold
+        textPaint.textSize = 44f
+        textPaint.color = Color.parseColor("#F8FAFC")
+        canvas.drawText("Accept Pairing on Your PC", WIDTH * 0.5f, 326f, textPaint)
+
+        // Instructions
+        textPaint.typeface = mono
+        textPaint.textSize = 24f
+        textPaint.color = Color.parseColor("#BAE6FD")
+        canvas.drawText("Your PC streamer is waiting for you to approve this headset.", WIDTH * 0.5f, 396f, textPaint)
+        canvas.drawText("Look at your PC screen and click Accept in PyrolinkVR Streamer.", WIDTH * 0.5f, 438f, textPaint)
+
+        if (host.isNotBlank()) {
+            textPaint.typeface = monoBold
+            textPaint.textSize = 22f
+            textPaint.color = Color.parseColor("#67E8F9")
+            canvas.drawText("PC HOST // $host", WIDTH * 0.5f, 502f, textPaint)
+        }
+
+        // Bottom waiting pill
+        val pill = RectF(WIDTH * 0.5f - 230f, 554f, WIDTH * 0.5f + 230f, 610f)
+        btnFillPaint.color = Color.parseColor("#0A2133")
+        btnStrokePaint.color = Color.parseColor("#00E5FF")
+        btnStrokePaint.strokeWidth = 2f
+        canvas.drawRoundRect(pill, 28f, 28f, btnFillPaint)
+        canvas.drawRoundRect(pill, 28f, 28f, btnStrokePaint)
+        textPaint.typeface = monoBold
+        textPaint.textSize = 21f
+        textPaint.color = Color.parseColor("#22D3EE")
+        canvas.drawText("● WAITING FOR PC APPROVAL...", pill.centerX(), 589f, textPaint)
     }
 
     private fun drawChamferPanel(r: RectF, cut: Float, topCol: Int, botCol: Int, borderCol: Int) {
@@ -465,17 +538,29 @@ class VrLobbyUi(
         }
 
         // Footer bar
-        drawButton("export_log", RectF(26f, 720f, 224f, 774f), "EXPORT LOG", accentHex = "#D946EF", textSize = 18f) {
+        drawButton("export_log", RectF(26f, 720f, 206f, 774f), "EXPORT LOG", accentHex = "#D946EF", textSize = 18f) {
             onExportLog()
         }
-        drawButton("speed_test", RectF(238f, 720f, 444f, 774f), "SPEED TEST", accentHex = "#00E5FF", textSize = 18f) {
+        drawButton("speed_test", RectF(220f, 720f, 400f, 774f), "SPEED TEST", accentHex = "#00E5FF", textSize = 18f) {
             onSpeedTest(hostIp.trim())
+        }
+        drawButton(
+            "turn_off_animation",
+            RectF(414f, 720f, 654f, 774f),
+            if (turnOffAnimation) "ANIMATION: OFF" else "ANIMATION: ON",
+            selected = turnOffAnimation,
+            accentHex = "#D946EF",
+            textSize = 18f
+        ) {
+            turnOffAnimation = !turnOffAnimation
+            onTurnOffAnimationChanged(turnOffAnimation)
+            dirty = true
         }
         textPaint.textAlign = Paint.Align.RIGHT
         textPaint.typeface = mono
-        textPaint.textSize = 17f
+        textPaint.textSize = 16f
         textPaint.color = Color.parseColor("#7EA2C0")
-        canvas.drawText("Trigger / A: Select   |   B / Y / Stick Click: Recenter", WIDTH - 28f, 754f, textPaint)
+        canvas.drawText("Trigger / A: Select  |  B / Y / Stick: Recenter", WIDTH - 28f, 753f, textPaint)
 
         // Optional in-VR IP Keypad modal overlay
         if (editingIp) {

@@ -26,6 +26,7 @@
 #endif
 
 #include <cstdint>
+#include <mutex>
 
 namespace pyrolinkvr {
 
@@ -141,6 +142,10 @@ public:
     // keys must outlive this object (the engine owns them).
     void Init(int sock, const sockaddr_in& peer, const SessionKeys& keys);
 
+    // Safely migrates the destination address after AEAD authentication succeeds.
+    // MUST NOT reset sequence_ or session keys (prevents AES-GCM nonce reuse).
+    void UpdatePeerAddress(const sockaddr_in& peer);
+
     // Sends one sample. Non-blocking and cheap enough to call every display frame.
     // Returns false only if the send itself failed; the caller need not react, because the
     // next sample supersedes this one. Null controller pointers omit that hand.
@@ -153,6 +158,7 @@ public:
 
 private:
     int sock_ = -1;
+    std::mutex peer_mutex_;
     sockaddr_in peer_{};
     const SessionKeys* keys_ = nullptr;
     uint32_t sequence_ = 0;

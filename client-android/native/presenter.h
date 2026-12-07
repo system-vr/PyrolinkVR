@@ -92,6 +92,13 @@ public:
     }
     int active_decode_slot() const { return active_decode_slot_; }
     int active_periph_slot() const { return active_periph_slot_; }
+    void SetReprojectionWarpFactor(float factor) { reproj_warp_factor_ = factor; }
+    VkImageView InternalMvView(int eye, int slot = 0) const { return mv_view_[slot & 1][eye & 1]; }
+    uint32_t mv_width() const { return mv_width_; }
+    uint32_t mv_height() const { return mv_height_; }
+    void DispatchOpticalFlow(VkCommandBuffer cmd, int eye, int prev_slot, int curr_slot,
+                             VkImageView dst_mv_view, uint32_t dst_w, uint32_t dst_h,
+                             VkImage dst_mv_img = VK_NULL_HANDLE);
     uint64_t LastDrawSeqForSlot(int plane_slot) const;
     void AbortDrawWaits();
     std::mutex& queue_mutex() { return queue_mutex_; }
@@ -194,6 +201,8 @@ public:
         bool motion_abr = false;
         bool eye_tracking = false;
         bool chroma_444 = false;
+        int reproj_mode = 0;       // 0 = Off, 1 = Auto, 2 = On
+        bool reproj_active = false;
         bool has_pc_stats = false;
         char gpu_name[48]{};
 #ifndef PYROLINKVR_VER_MAJOR
@@ -302,6 +311,23 @@ private:
     VkPipeline pipeline_focus_ = VK_NULL_HANDLE;
     VkPipeline pipeline_focus_layer_ = VK_NULL_HANDLE;
     bool pipeline_focus_dual_chroma_ = false;
+
+    // Optical-flow compute resources & internal RGBA16F motion-vector textures for motion reprojection.
+    VkPipeline optical_flow_pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout optical_flow_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout optical_flow_ds_layout_ = VK_NULL_HANDLE;
+    static constexpr int kOpticalFlowRing = 4;
+    VkDescriptorPool optical_flow_ds_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet optical_flow_ds_[kOpticalFlowRing][2]{};
+    int optical_flow_ring_idx_ = 0;
+    VkImage mv_image_[2][2]{};
+    VkDeviceMemory mv_memory_[2][2]{};
+    VkImageView mv_view_[2][2]{};
+    uint32_t mv_width_ = 0;
+    uint32_t mv_height_ = 0;
+    float reproj_warp_factor_ = 0.0f;
+    void CreateOpticalFlowResources();
+    void DestroyOpticalFlowResources();
 
     static constexpr uint32_t kDirectFdmSize = 64;
     VkImage direct_fdm_images_[2]{};

@@ -63,6 +63,10 @@ public:
                      bool speed_test_mode, double speed_test_start_ms,
                      const RenderVortexFn& render_vortex);
 
+    // Projects the lobby/status panel quad in front of the headset for non-interactive status
+    // banners (e.g. awaiting PC pairing approval during handshake). Returns false if pose is unavailable.
+    bool BuildStatusPanelQuads(const XrSessionManager& xr, VortexRenderer::OverlayQuad out_quads[2]);
+
 private:
     struct PointerRay {
         bool valid = false;

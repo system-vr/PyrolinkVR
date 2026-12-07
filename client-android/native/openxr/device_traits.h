@@ -18,6 +18,7 @@ struct DeviceTraits {
 
     bool is_yvr_runtime = false;
     bool allow_fdm_foveation = true;
+    bool allow_space_warp = true;
     bool bind_simple_controller = true;
     bool prefer_stage_space = false;
     uint32_t swapchain_floor_w = 2560;

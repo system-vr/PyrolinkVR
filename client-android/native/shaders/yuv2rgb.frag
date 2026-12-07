@@ -36,6 +36,7 @@ layout(set = 0, binding = 2) uniform mediump sampler2D u_plane_cr;
 layout(set = 0, binding = 3) uniform mediump sampler2D u_focus_y;
 layout(set = 0, binding = 4) uniform mediump sampler2D u_focus_cb;
 layout(set = 0, binding = 5) uniform mediump sampler2D u_focus_cr;
+layout(set = 0, binding = 6) uniform mediump sampler2D u_motion_vectors;
 
 // Full-range BT.709 inverse matrix (Kr = 0.2126, Kb = 0.0722) with chroma zero-point bias folded in.
 const mediump mat3 kYuvToRgb = mat3(
@@ -135,18 +136,36 @@ void main() {
         return;
     }
 
+    vec2 mv_delta = vec2(0.0);
+    mediump float warp_factor = region.basis_rx.w;
+    if (warp_factor > 0.001) {
+        // For dedicated 2-layer focus pass (kPassMode == 3), v_eye_uv is in focus-tile [0,1]
+        // space; map it into full-eye UV to sample the eye motion-vector field consistently.
+        vec2 mv_uv = (kIsFoveated && kPassMode == 3)
+            ? (region.focus_offset + v_eye_uv * region.focus_scale)
+            : v_eye_uv;
+        vec4 mv_sample = texture(u_motion_vectors, clamp(mv_uv, vec2(0.001), vec2(0.999)));
+        // Confidence-gated warp (alpha channel carries [0..1] match confidence).
+        mv_delta = mv_sample.xy * mv_sample.a * warp_factor;
+    }
+
     if (kIsFoveated) {
+        vec2 w_periph_uv = clamp(v_periph_uv - mv_delta, vec2(0.001), vec2(0.999));
+        vec2 focus_scale_safe = max(region.focus_scale, vec2(0.05));
+        vec2 focus_mv_delta = mv_delta / focus_scale_safe;
+        vec2 w_focus_uv = v_focus_uv - focus_mv_delta;
         if (kPassMode == 1) {
-            mediump vec3 rgb = sample_yuv_periph(v_periph_uv);
+            mediump vec3 rgb = sample_yuv_periph(w_periph_uv);
             frag_color = apply_white_fade(srgb_to_linear(rgb));
             return;
         }
         if (kPassMode == 2) {
-            mediump vec3 rgb = sample_yuv_focus(v_focus_uv);
+            mediump vec3 rgb = sample_yuv_focus(clamp(w_focus_uv, vec2(0.001), vec2(0.999)));
             frag_color = apply_white_fade(srgb_to_linear(rgb));
             return;
         }
         if (kPassMode == 3) {
+            // Never pixel-warp the high-res focus layer (prevents melting cockpit gauges & UI text).
             mediump vec3 focus_rgb = sample_yuv_focus(v_eye_uv);
             mediump float edge = min(min(v_eye_uv.x, 1.0 - v_eye_uv.x), min(v_eye_uv.y, 1.0 - v_eye_uv.y));
             mediump float alpha = smoothstep(0.0, 0.04, edge);
@@ -156,22 +175,22 @@ void main() {
         }
         mediump float edge = min(min(v_focus_uv.x, 1.0 - v_focus_uv.x), min(v_focus_uv.y, 1.0 - v_focus_uv.y));
         if (edge >= 0.0) {
-            mediump vec3 focus_rgb = sample_yuv_focus(v_focus_uv);
+            mediump vec3 focus_rgb = sample_yuv_focus(clamp(w_focus_uv, vec2(0.001), vec2(0.999)));
             if (edge >= 0.03) {
                 frag_color = apply_white_fade(srgb_to_linear(focus_rgb));
                 return;
             }
-            mediump vec3 periph_rgb = sample_yuv_periph(v_periph_uv);
+            mediump vec3 periph_rgb = sample_yuv_periph(w_periph_uv);
             mediump float alpha = smoothstep(0.0, 0.03, edge);
             frag_color = apply_white_fade(mix(srgb_to_linear(periph_rgb), srgb_to_linear(focus_rgb), alpha));
             return;
         }
-        mediump vec3 rgb = sample_yuv_periph(v_periph_uv);
+        mediump vec3 rgb = sample_yuv_periph(w_periph_uv);
         frag_color = apply_white_fade(srgb_to_linear(rgb));
         return;
     }
 
-    vec2 puv = clamp(v_periph_uv, region.periph_offset, region.periph_offset + region.periph_scale);
+    vec2 puv = clamp(v_periph_uv - mv_delta, region.periph_offset, region.periph_offset + region.periph_scale);
     mediump vec3 rgb = sample_yuv_periph(puv);
     frag_color = apply_white_fade(srgb_to_linear(rgb));
 }

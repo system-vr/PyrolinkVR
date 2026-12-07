@@ -187,4 +187,43 @@ public sealed class ClientLogAssemblyTests
         Assert.False(Feed(assembly, ChunkPayload("orphan\n", 1, 0, 1)));
         Assert.Equal(0, assembly.ReceivedCount);
     }
+
+    [Fact]
+    public void RejectsTransferExceedingMaxChunksPerUpload()
+    {
+        var assembly = new ClientLogAssembly();
+        assembly.Begin(1);
+        const ushort tooManyChunks = 2048 + 1;
+        var payload = new byte[StreamerScheduling.LogChunkHeaderSize + 1];
+        StreamerScheduling.EncodeLogChunkHeader(1, 0, tooManyChunks, 1, payload);
+
+        Assert.False(Feed(assembly, payload));
+        Assert.Equal(0, assembly.ReceivedCount);
+    }
+
+    [Fact]
+    public void RejectsTransferExceedingMaxTotalBytesPerUpload()
+    {
+        var assembly = new ClientLogAssembly();
+        assembly.Begin(1);
+        const uint tooManyBytes = 4u * 1024u * 1024u + 1u;
+        var payload = new byte[StreamerScheduling.LogChunkHeaderSize + 1];
+        StreamerScheduling.EncodeLogChunkHeader(1, 0, 1, tooManyBytes, payload);
+
+        Assert.False(Feed(assembly, payload));
+        Assert.Equal(0, assembly.ReceivedCount);
+    }
+
+    [Fact]
+    public void RejectsTransferWhereTotalBytesExceedsChunkCountTimesMaxChunkSize()
+    {
+        var assembly = new ClientLogAssembly();
+        assembly.Begin(1);
+        var impossibleTotalBytes = (uint)(ChunkBytes + 1);
+        var payload = new byte[StreamerScheduling.LogChunkHeaderSize + 1];
+        StreamerScheduling.EncodeLogChunkHeader(1, 0, 1, impossibleTotalBytes, payload);
+
+        Assert.False(Feed(assembly, payload));
+        Assert.Equal(0, assembly.ReceivedCount);
+    }
 }

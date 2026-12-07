@@ -22,24 +22,32 @@ namespace pyrolinkvr {
 namespace {
 
 std::string g_log_path;
+FILE* g_log_file = nullptr;
 std::mutex g_log_mutex;
 // Byte offset of the log file when the current streaming session started. Zero means
 // "no mark", which makes ReadLogSinceSessionStart fall back to the whole file.
 long long g_session_start_offset = 0;
 
 void AppendFile(const char* text) {
-    if (g_log_path.empty()) return;
-    FILE* f = fopen(g_log_path.c_str(), "a");
-    if (!f) return;
-    fputs(text, f);
-    fputc('\n', f);
-    fclose(f);
+    if (!g_log_file && !g_log_path.empty()) {
+        g_log_file = fopen(g_log_path.c_str(), "a");
+        if (g_log_file) {
+            setvbuf(g_log_file, nullptr, _IOLBF, 4096);
+        }
+    }
+    if (!g_log_file) return;
+    fputs(text, g_log_file);
+    fputc('\n', g_log_file);
 }
 
 } // namespace
 
 void SetLogPath(const std::string& path) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
+    if (g_log_file) {
+        fclose(g_log_file);
+        g_log_file = nullptr;
+    }
     g_log_path = path;
     g_session_start_offset = 0;
     AppendFile("--- native client log attached ---");
@@ -47,6 +55,7 @@ void SetLogPath(const std::string& path) {
 
 void MarkSessionStart() {
     std::lock_guard<std::mutex> lk(g_log_mutex);
+    if (g_log_file) fflush(g_log_file);
     g_session_start_offset = 0;
     if (g_log_path.empty()) return;
     FILE* f = fopen(g_log_path.c_str(), "rb");
@@ -60,6 +69,7 @@ void MarkSessionStart() {
 
 std::string ReadLogSinceSessionStart(size_t max_bytes) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
+    if (g_log_file) fflush(g_log_file);
     if (g_log_path.empty()) return std::string();
 
     FILE* f = fopen(g_log_path.c_str(), "rb");

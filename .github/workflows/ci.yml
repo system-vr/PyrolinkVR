@@ -57,6 +57,10 @@ jobs:
         #    instead of becoming folklore.
         run: dotnet test PyrolinkVR.sln --no-restore --logger "trx;LogFileName=results.trx"
 
+      - name: Build Windows SteamVR Driver
+        shell: pwsh
+        run: ./scripts/build-driver.ps1
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

@@ -212,7 +212,8 @@ public sealed class FocusStabilizer
         double saccadeJumpNdc = 0.08,
         double saccadeSpeedNdcPerSec = 2.8,
         double saccadeLeadSec = 0.014,
-        double maxLeadNdc = 0.12)
+        double maxLeadNdc = 0.12,
+        double tileSafeFraction = 0.35)
     {
         var want = requested.Clamped();
         var dt = Math.Clamp(dtSec, 0.002, 0.100);
@@ -329,7 +330,7 @@ public sealed class FocusStabilizer
         var targetRY = reqRY;
         if (inSaccadeFlight)
         {
-            var tileSafeCap = Math.Min(maxLeadNdc, 0.35 * Math.Min(_sectionX, _sectionY));
+            var tileSafeCap = Math.Min(maxLeadNdc, tileSafeFraction * Math.Min(_sectionX, _sectionY));
             if (tileSafeCap > 0)
             {
                 static (double Lx, double Ly, double Mag) ClampLead(double vx, double vy, double leadSec, double cap)

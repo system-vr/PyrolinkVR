@@ -46,8 +46,9 @@ public static class SessionLogRedactor
         (new Regex(@"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", RegexOptions.Compiled, MatchTimeout),
             "<mac>"),
 
-        // IPv4: keep the first two octets so a LAN address is still recognisable as one.
-        (new Regex(@"\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b", RegexOptions.Compiled, MatchTimeout),
+        // IPv4: keep the first two octets so a LAN address is still recognisable as one;
+        // skip version strings like v1.2.3.4 or "version 1.2.3.4" / "Version 1.2.3.4".
+        (new Regex(@"(?<![vV]ersion\s)\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b", RegexOptions.Compiled, MatchTimeout),
             "$1.x.x"),
 
         // IPv6, including the compressed forms. Requires at least two colons and at least

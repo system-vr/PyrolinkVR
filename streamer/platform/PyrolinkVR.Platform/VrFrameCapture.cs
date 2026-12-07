@@ -320,6 +320,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
             torn = false;
 
         var before = _view.ReadUInt64(48);
+        Interlocked.MemoryBarrier();
         // Odd means the driver is mid-write; the pixels would be a mix of two frames.
             if ((before & 1) != 0) { TornReads++; torn = true; return false; }
 
@@ -338,6 +339,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
 
         // Re-check after the copy: an even sequence that changed means the driver overwrote
         // the slot while we were reading, so this copy is torn and must be discarded.
+        Interlocked.MemoryBarrier();
         var after = _view.ReadUInt64(48);
                 if (after != before) { TornReads++; torn = true; return false; }
 

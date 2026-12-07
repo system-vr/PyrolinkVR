@@ -12,7 +12,7 @@ support for changes outside upstream.
 | [PyrolinkVR.Codec](./PyrolinkVR.Codec) | The C# P/Invoke binding to `libpyrowave-shared-0.dll` consumed by the streamer. |
 | [PyrolinkVR.Codec.Tests](./PyrolinkVR.Codec.Tests) | Interop tests against the real native codec; skip with a note when it has not been built. |
 | [vendor/VENDORED.md](./vendor/VENDORED.md) | Provenance of the vendored copy, what was pruned, what is fetched separately, and the read-only rule. |
-| [patches/README.md](./patches/README.md) | How fork patches are named, applied and verified. Empty today. |
+| [patches/README.md](./patches/README.md) | How fork patches are named, applied and verified (20 applied patches). |
 | [conformance/README.md](./conformance/README.md) | Golden-vector harness and determinism rules. |
 
 ## Reference implementation
@@ -67,8 +67,7 @@ Build dependencies are **not** vendored: Granite (pinned `1b2d1801…` plus two
 submodules) is fetched at build time in `scripts/build-codec.ps1` and
 `scripts/build-codec-android.ps1`; generated shader headers are committed at the pin.
 
-Fork patches in [patches/](./patches) apply on top of the vendored copy; there are
-none currently applied.
+Fork patches in [patches/](./patches) apply on top of the vendored copy; see [patches/README.md](./patches/README.md) for the 20 applied patches.
 
 ## Decisions made at vendoring
 

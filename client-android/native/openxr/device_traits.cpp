@@ -58,6 +58,7 @@ DeviceTraits DetectDeviceTraits(
         if (t.model.empty()) t.model = "Play For Dream MR";
         t.is_yvr_runtime = true;
         t.allow_fdm_foveation = false; // PFD MR displays are ±4° canted; Quest-compat FDM alters projection
+        t.allow_space_warp = false;    // YVR XR Runtime hangs xrWaitFrame after XR_FB_space_warp submit
         t.swapchain_floor_w = 3840;
         t.swapchain_floor_h = 3552;
         t.interaction_profiles = {
@@ -151,6 +152,34 @@ DeviceTraits DetectDeviceTraits(
         t.swapchain_floor_h = ContainsCI(model, "XR Series") ? 1920 : 2448;
         t.interaction_profiles = {
             "/interaction_profiles/htc/vive_focus3_controller",
+            "/interaction_profiles/oculus/touch_controller",
+            "/interaction_profiles/khr/simple_controller",
+        };
+        return t;
+    }
+
+    const bool is_steam_frame = ContainsCI(manufacturer, "Valve") ||
+                                ContainsCI(model, "Lepton") ||
+                                ContainsCI(model, "Steam Frame") ||
+                                ContainsCI(model, "SteamFrame") ||
+                                ContainsCI(device, "lepton") ||
+                                ContainsCI(device, "deckard") ||
+                                ContainsCI(runtime_name, "lepton") ||
+                                ContainsCI(runtime_name, "steam frame") ||
+                                ContainsCI(runtime_name, "steamframe") ||
+                                ContainsCI(system_name, "lepton") ||
+                                ContainsCI(system_name, "steam frame") ||
+                                ContainsCI(system_name, "steamframe") ||
+                                ContainsCI(system_name, "deckard");
+    if (is_steam_frame) {
+        t.controller_family = "SteamFrame";
+        if (t.manufacturer.empty()) t.manufacturer = "Valve";
+        if (t.model.empty()) t.model = "Steam Frame";
+        t.allow_fdm_foveation = false;
+        t.allow_space_warp = false; // Disable XR_FB_space_warp until verified on Valve Lepton
+        t.swapchain_floor_w = 2160;
+        t.swapchain_floor_h = 2160;
+        t.interaction_profiles = {
             "/interaction_profiles/oculus/touch_controller",
             "/interaction_profiles/khr/simple_controller",
         };

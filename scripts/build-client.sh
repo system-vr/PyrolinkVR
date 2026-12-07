@@ -85,6 +85,7 @@ shader_pairs=(
     "vortex_copy.frag:fragment:kVortexCopyFragSpv"
     "lobby_quad.vert:vertex:kLobbyQuadVertSpv"
     "lobby_quad.frag:fragment:kLobbyQuadFragSpv"
+    "optical_flow.comp:compute:kOpticalFlowCompSpv"
 )
 for item in "${shader_pairs[@]}"; do
     IFS=':' read -r fname stage sym <<< "$item"

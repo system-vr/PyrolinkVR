@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -29,13 +30,24 @@ public sealed class UdpSpeedTestHost : IDisposable
     public const int DataHeaderSize = 16;
 
     private static readonly int[] DefaultRateTiersMbps = [150, 300, 500, 750, 1000, 1350, 1700, 2000];
+    private static readonly TimeSpan DefaultPerIpCooldown = TimeSpan.FromSeconds(5);
 
     private readonly object _gate = new();
+    private readonly Func<IPAddress, bool> _isAuthorizedPeer;
+    private readonly TimeSpan _perIpCooldown;
+    private readonly ConcurrentDictionary<IPAddress, long> _lastRunTimestamps = new();
+    private int _activeTests;
     private CancellationTokenSource? _activeCts;
     private Task? _activeTask;
     private uint _activeNonce;
     private Action<string>? _log;
     private bool _disposed;
+
+    public UdpSpeedTestHost(Func<IPAddress, bool>? isAuthorizedPeer = null, TimeSpan? perIpCooldown = null)
+    {
+        _isAuthorizedPeer = isAuthorizedPeer ?? IPAddress.IsLoopback;
+        _perIpCooldown = perIpCooldown ?? DefaultPerIpCooldown;
+    }
 
     public void SetLogger(Action<string>? log)
     {
@@ -54,6 +66,12 @@ public sealed class UdpSpeedTestHost : IDisposable
         uint magic = BinaryPrimitives.ReadUInt32LittleEndian(datagram);
         if (magic == StopMagic)
         {
+            var remoteIp = remote.Address.IsIPv4MappedToIPv6
+                ? remote.Address.MapToIPv4()
+                : remote.Address;
+            if (!_isAuthorizedPeer(remoteIp))
+                return true;
+
             uint nonce = BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(4));
             StopActive(nonce);
             return true;
@@ -61,11 +79,37 @@ public sealed class UdpSpeedTestHost : IDisposable
 
         if (magic == StartMagic && datagram.Length >= StartPacketSize)
         {
+            var remoteIp = remote.Address.IsIPv4MappedToIPv6
+                ? remote.Address.MapToIPv4()
+                : remote.Address;
+            if (!_isAuthorizedPeer(remoteIp))
+                return true;
+
+            long now = Stopwatch.GetTimestamp();
+            if (_perIpCooldown > TimeSpan.Zero &&
+                _lastRunTimestamps.TryGetValue(remoteIp, out long lastTicks) &&
+                Stopwatch.GetElapsedTime(lastTicks, now) < _perIpCooldown)
+            {
+                return true;
+            }
+
+            if (Interlocked.CompareExchange(ref _activeTests, 1, 0) != 0)
+                return true;
+
+            _lastRunTimestamps[remoteIp] = now;
             uint nonce = BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(4));
             int durationMs = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(8)), 1000, 15_000);
             int maxMbps = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(10)), 25, 2500);
             int payloadBytes = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(12)), 64, 1472);
-            StartRun(new IPEndPoint(remote.Address, remote.Port), nonce, durationMs, maxMbps, payloadBytes);
+            try
+            {
+                StartRun(new IPEndPoint(remote.Address, remote.Port), nonce, durationMs, maxMbps, payloadBytes);
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _activeTests, 0);
+                throw;
+            }
             return true;
         }
 
@@ -210,6 +254,7 @@ public sealed class UdpSpeedTestHost : IDisposable
         }
         finally
         {
+            Interlocked.Exchange(ref _activeTests, 0);
             lock (_gate)
             {
                 if (ReferenceEquals(_activeCts, ownCts))

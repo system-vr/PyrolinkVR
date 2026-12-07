@@ -65,4 +65,13 @@ public sealed class SessionLogRedactorTests
         Assert.Equal(string.Empty, SessionLogRedactor.Redact(null));
         Assert.Equal(string.Empty, SessionLogRedactor.Redact(string.Empty));
     }
+
+    [Theory]
+    [InlineData("Version 1.2.3.4", "Version 1.2.3.4")]
+    [InlineData("version 1.2.3.4", "version 1.2.3.4")]
+    [InlineData("192.168.1.42", "192.168.x.x")]
+    public void Redact_PreservesVersionsAndRedactsIpv4(string input, string expected)
+    {
+        Assert.Equal(expected, SessionLogRedactor.Redact(input));
+    }
 }

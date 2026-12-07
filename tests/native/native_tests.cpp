@@ -57,6 +57,13 @@ void test_device_traits() {
     auto vive = DetectDeviceTraits("HTC", "VIVE Focus Vision", "focus", "", "VIVE", "VIVE");
     CHECK(vive.controller_family == "ViveFocus");
     CHECK(vive.interaction_profiles[0] == "/interaction_profiles/htc/vive_focus3_controller");
+
+    auto lepton = DetectDeviceTraits("Valve", "Lepton", "lepton", "", "Valve Lepton", "Steam Frame");
+    CHECK(lepton.controller_family == "SteamFrame");
+    CHECK(!lepton.is_yvr_runtime);
+    CHECK(!lepton.allow_fdm_foveation);
+    CHECK(!lepton.allow_space_warp);
+    CHECK(lepton.interaction_profiles[0] == "/interaction_profiles/oculus/touch_controller");
     g_passed++;
 }
 
@@ -850,7 +857,46 @@ void test_wifi_telemetry_ring_and_events() {
     g_passed++;
 }
 
+void test_replay_window() {
+    pyrolinkvr::ReplayWindow rw;
+    CHECK(!rw.IsReplay(0));
+    rw.Commit(0);
+    CHECK(rw.IsReplay(0));
+
+    CHECK(!rw.IsReplay(10));
+    rw.Commit(10);
+    CHECK(!rw.IsReplay(5));
+    rw.Commit(5);
+    CHECK(rw.IsReplay(5));
+
+    CHECK(!rw.IsReplay(70));
+    rw.Commit(70);
+    CHECK(rw.IsReplay(0)); // delta >= 64 -> stale
+    rw.Reset();
+    CHECK(!rw.IsReplay(0));
+    g_passed++;
+}
+
 } // namespace
+
+static void test_idn1_keypair_and_trailer() {
+    uint8_t pk[32]{}, sk[64]{};
+    const std::string tmp_path = "test_identity_tmp.ed25519";
+    assert(pyrolinkvr::LoadOrCreateIdentityKeypair(tmp_path, pk, sk));
+    uint8_t pk2[32]{}, sk2[64]{};
+    assert(pyrolinkvr::LoadOrCreateIdentityKeypair(tmp_path, pk2, sk2));
+    assert(std::memcmp(pk, pk2, 32) == 0);
+    std::remove(tmp_path.c_str());
+
+    uint8_t eph_pk[32]{};
+    for (int i = 0; i < 32; ++i) eph_pk[i] = static_cast<uint8_t>(i + 1);
+    std::vector<uint8_t> buf;
+    pyrolinkvr::AppendIdn1Trailer(buf, eph_pk, pk, sk);
+    assert(buf.size() == static_cast<size_t>(pyrolinkvr::kHandshakeIdn1Extra));
+    assert(buf[0] == 'I' && buf[1] == 'D' && buf[2] == 'N' && buf[3] == '1');
+    assert(std::memcmp(buf.data() + 4, pk, 32) == 0);
+    ++g_passed;
+}
 
 int main() {
     test_device_traits();
@@ -864,6 +910,8 @@ int main() {
     test_client_log_slicing();
     test_log_control_wire_bytes();
     test_wifi_telemetry_ring_and_events();
+    test_replay_window();
+    test_idn1_keypair_and_trailer();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

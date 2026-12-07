@@ -67,6 +67,8 @@ object NativeBridge {
     external fun nativeStats(): String
     external fun nativeLastError(): String
     external fun nativeSetLogPath(path: String)
+    external fun nativeSetIdentityKeyPath(path: String)
+    external fun nativeSetTurnOffAnimation(off: Boolean)
 
     private const val TAG = "pyrolinkvr"
     private const val DEFAULT_PORT = 40221
@@ -87,6 +89,7 @@ object NativeBridge {
                 System.loadLibrary("pyrolinkvr-client")
                 loaded = true
                 logFile(context)?.let { nativeSetLogPath(it.absolutePath) }
+                nativeSetIdentityKeyPath(java.io.File(context.filesDir, "identity.ed25519").absolutePath)
                 true
             } catch (t: Throwable) {
                 loadError = "Library failed to load:\n$t"

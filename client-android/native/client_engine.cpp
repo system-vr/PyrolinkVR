@@ -228,6 +228,7 @@ ClientStats ClientEngine::GetStats() const {
 }
 
 void ClientEngine::ResetStreamSessionState() {
+    PublishFoveatedGeometry(0, 0, 0, 0);
     for (auto& s : slots_) {
         s.frame_index = UINT32_MAX;
         s.seq_order = 0;
@@ -390,6 +391,19 @@ void ClientEngine::ResetStreamSessionState() {
     frames_skipped_gap_.store(0);
     skip_frames_honored_.store(0);
     skip_frames_honored_reported_ = 0;
+    control_replay_window_.Reset();
+    {
+        std::lock_guard<std::mutex> lock(remote_config_mutex_);
+        has_pending_remote_sharpness_ = false;
+        pending_remote_sharpness_ = {};
+        has_pending_reproj_config_ = false;
+        pending_reproj_config_ = {};
+    }
+    reproj_active_ = false;
+    reproj_backend_ = ReprojectionBackend::Auto;
+    reproj_repeat_streak_ = 0;
+    reproj_prev_periph_slot_ = -1;
+    reproj_logged_active_ = false;
     current_repeat_run_ = 0;
     max_repeat_run_ = 0;
     pose_rtt_sum_ms_ = 0.0;
@@ -592,7 +606,7 @@ bool ClientEngine::OpenSessionSocket() {
     transition_phase_ = TransitionPhase::Connecting;
     transition_phase_start_ms_ = vortex_start_ms_;
     last_vortex_audio_ms_ = 0.0;
-    vortex_sfx_active_.store(true, std::memory_order_release);
+    vortex_sfx_active_.store(!turn_off_animation_.load(std::memory_order_relaxed), std::memory_order_release);
     SetState("connecting");
     PumpVortexAudio();
     return true;
@@ -635,7 +649,24 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
             const float sep = std::sqrt(dx * dx + dy * dy + dz * dz);
             if (sep >= 0.005f && sep <= 0.2f) opt.ipd_meters = sep;
         }
-        opt.refresh_hz = xr_.refresh_hz() > 1.0f ? xr_.refresh_hz() : float(req_refresh_hz_);
+        const float raw_hz = xr_.refresh_hz();
+        const float fallback_hz = (req_refresh_hz_ >= 60 && req_refresh_hz_ <= 144)
+            ? float(req_refresh_hz_)
+            : 72.0f;
+        if (std::isfinite(raw_hz) && raw_hz >= 59.0f && raw_hz <= 145.0f) {
+            opt.refresh_hz = raw_hz;
+        } else {
+            const float raw_period_hz = xr_.predicted_display_period > 0
+                ? (1e9f / float(xr_.predicted_display_period))
+                : 0.0f;
+            static bool logged_bad_hz = false;
+            if (!logged_bad_hz && raw_period_hz > 0.0f) {
+                logged_bad_hz = true;
+                CLOG("hello optics: runtime reported invalid refresh rate %.2f Hz; clamping to %.1f Hz",
+                     raw_period_hz, fallback_hz);
+            }
+            opt.refresh_hz = fallback_hz;
+        }
         opt.valid = true;
         return opt;
     };
@@ -643,6 +674,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
     // Briefly pump OpenXR frames so session transitions to FOCUSED, applies any requested
     // refresh rate, and populates eye_fov + eye_views before the initial ClientHello.
     HandshakeOptics optics{};
+    bool pairing_pending = false;
     uint32_t vortex_ok = 0, vortex_no_render = 0, vortex_fail = 0, vortex_not_ready = 0;
     auto pump_vortex_step = [&](bool sleep_if_not_ready) -> bool {
         PumpVortexAudio();
@@ -651,11 +683,28 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
             if (!should_render) {
                 vortex_no_render++;
                 xr_.EndFrame(false);
-            } else if (!vortex_.is_ready() || !RenderVortexFrame()) {
+            } else if (!vortex_.is_ready()) {
                 vortex_fail++;
                 xr_.EndFrame(false);
             } else {
-                vortex_ok++;
+                bool ok = false;
+                if (pairing_pending) {
+                    VortexRenderer::OverlayQuad panel_quads[2]{};
+                    if (lobby_.BuildStatusPanelQuads(xr_, panel_quads)) {
+                        ok = RenderVortexFrame(0.0f, /*lobby_backdrop=*/true,
+                                               &panel_quads[0], 1, &panel_quads[1], 1);
+                    } else {
+                        ok = RenderVortexFrame(0.0f, /*lobby_backdrop=*/true);
+                    }
+                } else {
+                    ok = RenderVortexFrame();
+                }
+                if (!ok) {
+                    vortex_fail++;
+                    xr_.EndFrame(false);
+                } else {
+                    vortex_ok++;
+                }
             }
             return true;
         }
@@ -749,6 +798,13 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                 hello, own_keys_.public_key.data(), req_refresh_hz_, req_height_, dev_profile);
             hello_len = kHandshakeSize + kHandshakeDeviceExtra;
         }
+        if (has_identity_keypair_ && hello_len + kHandshakeIdn1Extra <= sizeof(hello)) {
+            std::vector<uint8_t> idn1;
+            idn1.reserve(kHandshakeIdn1Extra);
+            AppendIdn1Trailer(idn1, own_keys_.public_key.data(), identity_ed25519_pk_, identity_ed25519_sk_);
+            std::memcpy(hello + hello_len, idn1.data(), idn1.size());
+            hello_len += idn1.size();
+        }
     };
     rebuild_hello();
     CLOG("hello device: family=%s mf=%s model=%s dev=%s rt=%s interaction=%s",
@@ -758,7 +814,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
 
     uint8_t peer_public[kKeySize];
     bool got_reply = false;
-    const double deadline = NowMs() + 60000.0;
+    double deadline = NowMs() + 60000.0;
     double last_send_ms = 0.0;
     int hello_attempts = 0;
     while (NowMs() < deadline && !got_reply && !stop_requested_.load()) {
@@ -799,30 +855,45 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
             uint8_t fx = 35, fy = 35, pp = 30, fm = 100;
             bool c444 = false;
             uint8_t extra_flags = 0;
-            if (ReadHandshake(buf, (size_t)n, role, peer_public, w, h, layout, &fx, &fy, &pp, &fm, &c444, &extra_flags) && role == kRoleHostReply) {
-                canvas_width_ = w;
-                canvas_height_ = h;
-                layout_ = layout;
-                focus_x_pct_ = fx;
-                focus_y_pct_ = fy;
-                periph_pct_ = pp;
-                focus_mult_pct_ = fm;
-                chroma444_ = c444;
-                // Bit 4 (0x10) marks extended sharpness bits present; legacy hosts default to compositor filter on.
-                if ((extra_flags & 0x10u) != 0) {
-                    compositor_filter_ = (extra_flags & 0x04u) != 0;
-                    client_luma_sharpen_ = (extra_flags & 0x08u) != 0;
-                } else {
-                    compositor_filter_ = true;
-                    client_luma_sharpen_ = true;
+            if (ReadHandshake(buf, (size_t)n, role, peer_public, w, h, layout, &fx, &fy, &pp, &fm, &c444, &extra_flags)) {
+                if (role == kRolePairingPending) {
+                    if (!pairing_pending) {
+                        pairing_pending = true;
+                        lobby_.RequestRecenter();
+                        SetState("awaiting pairing approval on PC");
+                        CLOG("handshake: PC is waiting for pairing approval");
+                    }
+                    // Give the user plenty of time to accept the pairing prompt on the PC screen.
+                    deadline = std::max(deadline, NowMs() + 60000.0);
+                    continue;
                 }
-                // Bit 6 (0x40) marks jitter-buffer mode bit present (bit 5 = 0x20: smooth); legacy hosts default to smooth.
-                smooth_jitter_buffer_ = (extra_flags & 0x40u) != 0 ? ((extra_flags & 0x20u) != 0) : true;
-                low_latency_mode_.store(!smooth_jitter_buffer_, std::memory_order_relaxed);
-                jitter_ctrl_.SetSmoothMode(smooth_jitter_buffer_);
-                last_sharp_seq_ = 0;
-                got_reply = true;
-                break;
+                if (role == kRoleHostReply) {
+                    pairing_pending = false;
+                    SetState("connecting");
+                    canvas_width_ = w;
+                    canvas_height_ = h;
+                    layout_ = layout;
+                    focus_x_pct_ = fx;
+                    focus_y_pct_ = fy;
+                    periph_pct_ = pp;
+                    focus_mult_pct_ = fm;
+                    chroma444_ = c444;
+                    // Bit 4 (0x10) marks extended sharpness bits present; legacy hosts default to compositor filter on.
+                    if ((extra_flags & 0x10u) != 0) {
+                        compositor_filter_ = (extra_flags & 0x04u) != 0;
+                        client_luma_sharpen_ = (extra_flags & 0x08u) != 0;
+                    } else {
+                        compositor_filter_ = true;
+                        client_luma_sharpen_ = true;
+                    }
+                    // Bit 6 (0x40) marks jitter-buffer mode bit present (bit 5 = 0x20: smooth); legacy hosts default to smooth.
+                    smooth_jitter_buffer_ = (extra_flags & 0x40u) != 0 ? ((extra_flags & 0x20u) != 0) : true;
+                    low_latency_mode_.store(!smooth_jitter_buffer_, std::memory_order_relaxed);
+                    jitter_ctrl_.SetSmoothMode(smooth_jitter_buffer_);
+                    last_sharp_seq_ = 0;
+                    got_reply = true;
+                    break;
+                }
             }
         }
     }
@@ -1000,6 +1071,10 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
                 return false;
             }
         }
+        PublishFoveatedGeometry(static_cast<uint16_t>(focus_w_),
+                                static_cast<uint16_t>(focus_h_),
+                                static_cast<uint16_t>(periph_w_),
+                                static_cast<uint16_t>(periph_h_));
         return true;
     };
     worker_ops.push_and_record_decode = [this, required_views](uint32_t frame_index, VkCommandBuffer cmd,
@@ -1021,6 +1096,7 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
                          1 - presenter_.active_decode_slot(),
                          transition_phase_ != TransitionPhase::Connecting);
     rx_thread_ = std::thread([this] { ReceiveLoop(); });
+    stream_started_ms_.store(NowMs(), std::memory_order_relaxed);
 
     while (!stop_requested_.load() && running_.load()) {
         if (!StreamOnce()) break;
@@ -1094,6 +1170,10 @@ bool ClientEngine::InitCodec(std::string& error) {
         periph_h_ = std::max(2u, ((uint32_t)std::lround(eye_h * periph_scale)) & ~1u);
         focus_w_ = std::max(2u, ((uint32_t)std::lround(eye_w * focus_x * focus_mult)) & ~1u);
         focus_h_ = std::max(2u, ((uint32_t)std::lround(eye_h * focus_y * focus_mult)) & ~1u);
+        PublishFoveatedGeometry(static_cast<uint16_t>(focus_w_),
+                                static_cast<uint16_t>(focus_h_),
+                                static_cast<uint16_t>(periph_w_),
+                                static_cast<uint16_t>(periph_h_));
         CLOG("foveated decoders: periph %ux%u (%.0f%%) + focus %ux%u (%.0f%%x%.0f%% @ %.2fx)",
              periph_w_, periph_h_, periph_scale * 100.0, focus_w_, focus_h_,
              focus_x * 100.0, focus_y * 100.0, focus_mult);
@@ -1262,8 +1342,10 @@ bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
     uint64_t best_seq = 0;
     bool best_focus_only = false;
     const bool allow_partial_focus = low_latency_mode_.load(std::memory_order_relaxed);
-    const bool can_focus_only = (xr_.supports_focus_layer() && have_decoded_frame_ &&
-                                 consec_focus_only_.load(std::memory_order_relaxed) < 2);
+    // Never split Layer 1 (focus, pose N) over a stale Layer 0 (periphery, pose N-1):
+    // presenting two different poses across the two projection layers visibly misaligns
+    // the focus square from the periphery during head movement.
+    const bool can_focus_only = false;
     auto focus_prefix_usable = [&](const FrameAssembler& fa) -> bool {
         if (!allow_partial_focus) return false;
         const uint16_t total = fa.FragmentCount();
@@ -1279,8 +1361,8 @@ bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
         const bool foc2 = sl.view_copied[2] || sl.views[2].IsComplete() || focus_prefix_usable(sl.views[2]);
         const bool foc3 = sl.view_copied[3] || sl.views[3].IsComplete() || focus_prefix_usable(sl.views[3]);
         if (!foc2 || !foc3) continue;
-        // Each peripheral view must be complete OR have a gap-free coarse prefix (>= 10%,
-        // covering the LL base band); otherwise fall back to fresh Focus over stale Periphery.
+        // Each peripheral view must be complete OR carry a gap-free >= 35% prefix so partial
+        // decodes stay visually coherent and never flash severely truncated peripheral blocks.
         bool periph_ok = true;
         bool any_partial = (!sl.view_copied[2] && !sl.views[2].IsComplete()) ||
                            (!sl.view_copied[3] && !sl.views[3].IsComplete());
@@ -1288,7 +1370,7 @@ bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
             if (sl.view_copied[v] || sl.views[v].IsComplete()) continue;
             const uint16_t total = sl.views[v].FragmentCount();
             const uint16_t prefix = sl.views[v].ContiguousPrefixCount();
-            const uint16_t min_prefix = std::max<uint16_t>(2, uint16_t((uint32_t(total) * 10u + 99u) / 100u));
+            const uint16_t min_prefix = std::max<uint16_t>(2, uint16_t((uint32_t(total) * 35u + 99u) / 100u));
             if (total < 2 || prefix < min_prefix ||
                 sl.views[v].ContiguousPrefixBytes() <= size_t(kFoveatedViewHeaderSize + 16)) {
                 periph_ok = false;
@@ -1506,11 +1588,16 @@ void ClientEngine::ReceiveLoop() {
             if (!DatagramHeader::TryRead(buffer, (size_t)n, header)) { rx_rejected_++; continue; }
             if (header.channel == Channel::Control) {
                 rx_ctrl_pkts_.fetch_add(1, std::memory_order_relaxed);
+                if (control_replay_window_.IsReplay(header.sequence)) {
+                    rx_rejected_++;
+                    continue;
+                }
                 const size_t payload_len = (size_t)n - kDatagramHeaderSize;
                 uint8_t plaintext[kMaxPayloadSize + 16];
                 size_t plaintext_len = 0;
                 if (OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
                                  plaintext, plaintext_len)) {
+                    control_replay_window_.Commit(header.sequence);
                     if (plaintext_len >= 3 && memcmp(plaintext, "BYE", 3) == 0) {
                         CLOG("received BYE from streamer; exiting session");
                         clean_bye_received_.store(true);
@@ -1526,7 +1613,16 @@ void ClientEngine::ReceiveLoop() {
                     } else if (plaintext_len >= 6 && memcmp(plaintext, "LOGL", 4) == 0) {
                         ApplyRemoteLogLevel(plaintext[4] != 0, plaintext[5]);
                     } else if (plaintext_len >= 6 && memcmp(plaintext, "SHRP", 4) == 0) {
-                        ApplyRemoteSharpnessOptions(plaintext[4], plaintext[5]);
+                        EnqueueRemoteSharpnessOptions(plaintext[4], plaintext[5]);
+                    } else if (plaintext_len >= 6 && memcmp(plaintext, "REPR", 4) == 0) {
+                        PendingReprojectionConfig cfg{};
+                        cfg.active = (plaintext[4] != 0);
+                        cfg.backend = (plaintext[5] <= 3) ? static_cast<ReprojectionBackend>(plaintext[5]) : ReprojectionBackend::Auto;
+                        {
+                            std::lock_guard<std::mutex> lk(remote_config_mutex_);
+                            pending_reproj_config_ = cfg;
+                            has_pending_reproj_config_ = true;
+                        }
                     } else if (plaintext_len >= 8 && memcmp(plaintext, "LOGR", 4) == 0) {
                         HandleLogRequest(plaintext, plaintext_len);
                     } else if (plaintext_len >= 8 && memcmp(plaintext, "CLAK", 4) == 0) {
@@ -1619,18 +1715,6 @@ void ClientEngine::ReceiveLoop() {
             }
             if (header.channel != Channel::Video) continue;
 
-            if (!video_peer_known_.load() || from.sin_port != peer_.sin_port ||
-                from.sin_addr.s_addr != peer_.sin_addr.s_addr) {
-                std::lock_guard<std::mutex> lk(ready_mutex_);
-                peer_ = from;
-                tracking_.Init(sock_, peer_, keys_);
-                video_peer_known_.store(true);
-                char addr[INET_ADDRSTRLEN] = {};
-                inet_ntop(AF_INET, &from.sin_addr, addr, sizeof(addr));
-                CLOG("tracking: streamer video endpoint %s:%u (poses go here, not the handshake port)",
-                     addr, (unsigned)ntohs(from.sin_port));
-            }
-
             const size_t payload_len = (size_t)n - kDatagramHeaderSize;
             const int v = (layout_ == kLayoutFoveated) ? (header.view_index & 3) : 0;
             const bool is_parity = (header.flags & kFlagParity) != 0;
@@ -1673,6 +1757,23 @@ void ClientEngine::ReceiveLoop() {
                                     direct_dst ? direct_dst : stack_plaintext, plaintext_len)) {
                 rx_rejected_++;
                 continue;
+            }
+            if (!video_peer_known_.load() || from.sin_port != peer_.sin_port ||
+                from.sin_addr.s_addr != peer_.sin_addr.s_addr) {
+                std::lock_guard<std::mutex> lk(ready_mutex_);
+                const bool first_peer = !video_peer_known_.load();
+                peer_ = from;
+                if (first_peer) {
+                    tracking_.Init(sock_, peer_, keys_);
+                    video_peer_known_.store(true);
+                } else {
+                    tracking_.UpdatePeerAddress(peer_);
+                }
+                char addr[INET_ADDRSTRLEN] = {};
+                inet_ntop(AF_INET, &from.sin_addr, addr, sizeof(addr));
+                CLOG("tracking: streamer video endpoint %s:%u (%s)",
+                     addr, (unsigned)ntohs(from.sin_port),
+                     first_peer ? "poses go here, not the handshake port" : "migrated authenticated peer");
             }
             rx_datagrams_++;
             const double pkt_now_ms = NowMs();
@@ -1816,8 +1917,10 @@ void ClientEngine::ReceiveLoop() {
                 const bool fskip_2 = (raw_fh2 & kCodedHeightSkipFlag) != 0;
                 const bool fskip_3 = (raw_fh3 & kCodedHeightSkipFlag) != 0;
                 const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+                const auto fov_geom = LoadFoveatedGeometry();
                 if (!fskip_2 && !fskip_3 &&
-                    fw2 == focus_w_ && fh2 == focus_h_ && fw3 == focus_w_ && fh3 == focus_h_ &&
+                    fw2 == fov_geom.focus_w && fh2 == fov_geom.focus_h &&
+                    fw3 == fov_geom.focus_w && fh3 == fov_geom.focus_h &&
                     f444_2 == cur_444 && f444_3 == cur_444) {
                     slot.focus_staged = true;
                     const double now_focus_ms = NowMs();
@@ -2358,6 +2461,40 @@ void ClientEngine::SendControlPayload(const uint8_t* payload, size_t len) {
     sendto(sock_, dgram.data(), dgram.size(), 0, (const sockaddr*)&peer_, sizeof(peer_));
 }
 
+void ClientEngine::EnqueueRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {
+    std::lock_guard<std::mutex> lk(remote_config_mutex_);
+    pending_remote_sharpness_ = {flags, seq};
+    has_pending_remote_sharpness_ = true;
+}
+
+void ClientEngine::DrainPendingRemoteConfigOnRenderThread() {
+    PendingRemoteSharpness update{};
+    bool has_sharp = false;
+    PendingReprojectionConfig reproj_update{};
+    bool has_reproj = false;
+    {
+        std::lock_guard<std::mutex> lk(remote_config_mutex_);
+        if (has_pending_remote_sharpness_) {
+            update = pending_remote_sharpness_;
+            has_pending_remote_sharpness_ = false;
+            has_sharp = true;
+        }
+        if (has_pending_reproj_config_) {
+            reproj_update = pending_reproj_config_;
+            has_pending_reproj_config_ = false;
+            has_reproj = true;
+        }
+    }
+    if (has_sharp) {
+        ApplyRemoteSharpnessOptions(update.flags, update.seq);
+    }
+    if (has_reproj) {
+        reproj_active_ = reproj_update.active;
+        reproj_backend_ = reproj_update.backend;
+        CLOG("remote REPR: active=%d backend=%u", reproj_active_ ? 1 : 0, (unsigned)reproj_backend_);
+    }
+}
+
 void ClientEngine::ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {    if (seq == 0 || seq == last_sharp_seq_) return;
     last_sharp_seq_ = seq;
     const bool comp = (flags & 0x01u) != 0;
@@ -2883,6 +3020,7 @@ void ClientEngine::MaybeSendMidPose() {
 }
 
 void ClientEngine::PumpVortexAudio(bool force_step) {
+    if (turn_off_animation_.load(std::memory_order_relaxed)) return;
     if (!vortex_sfx_active_.load(std::memory_order_relaxed)) return;
     VortexAudioSynth::Phase synth_phase = VortexAudioSynth::Phase::Done;
     switch (transition_phase_) {
@@ -3002,9 +3140,10 @@ bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
 
         const VortexRenderer::OverlayQuad* ov = (eye == 0) ? eye0_overlays : eye1_overlays;
         const uint32_t ov_count = (eye == 0) ? eye0_count : eye1_count;
+        const bool black_void = turn_off_animation_.load(std::memory_order_relaxed);
         if (!vortex_.RecordEye(eye, xr_.eye_image(eye, image_index),
                                xr_.eye_width(eye), xr_.eye_height(eye),
-                               xr_.eye_foveation_image(eye, image_index), pc, ov, ov_count)) {
+                               xr_.eye_foveation_image(eye, image_index), pc, ov, ov_count, black_void)) {
             vortex_.Cancel();
             return false;
         }
@@ -3047,6 +3186,7 @@ HudRuntimeInputs ClientEngine::BuildHudInputs() const {
         : (have_decoded_frame_ ? smoothed_rtt_ms_ : 0.0);
     in.lead_mean_ms = lead_count_ > 0 ? (lead_sum_ms_ / double(lead_count_)) : hud_lead_ema_ms_;
     in.rx_span_mean_ms = stage_count_ > 0 ? (rx_span_sum_ms_ / double(stage_count_)) : hud_rx_span_ema_ms_;
+    in.reproj_active = reproj_active_;
     return in;
 }
 
@@ -3162,20 +3302,35 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         stats_.frames_dropped = rt_frames_dropped_;
     }
 
-    const double min_vortex_ms = connect_from_lobby_ ? 1400.0 : 3800.0;
+    const double min_vortex_ms = turn_off_animation_.load(std::memory_order_relaxed)
+        ? 0.0
+        : (connect_from_lobby_ ? 1400.0 : 3800.0);
     constexpr double kFlashInMs = 260.0;
     if (transition_phase_ == TransitionPhase::Connecting) {
         if (HasReadyFrame() && (NowMs() - vortex_start_ms_) >= min_vortex_ms) {
-            transition_phase_ = TransitionPhase::FlashIn;
-            transition_phase_start_ms_ = NowMs();
-            PumpVortexAudio(true);
-            decode_worker_.SetDecodeEnabled(true);
-            CLOG("transition: first stream frame locked -> braindance white flash");
+            if (turn_off_animation_.load(std::memory_order_relaxed)) {
+                transition_phase_ = TransitionPhase::Streaming;
+                transition_phase_start_ms_ = NowMs();
+                natural_wake_slack_ms_ = 0.0;
+                presenter_.SetWhiteFade(0.0f);
+                stream_started_ms_.store(NowMs(), std::memory_order_relaxed);
+                vortex_sfx_active_.store(false, std::memory_order_release);
+                decode_worker_.SetDecodeEnabled(true);
+                CLOG("transition: first stream frame locked -> black void direct reveal");
+            } else {
+                transition_phase_ = TransitionPhase::FlashIn;
+                transition_phase_start_ms_ = NowMs();
+                PumpVortexAudio(true);
+                decode_worker_.SetDecodeEnabled(true);
+                CLOG("transition: first stream frame locked -> braindance white flash");
+            }
         }
-        if (!vortex_.is_ready() || !RenderVortexFrame(0.0f)) {
-            xr_.EndFrame(false);
+        if (transition_phase_ == TransitionPhase::Connecting) {
+            if (!vortex_.is_ready() || !RenderVortexFrame(0.0f)) {
+                xr_.EndFrame(false);
+            }
+            return false;
         }
-        return false;
     }
     if (transition_phase_ == TransitionPhase::FlashIn) {
         const double elapsed = NowMs() - transition_phase_start_ms_;
@@ -3224,15 +3379,27 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     double picked_pkt_gap_max_ms = 0.0;
     bool picked_skip_all = false;
     bool planned_hold = false;
-    const bool allow_partial_deadline = (layout_ == kLayoutFoveated && have_decoded_frame_);
+    // In half-rate motion reprojection mode (e.g. 40 FPS @ 80 Hz or 45 FPS @ 90 Hz),
+    // every alternate vsync immediately following a new stream frame (reproj_repeat_streak_ == 0)
+    // is an intentional repeat vsync. Holding cleanly on that vsync locks a steady 2:1 cadence
+    // and prevents grace-waiting or RequestPartialFrameFlush() from ripping the next frame out
+    // of the assembler mid-flight (which caused peripheral flashing, split-pose misalignment,
+    // and 1/3-vsync beat judder).
+    const bool is_reproj_hold_vsync = (reproj_active_ && have_decoded_frame_ && reproj_repeat_streak_ == 0);
+    const bool allow_partial_deadline = (layout_ == kLayoutFoveated && have_decoded_frame_ && !reproj_active_);
     const double partial_budget_ms = (allow_partial_deadline && grace_wait_ms > 2.2)
         ? std::clamp(spare_ms * 0.25, 1.2, wait_period_ms * 0.20)
         : 0.0;
     const double primary_grace_ms = std::max(0.0, grace_wait_ms - partial_budget_ms);
-    bool consumed = decode_worker_.TryConsume(df, presenter_, primary_grace_ms,
-                                              &repeat_in_flight, &repeat_in_flight_age_ms,
-                                              /*allow_near_miss_wait=*/wait_eligible, &consume_waited,
-                                              slack_headroom, wait_period_ms, &planned_hold);
+    bool consumed = false;
+    if (is_reproj_hold_vsync) {
+        planned_hold = true;
+    } else {
+        consumed = decode_worker_.TryConsume(df, presenter_, primary_grace_ms,
+                                             &repeat_in_flight, &repeat_in_flight_age_ms,
+                                             /*allow_near_miss_wait=*/wait_eligible, &consume_waited,
+                                             slack_headroom, wait_period_ms, &planned_hold);
+    }
     if (!consumed && allow_partial_deadline && !planned_hold && !repeat_in_flight) {
         const double fallback_wait_ms = (partial_budget_ms > 0.0)
             ? partial_budget_ms
@@ -3309,6 +3476,102 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         if (out_cmd == VK_NULL_HANDLE) { xr_.EndFrame(false); return false; }
         presenter_.WriteDrawStart(out_cmd);
         current_repeat_run_ = 0;
+        reproj_repeat_streak_ = 0;
+        {
+            const ReprojectionBackend resolved = ResolveEffectiveReprojectionBackend(xr_.IsSpaceWarpSupported());
+            if (reproj_active_ && !reproj_logged_active_) {
+                reproj_logged_active_ = true;
+                const char* res_str = (resolved == ReprojectionBackend::OpenXrSpaceWarp) ? "openxr_space_warp"
+                    : ((resolved == ReprojectionBackend::OpticalFlow) ? "optical_flow" : "half_rate_lock");
+                CLOG("motion reprojection active: requested=%u resolved=%s (xr_fb_space_warp=%d)",
+                     (unsigned)reproj_backend_, res_str, xr_.IsSpaceWarpSupported() ? 1 : 0);
+            } else if (!reproj_active_) {
+                reproj_logged_active_ = false;
+            }
+            presenter_.SetReprojectionWarpFactor(0.0f);
+            const XrPosef identity_pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+            if (reproj_active_ && resolved == ReprojectionBackend::OpenXrSpaceWarp) {
+                bool sw_ready = true;
+                for (uint32_t e = 0; e < 2; ++e) {
+                    VkImage mv_img = VK_NULL_HANDLE, depth_img = VK_NULL_HANDLE;
+                    VkImageView mv_view = VK_NULL_HANDLE;
+                    if (!xr_.AcquireSpaceWarpImages(e, mv_img, mv_view, depth_img)) {
+                        sw_ready = false;
+                        break;
+                    }
+                    // Clear depth swapchain image to 1.0 (far plane) and transition to depth attachment optimal.
+                    VkImageMemoryBarrier d_to_clr{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    d_to_clr.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    d_to_clr.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    d_to_clr.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    d_to_clr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    d_to_clr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    d_to_clr.image = depth_img;
+                    d_to_clr.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                    vkCmdPipelineBarrier(out_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         0, 0, nullptr, 0, nullptr, 1, &d_to_clr);
+                    VkClearDepthStencilValue d_val{1.0f, 0};
+                    vkCmdClearDepthStencilImage(out_cmd, depth_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                &d_val, 1, &d_to_clr.subresourceRange);
+                    VkImageMemoryBarrier d_to_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    d_to_att.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    d_to_att.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+                    d_to_att.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    d_to_att.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    d_to_att.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    d_to_att.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    d_to_att.image = depth_img;
+                    d_to_att.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                    vkCmdPipelineBarrier(out_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                         0, 0, nullptr, 0, nullptr, 1, &d_to_att);
+
+                    if (reproj_prev_periph_slot_ >= 0 && reproj_prev_periph_slot_ != df.plane_slot) {
+                        presenter_.DispatchOpticalFlow(
+                            out_cmd, (int)e, reproj_prev_periph_slot_, df.plane_slot,
+                            mv_view, xr_.space_warp_mv_width(), xr_.space_warp_mv_height(), mv_img);
+                    } else {
+                        VkImageMemoryBarrier c_to_clr{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                        c_to_clr.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        c_to_clr.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                        c_to_clr.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        c_to_clr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        c_to_clr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        c_to_clr.image = mv_img;
+                        c_to_clr.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        vkCmdPipelineBarrier(out_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             0, 0, nullptr, 0, nullptr, 1, &c_to_clr);
+                        VkClearColorValue zero_mv{{0.0f, 0.0f, 0.0f, 1.0f}};
+                        vkCmdClearColorImage(out_cmd, mv_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                             &zero_mv, 1, &c_to_clr.subresourceRange);
+                        VkImageMemoryBarrier c_to_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                        c_to_att.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        c_to_att.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+                        c_to_att.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        c_to_att.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                        c_to_att.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        c_to_att.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        c_to_att.image = mv_img;
+                        c_to_att.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                        vkCmdPipelineBarrier(out_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                             0, 0, nullptr, 0, nullptr, 1, &c_to_att);
+                    }
+                }
+                xr_.SetRuntimeSpaceWarpState(sw_ready, identity_pose);
+            } else {
+                if (reproj_active_ && resolved == ReprojectionBackend::OpticalFlow &&
+                    reproj_prev_periph_slot_ >= 0 && reproj_prev_periph_slot_ != df.plane_slot) {
+                    for (int e = 0; e < 2; ++e) {
+                        presenter_.DispatchOpticalFlow(
+                            out_cmd, e, reproj_prev_periph_slot_, df.plane_slot,
+                            presenter_.InternalMvView(e, df.plane_slot), presenter_.mv_width(), presenter_.mv_height());
+                    }
+                }
+                xr_.SetRuntimeSpaceWarpState(false, identity_pose);
+            }
+            reproj_prev_periph_slot_ = df.plane_slot;
+        }
     } else {
         if (!have_decoded_frame_) {
             static bool logged_waiting_frame = false;
@@ -3323,22 +3586,28 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             }
             return false;
         }
+        reproj_repeat_streak_++;
+        const bool is_expected_reproj_repeat = (reproj_active_ && reproj_repeat_streak_ == 1);
+        const bool suppress_repeat_penalty = planned_hold || is_expected_reproj_repeat;
         const bool stream_silent = (vid_age_ms > 150.0);
         const uint64_t ifd_now = inflight_diag_.load(std::memory_order_relaxed);
+        const double effective_vid_age_ms = (reproj_active_ && vid_age_ms > wait_period_ms)
+            ? (vid_age_ms - wait_period_ms)
+            : vid_age_ms;
         const RepeatCause rep_cause = ClassifyRepeatCause(
-            repeat_in_flight, (ifd_now & 1u) != 0, vid_age_ms, wait_period_ms, current_repeat_run_);
+            repeat_in_flight, (ifd_now & 1u) != 0, effective_vid_age_ms, wait_period_ms, current_repeat_run_);
         last_repeat_cause_ = rep_cause;
-        if (!planned_hold) {
+        if (!suppress_repeat_penalty) {
             if (rep_cause == RepeatCause::Link) repeat_link_++;
             else if (rep_cause == RepeatCause::Pc) repeat_pc_++;
             else repeat_load_++;
         }
-        if (!stream_silent) {
+        if (!stream_silent && !is_expected_reproj_repeat) {
             rt_frames_repeated_++;
         }
         natural_wake_slack_ms_ = UpdateNaturalWakeSlackMs(
             natural_wake_slack_ms_, s_cur, wait_period_ms, consume_waited);
-        if (!planned_hold && !stream_silent) {
+        if (!suppress_repeat_penalty && !stream_silent) {
             if (repeat_in_flight) {
                 repeat_decoding_++;
                 repeat_in_flight_age_sum_ms_ += repeat_in_flight_age_ms;
@@ -3393,6 +3662,19 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         out_prep_ms = NowMs() - prep_start;
         if (out_cmd == VK_NULL_HANDLE) { xr_.EndFrame(false); return false; }
         presenter_.WriteDrawStart(out_cmd);
+        {
+            const ReprojectionBackend resolved = ResolveEffectiveReprojectionBackend(xr_.IsSpaceWarpSupported());
+            // Cap optical-flow warp at 0.5x on the first repeat to avoid over-extrapolating
+            // noisy vectors on multi-frame stalls.
+            const float warp = (is_expected_reproj_repeat && resolved == ReprojectionBackend::OpticalFlow)
+                ? 0.5f
+                : 0.0f;
+            presenter_.SetReprojectionWarpFactor(warp);
+            const XrPosef identity_pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+            // On repeated frames, do not chain unacquired SpaceWarp swapchains; the runtime
+            // reuses the motion vectors submitted on the real half-rate frame.
+            xr_.SetRuntimeSpaceWarpState(false, identity_pose);
+        }
     }
 
     if (out_new_frame && !picked_skip_all) {
@@ -4087,6 +4369,7 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
 }
 
 bool ClientEngine::StreamOnce() {
+    DrainPendingRemoteConfigOnRenderThread();
     const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
 
     RunPreDecodeWindow(required_views);
@@ -4169,6 +4452,21 @@ bool ClientEngine::StreamOnce() {
         {
             std::lock_guard<std::mutex> lk(exit_mutex_);
             exit_error_ = "disconnected: stream ended";
+        }
+        xr_.EndFrame(false);
+        return false;
+    }
+    const double stream_start_ms = stream_started_ms_.load(std::memory_order_relaxed);
+    if (last_vid <= 0.0 && !have_decoded_frame_ && stream_start_ms > 0.0 &&
+        (now_to - stream_start_ms) > 10000.0 && !log_transfer_recent) {
+        CLOG("no initial video packets received after 10 s (vid_dgram=%llu rej=%llu audio=%llu ctrl=%llu)",
+             (unsigned long long)rx_datagrams_.load(),
+             (unsigned long long)rx_rejected_.load(),
+             (unsigned long long)rx_audio_pkts_.load(std::memory_order_relaxed),
+             (unsigned long long)rx_ctrl_pkts_.load(std::memory_order_relaxed));
+        {
+            std::lock_guard<std::mutex> lk(exit_mutex_);
+            exit_error_ = "No video packets received (check PC firewall)";
         }
         xr_.EndFrame(false);
         return false;

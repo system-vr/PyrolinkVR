@@ -1,0 +1,82 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D uPrevEye;
+layout(binding = 1) uniform sampler2D uCurrEye;
+layout(binding = 2, rgba16f) uniform writeonly image2D uMotionVectors;
+
+layout(push_constant) uniform PushConstants {
+    vec2 invMvSize;     // 1.0 / motion_vector_size
+    vec2 texelStep;     // 1.0 / eye_texture_size
+    float maxSearchPx;  // Conservative max displacement (4.0 px) to avoid liquid warping
+    float confidenceMin;// Luma gradient threshold (0.03)
+} pc;
+
+float sampleLuma(sampler2D tex, vec2 p) {
+    return texture(tex, clamp(p, vec2(0.001), vec2(0.999))).r;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 mvSize = imageSize(uMotionVectors);
+    if (gid.x >= mvSize.x || gid.y >= mvSize.y) return;
+
+    vec2 uv = (vec2(gid) + 0.5) * pc.invMvSize;
+
+    // Conservative, smooth 3x3 Lucas-Kanade estimate with strong zero-motion damping
+    // so UI text and high-contrast edges never melt or distort.
+    float sumIx2 = 0.0, sumIy2 = 0.0, sumIxIy = 0.0;
+    float sumIxIt = 0.0, sumIyIt = 0.0;
+    float sumAbsIt = 0.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec2 p = uv + vec2(float(dx), float(dy)) * pc.texelStep * 2.0;
+            float p0 = sampleLuma(uPrevEye, p);
+            float p1 = sampleLuma(uCurrEye, p);
+            float it = p1 - p0;
+            sumAbsIt += abs(it);
+
+            float ix = 0.5 * (sampleLuma(uCurrEye, p + vec2(pc.texelStep.x, 0.0))
+                            - sampleLuma(uCurrEye, p - vec2(pc.texelStep.x, 0.0)));
+            float iy = 0.5 * (sampleLuma(uCurrEye, p + vec2(0.0, pc.texelStep.y))
+                            - sampleLuma(uCurrEye, p - vec2(0.0, pc.texelStep.y)));
+
+            sumIx2  += ix * ix;
+            sumIy2  += iy * iy;
+            sumIxIy += ix * iy;
+            sumIxIt += ix * it;
+            sumIyIt += iy * it;
+        }
+    }
+
+    // Damp static / nearly-static regions completely to zero.
+    float avgIt = sumAbsIt / 9.0;
+    if (avgIt < 0.015 || avgIt > 0.20) {
+        imageStore(uMotionVectors, gid, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Tikhonov regularization prevents division blow-up on 1D edges (aperture problem).
+    float reg = pc.confidenceMin * pc.confidenceMin * 4.0;
+    float a = sumIx2 + reg;
+    float b = sumIy2 + reg;
+    float det = a * b - sumIxIy * sumIxIy;
+
+    vec2 flowPx = vec2(0.0);
+    float conf = 0.0;
+    if (det > reg * reg * 2.0) {
+        flowPx.x = (-b * sumIxIt + sumIxIy * sumIyIt) / det;
+        flowPx.y = ( sumIxIy * sumIxIt - a * sumIyIt) / det;
+        float mag = length(flowPx);
+        if (mag <= pc.maxSearchPx) {
+            conf = clamp(1.0 - smoothstep(0.08, 0.18, avgIt), 0.0, 0.75);
+        } else {
+            flowPx = vec2(0.0);
+            conf = 0.0;
+        }
+    }
+
+    vec2 mv = flowPx * pc.texelStep;
+    imageStore(uMotionVectors, gid, vec4(mv.x, mv.y, 0.0, conf));
+}

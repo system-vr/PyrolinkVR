@@ -66,7 +66,9 @@ public readonly record struct StreamerOptions(
     bool ClientLumaSharpen = true,
     bool MotionBitrateScaling = true,
     bool DynamicPeripheralScale = true,
-    bool SmoothJitterBuffer = true)
+    bool SmoothJitterBuffer = true,
+    MotionReprojectionMode MotionReprojectionMode = MotionReprojectionMode.Auto,
+    ReprojectionBackend ReprojectionBackend = ReprojectionBackend.Auto)
 {
     public ViewSplitSettings EffectiveViewSplit => (ViewSplit ?? ViewSplitSettings.Default).Clamped();
     /// <summary>
@@ -138,6 +140,7 @@ public sealed class BringUpStreamer : IDisposable
     private SecureSession _session;
     private DatagramCodec _wire;
     private readonly UdpClient _socket;
+    private IPEndPoint? _activeClient;
     private IDisposable? _socketQos;
     // CPU-fallback planes, allocated only if that path is actually taken. At a 3440x1440
     // canvas they are 7.4 MB, and the GPU path never touches them.
@@ -200,6 +203,13 @@ public sealed class BringUpStreamer : IDisposable
     private double _pcGpuOverloadHoldSec;
     private double _pcGpuRecoveryHoldSec;
     private bool _pcGpuOverloaded;
+    private readonly StreamerScheduling.HalfRateCadenceController _halfRateController = new();
+    private int _reprojectionModeInt = -1;
+    private int _reprojectionBackendInt = -1;
+    private long _lastHalfRateSendTick;
+    private double _smoothedBudgetBytes;
+    private readonly byte[] _reprojControlPayload = new byte[6];
+    private readonly byte[] _reprojControlDatagram = new byte[128];
     private double _lastFocusEncMs;
     private double _lastTotalEncMs;
     private long _lastPerfStatsTick;
@@ -538,6 +548,28 @@ public sealed class BringUpStreamer : IDisposable
         }
         StreamerScheduling.EncodeLogLevelControlPayload(level, seq, _logControlPayload);
         SendSmallControlPacket(_logControlPayload, _logControlDatagram);
+    }
+
+    public void SetMotionReprojectionMode(MotionReprojectionMode mode)
+    {
+        Volatile.Write(ref _reprojectionModeInt, (int)mode);
+    }
+
+    public void SetReprojectionBackend(ReprojectionBackend backend)
+    {
+        Volatile.Write(ref _reprojectionBackendInt, (int)backend);
+        SendReprojectionControl(_halfRateController.IsHalfRateLocked, backend);
+    }
+
+    private void SendReprojectionControl(bool active, ReprojectionBackend backend)
+    {
+        lock (_settingsLock)
+        {
+            "REPR"u8.CopyTo(_reprojControlPayload);
+            _reprojControlPayload[4] = active ? (byte)1 : (byte)0;
+            _reprojControlPayload[5] = (byte)backend;
+            SendSmallControlPacket(_reprojControlPayload, _reprojControlDatagram);
+        }
     }
 
     public void SetSharpnessOptions(bool compositorFilter, bool clientLumaSharpen)
@@ -977,7 +1009,8 @@ public sealed class BringUpStreamer : IDisposable
     public long TrackingDatagramsRejected { get; private set; }
 
     /// <summary>The endpoint video is sent to, and where tracking is expected from.</summary>
-    public string ClientEndPoint => _socket.Client.RemoteEndPoint?.ToString() ?? "(none)";
+    public string ClientEndPoint => (_activeClient ?? _socket.Client.RemoteEndPoint)?.ToString() ?? "(none)";
+    public string LocalVideoEndPoint => _socket.Client.LocalEndPoint?.ToString() ?? "(unbound)";
 
     /// <summary>
     /// Reads every queued datagram and applies any tracking samples. Non-blocking.
@@ -1611,6 +1644,7 @@ public sealed class BringUpStreamer : IDisposable
         _session = session;
         _wire = wire;
         _socket = socket;
+        _activeClient = _socket.Client.RemoteEndPoint as IPEndPoint;
         _socketQos = SocketQos.ApplyVideoDscp(_socket.Client);
         _canvasWidth = canvasWidth;
         _canvasHeight = canvasHeight;
@@ -1985,6 +2019,36 @@ public sealed class BringUpStreamer : IDisposable
                 : 1.0 / Math.Max(30, _targetFps);
             _lastMotionTick = nowMotionTick;
 
+            var rawReprojMode = Volatile.Read(ref _reprojectionModeInt);
+            var activeReprojMode = rawReprojMode >= 0 ? (MotionReprojectionMode)rawReprojMode : _options.MotionReprojectionMode;
+            var wasHalfRateLocked = _halfRateController.IsHalfRateLocked;
+            var halfRateLocked = _options.Source == FrameSource.Vr &&
+                _halfRateController.Update(activeReprojMode, _targetFps, gameMs, dtSec);
+            if (halfRateLocked != wasHalfRateLocked)
+            {
+                _lastHalfRateSendTick = 0;
+                var rawReprojBackend = Volatile.Read(ref _reprojectionBackendInt);
+                var activeReprojBackend = rawReprojBackend >= 0 ? (ReprojectionBackend)rawReprojBackend : _options.ReprojectionBackend;
+                SendReprojectionControl(halfRateLocked, activeReprojBackend);
+                Console.WriteLine(halfRateLocked
+                    ? $"  half-rate   engaged {_targetFps / 2} FPS lock ({_targetFps} Hz, game {gameMs:0.0} ms, backend={activeReprojBackend}) -> 1.4x bits/frame"
+                    : $"  half-rate   disengaged -> full {_targetFps} FPS");
+            }
+            if (halfRateLocked)
+            {
+                var displayPeriodMs = 1000.0 / Math.Max(30, _targetFps);
+                var sinceHalfRateMs = _lastHalfRateSendTick > 0
+                    ? (nowMotionTick - _lastHalfRateSendTick) * 1000.0 / Stopwatch.Frequency
+                    : double.PositiveInfinity;
+                // Gate at 1.50x display period (e.g. 18.75 ms @ 80 Hz) so a 60 FPS game
+                // (16.6 ms) drops 1 frame and snaps cleanly to 2:1 without skipping to 33 ms.
+                if (sinceHalfRateMs < displayPeriodMs * 1.50)
+                {
+                    return null;
+                }
+                _lastHalfRateSendTick = nowMotionTick;
+            }
+
             double angSpeedRadPerSec = 0.0;
             double headYawRad = 0.0;
             double headYawVelRadPerSec = 0.0;
@@ -2036,7 +2100,23 @@ public sealed class BringUpStreamer : IDisposable
             var fecHeadroom = _foveatedEncoders is not null
                 ? StreamerScheduling.ComputeFecWireHeadroom(frameFecGroupSize)
                 : 0.956;
-            var budgetBytes = (long)(activeMbps * 1_000_000.0 * fecHeadroom / 8.0 / Math.Max(1, _targetFps));
+            // Cap half-rate per-frame budget at 1.40x full-rate frame size so single frames
+            // don't bloat to ~900 KB and stretch Wi-Fi rx_span / qDelay.
+            // Also apply +/-3% per-frame slew hysteresis so motion-scale & ABR drift do not
+            // pump QScale/bitplane truncation frame-to-frame (reduces peripheral shimmering).
+            var fullRateFrameBytes = activeMbps * 1_000_000.0 * fecHeadroom / 8.0 / Math.Max(1, _targetFps);
+            var rawBudgetBytes = halfRateLocked ? fullRateFrameBytes * 1.40 : fullRateFrameBytes;
+            if (_smoothedBudgetBytes <= 0.0 || halfRateLocked != wasHalfRateLocked)
+            {
+                _smoothedBudgetBytes = rawBudgetBytes;
+            }
+            else
+            {
+                var minStep = _smoothedBudgetBytes * 0.97;
+                var maxStep = _smoothedBudgetBytes * 1.03;
+                _smoothedBudgetBytes = Math.Clamp(rawBudgetBytes, minStep, maxStep);
+            }
+            var budgetBytes = (long)_smoothedBudgetBytes;
             var cap = (int)Math.Min(budgetBytes, int.MaxValue);
 
             double convertMs;
@@ -2389,13 +2469,23 @@ public sealed class BringUpStreamer : IDisposable
                         : $"  gpu load    PC GPU recovered (encEMA {_encodeEmaMs:0.0} ms) -> restoring quality scaler & focus chroma");
                 }
 
-                // Scale bounded saccade lead gently with display period (~16 ms @ 80 Hz, ~14 ms @ 90 Hz,
-                // ~11 ms @ 120 Hz); FocusStabilizer still hard-caps lead to <= 35% of tile width.
-                var saccadeLeadSec = Math.Clamp(1.3 / Math.Max(60, _targetFps), 0.011, 0.018);
+                // Adapt saccade lead to actual game frame cadence + encode/network pipeline latency
+                // (11-32 ms); FocusStabilizer still hard-caps lead to <= 35% of tile width.
+                var saccadeLeadSec = StreamerScheduling.ComputeSaccadeLeadSec(
+                    _targetFps,
+                    gameMs,
+                    _encodeEmaMs > 0.0 ? _encodeEmaMs : _lastFocusEncMs,
+                    _minFeedbackRttMs,
+                    halfRateLocked);
                 var layout = _focusStabilizer.UpdateLayoutAdaptive(
                     hasLiveGaze, gazeXL, gazeYL, gazeXR, gazeYR,
                     staticXL, staticYL, staticXR, staticYR, split, dtSec,
-                    saccadeLeadSec: saccadeLeadSec);
+                    deadbandNdc: 0.018,
+                    saccadeJumpNdc: 0.055,
+                    saccadeSpeedNdcPerSec: 1.8,
+                    saccadeLeadSec: saccadeLeadSec,
+                    maxLeadNdc: halfRateLocked ? 0.22 : 0.16,
+                    tileSafeFraction: halfRateLocked ? 0.45 : 0.38);
 
                 if (hasLiveGaze && gazeXL.HasValue && gazeYL.HasValue)
                 {
@@ -2925,55 +3015,6 @@ public sealed class BringUpStreamer : IDisposable
         }
     }
 
-    private int SendFoveatedView(
-        uint wireFrameIndex,
-        byte viewIndex,
-        byte[] payload,
-        int payloadLength,
-        int fecGroupSize,
-        ref long remainingFramePaceTicks,
-        ref int remainingFrameDatagrams,
-        int unpacedPrefixPackets = 0)
-    {
-        var maxFrags = _wire.FragmentCountWithFec(payloadLength, fecGroupSize);
-        var maxBytes = _wire.FragmentedSizeWithFec(payloadLength, fecGroupSize);
-        var slot = _pacedSender.AcquireSlot(maxBytes, maxFrags);
-        int writtenCount;
-        lock (_wireSendLock)
-        {
-            writtenCount = _wire.FragmentsWithFec(
-                payload.AsSpan(0, payloadLength),
-                PyrolinkVR.Protocol.Channel.Video,
-                wireFrameIndex,
-                viewIndex,
-                slot.Buffer,
-                slot.PacketLengths,
-                0,
-                fecGroupSize);
-        }
-        var paceTicks = 0L;
-        var unpacedPrefix = 0;
-        if (viewIndex < 2)
-        {
-            var denom = Math.Max(writtenCount, remainingFrameDatagrams);
-            paceTicks = StreamerScheduling.ComputeRemainingFramePaceTicks(
-                remainingFramePaceTicks, 0L, writtenCount, denom);
-            remainingFramePaceTicks = Math.Max(0L, remainingFramePaceTicks - paceTicks);
-            remainingFrameDatagrams = Math.Max(0, remainingFrameDatagrams - writtenCount);
-            if (unpacedPrefixPackets > 0 && writtenCount >= 4)
-            {
-                var withFec = unpacedPrefixPackets + (fecGroupSize > 0 ? unpacedPrefixPackets / fecGroupSize : 0);
-                // Cap unpaced peripheral prefix to 12 datagrams (~16 KB) so the coarse LL base band
-                // lands early without dumping a large micro-burst onto the Wi-Fi AP queue.
-                unpacedPrefix = Math.Clamp(withFec, 0, Math.Min(12, writtenCount / 4));
-            }
-        }
-        _pacedSender.Submit(slot, writtenCount, paceTicks, unpacedPrefix);
-        _fragmentsSent = _pacedSender.SentCount;
-        _fragmentsRejected = _pacedSender.RejectedCount;
-        return writtenCount;
-    }
-
     /// <summary>
     /// Combines encrypted Left and Right peripheral datagram streams into a single send slot:
     /// 1) Both eyes' coarse LL prefixes unpaced (capped at 12 packets total),
@@ -3293,6 +3334,7 @@ public sealed class BringUpStreamer : IDisposable
             var oldSession = _session;
             _socketQos?.Dispose();
             _socket.Connect(newClient);
+            _activeClient = newClient;
             _socketQos = SocketQos.ApplyVideoDscp(_socket.Client);
             _session = nextSession;
             _wire = nextWire;
@@ -3471,6 +3513,10 @@ public sealed class BringUpStreamer : IDisposable
                 flags |= 1 << 2;
             if (_hudOverlayEnabled) flags |= 1 << 3;
             if (_logLevel == StreamerLogLevel.Debug) flags |= 1 << 4;
+            var rawReprojMode = Volatile.Read(ref _reprojectionModeInt);
+            var statReprojMode = rawReprojMode >= 0 ? (MotionReprojectionMode)rawReprojMode : _options.MotionReprojectionMode;
+            flags |= (byte)((((int)statReprojMode) & 0x03) << 5);
+            if (_halfRateController.IsHalfRateLocked) flags |= 1 << 7;
             hudSeq = _hudCommandSeq;
             logSeq = _logCommandSeq;
             motionPct = (byte)Math.Clamp((int)Math.Round(_motionBitrateScale * 100.0), 0, 100);

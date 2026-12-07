@@ -96,9 +96,16 @@ public sealed partial class MainWindow : Window
         PopulateAudioAndGameChoices();
         RefreshProfileCombo(AutoProfileSelectionKey);
         ApplyProfileSettingsToUi(_profiles.ResolveByKey(HeadsetProfileStore.DefaultKey), keepSelection: true);
+        var savedGlobal = _globalSettings.Load();
         if (_ownsSession)
-            _session.SetLogLevel(_globalSettings.Load().LogLevel);
+        {
+            _session.SetLogLevel(savedGlobal.LogLevel);
+            _session.SetMotionReprojectionMode(savedGlobal.MotionReprojectionMode);
+            _session.SetReprojectionBackend(savedGlobal.ReprojectionBackend);
+        }
         LogLevelCombo.SelectedIndex = _session.LogLevel == StreamerLogLevel.Debug ? 1 : 0;
+        MotionReprojectionModeCombo.SelectedIndex = (int)savedGlobal.MotionReprojectionMode;
+        ReprojectionBackendCombo.SelectedIndex = (int)savedGlobal.ReprojectionBackend;
             LoadGlobalSettingsIntoControls();
         UpdateLabels();
         WireStandbyConfigHandlers();
@@ -453,6 +460,33 @@ public sealed partial class MainWindow : Window
         _session.SetLogLevel(level);
     }
 
+    private void OnMotionReprojectionModeChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (MotionReprojectionModeCombo is null || _initializing) return;
+        var mode = MotionReprojectionModeCombo.SelectedIndex switch
+        {
+            0 => MotionReprojectionMode.Off,
+            2 => MotionReprojectionMode.On,
+            _ => MotionReprojectionMode.Auto,
+        };
+        UpdateGlobalSettings(s => s with { MotionReprojectionMode = mode });
+        _session.SetMotionReprojectionMode(mode);
+    }
+
+    private void OnReprojectionBackendChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (ReprojectionBackendCombo is null || _initializing) return;
+        var backend = ReprojectionBackendCombo.SelectedIndex switch
+        {
+            1 => ReprojectionBackend.OpenXrSpaceWarp,
+            2 => ReprojectionBackend.OpticalFlow,
+            3 => ReprojectionBackend.HalfRateLock,
+            _ => ReprojectionBackend.Auto,
+        };
+        UpdateGlobalSettings(s => s with { ReprojectionBackend = backend });
+        _session.SetReprojectionBackend(backend);
+    }
+
     /// <summary>
     /// Applies a change to the persisted global settings and pushes the result into the
     /// session, so the collector picks up the new options on the next session.
@@ -585,13 +619,24 @@ public sealed partial class MainWindow : Window
         FoveatedResBadge.BorderBrush = Brush.Parse("#0E7490");
     }
 
-    private void OnStartStopClick(object? sender, RoutedEventArgs e)
+    private bool _isStopping;
+
+    private async void OnStartStopClick(object? sender, RoutedEventArgs e)
     {
         if (_session.IsRunning)
         {
-            _session.Stop();
-            ClearConnectedResolutionState();
-            SetRunningState(false, "Idle");
+            if (_isStopping) return;
+            _isStopping = true;
+            try
+            {
+                await Task.Run(() => _session.Stop());
+                ClearConnectedResolutionState();
+                SetRunningState(false, "Idle");
+            }
+            finally
+            {
+                _isStopping = false;
+            }
             return;
         }
         StartSession();

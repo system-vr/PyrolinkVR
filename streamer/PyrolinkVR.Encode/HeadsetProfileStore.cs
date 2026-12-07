@@ -177,7 +177,8 @@ public sealed class HeadsetProfileStore
             return "SamsungGalaxyXR";
         if (combined.Contains("steam frame", StringComparison.Ordinal) ||
             combined.Contains("steamframe", StringComparison.Ordinal) ||
-            combined.Contains("deckard", StringComparison.Ordinal))
+            combined.Contains("deckard", StringComparison.Ordinal) ||
+            combined.Contains("lepton", StringComparison.Ordinal))
             return "SteamFrame";
         if (combined.Contains("pico 4 ultra", StringComparison.Ordinal)) return "Pico4Ultra";
         if (combined.Contains("pico 4", StringComparison.Ordinal)) return "Pico4";
@@ -331,32 +332,23 @@ public sealed class HeadsetProfileStore
     private static Dictionary<string, HeadsetProfileSettings> LoadReadOnlyDictionary(string path)
     {
         var dict = new Dictionary<string, HeadsetProfileSettings>(StringComparer.OrdinalIgnoreCase);
-        try
+        var parsed = AtomicFileHelper.ReadJsonWithBackupFallback(
+            path,
+            json => JsonSerializer.Deserialize<Dictionary<string, HeadsetProfileSettings>>(json, ReadJsonOptions));
+        if (parsed is null) return dict;
+        foreach (var kv in parsed)
         {
-            if (!File.Exists(path)) return dict;
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            var parsed = JsonSerializer.Deserialize<Dictionary<string, HeadsetProfileSettings>>(fs, ReadJsonOptions);
-            if (parsed is null) return dict;
-            foreach (var kv in parsed)
-            {
-                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
-                    dict[kv.Key.Trim()] = kv.Value;
-            }
-        }
-        catch
-        {
+            if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is not null)
+                dict[kv.Key.Trim()] = kv.Value;
         }
         return dict;
     }
 
     private void WriteCustomDictionaryLocked()
     {
-        var dir = Path.GetDirectoryName(CustomProfilesPath);
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
         var ordered = new SortedDictionary<string, HeadsetProfileSettings>(_customs, StringComparer.OrdinalIgnoreCase);
         var json = JsonSerializer.Serialize(ordered, WriteJsonOptions);
-        File.WriteAllText(CustomProfilesPath, json + Environment.NewLine);
+        AtomicFileHelper.WriteAllTextAtomic(CustomProfilesPath, json + Environment.NewLine);
     }
 
     private static string SanitizeKey(string? raw)

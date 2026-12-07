@@ -821,9 +821,15 @@ public static class StreamerScheduling
                 : encodeEmaMs + (sampleEncodeMs - encodeEmaMs) * 0.15;
         }
 
-        var gameHot = double.IsFinite(gameGpuMs) && gameGpuMs > periodMs * 0.85;
-        var highNow = encodeEmaMs > periodMs * 0.50 || (gameHot && encodeEmaMs > periodMs * 0.35);
-        var cleanNow = encodeEmaMs < periodMs * 0.32 && (!double.IsFinite(gameGpuMs) || gameGpuMs < periodMs * 0.75);
+        // Intentionally gate overload & fast-linear peripheral downscale on encode-path
+        // pressure rather than game render time (gameGpuMs), so GPU-bound sims (e.g. DCS at
+        // 58-65 FPS) do not suffer cockpit gauge shimmering when the encoder itself is healthy.
+        _ = gameGpuMs;
+        var encOverloadEnterMs = Math.Max(4.0, periodMs * 0.50);
+        var encOverloadExitMs = Math.Max(2.5, periodMs * 0.32);
+        var encFastLinearEnterMs = Math.Max(3.5, periodMs * 0.42);
+        var highNow = encodeEmaMs > encOverloadEnterMs;
+        var cleanNow = encodeEmaMs < encOverloadExitMs;
 
         if (!pcGpuOverloaded)
         {
@@ -861,7 +867,112 @@ public static class StreamerScheduling
         }
 
         // Fast-linear peripheral scaler is zero-cost to toggle per frame, so engage slightly earlier.
-        return pcGpuOverloaded || encodeEmaMs > periodMs * 0.42 || (gameHot && encodeEmaMs > periodMs * 0.28);
+        return pcGpuOverloaded || encodeEmaMs > encFastLinearEnterMs;
+    }
+
+    /// <summary>
+    /// Computes saccade prediction lead time (in seconds) for eye-tracked foveation.
+    /// Adapts to actual frame cadence when the game is running below display refresh rate
+    /// so the high-resolution focus tile does not trail behind eye movements.
+    /// </summary>
+    public static double ComputeSaccadeLeadSec(
+        int targetFps,
+        double effectiveGameMs,
+        double smoothedEncodeMs,
+        double smoothedNetworkRttMs,
+        bool halfRateLocked = false)
+    {
+        var displayPeriodSec = 1.0 / Math.Max(60, targetFps);
+        var streamPeriodSec = halfRateLocked ? (displayPeriodSec * 2.0) : displayPeriodSec;
+        var gamePeriodSec = double.IsFinite(effectiveGameMs) && effectiveGameMs > 0.0
+            ? (effectiveGameMs / 1000.0)
+            : streamPeriodSec;
+        var effectiveFramePeriodSec = Math.Max(streamPeriodSec, gamePeriodSec);
+
+        var encMs = double.IsFinite(smoothedEncodeMs) ? Math.Max(0.0, smoothedEncodeMs) : 0.0;
+        var rttMs = double.IsFinite(smoothedNetworkRttMs) ? Math.Max(0.0, smoothedNetworkRttMs) : 0.0;
+        var pipelineSec = (encMs / 1000.0) + (rttMs / 2000.0);
+        var leadSec = (effectiveFramePeriodSec * 1.25) + (pipelineSec * 0.5);
+
+        return Math.Clamp(leadSec, 0.011, halfRateLocked ? 0.048 : 0.032);
+    }
+
+    /// <summary>
+    /// Decides whether to lock PC frame pacing to half the display refresh rate
+    /// (e.g., 45 FPS @ 90 Hz) to eliminate erratic 1-2-1-2 judder when a game
+    /// hovers below full refresh rate.
+    /// </summary>
+    public sealed class HalfRateCadenceController
+    {
+        private bool _locked;
+        private double _aboveThresholdSec;
+        private double _belowThresholdSec;
+
+        private const double EngageHoldSec = 1.5;
+        private const double DisengageHoldSec = 4.0;
+
+        public bool IsHalfRateLocked => _locked;
+
+        public void Reset()
+        {
+            _locked = false;
+            _aboveThresholdSec = 0.0;
+            _belowThresholdSec = 0.0;
+        }
+
+        public bool Update(MotionReprojectionMode mode, int targetFps, double effectiveGameMs, double dtSec)
+        {
+            if (mode == MotionReprojectionMode.Off)
+            {
+                Reset();
+                return false;
+            }
+            if (mode == MotionReprojectionMode.On)
+            {
+                _locked = true;
+                return true;
+            }
+
+            var displayPeriodMs = 1000.0 / Math.Max(60, targetFps);
+            var dt = Math.Clamp(dtSec, 0.0, 0.25);
+
+            if (!_locked)
+            {
+                if (double.IsFinite(effectiveGameMs) && effectiveGameMs > displayPeriodMs * 0.94)
+                {
+                    _aboveThresholdSec += dt;
+                    if (_aboveThresholdSec >= EngageHoldSec)
+                    {
+                        _locked = true;
+                        _aboveThresholdSec = 0.0;
+                        _belowThresholdSec = 0.0;
+                    }
+                }
+                else
+                {
+                    _aboveThresholdSec = Math.Max(0.0, _aboveThresholdSec - dt * 2.0);
+                }
+            }
+            else
+            {
+                if (double.IsFinite(effectiveGameMs) && effectiveGameMs > 0.0 && effectiveGameMs < displayPeriodMs * 0.72)
+                {
+                    _belowThresholdSec += dt;
+                    if (_belowThresholdSec >= DisengageHoldSec)
+                    {
+                        _locked = false;
+                        _aboveThresholdSec = 0.0;
+                        _belowThresholdSec = 0.0;
+                    }
+                }
+                else
+                {
+                    _belowThresholdSec = Math.Max(0.0, _belowThresholdSec - dt * 2.0);
+                }
+            }
+
+            return _locked;
+        }
     }
 
     /// <summary>

@@ -28,6 +28,7 @@ class VrActivity : Activity() {
         const val KEY_RES_HEIGHT = "res_height"
         const val KEY_REFRESH_HZ = "refresh_hz"
         const val KEY_FLOOR_CM = "floor_cm"
+        const val KEY_TURN_OFF_ANIMATION = "turn_off_animation"
         const val DEFAULT_HOST = ""
 
         const val EXTRA_HOST = "host"
@@ -47,6 +48,9 @@ class VrActivity : Activity() {
 
     private fun readLaunchConfig(): LaunchConfig {
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val turnOffAnimation = prefs.getBoolean(KEY_TURN_OFF_ANIMATION, false)
+        NativeBridge.ensureLoaded(this)
+        NativeBridge.nativeSetTurnOffAnimation(turnOffAnimation)
         val host = intent?.getStringExtra(EXTRA_HOST)?.takeIf { it.isNotEmpty() }
             ?: prefs.getString(KEY_HOST, DEFAULT_HOST)
             ?: DEFAULT_HOST
@@ -84,6 +88,7 @@ class VrActivity : Activity() {
     private var lastClickSeq = 0
     private var pollTick = 0
     private var wasInLobby = false
+    private var showingPairingPrompt = false
 
     private val pollLoop = object : Runnable {
         @Suppress("DEPRECATION")
@@ -101,6 +106,10 @@ class VrActivity : Activity() {
                 val enteredLobby = !wasInLobby
                 if (enteredLobby) {
                     wasInLobby = true
+                    if (showingPairingPrompt) {
+                        showingPairingPrompt = false
+                        ui.setPairingPending(null)
+                    }
                     if (!inSpeedTestUi) startDiscovery()
                     val lastErr = NativeBridge.lastError()
                     val summary = NativeBridge.stats()
@@ -145,6 +154,22 @@ class VrActivity : Activity() {
                     NativeBridge.stopSpeedTest(exitUiMode = true)
                 }
                 stopDiscovery()
+            }
+
+            if (!inLobby && ui != null && (pollTick % 10) == 0) {
+                val curSummary = NativeBridge.stats()
+                if (curSummary.contains("awaiting pairing", ignoreCase = true)) {
+                    if (!showingPairingPrompt) {
+                        showingPairingPrompt = true
+                        ui.setPairingPending(ui.hostIp)
+                        if (ui.renderIfDirty()) {
+                            NativeBridge.updateLobbyPixels(ui.bitmap)
+                        }
+                    }
+                } else if (showingPairingPrompt) {
+                    showingPairingPrompt = false
+                    ui.setPairingPending(null)
+                }
             }
 
             if ((pollTick++ % 30) == 0) {
@@ -221,6 +246,9 @@ class VrActivity : Activity() {
         val cfg = readLaunchConfig()
         autoConnectMode = cfg.autoConnect
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val turnOffAnimation = prefs.getBoolean(KEY_TURN_OFF_ANIMATION, false)
+        NativeBridge.ensureLoaded(this)
+        NativeBridge.nativeSetTurnOffAnimation(turnOffAnimation)
         val isYvr = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".lowercase().let {
             it.contains("yvr") || it.contains("pfd") || it.contains("dream")
         }
@@ -232,6 +260,11 @@ class VrActivity : Activity() {
             initialResHeight = cfg.resHeight,
             initialRefreshHz = cfg.refreshHz,
             initialFloorCm = cfg.floorCm,
+            initialTurnOffAnimation = turnOffAnimation,
+            onTurnOffAnimationChanged = { off ->
+                prefs.edit().putBoolean(KEY_TURN_OFF_ANIMATION, off).apply()
+                NativeBridge.nativeSetTurnOffAnimation(off)
+            },
             onConnect = { host, resH, hz, floorCm ->
                 prefs.edit()
                     .putString(KEY_HOST, host)

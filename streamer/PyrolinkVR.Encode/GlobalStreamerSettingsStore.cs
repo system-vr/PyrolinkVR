@@ -5,6 +5,27 @@ using PyrolinkVR.Platform;
 namespace PyrolinkVR.Encode;
 
 /// <summary>
+/// Controls half-rate / motion reprojection cadence locking when the PC game hovers below full display refresh rate.
+/// </summary>
+public enum MotionReprojectionMode
+{
+    Off = 0,
+    Auto = 1,
+    On = 2
+}
+
+/// <summary>
+/// Selects the headset-side motion reprojection backend when half-rate lock is active.
+/// </summary>
+public enum ReprojectionBackend : byte
+{
+    Auto = 0,
+    OpenXrSpaceWarp = 1,
+    OpticalFlow = 2,
+    HalfRateLock = 3
+}
+
+/// <summary>
 /// Machine-wide streamer settings that apply across all headset profiles (for example,
 /// diagnostic logging verbosity).
 /// </summary>
@@ -12,6 +33,18 @@ public sealed record GlobalStreamerSettings
 {
     [JsonConverter(typeof(JsonStringEnumConverter))]
     public StreamerLogLevel LogLevel { get; init; } = StreamerLogLevel.Info;
+
+    /// <summary>
+    /// Motion reprojection cadence lock mode (<c>Off</c>, <c>Auto</c>, or <c>On</c>).
+    /// </summary>
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public MotionReprojectionMode MotionReprojectionMode { get; init; } = MotionReprojectionMode.Auto;
+
+    /// <summary>
+    /// Headset-side motion reprojection backend (<c>Auto</c>, <c>OpenXrSpaceWarp</c>, <c>OpticalFlow</c>, or <c>HalfRateLock</c>).
+    /// </summary>
+    [JsonConverter(typeof(JsonStringEnumConverter))]
+    public ReprojectionBackend ReprojectionBackend { get; init; } = ReprojectionBackend.Auto;
 
     /// <summary>
     /// Write a log bundle for every streaming session, without being asked.
@@ -85,18 +118,10 @@ public sealed class GlobalStreamerSettingsStore
     {
         lock (_lock)
         {
-            try
-            {
-                if (!File.Exists(SettingsPath))
-                    return GlobalStreamerSettings.Default;
-                using var fs = new FileStream(SettingsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                return JsonSerializer.Deserialize<GlobalStreamerSettings>(fs, JsonOptions)
-                    ?? GlobalStreamerSettings.Default;
-            }
-            catch
-            {
-                return GlobalStreamerSettings.Default;
-            }
+            return AtomicFileHelper.ReadJsonWithBackupFallback(
+                SettingsPath,
+                json => JsonSerializer.Deserialize<GlobalStreamerSettings>(json, JsonOptions))
+                ?? GlobalStreamerSettings.Default;
         }
     }
 
@@ -105,11 +130,8 @@ public sealed class GlobalStreamerSettingsStore
         ArgumentNullException.ThrowIfNull(settings);
         lock (_lock)
         {
-            var dir = Path.GetDirectoryName(SettingsPath);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
             var json = JsonSerializer.Serialize(settings, JsonOptions);
-            File.WriteAllText(SettingsPath, json + Environment.NewLine);
+            AtomicFileHelper.WriteAllTextAtomic(SettingsPath, json + Environment.NewLine);
         }
     }
 }

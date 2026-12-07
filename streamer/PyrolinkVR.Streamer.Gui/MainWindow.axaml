@@ -207,6 +207,29 @@
                               IsCheckedChanged="OnSmoothJitterBufferChanged" />
               </Grid>
 
+              <Grid x:Name="MotionReprojectionModeRow" Classes="SettingRow" ColumnDefinitions="*,120"
+                    ToolTip.Tip="Locks stream cadence to half the display refresh rate (e.g. 45 FPS @ 90 Hz) with 1.4x bits/frame when a GPU-bound game hovers below full refresh rate.">
+                <TextBlock Text="Motion Reprojection" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ComboBox x:Name="MotionReprojectionModeCombo" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="1"
+                          SelectionChanged="OnMotionReprojectionModeChanged">
+                  <ComboBoxItem Content="Off" Tag="Off" />
+                  <ComboBoxItem Content="Auto" Tag="Auto" />
+                  <ComboBoxItem Content="Always On" Tag="On" />
+                </ComboBox>
+              </Grid>
+
+              <Grid x:Name="ReprojectionBackendRow" Classes="SettingRow" ColumnDefinitions="*,165"
+                    ToolTip.Tip="Headset-side motion reprojection backend when half-rate lock is active.">
+                <TextBlock Text="Reprojection Backend" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ComboBox x:Name="ReprojectionBackendCombo" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="0"
+                          SelectionChanged="OnReprojectionBackendChanged">
+                  <ComboBoxItem Content="Auto (Recommended)" Tag="Auto" />
+                  <ComboBoxItem Content="OpenXR SpaceWarp" Tag="OpenXrSpaceWarp" />
+                  <ComboBoxItem Content="Optical Flow" Tag="OpticalFlow" />
+                  <ComboBoxItem Content="Half-Rate Lock" Tag="HalfRateLock" />
+                </ComboBox>
+              </Grid>
+
               <Grid x:Name="HudOverlayRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
                 <TextBlock Text="VR Performance Overlay" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
                 <ToggleSwitch x:Name="HudOverlayToggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"

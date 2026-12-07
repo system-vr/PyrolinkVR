@@ -75,23 +75,99 @@ public sealed class UdpSpeedTestHostTests
         Assert.True(dataPackets > 50, $"Expected > 50 speed-test packets, got {dataPackets}");
         Assert.True(sawEnd, "Expected SPDE completion marker");
 
-        // Now verify SPD0 cancels an in-progress flood quickly.
+        // Now verify SPD0 cancels an in-progress flood quickly (using a fresh host to avoid the 5s per-IP cooldown).
+        using var host2 = BringUpHandshakeHost.Create(IPAddress.Loopback, port: 0);
+        var hostEndpoint2 = new IPEndPoint(IPAddress.Loopback, host2.Port);
+        var logs2 = new List<string>();
+        host2.SetSpeedTestLogger(msg => { lock (logs2) logs2.Add(msg); });
         uint nonce2 = 0xCAFEBABEu;
         BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(4, 4), nonce2);
         BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(8, 2), 5000);
-        client.Send(startPkt, startPkt.Length, hostEndpoint);
-        PumpUntilSpeedTestStarts(host, logs);
+        client.Send(startPkt, startPkt.Length, hostEndpoint2);
+        PumpUntilSpeedTestStarts(host2, logs2);
 
         await Task.Delay(120);
         var stopPkt = new byte[UdpSpeedTestHost.StopPacketSize];
         BinaryPrimitives.WriteUInt32LittleEndian(stopPkt.AsSpan(0, 4), UdpSpeedTestHost.StopMagic);
         BinaryPrimitives.WriteUInt32LittleEndian(stopPkt.AsSpan(4, 4), nonce2);
-        client.Send(stopPkt, stopPkt.Length, hostEndpoint);
-        Assert.False(host.TryPollClientHello(out _, out _, out _, out _, out _, out _));
+        client.Send(stopPkt, stopPkt.Length, hostEndpoint2);
+        Assert.False(host2.TryPollClientHello(out _, out _, out _, out _, out _, out _));
 
         lock (logs)
         {
             Assert.Contains(logs, l => l.Contains("speed-test", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    [Fact]
+    public void TryHandlePacket_UnauthenticatedPeer_DropsSilently()
+    {
+        using var host = new UdpSpeedTestHost(isAuthorizedPeer: _ => false);
+        var logs = new List<string>();
+        host.SetLogger(msg => { lock (logs) logs.Add(msg); });
+
+        var startPkt = new byte[UdpSpeedTestHost.StartPacketSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(0, 4), UdpSpeedTestHost.StartMagic);
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(4, 4), 0x11223344u);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(8, 2), 1000);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(10, 2), 500);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(12, 2), 1024);
+
+        bool handled = host.TryHandlePacket(startPkt, new IPEndPoint(IPAddress.Parse("192.168.1.99"), 12345));
+        Assert.True(handled);
+        lock (logs) Assert.Empty(logs);
+    }
+
+    [Fact]
+    public void TryHandlePacket_AuthenticatedPeer_RespectsCooldown()
+    {
+        using var host = new UdpSpeedTestHost(isAuthorizedPeer: ip => ip.Equals(IPAddress.Loopback));
+        var logs = new List<string>();
+        host.SetLogger(msg => { lock (logs) logs.Add(msg); });
+
+        var startPkt = new byte[UdpSpeedTestHost.StartPacketSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(0, 4), UdpSpeedTestHost.StartMagic);
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(4, 4), 0x11223344u);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(8, 2), 1000);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(10, 2), 100);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(12, 2), 1024);
+
+        var ep = new IPEndPoint(IPAddress.Loopback, 12345);
+        Assert.True(host.TryHandlePacket(startPkt, ep));
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(4, 4), 0x55667788u);
+        Assert.True(host.TryHandlePacket(startPkt, ep));
+
+        lock (logs)
+        {
+            Assert.Single(logs, l => l.Contains("starting stepped UDP download flood", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public void TryHandlePacket_UnauthorizedStopPacket_DoesNotCancelActiveTest()
+    {
+        using var host = new UdpSpeedTestHost(isAuthorizedPeer: ip => ip.Equals(IPAddress.Loopback));
+        var logs = new List<string>();
+        host.SetLogger(msg => { lock (logs) logs.Add(msg); });
+
+        var startPkt = new byte[UdpSpeedTestHost.StartPacketSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(0, 4), UdpSpeedTestHost.StartMagic);
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(4, 4), 0x11223344u);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(8, 2), 1000);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(10, 2), 500);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(12, 2), 1024);
+
+        Assert.True(host.TryHandlePacket(startPkt, new IPEndPoint(IPAddress.Loopback, 12345)));
+
+        var stopPkt = new byte[UdpSpeedTestHost.StopPacketSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(stopPkt.AsSpan(0, 4), UdpSpeedTestHost.StopMagic);
+        BinaryPrimitives.WriteUInt32LittleEndian(stopPkt.AsSpan(4, 4), 0x11223344u);
+
+        Assert.True(host.TryHandlePacket(stopPkt, new IPEndPoint(IPAddress.Parse("192.168.1.99"), 12345)));
+
+        lock (logs)
+        {
+            Assert.DoesNotContain(logs, l => l.Contains("stopped by client", StringComparison.OrdinalIgnoreCase));
         }
     }
 

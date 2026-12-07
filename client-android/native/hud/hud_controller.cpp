@@ -111,6 +111,8 @@ void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, 
         hs.foveated_streaming = has_pc_stat_ ? ((pc_flags_ & 1) != 0) : inputs.layout_foveated;
         hs.motion_abr = has_pc_stat_ && ((pc_flags_ & 2) != 0);
         hs.chroma_444 = has_pc_stat_ ? ((pc_flags_ & 4) != 0) : inputs.chroma444;
+        hs.reproj_mode = has_pc_stat_ ? int((pc_flags_ >> 5) & 0x03u) : 0;
+        hs.reproj_active = (has_pc_stat_ && ((pc_flags_ & 0x80u) != 0)) || inputs.reproj_active;
         hs.motion_pct = int(pc_motion_pct_);
         std::memcpy(hs.gpu_name, pc_gpu_name_, sizeof(hs.gpu_name));
     }

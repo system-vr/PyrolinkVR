@@ -50,7 +50,8 @@ public:
         uint8_t* pixels = base + pyrolinkvr::kFrameChannelHeaderSize;
 
         const uint64_t sequence = header->sequence;
-        header->sequence = sequence + 1;
+        const uint64_t write_seq = (sequence & 1ull) == 0ull ? (sequence + 1ull) : (sequence + 2ull);
+        header->sequence = write_seq;
         memory_barrier();
 
         header->frame_index = frame_index;
@@ -89,7 +90,7 @@ public:
             flags |= pyrolinkvr::kFrameFlagGameGpuValid | (clamped << pyrolinkvr::kFrameGameGpuShift);
         }
         header->reserved0 = flags;
-        header->sequence = sequence + 2;
+        header->sequence = write_seq + 1ull;
         ready_event_.signal();
     }
 
@@ -100,7 +101,8 @@ public:
         if (base == nullptr) return;
         auto* header = reinterpret_cast<pyrolinkvr::FrameChannelHeader*>(base);
         const uint64_t sequence = header->sequence;
-        header->sequence = sequence + 1;
+        const uint64_t write_seq = (sequence & 1ull) == 0ull ? (sequence + 1ull) : (sequence + 2ull);
+        header->sequence = write_seq;
         memory_barrier();
 
         uint32_t flags = pyrolinkvr::kFrameFlagZeroCopy | (slot & pyrolinkvr::kFrameTargetMask);
@@ -122,7 +124,7 @@ public:
         header->render_time_us = now_us();
 
         memory_barrier();
-        header->sequence = sequence + 2;
+        header->sequence = write_seq + 1ull;
         ready_event_.signal();
     }
 

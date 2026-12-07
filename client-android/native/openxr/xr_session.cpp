@@ -202,6 +202,8 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
                     has_fb_foveation_vulkan_ = true;
                 } else if (strcmp(props[i].extensionName, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME) == 0) {
                     has_fb_swapchain_update_ = true;
+                } else if (strcmp(props[i].extensionName, XR_FB_SPACE_WARP_EXTENSION_NAME) == 0) {
+                    has_fb_space_warp_ = true;
                 } else if (strcmp(props[i].extensionName, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME) == 0) {
                     has_convert_timespec_ = true;
                 } else if (strcmp(props[i].extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0) {
@@ -228,6 +230,10 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
     }
     if (has_perf_settings_) {
         extensions.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    }
+    if (has_fb_space_warp_) {
+        extensions.push_back(XR_FB_SPACE_WARP_EXTENSION_NAME);
+        CLOG("XR_FB_space_warp available");
     }
     if (has_thread_settings_) {
         extensions.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
@@ -323,9 +329,20 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
     if (tracker_caps_.has_fb_face2) chain_prop(fb_face2_props);
     else if (tracker_caps_.has_fb_face1) chain_prop(fb_face1_props);
     if (tracker_caps_.has_android_face) chain_prop(android_face_props);
+    XrSystemSpaceWarpPropertiesFB sw_props{XR_TYPE_SYSTEM_SPACE_WARP_PROPERTIES_FB};
+    if (has_fb_space_warp_) chain_prop(sw_props);
     if (tracker_caps_.has_htc_facial) chain_prop(htc_facial_props);
 
     if (xrGetSystemProperties(instance_, system_id_, &sys_props) == XR_SUCCESS) {
+        if (has_fb_space_warp_) {
+            sw_mv_width_ = sw_props.recommendedMotionVectorImageRectWidth;
+            sw_mv_height_ = sw_props.recommendedMotionVectorImageRectHeight;
+            if (sw_mv_width_ == 0 || sw_mv_height_ == 0) {
+                has_fb_space_warp_ = false;
+            } else {
+                CLOG("XR_FB_space_warp recommended MV=%ux%u", sw_mv_width_, sw_mv_height_);
+            }
+        }
         max_layer_count_ = sys_props.graphicsProperties.maxLayerCount;
         CLOG("OpenXR graphicsProperties: maxSwapchain=%ux%u maxLayerCount=%u",
              sys_props.graphicsProperties.maxSwapchainImageWidth,
@@ -368,6 +385,13 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
          inst_props.runtimeName, sys_props.systemName,
          traits_.manufacturer.c_str(), traits_.model.c_str(),
          traits_.controller_family.c_str(), (int)is_yvr_runtime_);
+    if ((is_yvr_runtime_ || !traits_.allow_space_warp) && has_fb_space_warp_) {
+        has_fb_space_warp_ = false;
+        sw_mv_width_ = 0;
+        sw_mv_height_ = 0;
+        CLOG("XR_FB_space_warp disabled on %s (%s); Auto will use Half-Rate Lock",
+             traits_.controller_family.c_str(), inst_props.runtimeName);
+    }
 
     // --- load the vulkan_enable2 and face/eye entry points ---
     auto load = [&](const char* name, void** fn) {
@@ -746,10 +770,14 @@ void XrSessionManager::ApplyPendingRefreshRate() {
     pending_refresh_hz_ = 0.0f;
     refresh_attempts_ = 0;
     float cur_hz = 0.0f;
-    if (get_refresh_rate_fb_) {
-        get_refresh_rate_fb_(session_, &cur_hz);
+    if (get_refresh_rate_fb_ && get_refresh_rate_fb_(session_, &cur_hz) == XR_SUCCESS &&
+        std::isfinite(cur_hz) && cur_hz >= 59.0f && cur_hz <= 145.0f) {
+        current_refresh_hz_ = cur_hz;
     }
     const XrResult rr = request_refresh_rate_fb_(session_, target);
+    if (rr == XR_SUCCESS && std::isfinite(target) && target >= 59.0f && target <= 145.0f) {
+        current_refresh_hz_ = target;
+    }
     CLOG("xrRequestDisplayRefreshRateFB(%.1f, cur=%.1f): %s (%d)",
          target, cur_hz, XrResultString(rr), (int)rr);
 }
@@ -848,6 +876,96 @@ bool XrSessionManager::CreateSwapchains(std::string& error) {
              (!eye.foveation_images.empty()
                  ? (std::to_string(eye.foveation_images[0].width) + "x" + std::to_string(eye.foveation_images[0].height)).c_str()
                  : "off"));
+    }
+
+    if (IsSpaceWarpSupported()) {
+        bool sw_ok = true;
+        for (uint32_t i = 0; i < 2; ++i) {
+            XrSwapchainCreateInfo mv_ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            mv_ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                               XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+                               XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT |
+                               XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+            mv_ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            mv_ci.sampleCount = 1;
+            mv_ci.width = sw_mv_width_;
+            mv_ci.height = sw_mv_height_;
+            mv_ci.faceCount = 1;
+            mv_ci.arraySize = 1;
+            mv_ci.mipCount = 1;
+            if (xrCreateSwapchain(session_, &mv_ci, &sw_mv_swapchain_[i]) != XR_SUCCESS) {
+                sw_ok = false;
+                break;
+            }
+            uint32_t mv_count = 0;
+            if (xrEnumerateSwapchainImages(sw_mv_swapchain_[i], 0, &mv_count, nullptr) != XR_SUCCESS || mv_count == 0) {
+                sw_ok = false;
+                break;
+            }
+            sw_mv_images_[i].assign(mv_count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+            if (xrEnumerateSwapchainImages(sw_mv_swapchain_[i], mv_count, &mv_count,
+                    reinterpret_cast<XrSwapchainImageBaseHeader*>(sw_mv_images_[i].data())) != XR_SUCCESS) {
+                sw_ok = false;
+                break;
+            }
+            sw_mv_views_[i].assign(mv_count, VK_NULL_HANDLE);
+            for (uint32_t j = 0; j < mv_count; ++j) {
+                VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                ivci.image = sw_mv_images_[i][j].image;
+                ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                if (vkCreateImageView(device_, &ivci, nullptr, &sw_mv_views_[i][j]) != VK_SUCCESS) {
+                    sw_ok = false;
+                    break;
+                }
+            }
+            if (!sw_ok) break;
+
+            XrSwapchainCreateInfo dp_ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            dp_ci.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                               XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+                               XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+            dp_ci.format = VK_FORMAT_D16_UNORM;
+            dp_ci.sampleCount = 1;
+            dp_ci.width = sw_mv_width_;
+            dp_ci.height = sw_mv_height_;
+            dp_ci.faceCount = 1;
+            dp_ci.arraySize = 1;
+            dp_ci.mipCount = 1;
+            if (xrCreateSwapchain(session_, &dp_ci, &sw_depth_swapchain_[i]) != XR_SUCCESS) {
+                sw_ok = false;
+                break;
+            }
+            uint32_t dp_count = 0;
+            if (xrEnumerateSwapchainImages(sw_depth_swapchain_[i], 0, &dp_count, nullptr) != XR_SUCCESS || dp_count == 0) {
+                sw_ok = false;
+                break;
+            }
+            sw_depth_images_[i].assign(dp_count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+            if (xrEnumerateSwapchainImages(sw_depth_swapchain_[i], dp_count, &dp_count,
+                    reinterpret_cast<XrSwapchainImageBaseHeader*>(sw_depth_images_[i].data())) != XR_SUCCESS) {
+                sw_ok = false;
+                break;
+            }
+        }
+        if (!sw_ok) {
+            for (int i = 0; i < 2; ++i) {
+                for (VkImageView v : sw_mv_views_[i]) {
+                    if (v != VK_NULL_HANDLE) vkDestroyImageView(device_, v, nullptr);
+                }
+                sw_mv_views_[i].clear();
+                sw_mv_images_[i].clear();
+                sw_depth_images_[i].clear();
+                if (sw_mv_swapchain_[i] != XR_NULL_HANDLE) { xrDestroySwapchain(sw_mv_swapchain_[i]); sw_mv_swapchain_[i] = XR_NULL_HANDLE; }
+                if (sw_depth_swapchain_[i] != XR_NULL_HANDLE) { xrDestroySwapchain(sw_depth_swapchain_[i]); sw_depth_swapchain_[i] = XR_NULL_HANDLE; }
+            }
+            has_fb_space_warp_ = false;
+            CLOG("XR_FB_space_warp swapchain creation failed; falling back to Optical Flow");
+        } else {
+            CLOG("XR_FB_space_warp swapchains ready (%ux%u, %zu mv / %zu depth images)",
+                 sw_mv_width_, sw_mv_height_, sw_mv_images_[0].size(), sw_depth_images_[0].size());
+        }
     }
 
     // Create dedicated high-res focus swapchains for two-layer OpenXR foveated presentation
@@ -1414,6 +1532,60 @@ bool XrSessionManager::AcquireFocusEye(uint32_t eye, uint32_t& image_index) {
     return true;
 }
 
+bool XrSessionManager::AcquireSpaceWarpImages(uint32_t eye, VkImage& out_mv_img, VkImageView& out_mv_view, VkImage& out_depth_img) {
+    out_mv_img = VK_NULL_HANDLE;
+    out_mv_view = VK_NULL_HANDLE;
+    out_depth_img = VK_NULL_HANDLE;
+    if (eye >= 2 || !IsSpaceWarpSupported() ||
+        sw_mv_swapchain_[eye] == XR_NULL_HANDLE || sw_depth_swapchain_[eye] == XR_NULL_HANDLE) {
+        return false;
+    }
+    if (sw_frame_acquired_[eye]) return false;
+
+    uint32_t mv_idx = 0, dp_idx = 0;
+    XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrResult r_mv = XR_ERROR_RUNTIME_FAILURE;
+    XrResult r_dp = XR_ERROR_RUNTIME_FAILURE;
+    {
+        auto qlk = LockQueue();
+        r_mv = xrAcquireSwapchainImage(sw_mv_swapchain_[eye], &acq, &mv_idx);
+        if (r_mv == XR_SUCCESS) {
+            r_dp = xrAcquireSwapchainImage(sw_depth_swapchain_[eye], &acq, &dp_idx);
+            if (r_dp != XR_SUCCESS) {
+                XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+                xrReleaseSwapchainImage(sw_mv_swapchain_[eye], &rel);
+            }
+        }
+    }
+    if (r_mv != XR_SUCCESS || r_dp != XR_SUCCESS) {
+        LOGE("xrAcquireSwapchainImage(space_warp %u): mv=%s dp=%s", eye, XrResultString(r_mv), XrResultString(r_dp));
+        return false;
+    }
+
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = 1000000000LL;
+    if (xrWaitSwapchainImage(sw_mv_swapchain_[eye], &wait) != XR_SUCCESS ||
+        xrWaitSwapchainImage(sw_depth_swapchain_[eye], &wait) != XR_SUCCESS) {
+        auto qlk = LockQueue();
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xrReleaseSwapchainImage(sw_mv_swapchain_[eye], &rel);
+        xrReleaseSwapchainImage(sw_depth_swapchain_[eye], &rel);
+        return false;
+    }
+    if (mv_idx >= sw_mv_images_[eye].size() || dp_idx >= sw_depth_images_[eye].size()) {
+        auto qlk = LockQueue();
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xrReleaseSwapchainImage(sw_mv_swapchain_[eye], &rel);
+        xrReleaseSwapchainImage(sw_depth_swapchain_[eye], &rel);
+        return false;
+    }
+    out_mv_img = sw_mv_images_[eye][mv_idx].image;
+    out_mv_view = sw_mv_views_[eye][mv_idx];
+    out_depth_img = sw_depth_images_[eye][dp_idx].image;
+    sw_frame_acquired_[eye] = true;
+    return true;
+}
+
 bool XrSessionManager::EndFrame(bool rendered) {
     if (!frame_open_) return false;
 
@@ -1421,6 +1593,7 @@ bool XrSessionManager::EndFrame(bool rendered) {
     // An eye that was never acquired cannot be referenced by a layer.
     uint32_t layer_views = 0;
     bool all_focus_acquired = (eye_count_ > 0);
+    bool all_sw_acquired = (eye_count_ >= 2);
     {
         auto qlk = LockQueue();
         for (uint32_t i = 0; i < eye_count_; i++) {
@@ -1435,6 +1608,16 @@ bool XrSessionManager::EndFrame(bool rendered) {
                 focus_frame_acquired_[i] = false;
             } else {
                 all_focus_acquired = false;
+            }
+            if (i < 2) {
+                if (sw_frame_acquired_[i]) {
+                    XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+                    xrReleaseSwapchainImage(sw_mv_swapchain_[i], &rel);
+                    xrReleaseSwapchainImage(sw_depth_swapchain_[i], &rel);
+                    sw_frame_acquired_[i] = false;
+                } else {
+                    all_sw_acquired = false;
+                }
             }
         }
     }
@@ -1545,6 +1728,29 @@ bool XrSessionManager::EndFrame(bool rendered) {
     }
     focus_layer_active_ = false;
 
+    XrCompositionLayerSpaceWarpInfoFB sw_info[2]{};
+    if (rendered && reproj_runtime_active_ && all_sw_acquired && IsSpaceWarpSupported() &&
+        sw_mv_swapchain_[0] != XR_NULL_HANDLE && sw_depth_swapchain_[0] != XR_NULL_HANDLE) {
+        const uint32_t sw_eyes = std::min<uint32_t>(layer_.viewCount, 2u);
+        for (uint32_t i = 0; i < sw_eyes; ++i) {
+            sw_info[i].type = XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB;
+            sw_info[i].next = proj_views_[i].next;
+            sw_info[i].layerFlags = 0;
+            sw_info[i].motionVectorSubImage.swapchain = sw_mv_swapchain_[i];
+            sw_info[i].motionVectorSubImage.imageRect = {{0, 0}, {(int32_t)sw_mv_width_, (int32_t)sw_mv_height_}};
+            sw_info[i].motionVectorSubImage.imageArrayIndex = 0;
+            sw_info[i].appSpaceDeltaPose = reproj_app_space_delta_pose_;
+            sw_info[i].depthSubImage.swapchain = sw_depth_swapchain_[i];
+            sw_info[i].depthSubImage.imageRect = {{0, 0}, {(int32_t)sw_mv_width_, (int32_t)sw_mv_height_}};
+            sw_info[i].depthSubImage.imageArrayIndex = 0;
+            sw_info[i].minDepth = 0.0f;
+            sw_info[i].maxDepth = 1.0f;
+            sw_info[i].nearZ = 0.1f;
+            sw_info[i].farZ = 100.0f;
+            proj_views_[i].next = &sw_info[i];
+        }
+    }
+
     const XrCompositionLayerBaseHeader* layers[2] = {
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_),
         reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_focus_),
@@ -1647,6 +1853,24 @@ void XrSessionManager::Shutdown() {
         focus_eyes_[i].format = 0;
         focus_frame_acquired_[i] = false;
     }
+    for (int i = 0; i < 2; ++i) {
+        for (VkImageView v : sw_mv_views_[i]) {
+            if (v != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) vkDestroyImageView(device_, v, nullptr);
+        }
+        sw_mv_views_[i].clear();
+        sw_mv_images_[i].clear();
+        sw_depth_images_[i].clear();
+        sw_frame_acquired_[i] = false;
+        if (sw_mv_swapchain_[i] != XR_NULL_HANDLE) {
+            xrDestroySwapchain(sw_mv_swapchain_[i]);
+            sw_mv_swapchain_[i] = XR_NULL_HANDLE;
+        }
+        if (sw_depth_swapchain_[i] != XR_NULL_HANDLE) {
+            xrDestroySwapchain(sw_depth_swapchain_[i]);
+            sw_depth_swapchain_[i] = XR_NULL_HANDLE;
+        }
+    }
+    reproj_runtime_active_ = false;
     focus_layer_supported_ = false;
     focus_layer_active_ = false;
     logged_focus_layer_ok_ = false;

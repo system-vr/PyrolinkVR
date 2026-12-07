@@ -203,6 +203,48 @@ private:
     bool smooth_jitter_buffer_ = true;
     uint8_t last_sharp_seq_ = 0;
     void ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq);
+    void EnqueueRemoteSharpnessOptions(uint8_t flags, uint8_t seq);
+    void DrainPendingRemoteConfigOnRenderThread();
+    struct PendingRemoteSharpness {
+        uint8_t flags = 0;
+        uint8_t seq = 0;
+    };
+    enum class ReprojectionBackend : uint8_t {
+        Auto = 0,
+        OpenXrSpaceWarp = 1,
+        OpticalFlow = 2,
+        HalfRateLock = 3,
+    };
+    struct PendingReprojectionConfig {
+        bool active = false;
+        ReprojectionBackend backend = ReprojectionBackend::Auto;
+    };
+    std::mutex remote_config_mutex_;
+    bool has_pending_remote_sharpness_ = false;
+    PendingRemoteSharpness pending_remote_sharpness_{};
+    bool has_pending_reproj_config_ = false;
+    PendingReprojectionConfig pending_reproj_config_{};
+    bool reproj_active_ = false;
+    ReprojectionBackend reproj_backend_ = ReprojectionBackend::Auto;
+    uint32_t reproj_repeat_streak_ = 0;
+    int reproj_prev_periph_slot_ = -1;
+    bool reproj_logged_active_ = false;
+
+    ReprojectionBackend ResolveEffectiveReprojectionBackend(bool runtime_space_warp_supported) const noexcept {
+        if (!reproj_active_) return ReprojectionBackend::HalfRateLock;
+        switch (reproj_backend_) {
+            case ReprojectionBackend::Auto:
+                return runtime_space_warp_supported ? ReprojectionBackend::OpenXrSpaceWarp : ReprojectionBackend::HalfRateLock;
+            case ReprojectionBackend::OpenXrSpaceWarp:
+                return runtime_space_warp_supported ? ReprojectionBackend::OpenXrSpaceWarp : ReprojectionBackend::HalfRateLock;
+            case ReprojectionBackend::OpticalFlow:
+                return ReprojectionBackend::OpticalFlow;
+            case ReprojectionBackend::HalfRateLock:
+            default:
+                return ReprojectionBackend::HalfRateLock;
+        }
+    }
+    ReplayWindow control_replay_window_;
     static constexpr int kAssemblerSlots = 8;
     struct ReadyFrame {
         uint32_t frame_index = UINT32_MAX;
@@ -318,6 +360,45 @@ private:
     pyrowave_decoder decoders_[4]{};
     bool use_dual_chroma_ = false;
     uint32_t periph_w_ = 0, periph_h_ = 0, focus_w_ = 0, focus_h_ = 0;
+    bool has_identity_keypair_ = false;
+    uint8_t identity_ed25519_pk_[32]{};
+    uint8_t identity_ed25519_sk_[64]{};
+
+public:
+    void SetIdentityKeyPath(const std::string& path) {
+        has_identity_keypair_ = LoadOrCreateIdentityKeypair(
+            path, identity_ed25519_pk_, identity_ed25519_sk_);
+    }
+    void SetTurnOffAnimation(bool off) { turn_off_animation_.store(off, std::memory_order_relaxed); }
+    bool IsTurnOffAnimation() const { return turn_off_animation_.load(std::memory_order_relaxed); }
+
+private:
+
+    struct FoveatedGeometrySnapshot {
+        uint16_t focus_w = 0;
+        uint16_t focus_h = 0;
+        uint16_t periph_w = 0;
+        uint16_t periph_h = 0;
+    };
+    static_assert(sizeof(FoveatedGeometrySnapshot) == sizeof(uint64_t),
+                  "FoveatedGeometrySnapshot must pack into uint64_t");
+
+    std::atomic<uint64_t> foveated_geom_atomic_{0};
+
+    void PublishFoveatedGeometry(uint16_t focus_w, uint16_t focus_h,
+                                 uint16_t periph_w, uint16_t periph_h) noexcept {
+        FoveatedGeometrySnapshot snap{focus_w, focus_h, periph_w, periph_h};
+        uint64_t raw = 0;
+        std::memcpy(&raw, &snap, sizeof(raw));
+        foveated_geom_atomic_.store(raw, std::memory_order_release);
+    }
+
+    FoveatedGeometrySnapshot LoadFoveatedGeometry() const noexcept {
+        const uint64_t raw = foveated_geom_atomic_.load(std::memory_order_acquire);
+        FoveatedGeometrySnapshot snap{};
+        std::memcpy(&snap, &raw, sizeof(snap));
+        return snap;
+    }
     // The codec shares the OpenXR-created Vulkan device; these create-infos must outlive
     // the codec device (it keeps pointers into them).
     pyrowave_device_create_info codec_info_{};
@@ -337,6 +418,7 @@ private:
     double transition_phase_start_ms_ = 0.0;
     double last_vortex_audio_ms_ = 0.0;
     std::atomic<bool> vortex_sfx_active_{false};
+    std::atomic<bool> turn_off_animation_{false};
     double vortex_start_ms_ = 0.0;
     bool vortex_yaw_inited_ = false;
     float vortex_yaw_inv_[4]{0.0f, 0.0f, 0.0f, 1.0f};

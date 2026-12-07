@@ -369,4 +369,32 @@ bool LobbyPresenter::RenderFrame(XrSessionManager& xr, bool vortex_ready,
     return true;
 }
 
+bool LobbyPresenter::BuildStatusPanelQuads(const XrSessionManager& xr, VortexRenderer::OverlayQuad out_quads[2]) {
+    UpdatePanelAnchor(xr);
+    if (!panel_inited_ || !xr.have_pose || xr.eye_count() == 0) return false;
+
+    float p00[3]{}, p10[3]{}, p01[3]{}, p11[3]{};
+    const float hw = kPanelW * 0.5f;
+    const float hh = kPanelH * 0.5f;
+    for (int i = 0; i < 3; i++) {
+        p00[i] = panel_center_[i] - panel_right_[i] * hw - panel_down_[i] * hh;
+        p10[i] = panel_center_[i] + panel_right_[i] * hw - panel_down_[i] * hh;
+        p01[i] = panel_center_[i] - panel_right_[i] * hw + panel_down_[i] * hh;
+        p11[i] = panel_center_[i] + panel_right_[i] * hw + panel_down_[i] * hh;
+    }
+    for (uint32_t eye = 0; eye < xr.eye_count() && eye < 2; eye++) {
+        const XrPosef ep = xr.eye_view((int)eye);
+        const XrFovf fov = xr.eye_fov[eye];
+        VortexRenderer::OverlayQuad panel_q{};
+        ProjectPoint(p00, ep, fov, panel_q.c00);
+        ProjectPoint(p10, ep, fov, panel_q.c10);
+        ProjectPoint(p01, ep, fov, panel_q.c01);
+        ProjectPoint(p11, ep, fov, panel_q.c11);
+        panel_q.color[0] = panel_q.color[1] = panel_q.color[2] = panel_q.color[3] = 1.0f;
+        panel_q.style[0] = 0.0f;
+        out_quads[eye] = panel_q;
+    }
+    return true;
+}
+
 } // namespace pyrolinkvr

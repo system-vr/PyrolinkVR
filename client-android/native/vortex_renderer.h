@@ -55,7 +55,8 @@ public:
     bool BeginFrame();
     bool RecordEye(uint32_t eye, VkImage eye_image, uint32_t width, uint32_t height,
                    VkImage fdm_image, const PushConstants& push,
-                   const OverlayQuad* overlays = nullptr, uint32_t overlay_count = 0);
+                   const OverlayQuad* overlays = nullptr, uint32_t overlay_count = 0,
+                   bool black_void = false);
     bool EndAndSubmit();
     void Cancel();
 

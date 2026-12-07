@@ -373,4 +373,28 @@ public class HeadsetProfileStoreTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void Load_CorruptPrimaryFile_RecoversFromBackup()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "pyrolink-atomic-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string path = Path.Combine(tempDir, "profiles.json");
+            AtomicFileHelper.WriteAllTextAtomic(path, "{\"version\":1}");
+            AtomicFileHelper.WriteAllTextAtomic(path, "{\"version\":2}"); // creates .bak with version 1
+            File.WriteAllText(path, "{corrupt json!!!");
+
+            var recovered = AtomicFileHelper.ReadJsonWithBackupFallback(
+                path,
+                s => System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, int>>(s));
+            Assert.NotNull(recovered);
+            Assert.Equal(1, recovered["version"]);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

@@ -27,7 +27,12 @@ Only the latest tagged release is supported with security fixes. Prereleases
   designed for direct internet exposure; do not port-forward it.
 - Discovery uses LAN broadcast probes; a client and streamer pair over the local network.
 - Session traffic is encrypted with X25519 key agreement → HKDF → AES-GCM, with per-channel
-  replay windows and trust-on-first-use pairing fingerprints.
+  replay windows. `BringUpHandshake` authenticates clients via the `IDN1` Ed25519 trailer
+  pinned in `PairingStore`, and unauthenticated `ClientHello` packets are rejected unless
+  `--allow-insecure-auto-approve` is explicitly passed. (`KeyEpoch` rotation is currently
+  PC-side only until `1.0`.)
+- `SPD1`/`SPD0` UDP speed-test packets require an authenticated session IP and enforce a
+  5 s per-IP cooldown and a concurrency cap of 1.
 - No telemetry, no crash-reporting SDKs, no auto-updater. Installers are per-user
   (`PrivilegesRequired=lowest`, HKCU registry, `~/.config` on Linux); nothing is installed
   system-wide and no service runs elevated.

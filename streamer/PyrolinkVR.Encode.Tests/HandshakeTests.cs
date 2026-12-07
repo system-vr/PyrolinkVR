@@ -550,4 +550,74 @@ public class HandshakeTests
         Assert.False(c444);
         Assert.True(skip);
     }
+
+    [Fact]
+    public void TryRead_Idn1Trailer_VerifiesAndRejectsTamperedSignature()
+    {
+        var sk = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(sk);
+        var pk = new byte[32];
+        Org.BouncyCastle.Math.EC.Rfc8032.Ed25519.GeneratePublicKey(sk, 0, pk, 0);
+
+        var ephKey = new byte[32];
+        System.Security.Cryptography.RandomNumberGenerator.Fill(ephKey);
+        var hello = new byte[BringUpHandshake.Size + BringUpHandshake.Idn1TrailerSize];
+        BringUpHandshake.Write(hello, BringUpHandshake.RoleClientHello, ephKey, 90, 1920);
+
+        var domain = "pyrolinkvr-idn1-v1"u8;
+        var msg = new byte[domain.Length + 32];
+        domain.CopyTo(msg);
+        ephKey.CopyTo(msg.AsSpan(domain.Length));
+        var sig = new byte[64];
+        Org.BouncyCastle.Math.EC.Rfc8032.Ed25519.Sign(sk, 0, msg, 0, msg.Length, sig, 0);
+
+        var trailer = hello.AsSpan(BringUpHandshake.Size);
+        "IDN1"u8.CopyTo(trailer);
+        pk.CopyTo(trailer.Slice(4, 32));
+        sig.CopyTo(trailer.Slice(36, 64));
+
+        Assert.True(BringUpHandshake.TryRead(hello, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out var identity));
+        Assert.NotNull(identity);
+        Assert.Equal(PyrolinkVR.Transport.PairingStore.ComputeDeviceId(pk), identity.Value.DeviceIdBase64);
+
+        // Tamper signature -> must reject entire ClientHello
+        hello[^1] ^= 0xFF;
+        Assert.False(BringUpHandshake.TryRead(hello, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _));
+    }
+
+    [Fact]
+    public void PairingStore_ApproveWithPublicKey_MatchesFixedTimeEquals()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "pyrolink-pair-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var path = Path.Combine(tempDir, "approved_devices.json");
+            var pk = new byte[32];
+            System.Security.Cryptography.RandomNumberGenerator.Fill(pk);
+            var deviceId = PyrolinkVR.Transport.PairingStore.ComputeDeviceId(pk);
+
+            var store = new PyrolinkVR.Transport.PairingStore(path);
+            store.Approve(deviceId, "Quest 3", pk);
+
+            var reloaded = new PyrolinkVR.Transport.PairingStore(path);
+            Assert.True(reloaded.TryGetApprovedPublicKey(deviceId, out var pinned));
+            Assert.True(System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(pk, pinned));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SanitizeRefreshRateHz_ClampsBogus24HzToRequestedOrDefault()
+    {
+        Assert.Equal(120f, BringUpHandshake.SanitizeRefreshRateHz(24f, 120));
+        Assert.Equal(72f, BringUpHandshake.SanitizeRefreshRateHz(24f, 0));
+        Assert.Equal(72f, BringUpHandshake.SanitizeRefreshRateHz(0f, 0));
+        Assert.Equal(72f, BringUpHandshake.SanitizeRefreshRateHz(float.NaN, 0));
+        Assert.Equal(90f, BringUpHandshake.SanitizeRefreshRateHz(90f, 120));
+        Assert.Equal(144f, BringUpHandshake.SanitizeRefreshRateHz(144f, 90));
+    }
 }

@@ -98,7 +98,7 @@ Write-Host "== 1/8 compile shaders to SPIR-V"
 # The shaders are embedded as byte arrays (shaders\spv_data.inc) so there is no asset to
 # load at runtime and no way for the built APK to carry a stale shader. Always regenerated.
 $shaderSrc = Join-Path $native 'shaders'
-foreach ($shader in @(@('quad.vert', 'vertex', 'kQuadVertSpv'), @('yuv2rgb.frag', 'fragment', 'kYuv2RgbFragSpv'), @('hud.vert', 'vertex', 'kHudVertSpv'), @('hud.frag', 'fragment', 'kHudFragSpv'), @('vortex.vert', 'vertex', 'kVortexVertSpv'), @('vortex.frag', 'fragment', 'kVortexFragSpv'), @('vortex_copy.vert', 'vertex', 'kVortexCopyVertSpv'), @('vortex_copy.frag', 'fragment', 'kVortexCopyFragSpv'), @('lobby_quad.vert', 'vertex', 'kLobbyQuadVertSpv'), @('lobby_quad.frag', 'fragment', 'kLobbyQuadFragSpv'))) {
+foreach ($shader in @(@('quad.vert', 'vertex', 'kQuadVertSpv'), @('yuv2rgb.frag', 'fragment', 'kYuv2RgbFragSpv'), @('hud.vert', 'vertex', 'kHudVertSpv'), @('hud.frag', 'fragment', 'kHudFragSpv'), @('vortex.vert', 'vertex', 'kVortexVertSpv'), @('vortex.frag', 'fragment', 'kVortexFragSpv'), @('vortex_copy.vert', 'vertex', 'kVortexCopyVertSpv'), @('vortex_copy.frag', 'fragment', 'kVortexCopyFragSpv'), @('lobby_quad.vert', 'vertex', 'kLobbyQuadVertSpv'), @('lobby_quad.frag', 'fragment', 'kLobbyQuadFragSpv'), @('optical_flow.comp', 'compute', 'kOpticalFlowCompSpv'))) {
     & $glslc -O "-fshader-stage=$($shader[1])" (Join-Path $shaderSrc $shader[0]) `
         -o (Join-Path $shaderSrc ($shader[0] + '.spv'))
     if ($LASTEXITCODE -ne 0) { throw "glslc failed: $($shader[0])" }
@@ -109,7 +109,7 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine('#pragma once')
 [void]$sb.AppendLine('#include <cstdint>')
 [void]$sb.AppendLine('#include <cstddef>')
-foreach ($shader in @(@('quad.vert', 'kQuadVertSpv'), @('yuv2rgb.frag', 'kYuv2RgbFragSpv'), @('hud.vert', 'kHudVertSpv'), @('hud.frag', 'kHudFragSpv'), @('vortex.vert', 'kVortexVertSpv'), @('vortex.frag', 'kVortexFragSpv'), @('vortex_copy.vert', 'kVortexCopyVertSpv'), @('vortex_copy.frag', 'kVortexCopyFragSpv'), @('lobby_quad.vert', 'kLobbyQuadVertSpv'), @('lobby_quad.frag', 'kLobbyQuadFragSpv'))) {
+foreach ($shader in @(@('quad.vert', 'kQuadVertSpv'), @('yuv2rgb.frag', 'kYuv2RgbFragSpv'), @('hud.vert', 'kHudVertSpv'), @('hud.frag', 'kHudFragSpv'), @('vortex.vert', 'kVortexVertSpv'), @('vortex.frag', 'kVortexFragSpv'), @('vortex_copy.vert', 'kVortexCopyVertSpv'), @('vortex_copy.frag', 'kVortexCopyFragSpv'), @('lobby_quad.vert', 'kLobbyQuadVertSpv'), @('lobby_quad.frag', 'kLobbyQuadFragSpv'), @('optical_flow.comp', 'kOpticalFlowCompSpv'))) {
     $bytes = [IO.File]::ReadAllBytes((Join-Path $shaderSrc ($shader[0] + '.spv')))
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine("const uint32_t $($shader[1])[] = {")

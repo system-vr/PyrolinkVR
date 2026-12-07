@@ -273,6 +273,49 @@ public sealed class HostSessionService : IDisposable
         }
     }
 
+    private MotionReprojectionMode _reprojectionMode = MotionReprojectionMode.Auto;
+    private ReprojectionBackend _reprojectionBackend = ReprojectionBackend.Auto;
+
+    /// <summary>
+    /// Updates the motion reprojection cadence lock mode for both future sessions and any active stream.
+    /// </summary>
+    public void SetMotionReprojectionMode(MotionReprojectionMode mode)
+    {
+        var changed = _reprojectionMode != mode;
+        _reprojectionMode = mode;
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        if (s is not null)
+        {
+            s.SetMotionReprojectionMode(mode);
+            if (changed) EmitLog($"  reproj mode {mode}");
+        }
+        else if (changed)
+        {
+            EmitLog($"  reproj mode {mode}");
+        }
+    }
+
+    /// <summary>
+    /// Updates the headset-side motion reprojection backend for both future sessions and any active stream.
+    /// </summary>
+    public void SetReprojectionBackend(ReprojectionBackend backend)
+    {
+        var changed = _reprojectionBackend != backend;
+        _reprojectionBackend = backend;
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        if (s is not null)
+        {
+            s.SetReprojectionBackend(backend);
+            if (changed) EmitLog($"  reproj back {backend}");
+        }
+        else if (changed)
+        {
+            EmitLog($"  reproj back {backend}");
+        }
+    }
+
     /// <summary>
     /// Updates the global diagnostic log level for both standby/future sessions and any active stream.
     /// </summary>
@@ -405,8 +448,31 @@ public sealed class HostSessionService : IDisposable
         return ok;
     }
 
-    public void ApprovePairing(byte[] deviceId, string name) => _activeDiscovery?.ApproveDevice(deviceId, name);
-    public void DeclinePairing(byte[] deviceId) => _activeDiscovery?.DeclineDevice(deviceId);
+    private sealed record PendingIdn1Request(
+        string DeviceIdBase64,
+        string DeviceName,
+        string FingerprintHex,
+        byte[] Ed25519PublicKey,
+        long LastPromptTicks);
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, PendingIdn1Request> _pendingIdn1Requests = new(StringComparer.Ordinal);
+    private static readonly TimeSpan Idn1PromptCooldown = TimeSpan.FromSeconds(10);
+    private PairingStore? _activePairingStore;
+
+    public void ApprovePairing(byte[] deviceId, string name)
+    {
+        _activeDiscovery?.ApproveDevice(deviceId, name);
+        var b64 = Convert.ToBase64String(deviceId);
+        if (_pendingIdn1Requests.TryRemove(b64, out var pending))
+        {
+            _activePairingStore?.Approve(pending.DeviceIdBase64, pending.DeviceName, pending.Ed25519PublicKey);
+        }
+    }
+    public void DeclinePairing(byte[] deviceId)
+    {
+        _activeDiscovery?.DeclineDevice(deviceId);
+        _pendingIdn1Requests.TryRemove(Convert.ToBase64String(deviceId), out _);
+    }
 
     private void PublishStatus(HostSessionStatus status)
     {
@@ -426,8 +492,10 @@ public sealed class HostSessionService : IDisposable
 
         try
         {
+            var pairingStore = new PairingStore(Path.Combine(stateDir, "approved_devices.json"));
+            _activePairingStore = pairingStore;
             using var discovery = DiscoveryResponder.TryStart(
-                pairingStore: new PairingStore(Path.Combine(stateDir, "approved_devices.json")),
+                pairingStore: pairingStore,
                 autoApproveNewDevices: config.AutoApprovePairing);
             if (discovery is not null)
             {
@@ -467,7 +535,7 @@ public sealed class HostSessionService : IDisposable
                     HostSessionState.WaitingForHeadset,
                     waitMsg));
 
-                if (!WaitForHelloLoop(handshake, config.WaitIndefinitely, ct,
+                if (!WaitForHelloLoop(handshake, pairingStore, config.AutoApprovePairing, config.WaitIndefinitely, ct,
                     out var client, out var clientKey, out var reqHz, out var reqHeight, out var clientOptics, out var clientDevice))
                 {
                     PublishStatus(new HostSessionStatus(HostSessionState.Stopped, "Stopped"));
@@ -490,12 +558,20 @@ public sealed class HostSessionService : IDisposable
                 config = config.ResolveConfigForClient?.Invoke(clientDevice)
                     ?? config.ReloadConfig?.Invoke()
                     ?? config;
-                options = config.StreamerOptions with { LogLevel = _logLevel };
+                if (clientOptics.HasValue &&
+                    (!float.IsFinite(clientOptics.Value.RefreshHz) ||
+                     clientOptics.Value.RefreshHz < 59f || clientOptics.Value.RefreshHz > 145f))
+                {
+                    var clampedHz = BringUpHandshake.SanitizeRefreshRateHz(clientOptics.Value.RefreshHz, reqHz);
+                    EmitLog($"  client opt  clamped invalid refresh rate {clientOptics.Value.RefreshHz:0.##} Hz -> {clampedHz:0.#} Hz");
+                    clientOptics = clientOptics.Value with { RefreshHz = clampedHz };
+                }
+                options = config.StreamerOptions with { LogLevel = _logLevel, MotionReprojectionMode = _reprojectionMode, ReprojectionBackend = _reprojectionBackend };
                 rateHz = options.FramesPerSecond > 0
                     ? options.FramesPerSecond
-                    : (clientOptics is { RefreshHz: >= 20f and <= 240f } optHz
+                    : (clientOptics is { RefreshHz: >= 59f and <= 145f } optHz
                         ? (int)Math.Round(optHz.RefreshHz)
-                        : (reqHz is >= 20 and <= 240 ? reqHz : 90));
+                        : (reqHz is >= 60 and <= 144 ? reqHz : 90));
 
                 int canvasWidth, canvasHeight;
                 int codedWidth, codedHeight;
@@ -795,6 +871,8 @@ public sealed class HostSessionService : IDisposable
 
     private bool WaitForHelloLoop(
         BringUpHandshakeHost handshake,
+        PairingStore pairingStore,
+        bool autoApprovePairing,
         bool waitIndefinitely,
         CancellationToken ct,
         out IPEndPoint client,
@@ -808,8 +886,50 @@ public sealed class HostSessionService : IDisposable
         var deadline = waitIndefinitely ? long.MaxValue : Environment.TickCount64 + 300_000;
         while (!ct.IsCancellationRequested && (waitIndefinitely || Environment.TickCount64 < deadline))
         {
-            if (handshake.TryPollClientHello(out client, out clientKey, out reqHz, out reqHeight, out optics, out device))
+            if (handshake.TryPollClientHello(out client, out clientKey, out reqHz, out reqHeight, out optics, out device, out var identity))
+            {
+                if (!autoApprovePairing)
+                {
+                    if (identity is null)
+                    {
+                        EmitLog($"  handshake   rejected unauthenticated ClientHello from {client} (missing IDN1 identity trailer)");
+                        continue;
+                    }
+                    bool approved = pairingStore.TryGetApprovedPublicKey(identity.Value.DeviceIdBase64, out var pinnedKey)
+                        && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(pinnedKey, identity.Value.Ed25519PublicKey);
+                    if (!approved)
+                    {
+                        var name = "VR Headset";
+                        var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                        var shouldPrompt = true;
+                        if (_pendingIdn1Requests.TryGetValue(identity.Value.DeviceIdBase64, out var existing) &&
+                            System.Diagnostics.Stopwatch.GetElapsedTime(existing.LastPromptTicks, nowTicks) < Idn1PromptCooldown)
+                        {
+                            shouldPrompt = false;
+                        }
+                        _pendingIdn1Requests[identity.Value.DeviceIdBase64] = new PendingIdn1Request(
+                            identity.Value.DeviceIdBase64,
+                            name,
+                            identity.Value.FingerprintHex,
+                            identity.Value.Ed25519PublicKey,
+                            shouldPrompt ? nowTicks : existing?.LastPromptTicks ?? nowTicks);
+                        if (shouldPrompt)
+                        {
+                            EmitLog($"  handshake   rejected unapproved headset '{name}' ({client}, fp={identity.Value.FingerprintHex}); prompting user for approval");
+                            PairRequested?.Invoke(new DiscoveryPayload(
+                                DiscoveryMessageType.PairRequest,
+                                1,
+                                Convert.FromBase64String(identity.Value.DeviceIdBase64),
+                                name,
+                                identity.Value.Ed25519PublicKey));
+                        }
+                        // Inform the headset so it can display a "check PC screen to accept pairing" prompt in VR.
+                        handshake.SendPairingPending(client);
+                        continue;
+                    }
+                }
                 return true;
+            }
             Thread.Sleep(25);
         }
         client = null!;
@@ -841,6 +961,8 @@ public sealed class HostSessionService : IDisposable
         long noFrame = 0;
         long lastTrackingSeen = streamer.TrackingDatagramsSeen;
         var lastClientActivityTick = Stopwatch.GetTimestamp();
+        var lastPeerSwitchTick = lastClientActivityTick;
+        var loggedNoPoseHint = false;
         double captureMs = 0, convertMs = 0, encodeMs = 0;
         double gameMs = 0, driverMs = 0, handoffMs = 0, sendMs = 0;
         var lastReport = Stopwatch.GetTimestamp();
@@ -921,6 +1043,8 @@ public sealed class HostSessionService : IDisposable
                     var resumedSkipFrames = nextDev?.SupportsSkipFrames == true;
                     streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey, resumedPayloadSize, resumedSkipFrames);
                     activeClientKey = nextKey;
+                    lastPeerSwitchTick = Stopwatch.GetTimestamp();
+                    loggedNoPoseHint = false;
                     EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B, skip-frame {(resumedSkipFrames ? "on" : "off")})");
                 }
             }
@@ -1094,6 +1218,13 @@ public sealed class HostSessionService : IDisposable
                     (idle ? "   idle" : string.Empty) + trackingText +
                     (rejected > 0 ? $"   SEND DROPS {rejected}" : string.Empty);
                 EmitLog(line);
+
+                if (!loggedNoPoseHint && !head.HasValue && streamer.TrackingDatagramsSeen == 0 &&
+                    (now - lastPeerSwitchTick) >= Stopwatch.Frequency * 3)
+                {
+                    loggedNoPoseHint = true;
+                    EmitLog($"  diag        no UDP tracking datagrams received on local video socket {streamer.LocalVideoEndPoint} from {streamer.ClientEndPoint} after 3 s (check Windows Firewall for ephemeral UDP ports, headset NAT, or a post-handshake client abort)");
+                }
 
                 if (options.Source == FrameSource.Vr)
                 {

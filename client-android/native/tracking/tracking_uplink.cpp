@@ -124,12 +124,19 @@ size_t EncodePoseFrame(const HeadSample& sample, const ControllerSample* left,
 // host too, so the conformance harness tests the exact bytes the device produces.
 #ifndef _WIN32
 void TrackingUplink::Init(int sock, const sockaddr_in& peer, const SessionKeys& keys) {
+    std::lock_guard<std::mutex> lock(peer_mutex_);
     sock_ = sock;
     peer_ = peer;
     keys_ = &keys;
     sequence_ = 0;
     sent_ = 0;
     failed_ = 0;
+}
+
+void TrackingUplink::UpdatePeerAddress(const sockaddr_in& peer) {
+    std::lock_guard<std::mutex> lock(peer_mutex_);
+    peer_ = peer;
+    // DO NOT touch sequence_, keys_, or nonce state here.
 }
 
 bool TrackingUplink::Send(const HeadSample& sample, const ControllerSample* left,
@@ -172,8 +179,13 @@ bool TrackingUplink::Send(const HeadSample& sample, const ControllerSample* left
         // that poses are not reaching the PC, and without errno the cause is invisible. A
         // ENOBUFS/EAGAIN burst means this socket is starved of send buffer, which is a different
         // fault from the PC rejecting them.
+    sockaddr_in peer_copy{};
+    {
+        std::lock_guard<std::mutex> lock(peer_mutex_);
+        peer_copy = peer_;
+    }
     const ssize_t n = sendto(sock_, datagram, wire_len, MSG_DONTWAIT,
-                             (const sockaddr*)&peer_, sizeof(peer_));
+                             (const sockaddr*)&peer_copy, sizeof(peer_copy));
     if (n != (ssize_t)wire_len) {
             last_errno_ = errno;
             if (failed_ < 3 || (failed_ % 500) == 0) {
@@ -208,8 +220,13 @@ bool TrackingUplink::SendFaceEye(const FaceEyeSample& sample) {
     ProtectDatagram(*keys_, header, payload, payload_len, datagram + kDatagramHeaderSize);
     const size_t wire_len = kDatagramHeaderSize + payload_len + kTagSize;
 
+    sockaddr_in peer_copy{};
+    {
+        std::lock_guard<std::mutex> lock(peer_mutex_);
+        peer_copy = peer_;
+    }
     const ssize_t n = sendto(sock_, datagram, wire_len, MSG_DONTWAIT,
-                             (const sockaddr*)&peer_, sizeof(peer_));
+                             (const sockaddr*)&peer_copy, sizeof(peer_copy));
     if (n != (ssize_t)wire_len) {
         failed_++;
         return false;

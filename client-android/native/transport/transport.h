@@ -20,12 +20,13 @@ constexpr uint8_t kDatagramMagic = 0xA7;
 constexpr uint8_t kDatagramVersion = 1;
 constexpr int kDatagramHeaderSize = 20;
 constexpr int kSafePayloadSize = 1400;
-constexpr int kMaxPayloadSize = 1440;
+constexpr int kMaxPayloadSize = 1436;
 
 constexpr uint8_t kHandshakeMagic = 0xB7;
 constexpr uint8_t kHandshakeVersion = 1;
 constexpr uint8_t kRoleClientHello = 1;
 constexpr uint8_t kRoleHostReply = 2;
+constexpr uint8_t kRolePairingPending = 3;
 constexpr int kKeySize = 32;
 // magic + version + role + key + width + height + layout. The layout byte tells the client
 // whether the canvas is one image for both eyes or side-by-side stereo; inferring it from the
@@ -36,6 +37,17 @@ constexpr uint32_t kClientOpticsMagic = 0x3154504Fu; // 'OPT1' little-endian
 constexpr int kHandshakeOpticsExtra = 76;            // magic + fov0(4) + fov1(4) + rel_rot0(4) + rel_rot1(4) + ipd + hz
 constexpr uint32_t kClientDeviceMagic = 0x31564544u; // 'DEV1' little-endian
 constexpr int kHandshakeDeviceExtra = 216;           // magic(4)+family(1)+stage(1)+pad(2)+mf(32)+mdl(48)+dev(32)+rt(48)+ip(48)
+constexpr uint8_t kClientCapMotionReprojection = 0x02; // DEV1 reserved capability byte (+6) bit 1
+constexpr int kHandshakeIdn1Extra = 100;             // 'IDN1'(4) + ed25519_pk(32) + sig(64)
+
+void AppendIdn1Trailer(std::vector<uint8_t>& hello_buf,
+                       const uint8_t ephemeral_x25519_pk[32],
+                       const uint8_t ed25519_pk[32],
+                       const uint8_t ed25519_sk[64]);
+
+bool LoadOrCreateIdentityKeypair(const std::string& key_path,
+                                 uint8_t pub_out[32],
+                                 uint8_t sec_out[64]);
 
 constexpr uint8_t kLayoutMono = 0;
 constexpr uint8_t kLayoutSideBySide = 1;
@@ -238,5 +250,48 @@ private:
 // 8-byte-header-delimited wavelet block so pyrowave_decoder_push_packet() accepts
 // it cleanly with zero parse errors and treats missing tail HF bands as zero.
 size_t TrimPyrowaveBitstreamToCompleteBlocks(const uint8_t* data, size_t len);
+
+class ReplayWindow {
+public:
+    void Reset() noexcept {
+        initialized_ = false;
+        max_seq_ = 0;
+        bitmap_ = 0;
+    }
+
+    // Returns true if seq has already been seen or is older than the 64-packet window.
+    bool IsReplay(uint64_t seq) const noexcept {
+        if (!initialized_) return false;
+        if (seq > max_seq_) return false;
+        const uint64_t delta = max_seq_ - seq;
+        if (delta >= 64) return true;
+        return (bitmap_ & (1ULL << delta)) != 0;
+    }
+
+    // MUST be called ONLY AFTER AEAD authentication succeeds.
+    void Commit(uint64_t seq) noexcept {
+        if (!initialized_) {
+            initialized_ = true;
+            max_seq_ = seq;
+            bitmap_ = 1ULL;
+            return;
+        }
+        if (seq > max_seq_) {
+            const uint64_t shift = seq - max_seq_;
+            bitmap_ = (shift >= 64) ? 1ULL : ((bitmap_ << shift) | 1ULL);
+            max_seq_ = seq;
+        } else {
+            const uint64_t delta = max_seq_ - seq;
+            if (delta < 64) {
+                bitmap_ |= (1ULL << delta);
+            }
+        }
+    }
+
+private:
+    bool initialized_ = false;
+    uint64_t max_seq_ = 0;
+    uint64_t bitmap_ = 0;
+};
 
 } // namespace pyrolinkvr

@@ -169,9 +169,12 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     // without a valid timestamp period simply reports zero and the wall-clock numbers stand.
     VkPhysicalDeviceProperties dev_props{};
     vkGetPhysicalDeviceProperties(physical_, &dev_props);
-    VkQueueFamilyProperties props[8];
-    uint32_t prop_count = 8;
-    vkGetPhysicalDeviceQueueFamilyProperties(physical_, &prop_count, props);
+    uint32_t prop_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_, &prop_count, nullptr);
+    std::vector<VkQueueFamilyProperties> props(prop_count);
+    if (prop_count > 0) {
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_, &prop_count, props.data());
+    }
     if (queue_family_ < prop_count) {
         timestamp_period_ = dev_props.limits.timestampPeriod;
         if (timestamp_period_ > 0.0f &&
@@ -660,21 +663,23 @@ bool Presenter::CreateRenderPass(std::string& error) {
 }
 
 bool Presenter::CreatePipeline(std::string& error) {
-    VkDescriptorSetLayoutBinding bindings[6]{};
-    for (uint32_t i = 0; i < 6; i++) {
+    CreateOpticalFlowResources();
+
+    VkDescriptorSetLayoutBinding bindings[7]{};
+    for (uint32_t i = 0; i < 7; i++) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dlci.bindingCount = 6;
+    dlci.bindingCount = 7;
     dlci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device_, &dlci, nullptr, &descriptor_layout_) != VK_SUCCESS) {
         error = "presenter: vkCreateDescriptorSetLayout failed"; return false;
     }
 
-    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12 * kPlaneSlots};
+    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 14 * kPlaneSlots};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 2 * kPlaneSlots;
     dpci.poolSizeCount = 1;
@@ -1056,6 +1061,7 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         k_periph = k_base * t;
     }
     region.basis_c[3] = k_periph;
+    region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
     region.mono_inv_half[0] = 1.0f / mono_w;
     region.mono_inv_half[1] = 1.0f / mono_h;
     region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
@@ -1226,10 +1232,13 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
     } region{};
     region.periph_scale[0] = 1.0f;
     region.periph_scale[1] = 1.0f;
-    region.focus_scale[0] = 1.0f;
-    region.focus_scale[1] = 1.0f;
+    region.focus_offset[0] = focus_regions_[eye & 1][0];
+    region.focus_offset[1] = focus_regions_[eye & 1][1];
+    region.focus_scale[0] = focus_regions_[eye & 1][2];
+    region.focus_scale[1] = focus_regions_[eye & 1][3];
     region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
     region.mono_inv_half[3] = luma_sharpen_.load(std::memory_order_relaxed) ? 0.22f : 0.0f;
+    region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
     vkCmdPushConstants(cmd, pipeline_layout_,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(region), &region);
@@ -1883,8 +1892,8 @@ void Presenter::UpdateEyeDescriptors(int s, int eye) {
     if (eye_descriptor_sets_[s][eye] == VK_NULL_HANDLE) return;
     const int periph_view = (layout_ == Layout::Foveated) ? eye : 0;
     const int focus_view = (layout_ == Layout::Foveated) ? (2 + eye) : 0;
-    VkDescriptorImageInfo infos[6]{};
-    VkWriteDescriptorSet writes[6]{};
+    VkDescriptorImageInfo infos[7]{};
+    VkWriteDescriptorSet writes[7]{};
     for (uint32_t i = 0; i < 6; i++) {
         const int v = (i < 3) ? periph_view : focus_view;
         const uint32_t pi = i % 3;
@@ -1900,7 +1909,251 @@ void Presenter::UpdateEyeDescriptors(int s, int eye) {
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[i].pImageInfo = &infos[i];
     }
-    vkUpdateDescriptorSets(device_, 6, writes, 0, nullptr);
+    VkImageView mv_iv = mv_view_[s & 1][eye & 1];
+    infos[6].sampler = sampler_;
+    infos[6].imageView = (mv_iv != VK_NULL_HANDLE) ? mv_iv : view_planes_[s][periph_view][0].view;
+    infos[6].imageLayout = (mv_iv != VK_NULL_HANDLE) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+    writes[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[6].dstSet = eye_descriptor_sets_[s][eye];
+    writes[6].dstBinding = 6;
+    writes[6].descriptorCount = 1;
+    writes[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[6].pImageInfo = &infos[6];
+    vkUpdateDescriptorSets(device_, 7, writes, 0, nullptr);
+}
+
+void Presenter::CreateOpticalFlowResources() {
+    if (device_ == VK_NULL_HANDLE || optical_flow_pipeline_ != VK_NULL_HANDLE) return;
+
+    // Allocate double-buffered 256x256 RGBA16F motion-vector textures per eye so
+    // frame N+1's optical flow never overwrites the MV texture sampled by frame N's repeat render.
+    mv_width_ = 256;
+    mv_height_ = 256;
+    for (int p = 0; p < 2; ++p) {
+        for (int e = 0; e < 2; ++e) {
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            ici.extent = {mv_width_, mv_height_, 1};
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(device_, &ici, nullptr, &mv_image_[p][e]) != VK_SUCCESS) {
+                DestroyOpticalFlowResources();
+                return;
+            }
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(device_, mv_image_[p][e], &req);
+            VkPhysicalDeviceMemoryProperties mem_props{};
+            vkGetPhysicalDeviceMemoryProperties(physical_, &mem_props);
+            uint32_t mem_idx = UINT32_MAX;
+            for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+                if ((req.memoryTypeBits & (1u << i)) &&
+                    (mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                    mem_idx = i;
+                    break;
+                }
+            }
+            if (mem_idx == UINT32_MAX) {
+                DestroyOpticalFlowResources();
+                return;
+            }
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = mem_idx;
+            if (vkAllocateMemory(device_, &mai, nullptr, &mv_memory_[p][e]) != VK_SUCCESS ||
+                vkBindImageMemory(device_, mv_image_[p][e], mv_memory_[p][e], 0) != VK_SUCCESS) {
+                DestroyOpticalFlowResources();
+                return;
+            }
+            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            ivci.image = mv_image_[p][e];
+            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device_, &ivci, nullptr, &mv_view_[p][e]) != VK_SUCCESS) {
+                DestroyOpticalFlowResources();
+                return;
+            }
+        }
+    }
+
+    VkDescriptorSetLayoutBinding bindings[3]{};
+    bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    bindings[1] = {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dlci.bindingCount = 3;
+    dlci.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(device_, &dlci, nullptr, &optical_flow_ds_layout_) != VK_SUCCESS) {
+        DestroyOpticalFlowResources();
+        return;
+    }
+
+    VkDescriptorPoolSize pool_sizes[2] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kOpticalFlowRing},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kOpticalFlowRing},
+    };
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = 2 * kOpticalFlowRing;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = pool_sizes;
+    if (vkCreateDescriptorPool(device_, &dpci, nullptr, &optical_flow_ds_pool_) != VK_SUCCESS) {
+        DestroyOpticalFlowResources();
+        return;
+    }
+    VkDescriptorSetLayout dsl[2 * kOpticalFlowRing];
+    for (int i = 0; i < 2 * kOpticalFlowRing; ++i) dsl[i] = optical_flow_ds_layout_;
+    VkDescriptorSet flat_of_sets[2 * kOpticalFlowRing]{};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = optical_flow_ds_pool_;
+    dsai.descriptorSetCount = 2 * kOpticalFlowRing;
+    dsai.pSetLayouts = dsl;
+    if (vkAllocateDescriptorSets(device_, &dsai, flat_of_sets) != VK_SUCCESS) {
+        DestroyOpticalFlowResources();
+        return;
+    }
+    for (int f = 0; f < kOpticalFlowRing; ++f) {
+        optical_flow_ds_[f][0] = flat_of_sets[f * 2 + 0];
+        optical_flow_ds_[f][1] = flat_of_sets[f * 2 + 1];
+    }
+
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0;
+    pcr.size = sizeof(float) * 6;
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &optical_flow_ds_layout_;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (vkCreatePipelineLayout(device_, &plci, nullptr, &optical_flow_layout_) != VK_SUCCESS) {
+        DestroyOpticalFlowResources();
+        return;
+    }
+
+    VkShaderModule comp = MakeShaderModule(device_, kOpticalFlowCompSpv, kOpticalFlowCompSpvSize);
+    if (comp == VK_NULL_HANDLE) {
+        DestroyOpticalFlowResources();
+        return;
+    }
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = comp;
+    cpci.stage.pName = "main";
+    cpci.layout = optical_flow_layout_;
+    const VkResult r = vkCreateComputePipelines(device_, pipeline_cache_, 1, &cpci, nullptr, &optical_flow_pipeline_);
+    vkDestroyShaderModule(device_, comp, nullptr);
+    if (r != VK_SUCCESS) {
+        DestroyOpticalFlowResources();
+    }
+}
+
+void Presenter::DestroyOpticalFlowResources() {
+    if (device_ == VK_NULL_HANDLE) return;
+    if (optical_flow_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, optical_flow_pipeline_, nullptr); optical_flow_pipeline_ = VK_NULL_HANDLE; }
+    if (optical_flow_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, optical_flow_layout_, nullptr); optical_flow_layout_ = VK_NULL_HANDLE; }
+    if (optical_flow_ds_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(device_, optical_flow_ds_pool_, nullptr); optical_flow_ds_pool_ = VK_NULL_HANDLE; }
+    if (optical_flow_ds_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(device_, optical_flow_ds_layout_, nullptr); optical_flow_ds_layout_ = VK_NULL_HANDLE; }
+    for (int f = 0; f < kOpticalFlowRing; ++f) {
+        optical_flow_ds_[f][0] = optical_flow_ds_[f][1] = VK_NULL_HANDLE;
+    }
+    optical_flow_ring_idx_ = 0;
+    for (int p = 0; p < 2; ++p) {
+        for (int e = 0; e < 2; ++e) {
+            if (mv_view_[p][e] != VK_NULL_HANDLE) { vkDestroyImageView(device_, mv_view_[p][e], nullptr); mv_view_[p][e] = VK_NULL_HANDLE; }
+            if (mv_image_[p][e] != VK_NULL_HANDLE) { vkDestroyImage(device_, mv_image_[p][e], nullptr); mv_image_[p][e] = VK_NULL_HANDLE; }
+            if (mv_memory_[p][e] != VK_NULL_HANDLE) { vkFreeMemory(device_, mv_memory_[p][e], nullptr); mv_memory_[p][e] = VK_NULL_HANDLE; }
+        }
+    }
+    mv_width_ = 0;
+    mv_height_ = 0;
+}
+
+void Presenter::DispatchOpticalFlow(VkCommandBuffer cmd, int eye, int prev_slot, int curr_slot,
+                                    VkImageView dst_mv_view, uint32_t dst_w, uint32_t dst_h,
+                                    VkImage dst_mv_img) {
+    const int e = eye & 1;
+    if (optical_flow_pipeline_ == VK_NULL_HANDLE || dst_mv_view == VK_NULL_HANDLE || dst_w == 0 || dst_h == 0) return;
+    if (prev_slot < 0 || prev_slot >= kPlaneSlots || curr_slot < 0 || curr_slot >= kPlaneSlots) return;
+    const int periph_view = (layout_ == Layout::Foveated) ? e : 0;
+    VkImageView prev_y = view_planes_[prev_slot][periph_view][0].view;
+    VkImageView curr_y = view_planes_[curr_slot][periph_view][0].view;
+    if (prev_y == VK_NULL_HANDLE || curr_y == VK_NULL_HANDLE) return;
+
+    if (e == 0) {
+        optical_flow_ring_idx_ = (optical_flow_ring_idx_ + 1) % kOpticalFlowRing;
+    }
+    VkDescriptorSet ds = optical_flow_ds_[optical_flow_ring_idx_][e];
+    if (ds == VK_NULL_HANDLE) return;
+
+    VkDescriptorImageInfo infos[3]{};
+    infos[0] = {sampler_, prev_y, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL};
+    infos[1] = {sampler_, curr_y, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL};
+    infos[2] = {VK_NULL_HANDLE, dst_mv_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[3]{};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &infos[0], nullptr, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &infos[1], nullptr, nullptr};
+    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &infos[2], nullptr, nullptr};
+    vkUpdateDescriptorSets(device_, 3, writes, 0, nullptr);
+
+    const int mv_p = curr_slot & 1;
+    const bool is_internal = (dst_mv_view == mv_view_[mv_p][e]);
+    VkImage target_img = is_internal ? mv_image_[mv_p][e] : dst_mv_img;
+    if (target_img != VK_NULL_HANDLE) {
+        VkImageMemoryBarrier to_gen{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        to_gen.srcAccessMask = is_internal ? VK_ACCESS_SHADER_READ_BIT : 0;
+        to_gen.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        to_gen.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_gen.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        to_gen.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_gen.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_gen.image = target_img;
+        to_gen.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd,
+                             is_internal ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_gen);
+    }
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, optical_flow_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, optical_flow_layout_, 0, 1, &ds, 0, nullptr);
+
+    const float pc[6] = {
+        1.0f / static_cast<float>(dst_w),
+        1.0f / static_cast<float>(dst_h),
+        1.0f / static_cast<float>(std::max<uint32_t>(1u, periph_w_ > 0 ? periph_w_ : canvas_width_)),
+        1.0f / static_cast<float>(std::max<uint32_t>(1u, periph_h_ > 0 ? periph_h_ : canvas_height_)),
+        4.0f,
+        0.030f,
+    };
+    vkCmdPushConstants(cmd, optical_flow_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(cmd, (dst_w + 7) / 8, (dst_h + 7) / 8, 1);
+
+    if (!is_internal && target_img != VK_NULL_HANDLE) {
+        VkImageMemoryBarrier to_color{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        to_color.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        to_color.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        to_color.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        to_color.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        to_color.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_color.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_color.image = target_img;
+        to_color.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_color);
+    } else {
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+    }
 }
 
 void Presenter::Shutdown() {
@@ -1987,6 +2240,7 @@ void Presenter::Shutdown() {
     if (query_pool_ != VK_NULL_HANDLE) { vkDestroyQueryPool(device_, query_pool_, nullptr); query_pool_ = VK_NULL_HANDLE; }
     timestamps_ok_ = false;
     logged_query_fail_ = false;
+    DestroyOpticalFlowResources();
     if (pipeline_focus_layer_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_layer_, nullptr); pipeline_focus_layer_ = VK_NULL_HANDLE; }
     if (pipeline_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_, nullptr); pipeline_focus_ = VK_NULL_HANDLE; }
     if (pipeline_periph_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_periph_, nullptr); pipeline_periph_ = VK_NULL_HANDLE; }
@@ -2600,23 +2854,36 @@ void Presenter::UpdateHud(const HudStats& s) {
     snprintf(val, sizeof(val), "%d Hz", tgt_fps);
     draw_right(kR_R, 46, val, kWhite);
 
-    draw_text_scaled(kR_X, 72, "M-ABR", kLabel, 2);
+    draw_text_scaled(kR_X, 67, "M-ABR", kLabel, 2);
     if (!s.has_pc_stats) {
-        draw_right(kR_R, 72, "--", kMuted);
+        draw_right(kR_R, 67, "--", kMuted);
     } else if (!s.motion_abr) {
-        draw_right(kR_R, 72, "OFF", kMuted);
+        draw_right(kR_R, 67, "OFF", kMuted);
     } else if (s.motion_pct < 98) {
         snprintf(val, sizeof(val), "%d%%", s.motion_pct);
-        draw_right(kR_R, 72, val, kMag);
+        draw_right(kR_R, 67, val, kMag);
     } else {
-        draw_right(kR_R, 72, "100%", kCyan);
+        draw_right(kR_R, 67, "100%", kCyan);
     }
 
-    draw_text_scaled(kR_X, 98, "EYE TRK", kLabel, 2);
-    draw_right(kR_R, 98, s.eye_tracking ? "ACTIVE" : "OFF", s.eye_tracking ? kGood : kMuted);
+    draw_text_scaled(kR_X, 88, "EYE TRK", kLabel, 2);
+    draw_right(kR_R, 88, s.eye_tracking ? "ACTIVE" : "OFF", s.eye_tracking ? kGood : kMuted);
 
-    draw_text_scaled(kR_X, 124, "CHROMA", kLabel, 2);
-    draw_right(kR_R, 124, s.chroma_444 ? "4:4:4" : "4:2:0", s.chroma_444 ? kMag : kCyan);
+    draw_text_scaled(kR_X, 109, "CHROMA", kLabel, 2);
+    draw_right(kR_R, 109, s.chroma_444 ? "4:4:4" : "4:2:0", s.chroma_444 ? kMag : kCyan);
+
+    draw_text_scaled(kR_X, 130, "M-REPR", kLabel, 2);
+    if (!s.has_pc_stats && !s.reproj_active) {
+        draw_right(kR_R, 130, "--", kMuted);
+    } else if (s.reproj_mode == 2) {
+        draw_right(kR_R, 130, "ON", kMag);
+    } else if (s.reproj_mode == 1) {
+        draw_right(kR_R, 130, s.reproj_active ? "AUTO:ON" : "AUTO:OFF", s.reproj_active ? kWarn : kCyan);
+    } else if (s.reproj_active) {
+        draw_right(kR_R, 130, "ON", kMag);
+    } else {
+        draw_right(kR_R, 130, "OFF", kMuted);
+    }
 
     // Bottom-right 10x4 cyan/magenta dot-matrix spectrum + GPU/version readout
     const double rate_norm = s.has_pc_stats && s.bitrate_mbps > 0.0

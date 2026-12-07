@@ -35,6 +35,7 @@ struct HudRuntimeInputs {
     double pose_rtt_mean_ms = 0.0;
     double lead_mean_ms = -1.0;
     double rx_span_mean_ms = 0.0;
+    bool reproj_active = false;
 };
 
 // Coordinates HUD overlay visibility, streamer STAT ingestion, and throttled 250 ms raster updates.

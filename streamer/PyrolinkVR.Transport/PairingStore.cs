@@ -13,7 +13,8 @@ public sealed record ApprovedDeviceRecord(
     string Name,
     string FingerprintHex,
     DateTimeOffset FirstApprovedUtc,
-    DateTimeOffset LastSeenUtc);
+    DateTimeOffset LastSeenUtc,
+    string? PublicKeyBase64 = null);
 
 /// <summary>
 /// Thread-safe JSON persistence for approved headsets (<c>%LOCALAPPDATA%\PyrolinkVR\approved_devices.json</c>).
@@ -55,6 +56,39 @@ public sealed class PairingStore
         return Convert.ToHexString(hash[..8]);
     }
 
+    public static string ComputeDeviceId(ReadOnlySpan<byte> ed25519PublicKey)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(ed25519PublicKey, hash);
+        return Convert.ToBase64String(hash);
+    }
+
+    public bool TryGetApprovedPublicKey(string deviceIdBase64, out byte[] publicKey)
+    {
+        publicKey = [];
+        if (string.IsNullOrWhiteSpace(deviceIdBase64)) return false;
+        lock (_lock)
+        {
+            if (!_records.TryGetValue(deviceIdBase64, out var record) ||
+                string.IsNullOrWhiteSpace(record.PublicKeyBase64))
+            {
+                return false;
+            }
+
+            try
+            {
+                var decoded = Convert.FromBase64String(record.PublicKeyBase64);
+                if (decoded.Length != 32) return false;
+                publicKey = decoded;
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+    }
+
     public bool IsApproved(ReadOnlySpan<byte> deviceId)
     {
         if (deviceId.Length != DiscoveryMessage.DeviceIdSize) return false;
@@ -88,6 +122,26 @@ public sealed class PairingStore
                 ? prev with { Name = cleanName, LastSeenUtc = now }
                 : new ApprovedDeviceRecord(b64, cleanName, fp, now, now);
             _records[b64] = record;
+            SaveLocked();
+            return record;
+        }
+    }
+
+    public ApprovedDeviceRecord Approve(string deviceIdBase64, string name, ReadOnlySpan<byte> ed25519PublicKey)
+    {
+        if (ed25519PublicKey.Length != 32)
+            throw new ArgumentException("ed25519PublicKey must be 32 bytes", nameof(ed25519PublicKey));
+        var fp = FormatFingerprintHex(ed25519PublicKey);
+        var pubB64 = Convert.ToBase64String(ed25519PublicKey);
+        var now = DateTimeOffset.UtcNow;
+        var cleanName = string.IsNullOrWhiteSpace(name) ? "Unknown Headset" : name.Trim();
+
+        lock (_lock)
+        {
+            var record = _records.TryGetValue(deviceIdBase64, out var prev)
+                ? prev with { Name = cleanName, LastSeenUtc = now, PublicKeyBase64 = pubB64 }
+                : new ApprovedDeviceRecord(deviceIdBase64, cleanName, fp, now, now, pubB64);
+            _records[deviceIdBase64] = record;
             SaveLocked();
             return record;
         }

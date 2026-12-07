@@ -68,8 +68,35 @@ jobs:
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
           echo "draft=$draft" >> "$GITHUB_OUTPUT"
 
-  windows:
+  verify:
+    name: Verify Tests Before Release
     needs: verify-tag
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Verify Vendor Integrity & Workflow Flags
+        shell: pwsh
+        run: |
+          ./scripts/check-vendor-integrity.ps1
+          ./scripts/check-workflow-cli-flags.ps1
+
+      - name: Run C# Test Suite
+        run: dotnet test PyrolinkVR.sln --configuration Release --filter "Category!=RequiresGpu"
+
+      - name: Run Native C++ Tests
+        shell: pwsh
+        run: ./scripts/run-native-tests.ps1
+
+  windows:
+    needs: [verify-tag, verify]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -111,7 +138,7 @@ jobs:
           if-no-files-found: error
 
   linux:
-    needs: verify-tag
+    needs: [verify-tag, verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -157,7 +184,7 @@ jobs:
           if-no-files-found: error
 
   android:
-    needs: verify-tag
+    needs: [verify-tag, verify]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

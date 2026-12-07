@@ -75,6 +75,23 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeSetFloorConfig(JNIEnv*, jobject,
 }
 
 JNIEXPORT void JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeSetIdentityKeyPath(JNIEnv* env, jobject, jstring jpath) {
+    if (!jpath) return;
+    const char* raw = env->GetStringUTFChars(jpath, nullptr);
+    if (!raw) return;
+    std::string path(raw);
+    env->ReleaseStringUTFChars(jpath, raw);
+    if (!g_engine) g_engine = std::make_unique<pyrolinkvr::ClientEngine>();
+    g_engine->SetIdentityKeyPath(path);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeSetTurnOffAnimation(JNIEnv*, jobject, jboolean off) {
+    if (!g_engine) g_engine = std::make_unique<pyrolinkvr::ClientEngine>();
+    g_engine->SetTurnOffAnimation(off == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeSetWifiStats(JNIEnv*, jobject,
                                                            jint freqMhz, jint linkSpeedMbps) {
     if (g_engine) g_engine->SetWifiStats((int)freqMhz, (int)linkSpeedMbps);
