@@ -2807,8 +2807,9 @@ public sealed class BringUpStreamer : IDisposable
                 var wirePayload = _wire.PayloadSize;
                 var periphTotalBytesBudget = Math.Max(1, periphCap * 2);
                 var periphEstData = Math.Max(1, (periphTotalBytesBudget + wirePayload - 1) / wirePayload);
-                var periphEstTotal = frameFecGroupSize >= 2
-                    ? periphEstData + (periphEstData + frameFecGroupSize - 1) / frameFecGroupSize
+                var periphFecGroupCopy = StreamerScheduling.ComputeViewFecGroupSize(frameFecGroupSize, isFocusView: false);
+                var periphEstTotal = periphFecGroupCopy >= 2
+                    ? periphEstData + (periphEstData + periphFecGroupCopy - 1) / periphFecGroupCopy
                     : periphEstData;
                 var focusTotalBytesBudget = Math.Max(1, focusCap * 2);
                 var focusEstData = Math.Max(1, (focusTotalBytesBudget + wirePayload - 1) / wirePayload);
@@ -2838,7 +2839,7 @@ public sealed class BringUpStreamer : IDisposable
                 _vfPeriphCap = periphCap;
                 _vfWireFrame = wireFrameIndex;
                 _vfFocusFec = focusFecGroupCopy;
-                _vfPeriphFec = StreamerScheduling.ComputeViewFecGroupSize(frameFecGroupSize, isFocusView: false);
+                _vfPeriphFec = periphFecGroupCopy;
                 _vfRemPaceTicks = remainingFramePaceTicks;
                 _vfRemDgrams = remainingFrameDatagrams;
                 _vfSubmitStart = encodeStart;

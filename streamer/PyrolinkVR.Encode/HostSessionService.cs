@@ -799,7 +799,7 @@ public sealed class HostSessionService : IDisposable
                     ? "  path        GPU (BGRA upload + GPU colour convert + GPU encode)"
                     : "  path        CPU fallback (BGRA -> NV12 on CPU)");
 
-                RunStreamingLoop(streamer, handshake, options, codedWidth, codedHeight, layout, clientKey, ref clientDevice, stageLabel, config.Continuous, ct);
+                RunStreamingLoop(streamer, handshake, options, codedWidth, codedHeight, layout, clientKey, ref clientDevice, stageLabel, config.Continuous, config.AutoApprovePairing, ct);
                 lock (_stateLock) _activeStreamer = null;
                 consecutiveFaults = 0;
 
@@ -954,6 +954,7 @@ public sealed class HostSessionService : IDisposable
         ref ClientDeviceHint? knownDevice,
         string stageLabel,
         bool continuous,
+        bool autoApprovePairing,
         CancellationToken ct)
     {
         using var fineTimer = FramePacer.RequestFineTimer();
@@ -1017,8 +1018,24 @@ public sealed class HostSessionService : IDisposable
         {
         while (!ct.IsCancellationRequested)
         {
-            while (handshake.TryPollClientHello(out var nextClient, out var nextKey, out _, out _, out _, out var nextDev))
+            while (handshake.TryPollClientHello(out var nextClient, out var nextKey, out _, out _, out _, out var nextDev, out var nextIdentity))
             {
+                if (!autoApprovePairing)
+                {
+                    if (nextIdentity is null)
+                    {
+                        EmitLog($"  handshake   rejected unauthenticated reconnect ClientHello from {nextClient} (missing IDN1 identity trailer)");
+                        continue;
+                    }
+                    bool approved = _activePairingStore is not null
+                        && _activePairingStore.TryGetApprovedPublicKey(nextIdentity.Value.DeviceIdBase64, out var pinnedKey)
+                        && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(pinnedKey, nextIdentity.Value.Ed25519PublicKey);
+                    if (!approved)
+                    {
+                        EmitLog($"  handshake   rejected unapproved reconnect headset from {nextClient} (fp={nextIdentity.Value.FingerprintHex})");
+                        continue;
+                    }
+                }
                 lastClientActivityTick = Stopwatch.GetTimestamp();
                 var curSplit = streamer.CurrentViewSplit;
                 var fxPct = (byte)Math.Round(curSplit.FocusSectionX * 100);
@@ -1036,7 +1053,8 @@ public sealed class HostSessionService : IDisposable
                 {
                     handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
                         fxPct, fyPct, ppPct, fmPct, options.Chroma444,
-                        message => EmitLog($"  {message}"));
+                        message => EmitLog($"  {message}"),
+                        options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer);
                     var resumedPayloadSize = handshake.LastClientSupportsMaxPayload
                         ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;

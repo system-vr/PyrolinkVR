@@ -159,6 +159,7 @@ public class GpuEncodeTests
             using var canvas = GpuCanvas.Upload(device, Width, Height, luma, chroma);
 
             var lumaBack = canvas.LumaPlane.ReadBack();
+            Assert.NotNull(canvas.ChromaPlane);
             var chromaBack = canvas.ChromaPlane.ReadBack();
 
             _output.WriteLine($"luma readback: {lumaBack.Length} bytes, first 8 = {string.Join(", ", lumaBack.Take(8))}");

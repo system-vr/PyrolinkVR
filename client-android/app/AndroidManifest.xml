@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.pyrolinkvr.client"
-    android:versionCode="99"
-    android:versionName="0.99">
+    android:versionCode="100"
+    android:versionName="0.100">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />
 
@@ -30,6 +30,8 @@
          disabled until controllers are physically detected, which made unattended testing
          impossible. Declared optional: the app uses controllers when present. -->
     <uses-feature android:name="oculus.software.handtracking" android:required="false" />
+    <uses-feature android:name="oculus.software.eye_tracking" android:required="false" />
+    <uses-feature android:name="oculus.software.face_tracking" android:required="false" />
     <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
 
     <!-- Android 14 package visibility: the loader discovers the runtime through the

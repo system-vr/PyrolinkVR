@@ -1,0 +1,63 @@
+# Fix null payload buffer-view crash on linear-texture fallback, validate 4K rowPitch, and add PYROWAVE_DISABLE_LINEAR_PAYLOAD=1
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+index 9ae9cd7..03c331e 100644
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -7,6 +7,7 @@
+ #include "math.hpp"
+ #include "pyrowave_common.hpp"
+ #include <algorithm>
++#include <cstdlib>
+ 
+ namespace PyroWave
+ {
+@@ -1109,6 +1110,13 @@ void Decoder::Impl::check_linear_texture_support()
+ 	if (!use_readonly_texel_buffer)
+ 		return;
+ 
++	const char *disable_linear = std::getenv("PYROWAVE_DISABLE_LINEAR_PAYLOAD");
++	if (disable_linear && std::atoi(disable_linear) != 0)
++	{
++		LOGI("Disabling aliased linear payload textures (PYROWAVE_DISABLE_LINEAR_PAYLOAD=1); using texel buffers.\n");
++		return;
++	}
++
+ 	// Texel buffers hit LS path on at least Mali, and most likely they hit slow paths on most mobile IHVs.
+ 	// Try to promote to linear 2D images instead if we can get away with it.
+ 	// Texture sampling performance is what mobile IHVs tend to optimize for.
+@@ -1162,8 +1170,34 @@ void Decoder::Impl::check_linear_texture_support()
+ 		}
+ 	}
+ 
+-	if (payload_r8_image && payload_r16_image && payload_r32_image)
++	auto has_tight_4k_layout = [&](const ImageHandle &img) -> bool {
++		if (!img)
++			return false;
++		VkImageSubresource subresource{};
++		subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++		subresource.mipLevel = 0;
++		subresource.arrayLayer = 0;
++		VkSubresourceLayout layout{};
++		device->get_device_table().vkGetImageSubresourceLayout(
++			device->get_device(), img->get_image(), &subresource, &layout);
++		return layout.offset == 0 && layout.rowPitch == 4096;
++	};
++
++	if (has_tight_4k_layout(payload_r8_image) &&
++	    has_tight_4k_layout(payload_r16_image) &&
++	    has_tight_4k_layout(payload_r32_image))
++	{
+ 		LOGI("Using linear textures instead of texel buffers.\n");
++	}
++	else
++	{
++		LOGW("Aliased linear payload images unsupported or non-4K-pitched; falling back to texel buffers.\n");
++		payload_r8_image.reset();
++		payload_r16_image.reset();
++		payload_r32_image.reset();
++		// Reset payload_data so upload_payload() allocates it cleanly AND creates payload_u8/u16/u32_view.
++		payload_data.reset();
++	}
+ }
+ 
+ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma_, bool fragment_path_, bool legall53_)

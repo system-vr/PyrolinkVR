@@ -56,7 +56,7 @@ void LogXrResult(const char* what, XrResult r) {
 // space_generation is incremented whenever the runtime moves the reference space, so the
 // caller can discard poses recorded in the old space.
 bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& ready,
-                bool& focused, uint64_t& space_generation) {
+                bool& focused, uint64_t& space_generation, float* current_refresh_hz_out = nullptr) {
     while (true) {
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
         XrResult r = xrPollEvent(instance, &event);
@@ -123,6 +123,11 @@ bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& rea
             auto* dr = reinterpret_cast<XrEventDataDisplayRefreshRateChangedFB*>(&event);
             CLOG("display refresh rate changed: %.1f -> %.1f Hz",
                  dr->fromDisplayRefreshRate, dr->toDisplayRefreshRate);
+            if (current_refresh_hz_out && std::isfinite(dr->toDisplayRefreshRate) &&
+                dr->toDisplayRefreshRate >= 59.0f &&
+                dr->toDisplayRefreshRate <= 145.0f) {
+                *current_refresh_hz_out = dr->toDisplayRefreshRate;
+            }
         }
     }
     return true;
@@ -487,69 +492,206 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     vk_device_extensions_.clear();
     has_vk_fdm_ = false;
     has_nonsub_fdm_ = false;
-    bool dev_has_fdm_ext = false;
+
+    VkPhysicalDeviceProperties phys_props{};
+    vkGetPhysicalDeviceProperties(physical_, &phys_props);
+    const bool is_vk12 = phys_props.apiVersion >= VK_API_VERSION_1_2;
+    const bool is_vk13 = phys_props.apiVersion >= VK_API_VERSION_1_3;
+
+    std::vector<VkExtensionProperties> dev_exts;
     uint32_t dev_ext_count = 0;
     if (vkEnumerateDeviceExtensionProperties(physical_, nullptr, &dev_ext_count, nullptr) == VK_SUCCESS && dev_ext_count > 0) {
-        std::vector<VkExtensionProperties> dev_exts(dev_ext_count);
-        if (vkEnumerateDeviceExtensionProperties(physical_, nullptr, &dev_ext_count, dev_exts.data()) == VK_SUCCESS) {
-            for (uint32_t i = 0; i < dev_ext_count; i++) {
-                if (strcmp(dev_exts[i].extensionName, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME) == 0) {
-                    dev_has_fdm_ext = true;
-                    break;
-                }
-            }
+        dev_exts.resize(dev_ext_count);
+        if (vkEnumerateDeviceExtensionProperties(physical_, nullptr, &dev_ext_count, dev_exts.data()) != VK_SUCCESS) {
+            dev_exts.clear();
+        }
+    }
+    auto has_dev_ext = [&](const char* name) -> bool {
+        for (const auto& e : dev_exts) {
+            if (strcmp(e.extensionName, name) == 0) return true;
+        }
+        return false;
+    };
+    auto add_dev_ext = [&](const char* name) {
+        for (const char* existing : vk_device_extensions_) {
+            if (strcmp(existing, name) == 0) return;
+        }
+        vk_device_extensions_.push_back(name);
+    };
+
+    const bool has_8bit_ext = has_dev_ext(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+    const bool has_fp16_ext = has_dev_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    const bool has_timeline_ext = has_dev_ext(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    const bool has_driver_props_ext = has_dev_ext(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
+    const bool has_sync2_ext = has_dev_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    const bool has_subgroup_ext = has_dev_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+    const bool dev_has_fdm_ext = has_dev_ext(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+
+    // Query supported features using a spec-compliant pNext chain for Vulkan 1.1 vs 1.2/1.3.
+    VkPhysicalDeviceFeatures2 supported_features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features supported_vk11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features supported_vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features supported_vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDevice16BitStorageFeatures supported_16bit{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    VkPhysicalDevice8BitStorageFeaturesKHR supported_8bit{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR};
+    VkPhysicalDeviceShaderFloat16Int8FeaturesKHR supported_fp16_int8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR supported_timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
+    VkPhysicalDeviceSynchronization2FeaturesKHR supported_sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT supported_subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceFragmentDensityMapFeaturesEXT supported_fdm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+
+    void** query_tail = &supported_features2.pNext;
+    auto chain_query = [&](auto& s) {
+        s.pNext = nullptr;
+        *query_tail = &s;
+        query_tail = &s.pNext;
+    };
+    if (is_vk12) {
+        chain_query(supported_vk11);
+        chain_query(supported_vk12);
+    } else {
+        chain_query(supported_16bit);
+        if (has_8bit_ext) chain_query(supported_8bit);
+        if (has_fp16_ext) chain_query(supported_fp16_int8);
+        if (has_timeline_ext) chain_query(supported_timeline);
+    }
+    if (is_vk13) {
+        chain_query(supported_vk13);
+    } else {
+        if (has_subgroup_ext) chain_query(supported_subgroup);
+        if (has_sync2_ext) chain_query(supported_sync2);
+    }
+    if (dev_has_fdm_ext) {
+        chain_query(supported_fdm);
+    }
+    vkGetPhysicalDeviceFeatures2(physical_, &supported_features2);
+
+    VkPhysicalDeviceDriverProperties driver_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceVulkan13Properties vk13_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceSubgroupSizeControlPropertiesEXT subgroup_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    void** props_tail = &props2.pNext;
+    auto chain_props = [&](auto& s) {
+        s.pNext = nullptr;
+        *props_tail = &s;
+        props_tail = &s.pNext;
+    };
+    if (is_vk12 || has_driver_props_ext) chain_props(driver_props);
+    if (is_vk13) chain_props(vk13_props);
+    else if (has_subgroup_ext) chain_props(subgroup_props);
+    vkGetPhysicalDeviceProperties2(physical_, &props2);
+
+    const VkBool32 can_int16 = supported_features2.features.shaderInt16;
+    const VkBool32 can_storage16 = is_vk12 ? supported_vk11.storageBuffer16BitAccess : supported_16bit.storageBuffer16BitAccess;
+    const VkBool32 can_storage8 = is_vk12 ? supported_vk12.storageBuffer8BitAccess : (has_8bit_ext ? supported_8bit.storageBuffer8BitAccess : VK_FALSE);
+    const VkBool32 can_fp16 = is_vk12 ? supported_vk12.shaderFloat16 : (has_fp16_ext ? supported_fp16_int8.shaderFloat16 : VK_FALSE);
+    const VkBool32 can_timeline = is_vk12 ? supported_vk12.timelineSemaphore : (has_timeline_ext ? supported_timeline.timelineSemaphore : VK_FALSE);
+    const VkBool32 can_sync2 = is_vk13 ? supported_vk13.synchronization2 : (has_sync2_ext ? supported_sync2.synchronization2 : VK_FALSE);
+    const VkBool32 can_subgroup_ctrl = is_vk13 ? supported_vk13.subgroupSizeControl : (has_subgroup_ext ? supported_subgroup.subgroupSizeControl : VK_FALSE);
+    const VkBool32 can_full_subgroups = is_vk13 ? supported_vk13.computeFullSubgroups : (has_subgroup_ext ? supported_subgroup.computeFullSubgroups : VK_FALSE);
+    const VkBool32 can_fdm = dev_has_fdm_ext ? supported_fdm.fragmentDensityMap : VK_FALSE;
+    const VkBool32 can_fdm_nonsub = dev_has_fdm_ext ? supported_fdm.fragmentDensityMapNonSubsampledImages : VK_FALSE;
+
+    const uint32_t min_sg = is_vk13 ? vk13_props.minSubgroupSize : subgroup_props.minSubgroupSize;
+    const uint32_t max_sg = is_vk13 ? vk13_props.maxSubgroupSize : subgroup_props.maxSubgroupSize;
+    const uint32_t sg_stages = is_vk13 ? (uint32_t)vk13_props.requiredSubgroupSizeStages : (uint32_t)subgroup_props.requiredSubgroupSizeStages;
+    CLOG("features (vk %u.%u.%u): shaderInt16=%d storageBuffer8BitAccess=%d storageBuffer16BitAccess=%d shaderFloat16=%d timeline=%d sync2=%d subgroupSizeControl=%d computeFullSubgroups=%d fdm=%d fdm_nonsub=%d",
+         VK_VERSION_MAJOR(phys_props.apiVersion), VK_VERSION_MINOR(phys_props.apiVersion), VK_VERSION_PATCH(phys_props.apiVersion),
+         (int)can_int16, (int)can_storage8, (int)can_storage16, (int)can_fp16, (int)can_timeline, (int)can_sync2,
+         (int)can_subgroup_ctrl, (int)can_full_subgroups, (int)can_fdm, (int)can_fdm_nonsub);
+    CLOG("gpu: driver=%d (%s) subgroup=[%u,%u] stages=0x%x maxTexelBuf=%u",
+         (int)driver_props.driverID, driver_props.driverName,
+         min_sg, max_sg, sg_stages, phys_props.limits.maxTexelBufferElements);
+
+    // Fail early with a clear diagnostic only if neither 8-bit SSBO nor PyroWave's texel-buffer fallback is viable.
+    if (!can_storage8 && phys_props.limits.maxTexelBufferElements < (16u << 20)) {
+        error = "Vulkan GPU lacks storageBuffer8BitAccess and maxTexelBufferElements < 16M";
+        CLOG("%s", error.c_str());
+        return false;
+    }
+
+    // Build enabled feature chain in member structs (must outlive device for Granite/PyroWave).
+    // Preserve all queried features while NEVER forcing an unsupported feature to VK_TRUE.
+    vk_features2_ = supported_features2;
+    vk_features2_.pNext = nullptr;
+    vk11_features_ = supported_vk11;
+    vk11_features_.pNext = nullptr;
+    vk12_features_ = supported_vk12;
+    vk12_features_.pNext = nullptr;
+    vk13_features_ = supported_vk13;
+    vk13_features_.pNext = nullptr;
+    vk_16bit_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    vk_8bit_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR};
+    vk_fp16_int8_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};
+    vk_timeline_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR};
+    vk_sync2_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
+    vk_subgroup_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
+    vk_fdm_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+
+    void** enable_tail = &vk_features2_.pNext;
+    auto chain_enable = [&](auto& s) {
+        s.pNext = nullptr;
+        *enable_tail = &s;
+        enable_tail = &s.pNext;
+    };
+
+    if (is_vk12) {
+        chain_enable(vk11_features_);
+        chain_enable(vk12_features_);
+    } else {
+        if (has_driver_props_ext) {
+            add_dev_ext(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
+        }
+        vk_16bit_features_.storageBuffer16BitAccess = can_storage16;
+        chain_enable(vk_16bit_features_);
+        if (can_storage8 && has_8bit_ext) {
+            add_dev_ext(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+            vk_8bit_features_.storageBuffer8BitAccess = VK_TRUE;
+            chain_enable(vk_8bit_features_);
+        }
+        if (can_fp16 && has_fp16_ext) {
+            add_dev_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+            vk_fp16_int8_features_.shaderFloat16 = VK_TRUE;
+            chain_enable(vk_fp16_int8_features_);
+        }
+        if (can_timeline && has_timeline_ext) {
+            add_dev_ext(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+            vk_timeline_features_.timelineSemaphore = VK_TRUE;
+            chain_enable(vk_timeline_features_);
         }
     }
 
-    vk11_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
-    vk12_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    vk13_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    vk_fdm_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
-    vk_features2_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    vk_features2_.pNext = &vk11_features_;
-    vk11_features_.pNext = &vk12_features_;
-    vk12_features_.pNext = &vk13_features_;
-    if (dev_has_fdm_ext) {
-        vk13_features_.pNext = &vk_fdm_features_;
+    if (is_vk13) {
+        chain_enable(vk13_features_);
+    } else {
+        if (has_subgroup_ext && (can_subgroup_ctrl || can_full_subgroups)) {
+            add_dev_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+            vk_subgroup_features_.subgroupSizeControl = can_subgroup_ctrl;
+            vk_subgroup_features_.computeFullSubgroups = can_full_subgroups;
+            chain_enable(vk_subgroup_features_);
+        }
+        if (has_sync2_ext && can_sync2) {
+            add_dev_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+            vk_sync2_features_.synchronization2 = VK_TRUE;
+            chain_enable(vk_sync2_features_);
+        }
     }
-    vkGetPhysicalDeviceFeatures2(physical_, &vk_features2_);
-    VkPhysicalDeviceDriverProperties driver_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-    VkPhysicalDeviceVulkan13Properties vk13_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
-    vk13_props.pNext = &driver_props;
-    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    props2.pNext = &vk13_props;
-    vkGetPhysicalDeviceProperties2(physical_, &props2);
-    CLOG("features: shaderInt16=%d storageBuffer8BitAccess=%d storageBuffer16BitAccess=%d shaderFloat16=%d subgroupSizeControl=%d computeFullSubgroups=%d fdm=%d fdm_nonsub=%d",
-         (int)vk_features2_.features.shaderInt16, (int)vk12_features_.storageBuffer8BitAccess,
-         (int)vk11_features_.storageBuffer16BitAccess, (int)vk12_features_.shaderFloat16,
-         (int)vk13_features_.subgroupSizeControl, (int)vk13_features_.computeFullSubgroups,
-         (int)vk_fdm_features_.fragmentDensityMap,
-         (int)vk_fdm_features_.fragmentDensityMapNonSubsampledImages);
-    CLOG("gpu: driver=%d (%s) subgroup=[%u,%u] stages=0x%x",
-         (int)driver_props.driverID, driver_props.driverName,
-         vk13_props.minSubgroupSize, vk13_props.maxSubgroupSize,
-         (unsigned)vk13_props.requiredSubgroupSizeStages);
-    // Request what the codec needs; keep the rest the device already supports.
-    vk_features2_.features.shaderInt16 = VK_TRUE;
-    vk12_features_.storageBuffer8BitAccess = VK_TRUE;
-    vk13_features_.subgroupSizeControl = VK_TRUE;
 
-    if (traits_.allow_fdm_foveation && dev_has_fdm_ext && vk_fdm_features_.fragmentDensityMap == VK_TRUE &&
+    if (traits_.allow_fdm_foveation && dev_has_fdm_ext && can_fdm == VK_TRUE &&
         has_fb_foveation_ && has_fb_foveation_config_ && has_fb_foveation_vulkan_ && has_fb_swapchain_update_) {
         vk_fdm_features_.fragmentDensityMap = VK_TRUE;
         vk_fdm_features_.fragmentDensityMapDynamic = VK_FALSE;
         vk_fdm_features_.fragmentDensityMapNonSubsampledImages = VK_FALSE;
-        vk_device_extensions_.push_back(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+        add_dev_ext(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+        chain_enable(vk_fdm_features_);
         has_vk_fdm_ = true;
-    } else if (dev_has_fdm_ext && vk_fdm_features_.fragmentDensityMap == VK_TRUE &&
-               vk_fdm_features_.fragmentDensityMapNonSubsampledImages == VK_TRUE) {
+    } else if (dev_has_fdm_ext && can_fdm == VK_TRUE && can_fdm_nonsub == VK_TRUE) {
         vk_fdm_features_.fragmentDensityMap = VK_TRUE;
         vk_fdm_features_.fragmentDensityMapDynamic = VK_FALSE;
         vk_fdm_features_.fragmentDensityMapNonSubsampledImages = VK_TRUE;
-        vk_device_extensions_.push_back(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+        add_dev_ext(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+        chain_enable(vk_fdm_features_);
         has_nonsub_fdm_ = true;
-    } else {
-        vk13_features_.pNext = nullptr;
     }
 
     vk_queue_info_ = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1088,7 +1230,7 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
 
     const int64_t wait_start = NowNs();
 
-    if (!PumpEvents(instance_, session_, running_, session_ready_, session_focused_, space_generation_)) {
+    if (!PumpEvents(instance_, session_, running_, session_ready_, session_focused_, space_generation_, &current_refresh_hz_)) {
         if (!logged_pump_fail_) { CLOG("WaitForFrame: PumpEvents reported session lost"); logged_pump_fail_ = true; }
         return false;
     }

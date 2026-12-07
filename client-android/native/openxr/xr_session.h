@@ -368,6 +368,12 @@ private:
         VkPhysicalDeviceVulkan11Features vk11_features_{};
         VkPhysicalDeviceVulkan12Features vk12_features_{};
         VkPhysicalDeviceVulkan13Features vk13_features_{};
+        VkPhysicalDevice16BitStorageFeatures vk_16bit_features_{};
+        VkPhysicalDevice8BitStorageFeaturesKHR vk_8bit_features_{};
+        VkPhysicalDeviceShaderFloat16Int8FeaturesKHR vk_fp16_int8_features_{};
+        VkPhysicalDeviceTimelineSemaphoreFeaturesKHR vk_timeline_features_{};
+        VkPhysicalDeviceSynchronization2FeaturesKHR vk_sync2_features_{};
+        VkPhysicalDeviceSubgroupSizeControlFeaturesEXT vk_subgroup_features_{};
         VkPhysicalDeviceFragmentDensityMapFeaturesEXT vk_fdm_features_{};
         std::vector<const char*> vk_device_extensions_;
 

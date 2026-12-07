@@ -398,44 +398,37 @@ public sealed class TrackingReceiver
         }
         if (header.Channel != Channel.Tracking) return false;
 
-        // Compact 360-byte Face & Eye packet ('PLFE') sent alongside PoseFrame when headset sensors are active.
-        if (payloadLength >= 360 &&
-            System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(0, 4)) == 0x45464C50u)
+        // Coalesced PoseFrame + 360-byte PLFE bundle ('PLTK') halving uplink Wi-Fi TXOPs.
+        ReadOnlySpan<byte> posePayload;
+        if (payloadLength >= 6 + 360 &&
+            System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(0, 4)) == 0x4B544C50u)
         {
-            var p = _payload.AsSpan(0, 360);
-            var ver = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(p.Slice(4, 2));
-            if (ver != 1) return false;
-            var flags = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(p.Slice(6, 2));
-            var poseId = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(p.Slice(8, 8));
-            static float F(ReadOnlySpan<byte> s, int off) =>
-                System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(s.Slice(off, 4));
-            lock (SyncRoot)
+            var poseLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(_payload.AsSpan(4, 2));
+            if (poseLen == 0 || 6 + poseLen + 360 > payloadLength)
             {
-                var rawCopy = _faceEyeRawBuffers[_faceEyeWriteSlot];
-                _faceEyeWriteSlot = (_faceEyeWriteSlot + 1) % _faceEyeRawBuffers.Length;
-                p.CopyTo(rawCopy);
-                var fe = new FaceEyeState(
-                    poseId, flags,
-                    F(p, 16), F(p, 20), F(p, 24), F(p, 28),
-                    F(p, 32), F(p, 36), F(p, 40), F(p, 44),
-                    F(p, 48), F(p, 52), F(p, 56), F(p, 60),
-                    F(p, 64), F(p, 68), F(p, 72), F(p, 76),
-                    rawCopy,
-                    pcRecvTimeUs);
-                if (!_latestFaceEye.HasValue || poseId >= _latestFaceEye.Value.PoseId)
-                    _latestFaceEye = fe;
-                _received++;
+                lock (SyncRoot) _rejected++;
+                return false;
             }
-            return true;
+            TryApplyFaceEye(_payload.AsSpan(6 + poseLen, 360), pcRecvTimeUs, countReceived: false);
+            posePayload = _payload.AsSpan(6, poseLen);
+        }
+        else if (payloadLength >= 360 &&
+                 System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(0, 4)) == 0x45464C50u)
+        {
+            // Standalone 360-byte Face & Eye packet ('PLFE') from legacy/fallback clients.
+            return TryApplyFaceEye(_payload.AsSpan(0, 360), pcRecvTimeUs, countReceived: true);
+        }
+        else
+        {
+            if (payloadLength <= 0)
+            {
+                lock (SyncRoot) _rejected++;
+                return false;
+            }
+            posePayload = _payload.AsSpan(0, payloadLength);
         }
 
-        if (payloadLength <= 0)
-        {
-            lock (SyncRoot) _rejected++;
-            return false;
-        }
-        var posePayload = _payload.AsSpan(0, payloadLength);
-        var scratch = AcquirePoseScratch(payloadLength);
+        var scratch = AcquirePoseScratch(posePayload.Length);
         if (!TryParseCore(posePayload, pcRecvTimeUs, _parsedSamples, _parsedControllers, _parsedSeen, scratch))
         {
             lock (SyncRoot) _rejected++;
@@ -488,6 +481,37 @@ public sealed class TrackingReceiver
             if (applied) _received++; else _rejected++;
         }
         return applied;
+    }
+
+    private bool TryApplyFaceEye(ReadOnlySpan<byte> p, long pcRecvTimeUs, bool countReceived)
+    {
+        if (p.Length < 360 ||
+            System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(p.Slice(0, 4)) != 0x45464C50u)
+            return false;
+        var ver = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(p.Slice(4, 2));
+        if (ver != 1) return false;
+        var flags = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(p.Slice(6, 2));
+        var poseId = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(p.Slice(8, 8));
+        static float F(ReadOnlySpan<byte> s, int off) =>
+            System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(s.Slice(off, 4));
+        lock (SyncRoot)
+        {
+            var rawCopy = _faceEyeRawBuffers[_faceEyeWriteSlot];
+            _faceEyeWriteSlot = (_faceEyeWriteSlot + 1) % _faceEyeRawBuffers.Length;
+            p.Slice(0, 360).CopyTo(rawCopy);
+            var fe = new FaceEyeState(
+                poseId, flags,
+                F(p, 16), F(p, 20), F(p, 24), F(p, 28),
+                F(p, 32), F(p, 36), F(p, 40), F(p, 44),
+                F(p, 48), F(p, 52), F(p, 56), F(p, 60),
+                F(p, 64), F(p, 68), F(p, 72), F(p, 76),
+                rawCopy,
+                pcRecvTimeUs);
+            if (!_latestFaceEye.HasValue || poseId >= _latestFaceEye.Value.PoseId)
+                _latestFaceEye = fe;
+            if (countReceived) _received++;
+        }
+        return true;
     }
 
     private byte[] AcquirePoseScratch(int length)

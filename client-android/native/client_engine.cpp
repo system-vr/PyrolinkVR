@@ -432,15 +432,23 @@ void ClientEngine::ResetStreamSessionState() {
 void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_port, bool auto_connect) {
     std::string error;
     if (!xr_.CreateInstanceAndSystem(application_vm_, application_activity_, error)) {
-        SetError("XrInstance: " + error); return;
+        lobby_.ExitLobby();
+        SetError("XrInstance: " + error);
+        return;
     }
     CLOG("XrInstance + system ok");
     if (!xr_.CreateVulkanDevice(error)) {
-        SetError("XrVulkanDevice: " + error); xr_.Shutdown(); return;
+        lobby_.ExitLobby();
+        SetError("XrVulkanDevice: " + error);
+        xr_.Shutdown();
+        return;
     }
     CLOG("XrVulkanDevice ok");
     if (!xr_.InitSession(error)) {
-        SetError("XrSession: " + error); xr_.Shutdown(); return;
+        lobby_.ExitLobby();
+        SetError("XrSession: " + error);
+        xr_.Shutdown();
+        return;
     }
     CLOG("XrSession init ok");
     if (req_refresh_hz_ > 0) {
@@ -2782,14 +2790,14 @@ void ClientEngine::SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_
         gaze.orientation[3] = gaze_pose.orientation.w;
         gaze.valid = true;
     }
-    tracking_.Send(sample, &hands[0], &hands[1], have_gaze ? &gaze : nullptr);
-    // Only send the 360-byte PLFE packet once per display period (BeginFrame): face blendshapes
-    // refresh once per frame, and mid-pose eye gaze travels in PoseFrame above without resending
-    // stale BeginFrame PLFE gaze or wasting ~70-110 KB/s of duplicate airtime.
+    // Coalesce PoseFrame + 360-byte PLFE into a single Channel::Tracking datagram once per display
+    // period (BeginFrame) to halve uplink Wi-Fi TXOPs; mid-pose eye gaze travels in PoseFrame alone.
     if (send_face_eye && xr_.face_eye().AnyValid()) {
         FaceEyeSample fe = xr_.face_eye();
         fe.pose_id = sample.pose_id;
-        tracking_.SendFaceEye(fe);
+        tracking_.SendWithFaceEye(sample, &hands[0], &hands[1], have_gaze ? &gaze : nullptr, &fe);
+    } else {
+        tracking_.Send(sample, &hands[0], &hands[1], have_gaze ? &gaze : nullptr);
     }
 
     if (!logged_tracking_) {

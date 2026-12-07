@@ -297,8 +297,11 @@ public sealed class PacedUdpSender : IDisposable
                         }
                     }
 
-                    // Bound per-wake catch-up bursts so brief scheduler jitter drains smoothly
-                    // instead of dumping dozens of packets back-to-back onto the Wi-Fi link.
+                    // Coalesce paced sends into Wi-Fi A-MPDU-friendly micro-bursts (up to 8 packets ≈ 11.5 KB,
+                    // or 4 packets on small paced sets) when _sendBatch is available so Windows USO coalesces
+                    // datagrams cleanly, while capping catch-up bursts at 12 packets.
+                    const int MinBatchBurstLarge = 8;
+                    const int MinBatchBurstSmall = 4;
                     const int MaxCatchUpBurst = 12;
                     var burstEnd = i + 1;
                     if (paceTicks <= 0)
@@ -307,6 +310,10 @@ public sealed class PacedUdpSender : IDisposable
                     }
                     else
                     {
+                        var minBurst = _sendBatch is not null
+                            ? (pacedCount >= 48 ? MinBatchBurstLarge : MinBatchBurstSmall)
+                            : 1;
+                        burstEnd = Math.Min(count, i + minBurst);
                         var burstCap = Math.Min(count, i + MaxCatchUpBurst);
                         while (burstEnd < burstCap && sendStart + (paceTicks * (burstEnd - pacedOrigin)) / pacedCount <= now)
                             burstEnd++;

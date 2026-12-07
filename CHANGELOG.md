@@ -4,6 +4,22 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.100
+
+Quest Pro (`Adreno 650` / Vulkan 1.1) compatibility, network latency & bandwidth optimizations, and reconnect security hardening.
+
+- **Quest Pro (`Adreno 650` / Vulkan `1.1.295`) compatibility:**
+  - Branched OpenXR Vulkan feature queries and `pNext` device-creation chains cleanly for Vulkan 1.1 vs. 1.2/1.3 in `xr_session.cpp`, enabling KHR/EXT device extensions (`VK_KHR_driver_properties`, `VK_KHR_shader_float16_int8`, `VK_KHR_timeline_semaphore`, `VK_KHR_synchronization2`, `VK_EXT_subgroup_size_control`) and never forcing unsupported `storageBuffer8BitAccess=1`.
+  - Added `vkWaitSemaphoresKHR` fallback in `presenter.cpp` for Vulkan 1.1 timeline semaphores, added optional `oculus.software.eye_tracking` and `oculus.software.face_tracking` manifest features, and fixed `ClientEngine::EngineMainLoop` + `VrActivity` startup failure handling so fatal init errors toast and exit immediately instead of hanging in a black void.
+  - Added `0022-fix-linear-payload-fallback.patch` in `pyrowave_decoder.cpp` to validate 4K linear-texture `rowPitch`, reset `payload_data` on fallback to avoid null buffer-view `SIGSEGV`, and support `PYROWAVE_DISABLE_LINEAR_PAYLOAD=1`.
+- **Network latency & bandwidth optimizations:**
+  - **Focus-Only ULP FEC:** Keeps `5:1` burst FEC on focus views (`2, 3`) while running peripheral views (`0, 1`) parity-free during isolated-loss intervals (`10:1` base), cutting FEC wire overhead by ~70% and raising payload headroom.
+  - **Burst-Coalesced Micro-Pacing:** Coalesces paced peripheral sends in `PacedUdpSender` into 4–8 packet A-MPDU/USO-friendly micro-bursts.
+  - **Coalesced Tracking + Face/Eye Uplink (`PLTK`):** Packs `PoseFrame` + `360 B` `PLFE` into a single `Channel.Tracking` datagram within `kSafePayloadSize`, halving uplink Wi-Fi TXOPs while remaining backward-compatible.
+- **Security & stability:**
+  - Enforced `IDN1` identity verification + `PairingStore` approval on active-stream reconnects (`ResumeClient`) in `HostSessionService.cs` and preserved `CompositorFilter`, `ClientLumaSharpen`, and `SmoothJitterBuffer` flags across reconnects.
+  - Added safe `NativeBridge.setTurnOffAnimation` wrapper, updated `current_refresh_hz_` on `XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB`, and skipped unused offscreen Vortex target allocation in black-void mode.
+
 ## 0.99
 
 Motion Reprojection (`REPR`), Steam Frame (`Valve Lepton`) compatibility, in-VR pairing prompt, and black-void lobby mode.

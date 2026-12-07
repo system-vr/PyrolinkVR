@@ -751,7 +751,7 @@ bool VortexRenderer::RecordEye(uint32_t eye, VkImage eye_image, uint32_t width, 
                                const OverlayQuad* overlays, uint32_t overlay_count,
                                bool black_void) {
     if (!recording_ || eye_image == VK_NULL_HANDLE) return false;
-    if (!EnsureOffscreenTarget(slot_, eye, width, height)) return false;
+    if (!black_void && !EnsureOffscreenTarget(slot_, eye, width, height)) return false;
 
     VkFramebuffer fb = VK_NULL_HANDLE;
     auto it = targets_.find(eye_image);

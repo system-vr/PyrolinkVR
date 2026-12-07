@@ -141,6 +141,11 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
 
     wait_semaphores_fn_ = reinterpret_cast<PFN_vkWaitSemaphores>(
         vkGetDeviceProcAddr(device_, "vkWaitSemaphores"));
+    if (!wait_semaphores_fn_) {
+        // Vulkan 1.1 devices (e.g., Quest Pro Adreno 650) expose timeline semaphore wait via KHR.
+        wait_semaphores_fn_ = reinterpret_cast<PFN_vkWaitSemaphores>(
+            vkGetDeviceProcAddr(device_, "vkWaitSemaphoresKHR"));
+    }
     if (wait_semaphores_fn_) {
         VkSemaphoreTypeCreateInfo tci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
         tci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;

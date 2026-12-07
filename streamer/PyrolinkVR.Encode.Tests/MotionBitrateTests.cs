@@ -186,8 +186,12 @@ public class MotionBitrateTests
         Assert.Equal(0, StreamerScheduling.ComputeViewFecGroupSize(0, isFocusView: false));
         Assert.Equal(PyrolinkVR.Transport.DatagramCodec.BurstFecGroupSize,
             StreamerScheduling.ComputeViewFecGroupSize(PyrolinkVR.Transport.DatagramCodec.DefaultFecGroupSize, isFocusView: true));
-        Assert.Equal(PyrolinkVR.Transport.DatagramCodec.DefaultFecGroupSize,
+        Assert.Equal(0,
             StreamerScheduling.ComputeViewFecGroupSize(PyrolinkVR.Transport.DatagramCodec.DefaultFecGroupSize, isFocusView: false));
+        Assert.Equal(PyrolinkVR.Transport.DatagramCodec.BurstFecGroupSize,
+            StreamerScheduling.ComputeViewFecGroupSize(PyrolinkVR.Transport.DatagramCodec.BurstFecGroupSize, isFocusView: true));
+        Assert.Equal(PyrolinkVR.Transport.DatagramCodec.DefaultFecGroupSize,
+            StreamerScheduling.ComputeViewFecGroupSize(PyrolinkVR.Transport.DatagramCodec.BurstFecGroupSize, isFocusView: false));
 
         var (fx, fy) = StreamerScheduling.ComputeOpticsDerivedFocusSection(-0.85f, 0.85f, 0.80f, -0.80f);
         Assert.InRange(fx, 0.20, 0.45);
@@ -197,10 +201,10 @@ public class MotionBitrateTests
         Assert.False(StreamerScheduling.ShouldEnableFocusChroma444(true, 280.0));
         Assert.False(StreamerScheduling.ShouldEnableFocusChroma444(false, 500.0));
 
-        // Honest FEC headroom scales with actual view-aware/burst parity + 64B header factor.
+        // Honest FEC headroom scales with ULP focus-only/burst parity + 64B header factor.
         Assert.InRange(StreamerScheduling.ComputeFecWireHeadroom(0), 0.94, 0.97);
-        Assert.InRange(StreamerScheduling.ComputeFecWireHeadroom(10), 0.84, 0.88);
-        Assert.InRange(StreamerScheduling.ComputeFecWireHeadroom(5), 0.76, 0.80);
+        Assert.InRange(StreamerScheduling.ComputeFecWireHeadroom(10), 0.90, 0.94);
+        Assert.InRange(StreamerScheduling.ComputeFecWireHeadroom(5), 0.84, 0.88);
 
         // Decode-saturation latch escalates up to 3 steps and clears only after sustained clean hold.
         int steps = 0;

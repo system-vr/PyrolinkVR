@@ -48,9 +48,6 @@ class VrActivity : Activity() {
 
     private fun readLaunchConfig(): LaunchConfig {
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val turnOffAnimation = prefs.getBoolean(KEY_TURN_OFF_ANIMATION, false)
-        NativeBridge.ensureLoaded(this)
-        NativeBridge.nativeSetTurnOffAnimation(turnOffAnimation)
         val host = intent?.getStringExtra(EXTRA_HOST)?.takeIf { it.isNotEmpty() }
             ?: prefs.getString(KEY_HOST, DEFAULT_HOST)
             ?: DEFAULT_HOST
@@ -197,6 +194,15 @@ class VrActivity : Activity() {
                     (autoConnectMode && summary.startsWith("disconnected", ignoreCase = true))
                 )
                 if (terminalState && (autoConnectMode || !inLobby)) {
+                    if (summary.startsWith("ERROR", ignoreCase = true)) {
+                        val errMsg = NativeBridge.lastError().ifBlank { summary.removePrefix("ERROR:").trim() }
+                        android.util.Log.e("pyrolinkvr", "Fatal startup/session error: $errMsg")
+                        android.widget.Toast.makeText(
+                            applicationContext,
+                            "PyrolinkVR failed to start: $errMsg",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
                     handler.removeCallbacks(this)
                     if (started) {
                         started = false
@@ -247,8 +253,9 @@ class VrActivity : Activity() {
         autoConnectMode = cfg.autoConnect
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val turnOffAnimation = prefs.getBoolean(KEY_TURN_OFF_ANIMATION, false)
-        NativeBridge.ensureLoaded(this)
-        NativeBridge.nativeSetTurnOffAnimation(turnOffAnimation)
+        if (NativeBridge.ensureLoaded(this)) {
+            NativeBridge.setTurnOffAnimation(turnOffAnimation)
+        }
         val isYvr = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".lowercase().let {
             it.contains("yvr") || it.contains("pfd") || it.contains("dream")
         }
@@ -263,7 +270,7 @@ class VrActivity : Activity() {
             initialTurnOffAnimation = turnOffAnimation,
             onTurnOffAnimationChanged = { off ->
                 prefs.edit().putBoolean(KEY_TURN_OFF_ANIMATION, off).apply()
-                NativeBridge.nativeSetTurnOffAnimation(off)
+                NativeBridge.setTurnOffAnimation(off)
             },
             onConnect = { host, resH, hz, floorCm ->
                 prefs.edit()

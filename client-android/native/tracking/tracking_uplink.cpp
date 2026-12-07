@@ -234,6 +234,69 @@ bool TrackingUplink::SendFaceEye(const FaceEyeSample& sample) {
     sent_++;
     return true;
 }
+
+bool TrackingUplink::SendWithFaceEye(const HeadSample& sample, const ControllerSample* left,
+                                     const ControllerSample* right, const GazeSample* gaze,
+                                     const FaceEyeSample* face_eye) {
+    if (!face_eye || !face_eye->AnyValid()) {
+        return Send(sample, left, right, gaze);
+    }
+    if (sock_ < 0 || keys_ == nullptr || !sample.valid) return false;
+
+    uint8_t pose_buf[900];
+    const size_t pose_len = EncodePoseFrame(sample, left, right, pose_buf, sizeof(pose_buf), gaze);
+    if (pose_len == 0) {
+        return Send(sample, left, right, gaze);
+    }
+
+    constexpr size_t kBundleHdr = 6; // 'P','L','T','K' + uint16_t pose_len
+    const size_t total_len = kBundleHdr + pose_len + kFaceEyeWireSize;
+    if (total_len > kSafePayloadSize) {
+        // Fallback to separate packets if the safe MTU payload cap would be exceeded.
+        const bool ok = Send(sample, left, right, gaze);
+        SendFaceEye(*face_eye);
+        return ok;
+    }
+
+    uint8_t payload[kSafePayloadSize];
+    payload[0] = 'P';
+    payload[1] = 'L';
+    payload[2] = 'T';
+    payload[3] = 'K';
+    payload[4] = static_cast<uint8_t>(pose_len & 0xFFu);
+    payload[5] = static_cast<uint8_t>((pose_len >> 8) & 0xFFu);
+    std::memcpy(payload + kBundleHdr, pose_buf, pose_len);
+    EncodeFaceEyePacket(*face_eye, payload + kBundleHdr + pose_len, kFaceEyeWireSize);
+
+    DatagramHeader header;
+    header.version = kProtocolVersion;
+    header.channel = Channel::Tracking;
+    header.session_id = kSessionId;
+    header.sequence = sequence_++;
+    header.frame_index = (uint32_t)sample.pose_id;
+    header.fragment_index = 0;
+    header.fragment_count = 1;
+    header.view_index = 0;
+
+    uint8_t datagram[kDatagramHeaderSize + kSafePayloadSize + kTagSize];
+    header.WriteTo(datagram);
+    ProtectDatagram(*keys_, header, payload, total_len, datagram + kDatagramHeaderSize);
+    const size_t wire_len = kDatagramHeaderSize + total_len + kTagSize;
+
+    sockaddr_in peer_copy{};
+    {
+        std::lock_guard<std::mutex> lock(peer_mutex_);
+        peer_copy = peer_;
+    }
+    const ssize_t n = sendto(sock_, datagram, wire_len, MSG_DONTWAIT,
+                             (const sockaddr*)&peer_copy, sizeof(peer_copy));
+    if (n != (ssize_t)wire_len) {
+        failed_++;
+        return false;
+    }
+    sent_++;
+    return true;
+}
 #endif // !_WIN32
 
 size_t EncodeFaceEyePacket(const FaceEyeSample& sample, uint8_t* out, size_t out_capacity) {

@@ -70,6 +70,14 @@ object NativeBridge {
     external fun nativeSetIdentityKeyPath(path: String)
     external fun nativeSetTurnOffAnimation(off: Boolean)
 
+    fun setTurnOffAnimation(off: Boolean) {
+        if (!loaded) return
+        try {
+            nativeSetTurnOffAnimation(off)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
     private const val TAG = "pyrolinkvr"
     private const val DEFAULT_PORT = 40221
 

@@ -202,25 +202,31 @@ public static class StreamerScheduling
     }
 
     /// <summary>
-    /// View-aware FEC: when FEC is active, protects high-acuity focus views at BurstFecGroupSize (5:1)
-    /// while peripheral views use the adaptive group size (10:1 clean / 5:1 burst). When clean intervals
-    /// turn FEC off (0), both classes run parity-free.
+    /// Unequal Loss Protection (ULP) FEC:
+    /// - baseGroupSize == 0 (clean link): parity-free for all views.
+    /// - baseGroupSize > BurstFecGroupSize (isolated loss, e.g. 10:1): protect focus views at 5:1,
+    ///   keep peripheral views parity-free (0) to save ~70% of FEC bandwidth and lower rx_span.
+    /// - baseGroupSize <= BurstFecGroupSize (severe burst loss, 5:1): protect focus at 5:1 and
+    ///   peripheral at DefaultFecGroupSize (10:1).
     /// </summary>
     public static int ComputeViewFecGroupSize(int baseGroupSize, bool isFocusView)
     {
         if (baseGroupSize <= 0) return 0;
-        return isFocusView ? DatagramCodec.BurstFecGroupSize : baseGroupSize;
+        if (isFocusView) return DatagramCodec.BurstFecGroupSize;
+        return baseGroupSize <= DatagramCodec.BurstFecGroupSize
+            ? DatagramCodec.DefaultFecGroupSize
+            : 0;
     }
 
     /// <summary>
     /// Wire-to-payload headroom factor accounting for 64 B per-datagram headers (4.4%) and
-    /// active view-aware FEC parity (0% off, ~12.5% clean mixed 5:1/10:1, ~20% burst 5:1).
+    /// active ULP FEC parity (0% off, ~4% focus-only 5:1, ~12.5% burst mixed 5:1/10:1).
     /// </summary>
     public static double ComputeFecWireHeadroom(int fecGroupSize)
     {
         if (fecGroupSize <= 0) return 0.956;
-        if (fecGroupSize <= DatagramCodec.BurstFecGroupSize) return 0.78;
-        return 0.86;
+        if (fecGroupSize <= DatagramCodec.BurstFecGroupSize) return 0.86;
+        return 0.92;
     }
 
     public static long ComputePaceTicks(int packetCount, int targetFps)

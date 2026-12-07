@@ -152,6 +152,11 @@ public:
     bool Send(const HeadSample& sample, const ControllerSample* left = nullptr,
               const ControllerSample* right = nullptr, const GazeSample* gaze = nullptr);
     bool SendFaceEye(const FaceEyeSample& sample);
+    // Coalesces PoseFrame + 360-byte PLFE into a single Channel::Tracking datagram ('PLTK')
+    // when face_eye is non-null and valid, halving uplink Wi-Fi TXOPs.
+    bool SendWithFaceEye(const HeadSample& sample, const ControllerSample* left,
+                         const ControllerSample* right, const GazeSample* gaze,
+                         const FaceEyeSample* face_eye);
 
     uint64_t sent() const { return sent_; }
     uint64_t failed() const { return failed_; }

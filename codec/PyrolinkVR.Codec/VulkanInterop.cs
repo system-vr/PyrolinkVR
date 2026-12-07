@@ -239,7 +239,9 @@ internal static unsafe class Vulkan
     {
         public ulong Size;
         public uint Flags;
+#pragma warning disable CS0169
         private readonly uint _padding;
+#pragma warning restore CS0169
     }
 
     /// <summary>Mirrors <c>VkPhysicalDeviceMemoryProperties</c> (array sizes are spec maxima).</summary>
