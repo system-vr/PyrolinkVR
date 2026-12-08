@@ -3,17 +3,25 @@
 #include "tracking/tracking_uplink.h"
 #include "log.h"
 
+#ifdef __ANDROID__
 #include <android/log.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #include <cmath>
 #include <cstring>
 #include <algorithm>
 #include <array>
+#include <chrono>
 
 #define LOG_TAG "PyrolinkXR"
+#ifdef __ANDROID__
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#else
+#define LOGI(...) CLOG(__VA_ARGS__)
+#define LOGE(...) CLOG(__VA_ARGS__)
+#endif
 
 namespace pyrolinkvr {
 namespace {
@@ -56,7 +64,8 @@ void LogXrResult(const char* what, XrResult r) {
 // space_generation is incremented whenever the runtime moves the reference space, so the
 // caller can discard poses recorded in the old space.
 bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& ready,
-                bool& focused, uint64_t& space_generation, float* current_refresh_hz_out = nullptr) {
+                bool& focused, uint64_t& space_generation, float* current_refresh_hz_out = nullptr,
+                bool* interaction_profile_changed_out = nullptr) {
     while (true) {
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
         XrResult r = xrPollEvent(instance, &event);
@@ -119,6 +128,10 @@ bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& rea
         } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
             running = false;
             return false;
+        } else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            if (interaction_profile_changed_out) {
+                *interaction_profile_changed_out = true;
+            }
         } else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {
             auto* dr = reinterpret_cast<XrEventDataDisplayRefreshRateChangedFB*>(&event);
             CLOG("display refresh rate changed: %.1f -> %.1f Hz",
@@ -139,6 +152,7 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
                                                std::string& error) {
     CLOG("CreateInstanceAndSystem begin (vm=%p activity=%p)", application_vm, application_activity);
 
+#ifdef __ANDROID__
     // --- initialise the Android loader ---
     // The YVR loader needs xrInitializeLoaderKHR with the app's JavaVM + context before
     // any other OpenXR call; without it, runtime discovery fails (INITIALIZATION_FAILED).
@@ -166,6 +180,13 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
         XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME,
         XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
     };
+#else
+    (void)application_vm;
+    (void)application_activity;
+    std::vector<const char*> extensions = {
+        XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME,
+    };
+#endif
 
     // LOCAL_FLOOR gives an origin on the floor. Plain LOCAL puts the origin at the head's
     // starting position, so the reported height is ~0 and SteamVR places the player below
@@ -183,6 +204,7 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
     has_vk_fdm_ = false;
     has_foveation_fdm_ = false;
     has_convert_timespec_ = false;
+    has_valve_frame_controller_ = false;
     tracker_caps_ = XrTrackerCaps{};
     uint32_t ext_count = 0;
     if (xrEnumerateInstanceExtensionProperties(nullptr, 0, &ext_count, nullptr) == XR_SUCCESS && ext_count > 0) {
@@ -193,8 +215,10 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
                     has_local_floor_ = true;
                 } else if (strcmp(props[i].extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) == 0) {
                     has_perf_settings_ = true;
+#ifdef __ANDROID__
                 } else if (strcmp(props[i].extensionName, XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME) == 0) {
                     has_thread_settings_ = true;
+#endif
                 } else if (strcmp(props[i].extensionName, XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME) == 0) {
                     has_layer_settings_ = true;
                 } else if (strcmp(props[i].extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0) {
@@ -211,6 +235,8 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
                     has_fb_space_warp_ = true;
                 } else if (strcmp(props[i].extensionName, XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME) == 0) {
                     has_convert_timespec_ = true;
+                } else if (strcmp(props[i].extensionName, XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME) == 0) {
+                    has_valve_frame_controller_ = true;
                 } else if (strcmp(props[i].extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0) {
                     tracker_caps_.has_eye_gaze = true;
                 } else if (strcmp(props[i].extensionName, XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME) == 0) {
@@ -240,9 +266,11 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
         extensions.push_back(XR_FB_SPACE_WARP_EXTENSION_NAME);
         CLOG("XR_FB_space_warp available");
     }
+#ifdef __ANDROID__
     if (has_thread_settings_) {
         extensions.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
     }
+#endif
     if (has_layer_settings_) {
         extensions.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
         layer_flags_.store(
@@ -269,6 +297,10 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
     if (has_convert_timespec_) {
         extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
     }
+    if (has_valve_frame_controller_) {
+        extensions.push_back(XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
+        CLOG("OpenXR: enabling %s", XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME);
+    }
     if (tracker_caps_.has_eye_gaze) extensions.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
     if (tracker_caps_.has_fb_eye_social) extensions.push_back(XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME);
     if (tracker_caps_.has_fb_face2) extensions.push_back(XR_FB_FACE_TRACKING2_EXTENSION_NAME);
@@ -277,7 +309,11 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
     if (tracker_caps_.has_htc_facial) extensions.push_back(XR_HTC_FACIAL_TRACKING_EXTENSION_NAME);
 
     XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};
+#ifdef __ANDROID__
     ici.next = &android_info;
+#else
+    ici.next = nullptr;
+#endif
     ici.enabledExtensionCount = (uint32_t)extensions.size();
     ici.enabledExtensionNames = extensions.data();
     strncpy(ici.applicationInfo.applicationName, "PyrolinkVR", XR_MAX_APPLICATION_NAME_SIZE);
@@ -794,6 +830,7 @@ bool XrSessionManager::InitSession(std::string& error) {
             CLOG("XR_EXT_performance_settings: CPU SUSTAINED_HIGH, GPU BOOST");
         }
     }
+#ifdef __ANDROID__
     if (has_thread_settings_) {
         if (xrGetInstanceProcAddr(instance_, "xrSetAndroidApplicationThreadKHR",
                                   reinterpret_cast<PFN_xrVoidFunction*>(&set_thread_fn_)) == XR_SUCCESS && set_thread_fn_) {
@@ -801,6 +838,7 @@ bool XrSessionManager::InitSession(std::string& error) {
             CLOG("XR_KHR_android_thread_settings: registered render thread tid=%u", (unsigned)gettid());
         }
     }
+#endif
 
     // --- reference space ---
         // LOCAL_FLOOR first, then STAGE, then LOCAL. LOCAL_FLOOR is the runtime's floor-level
@@ -1241,14 +1279,16 @@ bool XrSessionManager::CreateSwapchains(std::string& error) {
 }
 
 bool XrSessionManager::CreateInputActions(std::string& error) {
-    return input_.Init(instance_, session_, traits_, tracker_caps_.supports_eye_gaze, error);
+    return input_.Init(instance_, session_, traits_, tracker_caps_.supports_eye_gaze,
+                       has_valve_frame_controller_, error);
 }
 
 void XrSessionManager::SyncActions() {
     input_.SyncActions();
-    if (traits_.active_interaction_profile.empty()) {
+    if (traits_.active_interaction_profile.empty() || interaction_profile_dirty_) {
+        interaction_profile_dirty_ = false;
         const std::string p = input_.QueryActiveInteractionProfile();
-        if (!p.empty()) {
+        if (!p.empty() && p != traits_.active_interaction_profile) {
             traits_.active_interaction_profile = p;
             CLOG("active interaction profile: %s", p.c_str());
         }
@@ -1261,7 +1301,8 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
 
     const int64_t wait_start = NowNs();
 
-    if (!PumpEvents(instance_, session_, running_, session_ready_, session_focused_, space_generation_, &current_refresh_hz_)) {
+    if (!PumpEvents(instance_, session_, running_, session_ready_, session_focused_, space_generation_,
+                    &current_refresh_hz_, &interaction_profile_dirty_)) {
         if (!logged_pump_fail_) { CLOG("WaitForFrame: PumpEvents reported session lost"); logged_pump_fail_ = true; }
         return false;
     }
@@ -1992,10 +2033,14 @@ bool XrSessionManager::EndFrame(bool rendered) {
 }
 
 void XrSessionManager::RegisterWorkerThread(uint32_t tid) {
+#ifdef __ANDROID__
     if (has_thread_settings_ && set_thread_fn_ && session_ != XR_NULL_HANDLE) {
         set_thread_fn_(session_, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, tid);
         CLOG("XR_KHR_android_thread_settings: registered worker thread tid=%u", (unsigned)tid);
     }
+#else
+    (void)tid;
+#endif
 }
 
 void XrSessionManager::Shutdown() {
@@ -2070,7 +2115,9 @@ void XrSessionManager::Shutdown() {
     physical_ = VK_NULL_HANDLE;
     queue_ = VK_NULL_HANDLE;
     system_id_ = XR_NULL_SYSTEM_ID;
+#ifdef __ANDROID__
     set_thread_fn_ = nullptr;
+#endif
     frame_open_ = false;
     session_ready_ = false;
     running_ = false;

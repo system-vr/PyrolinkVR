@@ -7,7 +7,9 @@
 
 #include <sys/resource.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 
 namespace pyrolinkvr {
@@ -266,9 +268,11 @@ void DecodeWorker::RunWorker() {
     if (setpriority(PRIO_PROCESS, 0, -4) != 0) {
         CLOG("decode_worker: setpriority(-4) failed: %s (%d)", std::strerror(errno), errno);
     }
+#ifdef __ANDROID__
     if (ops_.register_thread) {
         ops_.register_thread((uint32_t)gettid());
     }
+#endif
 
     uint32_t pre_focus_frame = UINT32_MAX;
     uint32_t pre_periph0_frame = UINT32_MAX;

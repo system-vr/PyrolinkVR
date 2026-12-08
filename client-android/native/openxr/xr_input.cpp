@@ -8,7 +8,7 @@
 namespace pyrolinkvr {
 
 bool XrInputManager::Init(XrInstance instance, XrSession session, const DeviceTraits& traits,
-                          bool supports_eye_gaze, std::string& error) {
+                          bool supports_eye_gaze, bool enable_valve_frame_controller, std::string& error) {
     instance_ = instance;
     session_ = session;
 
@@ -49,6 +49,17 @@ bool XrInputManager::Init(XrInstance instance, XrSession session, const DeviceTr
     if (!make_action(XR_ACTION_TYPE_FLOAT_INPUT, "squeeze", squeeze_action_)) return false;
     if (!make_action(XR_ACTION_TYPE_VECTOR2F_INPUT, "thumbstick", thumbstick_action_)) return false;
     if (!make_action(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", haptic_action_)) return false;
+
+    if (enable_valve_frame_controller) {
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_right_x", frame_right_x_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_right_y", frame_right_y_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_right_menu", frame_right_menu_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_bumper", frame_bumper_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_up", frame_dpad_up_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_down", frame_dpad_down_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_left", frame_dpad_left_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_right", frame_dpad_right_action_);
+    }
 
     for (int hand = 0; hand < 2; hand++) {
         XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
@@ -133,6 +144,68 @@ bool XrInputManager::Init(XrInstance instance, XrSession session, const DeviceTr
             r = xrSuggestInteractionProfileBindings(instance_, &suggested);
             CLOG("  bindings %s rung %d (%u paths): %d", profile, rung, (unsigned)bindings.size(), (int)r);
             if (r == XR_SUCCESS) break;
+        }
+    }
+
+    if (enable_valve_frame_controller) {
+        XrPath frame_profile = XR_NULL_PATH;
+        if (xrStringToPath(instance_, "/interaction_profiles/valve/frame_controller_valve", &frame_profile) == XR_SUCCESS) {
+            std::vector<XrActionSuggestedBinding> bindings;
+            auto bind = [&](XrAction action, const char* path_str) {
+                if (action == XR_NULL_HANDLE) return;
+                XrPath p = XR_NULL_PATH;
+                if (xrStringToPath(instance_, path_str, &p) == XR_SUCCESS) {
+                    bindings.push_back({action, p});
+                }
+            };
+            // Common poses & haptics (both hands)
+            bind(pose_action_,             "/user/hand/left/input/grip/pose");
+            bind(pose_action_,             "/user/hand/right/input/grip/pose");
+            bind(aim_action_,              "/user/hand/left/input/aim/pose");
+            bind(aim_action_,              "/user/hand/right/input/aim/pose");
+            bind(haptic_action_,           "/user/hand/left/output/haptic");
+            bind(haptic_action_,           "/user/hand/right/output/haptic");
+            // Analog controls & thumbsticks (both hands)
+            bind(trigger_action_,          "/user/hand/left/input/trigger/value");
+            bind(trigger_action_,          "/user/hand/right/input/trigger/value");
+            bind(select_action_,           "/user/hand/left/input/trigger/click");
+            bind(select_action_,           "/user/hand/right/input/trigger/click");
+            bind(trigger_touch_action_,    "/user/hand/left/input/trigger/touch");
+            bind(trigger_touch_action_,    "/user/hand/right/input/trigger/touch");
+            bind(squeeze_action_,          "/user/hand/left/input/squeeze/value");
+            bind(squeeze_action_,          "/user/hand/right/input/squeeze/value");
+            bind(thumbstick_action_,       "/user/hand/left/input/thumbstick");
+            bind(thumbstick_action_,       "/user/hand/right/input/thumbstick");
+            bind(thumbstick_click_action_, "/user/hand/left/input/thumbstick/click");
+            bind(thumbstick_click_action_, "/user/hand/right/input/thumbstick/click");
+            bind(thumbstick_touch_action_, "/user/hand/left/input/thumbstick/touch");
+            bind(thumbstick_touch_action_, "/user/hand/right/input/thumbstick/touch");
+            // Right hand: A, B, X, Y, Menu, Bumper
+            bind(primary_action_,          "/user/hand/right/input/a/click");
+            bind(secondary_action_,        "/user/hand/right/input/b/click");
+            bind(frame_right_x_action_,    "/user/hand/right/input/x/click");
+            bind(frame_right_y_action_,    "/user/hand/right/input/y/click");
+            bind(frame_right_menu_action_, "/user/hand/right/input/menu/click");
+            bind(frame_bumper_action_,     "/user/hand/right/input/bumper/click");
+            // Left hand: View (mapped to Menu), Bumper, D-Pad
+            bind(menu_action_,             "/user/hand/left/input/view/click");
+            bind(frame_bumper_action_,     "/user/hand/left/input/bumper/click");
+            bind(frame_dpad_up_action_,    "/user/hand/left/input/dpad_up/click");
+            bind(frame_dpad_down_action_,  "/user/hand/left/input/dpad_down/click");
+            bind(frame_dpad_left_action_,  "/user/hand/left/input/dpad_left/click");
+            bind(frame_dpad_right_action_, "/user/hand/left/input/dpad_right/click");
+
+            XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+            suggested.interactionProfile = frame_profile;
+            suggested.suggestedBindings = bindings.data();
+            suggested.countSuggestedBindings = (uint32_t)bindings.size();
+            XrResult fr = xrSuggestInteractionProfileBindings(instance_, &suggested);
+            if (XR_SUCCEEDED(fr)) {
+                CLOG("OpenXR: suggested bindings for /interaction_profiles/valve/frame_controller_valve (%u bindings)",
+                     (unsigned)bindings.size());
+            } else {
+                CLOG("OpenXR: frame_controller_valve binding suggestion failed (%d); falling back to Touch", (int)fr);
+            }
         }
     }
 
@@ -281,6 +354,37 @@ void XrInputManager::Read(XrSpace reference_space, XrSpace view_space, XrTime di
         read_float(trigger_action_, hand.trigger);
         read_float(squeeze_action_, hand.squeeze);
 
+        auto read_bool_flag = [&](XrAction action) -> bool {
+            if (action == XR_NULL_HANDLE) return false;
+            XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+            XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
+            info.action = action;
+            info.subactionPath = hand_paths_[h];
+            return xrGetActionStateBoolean(session_, &info, &state) == XR_SUCCESS &&
+                   state.isActive && state.currentState;
+        };
+        if (read_bool_flag(frame_bumper_action_) && hand.squeeze < 0.25f) {
+            hand.squeeze = 1.0f;
+        }
+        if (h == 0) {
+            if (read_bool_flag(frame_dpad_left_action_) || read_bool_flag(frame_dpad_down_action_)) {
+                hand.buttons |= kPrimaryClick;
+            }
+            if (read_bool_flag(frame_dpad_up_action_) || read_bool_flag(frame_dpad_right_action_)) {
+                hand.buttons |= kSecondaryClick;
+            }
+        } else {
+            if (read_bool_flag(frame_right_menu_action_)) {
+                hand.buttons |= kMenuClick;
+            }
+            if (read_bool_flag(frame_right_x_action_)) {
+                hands_[0].buttons |= kPrimaryClick;
+            }
+            if (read_bool_flag(frame_right_y_action_)) {
+                hands_[0].buttons |= kSecondaryClick;
+            }
+        }
+
         if (thumbstick_action_ != XR_NULL_HANDLE) {
             XrActionStateVector2f state{XR_TYPE_ACTION_STATE_VECTOR2F};
             XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
@@ -373,7 +477,10 @@ void XrInputManager::Shutdown() {
     pose_action_ = aim_action_ = select_action_ = primary_action_ = secondary_action_ =
         menu_action_ = system_action_ = thumbstick_click_action_ = thumbstick_touch_action_ =
         trigger_touch_action_ = trigger_action_ = squeeze_action_ = thumbstick_action_ =
-        haptic_action_ = XR_NULL_HANDLE;
+        haptic_action_ = frame_right_x_action_ = frame_right_y_action_ =
+        frame_right_menu_action_ = frame_bumper_action_ = frame_dpad_up_action_ =
+        frame_dpad_down_action_ = frame_dpad_left_action_ = frame_dpad_right_action_ =
+        XR_NULL_HANDLE;
     actions_attached_ = false;
     logged_sync_ = false;
     logged_hands_ = false;

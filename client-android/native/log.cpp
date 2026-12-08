@@ -1,7 +1,9 @@
 // File logger implementation. See log.h.
 #include "log.h"
 
+#ifdef __ANDROID__
 #include <android/log.h>
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstdarg>
@@ -129,6 +131,10 @@ void SetLogPath(const std::string& path) {
     g_session_start_offset = 0;
 #if !defined(_MSC_VER)
     if (!path.empty()) {
+#if defined(__linux__) && !defined(__ANDROID__)
+        std::string prev = path + ".previous";
+        std::rename(path.c_str(), prev.c_str());
+#endif
         ::setenv("PYROWAVE_LOG_FILE", path.c_str(), 1);
     }
     InstallCrashHandlers();
@@ -197,7 +203,11 @@ void LogLine(const char* fmt, ...) {
     vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
 
+#ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_INFO, "PyrolinkClient", "%s", buffer);
+#elif !defined(_MSC_VER)
+    std::fprintf(stderr, "[PyrolinkClient] %s\n", buffer);
+#endif
 
     // Timestamp prefix, matching the probe's MM-dd HH:mm:ss format.
     auto now = std::chrono::system_clock::now();

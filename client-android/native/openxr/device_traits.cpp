@@ -5,6 +5,9 @@
 
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
+#elif defined(__linux__)
+#include <dirent.h>
+#include <fstream>
 #endif
 
 namespace pyrolinkvr {
@@ -24,6 +27,55 @@ std::string GetAndroidProp(const char* name) {
     char buf[PROP_VALUE_MAX + 1] = {};
     const int len = __system_property_get(name, buf);
     return len > 0 ? std::string(buf, size_t(len)) : std::string();
+}
+#elif defined(__linux__)
+std::string ReadTrimmedFile(const char* path) {
+    std::ifstream f(path);
+    if (!f.is_open()) return {};
+    std::string line;
+    std::getline(f, line);
+    while (!line.empty() &&
+           (line.back() == '\n' || line.back() == '\r' || line.back() == '\0' || line.back() == ' ')) {
+        line.pop_back();
+    }
+    return line;
+}
+
+std::string DetectLinuxDeviceModel() {
+    std::string model = ReadTrimmedFile("/sys/firmware/devicetree/base/model");
+    if (!model.empty()) return model;
+    return ReadTrimmedFile("/sys/devices/virtual/dmi/id/product_name");
+}
+
+// Steam Frame exposes dual-eye modes in /sys/class/drm/*/modes prefixed with "2*",
+// e.g. "2*2160x2160_120" -> returns 2160. Returns 0 if not found.
+uint32_t ProbeSteamFrameDrmEyeWidth() {
+    DIR* dir = ::opendir("/sys/class/drm");
+    if (!dir) return 0;
+    uint32_t max_eye_width = 0;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        std::string modes_path = std::string("/sys/class/drm/") + ent->d_name + "/modes";
+        std::ifstream f(modes_path);
+        if (!f.is_open()) continue;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("2*", 0) == 0) {
+                const size_t x_pos = line.find('x', 2);
+                if (x_pos != std::string::npos && x_pos > 2) {
+                    try {
+                        uint32_t w = static_cast<uint32_t>(std::stoul(line.substr(2, x_pos - 2)));
+                        if (w >= 1024 && w <= 8192 && w > max_eye_width) {
+                            max_eye_width = w;
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+    }
+    ::closedir(dir);
+    return max_eye_width;
 }
 #endif
 
@@ -159,6 +211,7 @@ DeviceTraits DetectDeviceTraits(
     }
 
     const bool is_steam_frame = ContainsCI(manufacturer, "Valve") ||
+                                ContainsCI(model, "Valve") ||
                                 ContainsCI(model, "Lepton") ||
                                 ContainsCI(model, "Steam Frame") ||
                                 ContainsCI(model, "SteamFrame") ||
@@ -176,9 +229,19 @@ DeviceTraits DetectDeviceTraits(
         if (t.manufacturer.empty()) t.manufacturer = "Valve";
         if (t.model.empty()) t.model = "Steam Frame";
         t.allow_fdm_foveation = false;
-        t.allow_space_warp = false; // Disable XR_FB_space_warp until verified on Valve Lepton
+        t.allow_space_warp = false; // Disable XR_FB_space_warp until verified on Steam Frame
+        t.allow_meta_eye_tracked_foveation = false;
+        t.prefer_ext_eye_gaze = true;
+        t.prefer_valve_frame_controller = true;
         t.swapchain_floor_w = 2160;
         t.swapchain_floor_h = 2160;
+#if defined(__linux__) && !defined(__ANDROID__)
+        t.native_panel_eye_width = ProbeSteamFrameDrmEyeWidth();
+        if (t.native_panel_eye_width > 0) {
+            t.swapchain_floor_w = t.native_panel_eye_width;
+            t.swapchain_floor_h = t.native_panel_eye_width;
+        }
+#endif
         t.interaction_profiles = {
             "/interaction_profiles/oculus/touch_controller",
             "/interaction_profiles/khr/simple_controller",
@@ -208,6 +271,8 @@ DeviceTraits ReadLocalDeviceTraits(
         GetAndroidProp("pxr.vendorhw.product.model"),
         runtime_name,
         system_name);
+#elif defined(__linux__)
+    return DetectDeviceTraits("", DetectLinuxDeviceModel(), "", "", runtime_name, system_name);
 #else
     return DetectDeviceTraits("", "", "", "", runtime_name, system_name);
 #endif

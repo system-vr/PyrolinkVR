@@ -144,6 +144,7 @@ $sources = @(
     (Join-Path $native 'hud\hud_controller.cpp'),
     (Join-Path $native 'lobby\lobby_presenter.cpp'),
     (Join-Path $native 'net\feedback_sender.cpp'),
+    (Join-Path $native 'net\log_uploader.cpp'),
     (Join-Path $native 'decode\decode_worker.cpp'),
     (Join-Path $native 'client_engine.cpp'),
     (Join-Path $native 'jni\client_jni.cpp')

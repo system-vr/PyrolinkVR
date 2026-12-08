@@ -2,6 +2,7 @@
 // Procedural 48 kHz stereo cyberpunk "braindance" SFX generator fed into AudioPlayer
 // during OpenXR startup, connection vortex, and the white-flash lock-in transition.
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 

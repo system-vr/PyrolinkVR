@@ -267,3 +267,34 @@ jobs:
             exit 1
           fi
           echo "manifest version OK: $got_name (versionCode $got_code) == VERSION $expected"
+
+  steamframe-arm64:
+    name: Steam Frame Native Client (SteamRT4 ARM64)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk/arm64:4.0.20260805.254769
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build native Steam Frame client
+        run: bash scripts/build-client-frame.sh
+
+      - name: Smoke-test binary linkage
+        run: |
+          out="$(ldd build/steamframe-arm64/stage/bin/pyrolinkvr-frame)"
+          echo "$out"
+          if echo "$out" | grep -q "not found"; then
+            echo "::error::Missing shared library dependency in pyrolinkvr-frame"
+            exit 1
+          fi
+          if echo "$out" | grep -q "libsodium"; then
+            echo "::error::libsodium must be statically linked for SteamRT4 portability"
+            exit 1
+          fi
+
+      - name: Upload Steam Frame bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: pyrolinkvr-steamframe-arm64
+          path: build/pyrolinkvr-steamframe-arm64.zip

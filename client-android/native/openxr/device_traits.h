@@ -19,10 +19,14 @@ struct DeviceTraits {
     bool is_yvr_runtime = false;
     bool allow_fdm_foveation = true;
     bool allow_space_warp = true;
+    bool allow_meta_eye_tracked_foveation = true;
+    bool prefer_ext_eye_gaze = false;
+    bool prefer_valve_frame_controller = false;
     bool bind_simple_controller = true;
     bool prefer_stage_space = false;
     uint32_t swapchain_floor_w = 2560;
     uint32_t swapchain_floor_h = 2688;
+    uint32_t native_panel_eye_width = 0;
     std::vector<std::string> interaction_profiles;
 };
 

@@ -27,7 +27,7 @@ struct XrHandState {
 class XrInputManager {
 public:
     bool Init(XrInstance instance, XrSession session, const DeviceTraits& traits,
-              bool supports_eye_gaze, std::string& error);
+              bool supports_eye_gaze, bool enable_valve_frame_controller, std::string& error);
     void SyncActions();
     void Read(XrSpace reference_space, XrSpace view_space, XrTime display_time,
               float floor_height_offset, bool& have_gaze_out, XrPosef& gaze_pose_out,
@@ -58,6 +58,15 @@ private:
     XrAction squeeze_action_ = XR_NULL_HANDLE;
     XrAction thumbstick_action_ = XR_NULL_HANDLE;
     XrAction haptic_action_ = XR_NULL_HANDLE;
+    // Steam Frame asymmetric controller extras (optional, only bound when runtime exposes extension).
+    XrAction frame_right_x_action_ = XR_NULL_HANDLE;
+    XrAction frame_right_y_action_ = XR_NULL_HANDLE;
+    XrAction frame_right_menu_action_ = XR_NULL_HANDLE;
+    XrAction frame_bumper_action_ = XR_NULL_HANDLE;
+    XrAction frame_dpad_up_action_ = XR_NULL_HANDLE;
+    XrAction frame_dpad_down_action_ = XR_NULL_HANDLE;
+    XrAction frame_dpad_left_action_ = XR_NULL_HANDLE;
+    XrAction frame_dpad_right_action_ = XR_NULL_HANDLE;
     XrAction gaze_action_ = XR_NULL_HANDLE;
     XrSpace gaze_space_ = XR_NULL_HANDLE;
     XrSpace grip_spaces_[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};

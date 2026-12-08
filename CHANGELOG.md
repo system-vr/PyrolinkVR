@@ -4,6 +4,17 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.103
+
+Full **Valve Steam Frame** compatibility: native SteamOS ARM64 (`SteamRT4`) client, `XR_VALVE_frame_controller_interaction` bindings, and shared OpenXR/audio hardening.
+
+- **Native Steam Frame (`SteamRT4` ARM64) client (`client-linux/`):**
+  - Added a standalone native Linux VR client (`pyrolinkvr-frame`) sharing PyrolinkVR's Vulkan + OpenXR + PyroWave decode engine (`client-linux/CMakeLists.txt`, `scripts/build-client-frame.sh`, and `steamframe-arm64` CI job in `.github/workflows/ci.yml`).
+  - Added Linux platform shims: `libpulse-simple` stereo playback and mic capture (`audio_player_linux.cpp`, `audio_capturer_linux.cpp`), `/run/deckardcharger` battery & XDG path helpers (`platform_linux.cpp`), POSIX UDP `40210` LAN discovery (`lan_discovery.cpp`), `$XDG_CONFIG_HOME/pyrolinkvr/settings.ini` persistence (`linux_settings.cpp`), and a native `1280×800` RGBA8 VR lobby UI (`linux_lobby_ui.cpp`) with direct `~/Downloads` + `PLOG`/`PLOK` PC log upload.
+- **Shared OpenXR & Steam Frame hardware fixes:**
+  - Added `/interaction_profiles/valve/frame_controller_valve` OpenXR bindings in `xr_input.cpp` (with Oculus Touch fallback preserved) and `XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED` re-querying in `xr_session.cpp`.
+  - Added Linux devicetree/DRM `2*<W>x<H>` panel resolution probing in `device_traits.cpp`, disabled `XR_META_foveation_eye_tracked` on Steam Frame in favor of `XR_EXT_eye_gaze_interaction`, and made `AudioCapturer::Start()` non-fatal in `client_engine.cpp`.
+
 ## 0.102
 
 Steam Frame (`Valve Lepton`) FDM crash fix, native crash breadcrumbs, and direct VR-to-PC log upload.

@@ -4,13 +4,19 @@
 #pragma once
 
 #include <vulkan/vulkan.h>
+#ifdef __ANDROID__
 #include <jni.h>
+#endif
 #include <ctime>
 #include <openxr/openxr.h>
 #ifndef XR_USE_TIMESPEC
 #define XR_USE_TIMESPEC
 #endif
 #include <openxr/openxr_platform.h>
+
+#ifndef XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME
+#define XR_VALVE_FRAME_CONTROLLER_INTERACTION_EXTENSION_NAME "XR_VALVE_frame_controller_interaction"
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -164,6 +170,7 @@ public:
     void set_floor_target_cm(int cm) { floor_target_cm_ = cm; floor_calibrated_ = false; }
     void set_yvr_device_hint(bool is_yvr) { if (is_yvr) { yvr_hint_ = true; is_yvr_runtime_ = true; } }
     bool has_local_floor() const { return has_local_floor_; }
+    bool has_valve_frame_controller() const { return has_valve_frame_controller_; }
     const DeviceTraits& device_traits() const { return traits_; }
     void RefreshActiveInteractionProfile() {
         const std::string p = input_.QueryActiveInteractionProfile();
@@ -315,9 +322,13 @@ private:
     bool has_foveation_fdm_ = false;
     bool has_nonsub_fdm_ = false;
     bool has_convert_timespec_ = false;
+    bool has_valve_frame_controller_ = false;
+    bool interaction_profile_dirty_ = false;
 
     FaceEyeSample face_eye_{};
+#ifdef __ANDROID__
     PFN_xrSetAndroidApplicationThreadKHR set_thread_fn_ = nullptr;
+#endif
     PFN_xrConvertTimespecTimeToTimeKHR convert_timespec_to_time_ = nullptr;
     PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh_rates_fb_ = nullptr;
     PFN_xrGetDisplayRefreshRateFB get_refresh_rate_fb_ = nullptr;

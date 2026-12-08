@@ -274,8 +274,47 @@ jobs:
           path: dist/pyrolinkvr-*-android.apk
           if-no-files-found: error
 
+  steamframe:
+    name: Steam Frame Native Client (SteamRT4 ARM64)
+    needs: [verify-tag, verify]
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk/arm64:4.0.20260805.254769
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build native Steam Frame client
+        run: bash scripts/build-client-frame.sh
+
+      - name: Verify binary linkage
+        run: |
+          out="$(ldd build/steamframe-arm64/stage/bin/pyrolinkvr-frame)"
+          echo "$out"
+          if echo "$out" | grep -q "not found"; then
+            echo "::error::Missing shared library dependency in pyrolinkvr-frame"
+            exit 1
+          fi
+          if echo "$out" | grep -q "libsodium"; then
+            echo "::error::libsodium must be statically linked for SteamRT4 portability"
+            exit 1
+          fi
+
+      - name: Stage versioned release archive
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          mkdir -p dist
+          cp build/pyrolinkvr-steamframe-arm64.zip "dist/pyrolinkvr-${VERSION}-steamframe-arm64.zip"
+
+      - name: Upload Steam Frame artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-steamframe
+          path: dist/pyrolinkvr-*-steamframe-arm64.zip
+          if-no-files-found: error
+
   release:
-    needs: [verify-tag, windows, linux, android]
+    needs: [verify-tag, windows, linux, android, steamframe]
     runs-on: ubuntu-latest
     permissions:
       contents: write

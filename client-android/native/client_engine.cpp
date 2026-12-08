@@ -5,7 +5,9 @@
 #include "pyrolinkvr_generated.h"
 
 #include <flatbuffers/flatbuffers.h>
+#ifdef __ANDROID__
 #include <android/log.h>
+#endif
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -21,12 +23,18 @@
 #include <chrono>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #define LOG_TAG "PyrolinkClient"
+#ifdef __ANDROID__
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#else
+#define LOGI(...) CLOG(__VA_ARGS__)
+#define LOGE(...) CLOG(__VA_ARGS__)
+#endif
 
 namespace pyrolinkvr {
 namespace {
@@ -1044,7 +1052,9 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     LogSetStage("RunConnectSession:AudioCapturerStart");
     CLOG("stage: AudioCapturer::Start");
     LogFlush();
-    mic_.Start();
+    if (!mic_.Start()) {
+        CLOG("audio mic: AudioCapturer::Start failed; continuing stream without microphone uplink");
+    }
     LogSetStage("StreamOnce:Running");
     LogFlush();
 
@@ -1542,7 +1552,9 @@ void ClientEngine::ReceiveLoop() {
         CLOG("rx: setpriority(-4) failed: %s (%d)", std::strerror(errno), errno);
     }
     CLOG("crypto: libsodium aes256gcm_hw=%d", crypto_aead_aes256gcm_is_available());
+#ifdef __ANDROID__
     xr_.RegisterWorkerThread((uint32_t)gettid());
+#endif
     const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
     constexpr int kRxBatch = 32;
     constexpr size_t kDatagramBufSize = kDatagramHeaderSize + kMaxPayloadSize + kTagSize;
