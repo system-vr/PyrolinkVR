@@ -941,10 +941,14 @@ bool ClientEngine::InitStreamingPipeline() {
     };
 
     pump_once();
+    LogSetStage("InitStreamingPipeline:InitCodec");
+    CLOG("stage: InitCodec");
+    LogFlush();
     const double t_codec0 = NowMs();
     if (!InitCodec(error)) { ReportSessionFailure("InitCodec: " + error); return false; }
     const double codec_ms = NowMs() - t_codec0;
     CLOG("InitCodec ok");
+    LogFlush();
     pump_once();
 
     const bool fragment = false;
@@ -967,6 +971,10 @@ bool ClientEngine::InitStreamingPipeline() {
     if (layout_ == kLayoutFoveated) {
         presenter_.set_foveated_extents(periph_w_, periph_h_, focus_w_, focus_h_);
     }
+    LogSetStage("InitStreamingPipeline:PresenterInit");
+    CLOG("stage: Presenter::Init (foveation_fdm=%d direct_fdm=%d)",
+         (int)xr_.has_foveation_fdm(), (int)xr_.has_nonsub_fdm());
+    LogFlush();
     const double t_pres0 = NowMs();
     if (!presenter_.Init(xr_.vk_instance(), xr_.vk_physical(), xr_.vk_device(),
                          xr_.queue_family(), xr_.queue(),
@@ -977,8 +985,12 @@ bool ClientEngine::InitStreamingPipeline() {
     const double pres_ms = NowMs() - t_pres0;
     CLOG("Presenter init ok (%s)",
          layout_ == kLayoutFoveated ? "foveated" : (layout_ == kLayoutSideBySide ? "stereo" : "mono"));
+    LogFlush();
     pump_once();
 
+    LogSetStage("InitStreamingPipeline:DecoderWarmup");
+    CLOG("stage: pyrowave_decoder_warmup");
+    LogFlush();
     const int warm_views = (layout_ == kLayoutFoveated) ? 4 : 1;
     const double t_warm0 = NowMs();
     VkCommandBuffer warm_cmd = VK_NULL_HANDLE;
@@ -1004,6 +1016,8 @@ bool ClientEngine::InitStreamingPipeline() {
 
     tracking_.Init(sock_, peer_, keys_);
     CLOG("tracking uplink ready");
+    LogSetStage("InitStreamingPipeline:Complete");
+    LogFlush();
     return true;
 }
 
@@ -1027,7 +1041,12 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     running_.store(true);
     SetState("streaming");
     CLOG("streaming");
+    LogSetStage("RunConnectSession:AudioCapturerStart");
+    CLOG("stage: AudioCapturer::Start");
+    LogFlush();
     mic_.Start();
+    LogSetStage("StreamOnce:Running");
+    LogFlush();
 
     const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
     DecodeWorker::HostOps worker_ops{};
@@ -1193,6 +1212,8 @@ bool ClientEngine::InitCodec(std::string& error) {
         CLOG("foveated decoders: periph %ux%u (%.0f%%) + focus %ux%u (%.0f%%x%.0f%% @ %.2fx)",
              periph_w_, periph_h_, periph_scale * 100.0, focus_w_, focus_h_,
              focus_x * 100.0, focus_y * 100.0, focus_mult);
+        LogSetStage("InitCodec:CreateFoveatedDecoder");
+        LogFlush();
         for (int v = 0; v < 4; v++) {
             const uint32_t vw = (v < 2) ? periph_w_ : focus_w_;
             const uint32_t vh = (v < 2) ? periph_h_ : focus_h_;

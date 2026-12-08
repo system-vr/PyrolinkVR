@@ -2,12 +2,18 @@
 #include "log.h"
 
 #include <android/log.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <chrono>
 #include <ctime>
 #include <mutex>
+#if !defined(_MSC_VER)
+#include <csignal>
+#include <unistd.h>
+#endif
 
 // localtime_r is POSIX; MSVC only has the bounds-checked localtime_s with reversed
 // arguments. The host test build compiles this file, so bridge the difference here
@@ -28,11 +34,67 @@ std::mutex g_log_mutex;
 // "no mark", which makes ReadLogSinceSessionStart fall back to the whole file.
 long long g_session_start_offset = 0;
 
+std::atomic<const char*> g_crash_stage{"startup"};
+std::atomic<int> g_log_fd{-1};
+
+#if !defined(_MSC_VER)
+const char* SignalName(int sig) {
+    switch (sig) {
+        case SIGSEGV: return "SIGSEGV";
+        case SIGABRT: return "SIGABRT";
+        case SIGBUS:  return "SIGBUS";
+        case SIGFPE:  return "SIGFPE";
+        case SIGILL:  return "SIGILL";
+        default:      return "SIGNAL";
+    }
+}
+
+void SafeWriteStr(int fd, const char* s) {
+    if (fd < 0 || !s) return;
+    size_t len = 0;
+    while (s[len] != '\0') ++len;
+    if (len > 0) {
+        (void)::write(fd, s, len);
+    }
+}
+
+void CrashSignalHandler(int sig) {
+    const int fd = g_log_fd.load(std::memory_order_relaxed);
+    const char* stage = g_crash_stage.load(std::memory_order_relaxed);
+    SafeWriteStr(fd, "\n!!! FATAL NATIVE CRASH: ");
+    SafeWriteStr(fd, SignalName(sig));
+    SafeWriteStr(fd, " at stage=");
+    SafeWriteStr(fd, stage ? stage : "unknown");
+    SafeWriteStr(fd, " !!!\n");
+    if (fd >= 0) {
+        (void)::fsync(fd);
+    }
+    // SA_RESETHAND restored SIG_DFL; re-raise so Android writes a tombstone.
+    ::raise(sig);
+}
+
+void InstallCrashHandlers() {
+    static std::atomic<bool> installed{false};
+    if (installed.exchange(true, std::memory_order_relaxed)) return;
+    struct sigaction sa{};
+    sa.sa_handler = CrashSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    const int sigs[] = {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL};
+    for (int sig : sigs) {
+        ::sigaction(sig, &sa, nullptr);
+    }
+}
+#endif
+
 void AppendFile(const char* text) {
     if (!g_log_file && !g_log_path.empty()) {
         g_log_file = fopen(g_log_path.c_str(), "a");
         if (g_log_file) {
             setvbuf(g_log_file, nullptr, _IOLBF, 4096);
+#if !defined(_MSC_VER)
+            g_log_fd.store(::fileno(g_log_file), std::memory_order_relaxed);
+#endif
         }
     }
     if (!g_log_file) return;
@@ -42,14 +104,35 @@ void AppendFile(const char* text) {
 
 } // namespace
 
+void LogSetStage(const char* stage_literal) {
+    g_crash_stage.store(stage_literal ? stage_literal : "unknown", std::memory_order_relaxed);
+}
+
+void LogFlush() {
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    if (g_log_file) {
+        fflush(g_log_file);
+#if !defined(_MSC_VER)
+        (void)::fsync(::fileno(g_log_file));
+#endif
+    }
+}
+
 void SetLogPath(const std::string& path) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
     if (g_log_file) {
         fclose(g_log_file);
         g_log_file = nullptr;
+        g_log_fd.store(-1, std::memory_order_relaxed);
     }
     g_log_path = path;
     g_session_start_offset = 0;
+#if !defined(_MSC_VER)
+    if (!path.empty()) {
+        ::setenv("PYROWAVE_LOG_FILE", path.c_str(), 1);
+    }
+    InstallCrashHandlers();
+#endif
     AppendFile("--- native client log attached ---");
 }
 

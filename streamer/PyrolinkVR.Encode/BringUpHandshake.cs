@@ -511,8 +511,91 @@ public sealed class BringUpHandshakeHost : IDisposable
             return false;
         }
 
-        /// <summary>Sets an optional log callback for standby LAN speed test runs.</summary>
-        public void SetSpeedTestLogger(Action<string>? log) => _speedTestHost.SetLogger(log);
+        private Action<string>? _log;
+        private readonly Dictionary<(IPAddress Ip, uint UploadId), (long StartedTickMs, ushort Total, byte[]?[] Chunks)> _logUploads = new();
+
+        /// <summary>Sets an optional log callback for standby LAN speed test runs and headset log uploads.</summary>
+        public void SetSpeedTestLogger(Action<string>? log)
+        {
+            _log = log;
+            _speedTestHost.SetLogger(log);
+        }
+
+        private bool TryHandleClientLogChunk(byte[] datagram, IPEndPoint remote, Action<string>? log = null)
+        {
+            if (datagram.Length < 12 ||
+                datagram[0] != (byte)'P' || datagram[1] != (byte)'L' ||
+                datagram[2] != (byte)'O' || datagram[3] != (byte)'G')
+            {
+                return false;
+            }
+
+            uint uploadId = BinaryPrimitives.ReadUInt32LittleEndian(datagram.AsSpan(4, 4));
+            ushort idx = BinaryPrimitives.ReadUInt16LittleEndian(datagram.AsSpan(8, 2));
+            ushort total = BinaryPrimitives.ReadUInt16LittleEndian(datagram.AsSpan(10, 2));
+            if (total == 0 || total > 64 || idx >= total || datagram.Length > 1412)
+                return true;
+
+            long nowMs = Environment.TickCount64;
+            if (_logUploads.Count > 0)
+            {
+                List<(IPAddress, uint)>? expired = null;
+                foreach (var kvp in _logUploads)
+                {
+                    if (nowMs - kvp.Value.StartedTickMs > 10_000)
+                        (expired ??= new List<(IPAddress, uint)>()).Add(kvp.Key);
+                }
+                if (expired is not null)
+                {
+                    foreach (var k in expired) _logUploads.Remove(k);
+                }
+            }
+
+            var ip = remote.Address.IsIPv4MappedToIPv6 ? remote.Address.MapToIPv4() : remote.Address;
+            var key = (ip, uploadId);
+            if (!_logUploads.TryGetValue(key, out var state))
+            {
+                if (_logUploads.Count >= 4) return true;
+                state = (nowMs, total, new byte[total][]);
+                _logUploads[key] = state;
+            }
+            if (state.Total != total) return true;
+
+            state.Chunks[idx] = datagram.AsSpan(12).ToArray();
+            for (int i = 0; i < total; i++)
+            {
+                if (state.Chunks[i] is null) return true;
+            }
+
+            _logUploads.Remove(key);
+            try
+            {
+                string logDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "PyrolinkVR", "logs");
+                Directory.CreateDirectory(logDir);
+                string outPath = Path.Combine(logDir, $"client-upload-{DateTime.Now:yyyyMMdd-HHmmss}.log");
+                using (var fs = File.Create(outPath))
+                {
+                    for (int i = 0; i < total; i++)
+                    {
+                        var chunk = state.Chunks[i]!;
+                        fs.Write(chunk, 0, chunk.Length);
+                    }
+                }
+                (log ?? _log)?.Invoke($"logs        received headset log from {ip} -> {outPath}");
+
+                byte[] ack = new byte[8];
+                ack[0] = (byte)'P'; ack[1] = (byte)'L'; ack[2] = (byte)'O'; ack[3] = (byte)'K';
+                BinaryPrimitives.WriteUInt32LittleEndian(ack.AsSpan(4, 4), uploadId);
+                try { _socket.Send(ack, ack.Length, remote); } catch { }
+            }
+            catch (Exception ex)
+            {
+                (log ?? _log)?.Invoke($"logs        failed to save headset log upload: {ex.Message}");
+            }
+            return true;
+        }
 
         public int Port { get; }
 
@@ -617,6 +700,7 @@ public sealed class BringUpHandshakeHost : IDisposable
                 continue;
             }
             if (_speedTestHost.TryHandlePacket(datagram, remote)) continue;
+            if (TryHandleClientLogChunk(datagram, remote, log)) continue;
             if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
                     out _, out _, out _, out _, out _, out var optics, out var device)) continue;
             if (role != BringUpHandshake.RoleClientHello) continue;
@@ -689,6 +773,8 @@ public sealed class BringUpHandshakeHost : IDisposable
             return false;
         }
         if (_speedTestHost.TryHandlePacket(datagram, remote))
+            return false;
+        if (TryHandleClientLogChunk(datagram, remote))
             return false;
         if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
                 out _, out _, out _, out _, out _, out optics, out device, out identity))

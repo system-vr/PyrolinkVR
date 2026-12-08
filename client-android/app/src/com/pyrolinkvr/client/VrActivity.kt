@@ -296,8 +296,31 @@ class VrActivity : Activity() {
                 NativeBridge.recenterLobby()
             },
             onExportLog = {
-                NativeBridge.exportLog(this)
-                lobbyUi?.setStatus("Log copied to Downloads and clipboard.", isError = false)
+                val savedLocal = NativeBridge.exportLog(this)
+                val hostIp = lobbyUi?.hostIp?.trim().orEmpty()
+                    .ifEmpty { prefs.getString(KEY_HOST, "")?.trim().orEmpty() }
+                if (hostIp.isNotEmpty()) {
+                    lobbyUi?.setStatus("Uploading log to $hostIp...", isError = false)
+                    lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
+                    Thread {
+                        val uploaded = NativeBridge.uploadLogToHost(this, hostIp)
+                        handler.post {
+                            val msg = when {
+                                uploaded -> "Log uploaded to PC ($hostIp)!"
+                                savedLocal -> "Saved locally (PC unreachable)."
+                                else -> "Log export failed (PC unreachable)."
+                            }
+                            lobbyUi?.setStatus(msg, isError = !uploaded && !savedLocal)
+                            lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
+                        }
+                    }.start()
+                } else {
+                    lobbyUi?.setStatus(
+                        if (savedLocal) "Log copied to Downloads and clipboard."
+                        else "Select a PC first to upload the log.",
+                        isError = !savedLocal
+                    )
+                }
             },
             onSpeedTest = { host ->
                 startSpeedTestInVortex(host)

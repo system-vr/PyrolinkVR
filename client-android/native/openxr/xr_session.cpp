@@ -703,13 +703,17 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
         add_dev_ext(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
         chain_enable(vk_fdm_features_);
         has_vk_fdm_ = true;
-    } else if (dev_has_fdm_ext && can_fdm == VK_TRUE && can_fdm_nonsub == VK_TRUE) {
+    } else if (traits_.allow_fdm_foveation && dev_has_fdm_ext && can_fdm == VK_TRUE && can_fdm_nonsub == VK_TRUE) {
         vk_fdm_features_.fragmentDensityMap = VK_TRUE;
         vk_fdm_features_.fragmentDensityMapDynamic = VK_FALSE;
         vk_fdm_features_.fragmentDensityMapNonSubsampledImages = VK_TRUE;
         add_dev_ext(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
         chain_enable(vk_fdm_features_);
         has_nonsub_fdm_ = true;
+    } else if (!traits_.allow_fdm_foveation && dev_has_fdm_ext && can_fdm == VK_TRUE) {
+        CLOG("FDM disabled by device traits (allow_fdm_foveation=false); skipping VK_EXT_fragment_density_map");
+        has_vk_fdm_ = false;
+        has_nonsub_fdm_ = false;
     }
 
     vk_queue_info_ = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};

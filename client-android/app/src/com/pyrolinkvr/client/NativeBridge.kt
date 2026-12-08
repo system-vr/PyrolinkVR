@@ -69,12 +69,23 @@ object NativeBridge {
     external fun nativeSetLogPath(path: String)
     external fun nativeSetIdentityKeyPath(path: String)
     external fun nativeSetTurnOffAnimation(off: Boolean)
+    external fun nativeUploadLogToHost(hostIp: String, port: Int, logPath: String): Boolean
 
     fun setTurnOffAnimation(off: Boolean) {
         if (!loaded) return
         try {
             nativeSetTurnOffAnimation(off)
         } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    fun uploadLogToHost(context: Context, hostIp: String, port: Int = DEFAULT_PORT): Boolean {
+        if (!loaded) return false
+        val path = logFile(context)?.absolutePath ?: return false
+        return try {
+            nativeUploadLogToHost(hostIp, port, path)
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -222,8 +233,8 @@ object NativeBridge {
         }
     }
 
-    /** Copies the log to Downloads and the clipboard; the only way to retrieve a crash. */
-    fun exportLog(context: Context) {
+    /** Copies the log to Downloads and the clipboard; returns true if Downloads export succeeded. */
+    fun exportLog(context: Context): Boolean {
         val text = readLog(context) ?: "(log file empty or unreadable)"
         try {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -231,7 +242,7 @@ object NativeBridge {
         } catch (t: Throwable) {
             log(context, "clipboard failed: $t")
         }
-        try {
+        return try {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "pyrolinkvr-client.log")
                 put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
@@ -241,9 +252,10 @@ object NativeBridge {
             context.contentResolver.openOutputStream(uri).use { os: OutputStream? ->
                 os?.write(text.toByteArray(Charsets.UTF_8))
             }
-            Toast.makeText(context, "Log copied to Downloads and clipboard", Toast.LENGTH_LONG).show()
+            true
         } catch (t: Throwable) {
-            Toast.makeText(context, "Clipboard OK; Downloads export failed: $t", Toast.LENGTH_LONG).show()
+            log(context, "Downloads export failed: $t")
+            false
         }
     }
 

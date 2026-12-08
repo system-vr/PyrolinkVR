@@ -1,9 +1,9 @@
-# Forward Granite ERROR/WARN logs during pyrowave_create_device and pyrowave_decoder_create
+# Forward Granite ERROR/WARN logs during pyrowave_create_device and pyrowave_decoder_create (and mirror to PYROWAVE_LOG_FILE)
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
 index 1111111..2222222 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
-@@ -11,6 +11,11 @@
+@@ -11,6 +11,12 @@
  #include "logging.hpp"
  #include "slangmosh_scaler.hpp"
  #include "scaler.hpp"
@@ -11,14 +11,30 @@ index 1111111..2222222 100644
 +#include <android/log.h>
 +#endif
 +#include <cstdio>
++#include <cstdlib>
 +#include <cstring>
  
  using namespace Granite;
  using namespace Vulkan;
-@@ -30,6 +35,34 @@ struct NullLogger : Util::LoggingInterface
+@@ -30,6 +36,50 @@ struct NullLogger : Util::LoggingInterface
  
  static NullLogger null_logger;
  
++static void append_pyrowave_log_file(const char *tag, const char *msg)
++{
++	const char *log_path = std::getenv("PYROWAVE_LOG_FILE");
++	if (log_path && log_path[0] != '\0')
++	{
++		std::FILE *fp = std::fopen(log_path, "a");
++		if (fp)
++		{
++			std::fprintf(fp, "[Granite] %s%s", tag ? tag : "", msg ? msg : "");
++			std::fflush(fp);
++			std::fclose(fp);
++		}
++	}
++}
++
 +struct PyroInitLogger : Util::LoggingInterface
 +{
 +	bool log_info;
@@ -40,6 +56,7 @@ index 1111111..2222222 100644
 +		if (is_err || is_warn)
 +			std::fprintf(stderr, "[Granite] %s%s", tag ? tag : "", buf);
 +#endif
++		append_pyrowave_log_file(tag, buf);
 +		return true;
 +	}
 +};
@@ -50,7 +67,7 @@ index 1111111..2222222 100644
  extern "C" {
  void pyrowave_get_api_version(uint32_t *major, uint32_t *minor, uint32_t *patch)
  {
-@@ -187,7 +220,7 @@ static std::mutex global_device_lock;
+@@ -187,7 +237,7 @@ static std::mutex global_device_lock;
  pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info, pyrowave_device *out_device)
  {
  	// TODO: Find a better way to do this.
@@ -59,7 +76,7 @@ index 1111111..2222222 100644
  
  	// Safety against concurrent device creations since we're setting global function pointer state here.
  	std::lock_guard<std::mutex> holder{global_device_lock};
-@@ -253,12 +286,24 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info,
+@@ -253,12 +303,26 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info,
  
  	if (!dev->context.init_instance(nullptr, 0))
  	{
@@ -69,6 +86,7 @@ index 1111111..2222222 100644
 +#else
 +		std::fprintf(stderr, "pyrowave_create_device: Granite context.init_instance() failed\n");
 +#endif
++		append_pyrowave_log_file("[ERROR]: ", "pyrowave_create_device: Granite context.init_instance() failed\n");
  		delete dev;
  		return PYROWAVE_ERROR_NO_VULKAN;
  	}
@@ -81,10 +99,11 @@ index 1111111..2222222 100644
 +#else
 +		std::fprintf(stderr, "pyrowave_create_device: Granite context.init_device() failed\n");
 +#endif
++		append_pyrowave_log_file("[ERROR]: ", "pyrowave_create_device: Granite context.init_device() failed\n");
  		delete dev;
  		return PYROWAVE_ERROR_NO_VULKAN;
  	}
-@@ -2303,7 +2348,7 @@ bool pyrowave_decoder_device_prefers_fragment_path(pyrowave_device device)
+@@ -2303,7 +2367,7 @@ bool pyrowave_decoder_device_prefers_fragment_path(pyrowave_device device)
  pyrowave_result
  pyrowave_decoder_create(const pyrowave_decoder_create_info *info, pyrowave_decoder *decoder)
  {

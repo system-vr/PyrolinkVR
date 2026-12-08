@@ -13,6 +13,12 @@ namespace pyrolinkvr {
 // single-writer bring-up; the file is opened in append mode per line.
 void SetLogPath(const std::string& path);
 
+// Records a static-string-literal stage breadcrumb for the async-signal-safe crash handler.
+void LogSetStage(const char* stage_literal);
+
+// Flushes and fsyncs the log file so recent milestones survive a sudden native crash.
+void LogFlush();
+
 // Appends a timestamped line to the log file and to logcat. printf-style.
 void LogLine(const char* fmt, ...);
 

@@ -4,6 +4,17 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.102
+
+Steam Frame (`Valve Lepton`) FDM crash fix, native crash breadcrumbs, and direct VR-to-PC log upload.
+
+- **Steam Frame (`Valve Lepton`) crash fix:**
+  - Gated `has_nonsub_fdm_` on `traits_.allow_fdm_foveation` in `xr_session.cpp` so `SteamFrame` (`allow_fdm_foveation=false`) never enables `VK_EXT_fragment_density_map` or creates a non-subsampled FDM render pass in `Presenter::Init()`.
+- **Crash diagnostics & VR-to-PC log upload:**
+  - Added async-signal-safe `SIGSEGV`/`SIGABRT`/`SIGBUS`/`SIGFPE`/`SIGILL` crash handlers, `LogSetStage()` breadcrumbs, and `LogFlush()` calls across `InitStreamingPipeline()`, `InitCodec()`, and `AudioCapturer::Start()` (`log.h`, `log.cpp`, `client_engine.cpp`).
+  - Updated `0023-log-device-create-errors.patch` (`pyrowave_c.cpp`) to mirror `[Granite]` logs into `PYROWAVE_LOG_FILE` (`client.log`).
+  - Added chunked `PLOG`/`PLOK` UDP `40221` headset log upload when clicking **EXPORT LOG** in the VR lobby (`client_jni.cpp`, `NativeBridge.kt`, `VrActivity.kt`, `BringUpHandshake.cs`), saving uploaded headset logs to `%LOCALAPPDATA%\PyrolinkVR\logs\client-upload-yyyyMMdd-HHmmss.log` on the PC.
+
 ## 0.101
 
 Quest Pro (`Adreno 650` / Vulkan 1.1) `InitCodec (-5)` fix and Granite/Vulkan diagnostic logging.
