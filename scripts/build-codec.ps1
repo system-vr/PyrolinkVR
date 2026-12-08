@@ -113,11 +113,28 @@ if (Test-Path $patchDir) {
                 (New-Object System.Text.UTF8Encoding $false))
         }
     }
-    Get-ChildItem $patchDir -Filter '*.patch' | Sort-Object Name | ForEach-Object {
-        Write-Host "Applying patch $($_.Name)"
-        & git -C $stage apply --unsafe-paths --whitespace=nowarn $_.FullName
-        if ($LASTEXITCODE -ne 0) { throw "Failed to apply patch $($_.Name)" }
+    $seriesFile = Join-Path $patchDir 'series'
+    if (-not (Test-Path $seriesFile)) {
+        throw "Codec patch series manifest not found: $seriesFile"
     }
+    $patchEntries = Get-Content $seriesFile |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -and -not $_.StartsWith('#') }
+    foreach ($rel in $patchEntries) {
+        $patchPath = Join-Path $patchDir ($rel -replace '/', '\')
+        if (-not (Test-Path $patchPath)) {
+            throw "Patch listed in series not found: $rel ($patchPath)"
+        }
+        Write-Host "Applying patch $rel"
+        & git -C $stage apply --unsafe-paths --whitespace=nowarn $patchPath
+        if ($LASTEXITCODE -ne 0) { throw "Failed to apply patch $rel" }
+    }
+}
+
+$overlayDir = Join-Path $repo 'codec\overlay'
+if (Test-Path $overlayDir) {
+    Write-Host "Applying codec overlay $overlayDir"
+    Copy-Item -Path (Join-Path $overlayDir '*') -Destination $stage -Recurse -Force
 }
 
 # 4. Configure + build. vcvars and cmake must share one cmd.exe process, otherwise

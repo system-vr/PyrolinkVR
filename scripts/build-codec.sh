@@ -101,12 +101,24 @@ if [ -d "$patch_dir" ]; then
     find "$stage" -type f -exec grep -Il '' {} + | while IFS= read -r f; do
         sed -i 's/\r$//' "$f"
     done
-    # Name order, matching build-codec.ps1. The .disabled suffix is not matched by *.patch.
-    while IFS= read -r patch; do
-        log "applying $(basename "$patch")"
-        git -C "$stage" apply --unsafe-paths --whitespace=nowarn "$patch" \
-            || die "failed to apply $(basename "$patch")"
-    done < <(find "$patch_dir" -maxdepth 1 -name '*.patch' | sort)
+    series_file="$patch_dir/series"
+    [ -f "$series_file" ] || die "codec patch series manifest not found: $series_file"
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line="$(printf '%s' "$raw_line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "$line" ] && continue
+        case "$line" in \#*) continue ;; esac
+        patch_path="$patch_dir/$line"
+        [ -f "$patch_path" ] || die "patch listed in series not found: $line"
+        log "applying $line"
+        git -C "$stage" apply --unsafe-paths --whitespace=nowarn "$patch_path" \
+            || die "failed to apply $line"
+    done < "$series_file"
+fi
+
+overlay_dir="$repo/codec/overlay"
+if [ -d "$overlay_dir" ]; then
+    log "applying codec overlay"
+    cp -a "$overlay_dir/." "$stage/"
 fi
 
 # 4. Configure + build.
@@ -124,7 +136,7 @@ cmake --build "$out" --config Release --target pyrowave-shared
 lib="$out/libpyrowave-shared-0.so"
 if [ ! -e "$lib" ]; then
     printf 'error: build succeeded but %s is missing.\n' "$lib" >&2
-    printf '       codec/patches/0014-linux-soname.patch may not have applied.\n' >&2
+    printf '       codec/patches/build/linux-soname.patch may not have applied.\n' >&2
     printf '       Found instead:\n' >&2
     find "$out" -maxdepth 1 -name 'libpyrowave-shared*' -printf '         %f\n' >&2
     exit 1

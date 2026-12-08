@@ -75,6 +75,12 @@ public sealed record GlobalStreamerSettings
     /// <summary>Replace account names, LAN addresses and serials before writing.</summary>
     public bool RedactSessionLogs { get; init; } = true;
 
+    /// <summary>
+    /// When true, registers a PyrolinkVR icon in the SteamVR bottom dashboard tray
+    /// while SteamVR is running.
+    /// </summary>
+    public bool ShowInSteamVrDashboard { get; init; } = true;
+
     public static GlobalStreamerSettings Default { get; } = new();
 
     /// <summary>Projects these settings onto the collector's options.</summary>

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using PyrolinkVR.Platform;
 using PyrolinkVR.Protocol;
 
 namespace PyrolinkVR.Encode;
@@ -201,7 +202,8 @@ public static class OpticsCacheSync
         ClientOpticsHint? optics,
         int reqHeight,
         int reqHz,
-        ClientDeviceHint? device = null)
+        ClientDeviceHint? device = null,
+        string? steamConfigDir = null)
     {
         Directory.CreateDirectory(stateDir);
         bool opticsChanged = false;
@@ -209,27 +211,48 @@ public static class OpticsCacheSync
         bool deviceChanged = false;
         var summaryParts = new List<string>();
 
+        var reqPath = Path.Combine(stateDir, RequestFileName);
+        int oldH = 0, oldHz = 0;
+        bool parsed = false;
+        if (File.Exists(reqPath))
+        {
+            var parts = File.ReadAllText(reqPath).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 &&
+                int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldH) &&
+                int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldHz))
+            {
+                parsed = true;
+            }
+        }
+
         if (reqHeight > 0 || reqHz > 0)
         {
-            var reqPath = Path.Combine(stateDir, RequestFileName);
-            int oldH = 0, oldHz = 0;
-            bool parsed = false;
-            if (File.Exists(reqPath))
+            int driverBaseHeight = reqHeight;
+            double areaScale = 1.0;
+            if (reqHeight > 0)
             {
-                var parts = File.ReadAllText(reqPath).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 2 &&
-                    int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldH) &&
-                    int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldHz))
-                {
-                    parsed = true;
-                }
+                areaScale = ReadSteamVrAreaSupersampleScale(steamConfigDir);
+                double linearScale = Math.Sqrt(Math.Max(0.25, areaScale));
+                driverBaseHeight = Math.Clamp((int)Math.Round(reqHeight / linearScale), 480, 5600);
             }
-            if (!parsed || (reqHeight > 0 && oldH != reqHeight) || (reqHz > 0 && oldHz != reqHz))
+
+            if (!parsed || oldH != driverBaseHeight || oldHz != reqHz)
             {
-                File.WriteAllText(reqPath, $"{reqHeight} {reqHz}\n");
+                File.WriteAllText(reqPath, $"{driverBaseHeight} {reqHz}\n");
                 requestChanged = true;
-                summaryParts.Add($"req={reqHeight}x@{reqHz}Hz");
+                summaryParts.Add(
+                    Math.Abs(areaScale - 1.0) > 0.01
+                        ? string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"req={reqHeight}p (SteamVR {areaScale * 100.0:F0}% -> driver {driverBaseHeight}p)@{reqHz}Hz")
+                        : $"req={driverBaseHeight}p@{reqHz}Hz");
             }
+        }
+        else if (File.Exists(reqPath) && (!parsed || oldH != 0 || oldHz != 0))
+        {
+            File.WriteAllText(reqPath, "0 0\n");
+            requestChanged = true;
+            summaryParts.Add("req=0x@0Hz");
         }
 
         if (optics.HasValue)
@@ -293,5 +316,73 @@ public static class OpticsCacheSync
         double sinyCosp = 2.0 * (w * y + x * z);
         double cosyCosp = 1.0 - 2.0 * (y * y + z * z);
         return Math.Atan2(sinyCosp, cosyCosp) * (180.0 / Math.PI);
+    }
+
+    /// <summary>
+    /// Reads SteamVR's effective per-eye area supersample multiplier from
+    /// <c>config/steamvr.vrsettings</c> (returns 1.0 when SteamVR is at 100% or unreadable).
+    /// </summary>
+    public static double ReadSteamVrAreaSupersampleScale(string? steamConfigDir)
+    {
+        string? settingsPath = null;
+        if (!string.IsNullOrWhiteSpace(steamConfigDir))
+        {
+            var explicitPath = Path.Combine(steamConfigDir, "steamvr.vrsettings");
+            if (File.Exists(explicitPath))
+                settingsPath = explicitPath;
+        }
+        else
+        {
+            var found = SteamVrEnvironment.FindSteamVrSettingsPaths();
+            if (found.Count > 0)
+                settingsPath = found[0];
+        }
+
+        if (string.IsNullOrWhiteSpace(settingsPath))
+            return 1.0;
+
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(
+                File.ReadAllText(settingsPath),
+                new System.Text.Json.JsonDocumentOptions
+                {
+                    CommentHandling = System.Text.Json.JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
+
+            if (!doc.RootElement.TryGetProperty("steamvr", out var steamvrSection) ||
+                steamvrSection.ValueKind != System.Text.Json.JsonValueKind.Object)
+            {
+                return 1.0;
+            }
+
+            bool manualOverride =
+                steamvrSection.TryGetProperty("supersampleManualOverride", out var manualProp) &&
+                manualProp.ValueKind == System.Text.Json.JsonValueKind.True;
+
+            if (manualOverride &&
+                steamvrSection.TryGetProperty("supersampleScale", out var scaleProp) &&
+                scaleProp.TryGetDouble(out double manualScale) &&
+                manualScale > 0.1 && manualScale <= 10.0)
+            {
+                return manualScale;
+            }
+
+            if (!manualOverride &&
+                steamvrSection.TryGetProperty("gpuSpeedRenderTargetScale", out var autoProp) &&
+                autoProp.TryGetDouble(out double autoLinearScale) &&
+                autoLinearScale > 0.1 && autoLinearScale <= 10.0)
+            {
+                // SteamVR's Auto mode stores a linear per-axis multiplier (e.g. 1.5 -> 1.5x width and height = 225% area),
+                // whereas manual supersampleScale is an area multiplier. Return area scale uniformly so callers apply Math.Sqrt().
+                return autoLinearScale * autoLinearScale;
+            }
+        }
+        catch
+        {
+        }
+
+        return 1.0;
     }
 }

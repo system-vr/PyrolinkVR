@@ -1,6 +1,5 @@
-# Forward Granite ERROR/WARN logs during pyrowave_create_device and pyrowave_decoder_create (and mirror to PYROWAVE_LOG_FILE)
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
-index 1111111..2222222 100644
+index cef2e36..2799045 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
 @@ -11,6 +11,12 @@
@@ -76,10 +75,11 @@ index 1111111..2222222 100644
  
  	// Safety against concurrent device creations since we're setting global function pointer state here.
  	std::lock_guard<std::mutex> holder{global_device_lock};
-@@ -253,12 +303,26 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info,
+@@ -252,15 +302,36 @@ pyrowave_result pyrowave_create_device(const pyrowave_device_create_info *info,
+ 	dev->context.set_device_factory(&device);
  
  	if (!dev->context.init_instance(nullptr, 0))
- 	{
++	{
 +#ifdef __ANDROID__
 +		__android_log_print(ANDROID_LOG_ERROR, "PyrolinkClient",
 +		                    "pyrowave_create_device: Granite context.init_instance() failed");
@@ -87,12 +87,12 @@ index 1111111..2222222 100644
 +		std::fprintf(stderr, "pyrowave_create_device: Granite context.init_instance() failed\n");
 +#endif
 +		append_pyrowave_log_file("[ERROR]: ", "pyrowave_create_device: Granite context.init_instance() failed\n");
- 		delete dev;
++		delete dev;
  		return PYROWAVE_ERROR_NO_VULKAN;
- 	}
++	}
  
  	if (!dev->context.init_device(info->physical_device, VK_NULL_HANDLE, nullptr, 0))
- 	{
++	{
 +#ifdef __ANDROID__
 +		__android_log_print(ANDROID_LOG_ERROR, "PyrolinkClient",
 +		                    "pyrowave_create_device: Granite context.init_device() failed");
@@ -100,10 +100,19 @@ index 1111111..2222222 100644
 +		std::fprintf(stderr, "pyrowave_create_device: Granite context.init_device() failed\n");
 +#endif
 +		append_pyrowave_log_file("[ERROR]: ", "pyrowave_create_device: Granite context.init_device() failed\n");
- 		delete dev;
++		delete dev;
  		return PYROWAVE_ERROR_NO_VULKAN;
- 	}
-@@ -2303,7 +2367,7 @@ bool pyrowave_decoder_device_prefers_fragment_path(pyrowave_device device)
++	}
+ 
+ 	ContextOptions context_opts = {};
+ 	context_opts.memory_priorities = false;
+ 	context_opts.lean_memory_mode = true;
+ 	dev->device.set_context(dev->context, context_opts);
++	dev->device.init_frame_contexts(8);
+ 
+ 	dev->device.set_queue_lock(
+ 		[cb = info->queue_lock_callback, userdata = info->userdata]() {
+@@ -1569,7 +1640,7 @@ bool pyrowave_decoder_device_prefers_fragment_path(pyrowave_device device)
  pyrowave_result
  pyrowave_decoder_create(const pyrowave_decoder_create_info *info, pyrowave_decoder *decoder)
  {

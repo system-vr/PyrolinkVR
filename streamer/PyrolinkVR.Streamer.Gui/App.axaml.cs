@@ -17,7 +17,57 @@ public sealed partial class App : Application
     private readonly string? _startupError;
     private HostSessionService? _session;
     private TrayController? _tray;
+    private SteamVrDashboardOverlayService? _dashboardOverlay;
     private IShutdownListener? _shutdown;
+
+    private readonly object _overlayLock = new();
+    private HostTelemetrySnapshot? _lastTelemetry;
+    private HostSessionStatus _lastStatus = new(HostSessionState.Idle, "Idle");
+    private string? _overlayFeedback;
+    private long _overlayFeedbackUntilMs;
+
+    public void SetSteamVrDashboardEnabled(bool enabled)
+    {
+        _dashboardOverlay?.SetEnabled(enabled);
+    }
+
+    private DashboardTelemetrySnapshot BuildOverlaySnapshot()
+    {
+        lock (_overlayLock)
+        {
+            string? feedback = Environment.TickCount64 <= _overlayFeedbackUntilMs ? _overlayFeedback : null;
+            bool streaming = _lastStatus.State == HostSessionState.Streaming;
+            var t = _lastTelemetry;
+            double cfgMbps = _session?.ConfiguredMbps ?? ((t is not null && t.ConfiguredMbps > 0) ? t.ConfiguredMbps : 450.0);
+            var reprojMode = _session?.CurrentMotionReprojectionMode ?? MotionReprojectionMode.Auto;
+            bool hudEnabled = _session?.HudOverlayEnabled ?? false;
+            return new DashboardTelemetrySnapshot(
+                StateText: _lastStatus.State.ToString(),
+                IsStreaming: streaming,
+                HeadsetName: _lastStatus.HeadsetModel ?? _lastStatus.ClientEndPoint ?? string.Empty,
+                BatteryPercent: (t is not null && t.HeadsetBatteryPercent <= 100) ? t.HeadsetBatteryPercent : -1,
+                BatteryCharging: t?.HeadsetBatteryCharging ?? false,
+                Fps: t?.Fps ?? 0.0,
+                MeanMbps: t?.MeanMbps ?? 0.0,
+                ConfiguredMbps: cfgMbps,
+                ActiveAbrMbps: (t is not null && t.ActiveAbrMbps > 0) ? t.ActiveAbrMbps : cfgMbps,
+                EncodeMs: t?.EncodeMs ?? 0.0,
+                DriverMs: t is not null ? (t.IsVr ? t.DriverMs : t.CaptureMs) : 0.0,
+                UsesGpuEncode: t?.UsesGpuEncode ?? true,
+                MotionReprojection: reprojMode,
+                HudEnabled: hudEnabled,
+                FeedbackMessage: feedback);
+        }
+    }
+
+    private void SetOverlayFeedback(string message, int durationMs = 4000)
+    {
+        lock (_overlayLock)
+        {
+            _overlayFeedback = message;
+            _overlayFeedbackUntilMs = Environment.TickCount64 + durationMs;
+        }
+    }
 
     public App()
         : this(StreamerMode.Tray)
@@ -50,7 +100,83 @@ public sealed partial class App : Application
         // The session is created here, not by the window, because in tray mode it has to
         // outlive every window the user opens and closes.
         _session = new HostSessionService();
-        _session.SetLogLevel(new GlobalStreamerSettingsStore().Load().LogLevel);
+        var globalStore = new GlobalStreamerSettingsStore();
+        var initialGlobal = globalStore.Load();
+        _session.SetLogLevel(initialGlobal.LogLevel);
+        _session.SetMotionReprojectionMode(initialGlobal.MotionReprojectionMode);
+        _session.SetReprojectionBackend(initialGlobal.ReprojectionBackend);
+        var defaultProfile = new HeadsetProfileStore().ResolveByKey(HeadsetProfileStore.DefaultKey).Settings;
+        _session.SyncInitialLiveState(defaultProfile.BitrateMbps, defaultProfile.HudOverlay, initialGlobal.MotionReprojectionMode);
+
+        _session.TelemetryUpdated += snap =>
+        {
+            lock (_overlayLock)
+            {
+                _lastTelemetry = snap;
+            }
+        };
+        _session.StatusChanged += status =>
+        {
+            lock (_overlayLock) { _lastStatus = status; }
+        };
+
+        var overlayRenderer = new SteamVrDashboardRenderer(
+            onAdjustBitrate: deltaMbps =>
+            {
+                int next = Math.Clamp(_session.ConfiguredMbps + deltaMbps, 50, 4000);
+                bool ok = _session.SetBitrateMbps(next, out var msg);
+                SetOverlayFeedback(ok ? (msg ?? $"Bitrate target set to {next} Mbps") : (msg ?? "Could not change bitrate"));
+            },
+            onCycleMotionReprojection: () =>
+            {
+                var next = _session.CurrentMotionReprojectionMode switch
+                {
+                    MotionReprojectionMode.Off => MotionReprojectionMode.Auto,
+                    MotionReprojectionMode.Auto => MotionReprojectionMode.On,
+                    _ => MotionReprojectionMode.Off,
+                };
+                var updated = globalStore.Load() with { MotionReprojectionMode = next };
+                globalStore.Save(updated);
+                _session.GlobalSettings = updated;
+                _session.SetMotionReprojectionMode(next);
+                SetOverlayFeedback($"Motion Reprojection: {next}");
+            },
+            onToggleHud: () =>
+            {
+                bool next = !_session.HudOverlayEnabled;
+                bool ok = _session.SetHudOverlay(next, out var msg);
+                SetOverlayFeedback(ok ? (msg ?? (next ? "VR HUD Overlay: ON" : "VR HUD Overlay: OFF")) : (msg ?? "Could not toggle HUD"));
+            },
+            onExportLogs: () =>
+            {
+                SetOverlayFeedback("Capturing session log snapshot...");
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+                        var bundle = _session.CaptureSessionLogSnapshot();
+                        SetOverlayFeedback(bundle is not null
+                            ? $"Logs saved: {Path.GetFileName(bundle.Directory)}"
+                            : "No active session to snapshot");
+                    }
+                    catch (Exception ex)
+                    {
+                        SetOverlayFeedback($"Log snapshot failed: {ex.Message}");
+                    }
+                });
+            },
+            onDisconnect: () =>
+            {
+                if (_session.DisconnectClient())
+                    SetOverlayFeedback("Disconnecting stream...");
+                else
+                    SetOverlayFeedback("No active stream to disconnect");
+            });
+        _dashboardOverlay = new SteamVrDashboardOverlayService(
+            overlayRenderer,
+            BuildOverlaySnapshot,
+            initialGlobal.ShowInSteamVrDashboard,
+            Console.WriteLine);
 
         // Logged here rather than in the window: in tray mode the window may never be created,
         // and a run with no diagnostics at all is the one case where the log matters most.
@@ -100,6 +226,8 @@ public sealed partial class App : Application
         desktop.ShutdownRequested += (_, e) =>
         {
             e.Cancel = false;
+            _dashboardOverlay?.Dispose();
+            _dashboardOverlay = null;
             _tray?.Dispose();
             _session?.Stop();
         };

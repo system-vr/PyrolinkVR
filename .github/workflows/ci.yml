@@ -61,6 +61,10 @@ jobs:
         shell: pwsh
         run: ./scripts/build-driver.ps1
 
+      - name: Build Windows SteamVR Dashboard Overlay
+        shell: pwsh
+        run: ./scripts/build-overlay.ps1
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -97,6 +101,9 @@ jobs:
         run: |
           nm -D --defined-only streamer/vrbridge/pkg/pyrolinkvr/bin/linux64/driver_pyrolinkvr.so | grep -q "HmdDriverFactory"
           nm -D --defined-only streamer/vrbridge/pkg/pyrolinkvr/bin/linux64/libpyrolinkvr_openxr_layer.so | grep -q "xrNegotiateLoaderApiLayerInterface"
+
+      - name: Build Linux SteamVR Dashboard Overlay
+        run: bash scripts/build-overlay.sh
 
       - name: Restore
         run: dotnet restore PyrolinkVR.Linux.slnf

@@ -145,6 +145,19 @@ foreach ($script in @('install-driver.ps1', 'uninstall-driver.ps1')) {
 Write-Host '  vrdriver\pyrolinkvr (install-driver.ps1, uninstall-driver.ps1)'
 
 # ---------------------------------------------------------------------------------------
+Step 'staging SteamVR dashboard overlay bridge'
+# ---------------------------------------------------------------------------------------
+$overlayDll = Join-Path $repo 'overlay\build\win64\pyrolinkvr_overlay.dll'
+if (-not (Test-Path $overlayDll)) {
+    & (Join-Path $PSScriptRoot 'build-overlay.ps1')
+    if ($LASTEXITCODE -ne 0) { Fail 'build-overlay.ps1 failed' }
+}
+if (Test-Path $overlayDll) {
+    Copy-Item $overlayDll (Join-Path $payload 'pyrolinkvr_overlay.dll') -Force
+    Write-Host '  pyrolinkvr_overlay.dll'
+}
+
+# ---------------------------------------------------------------------------------------
 Step 'writing bundle-manifest.json'
 # ---------------------------------------------------------------------------------------
 $manifest = Join-Path $payload 'bundle-manifest.json'

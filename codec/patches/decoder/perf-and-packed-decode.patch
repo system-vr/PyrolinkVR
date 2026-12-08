@@ -1,20 +1,33 @@
 diff --git a/pyrowave-shared.def b/pyrowave-shared.def
-index 90c6169..52d9662 100644
+index abbd41d..8ec02e1 100644
 --- a/pyrowave-shared.def
 +++ b/pyrowave-shared.def
-@@ -43,6 +43,7 @@ EXPORTS
+@@ -43,6 +43,8 @@ EXPORTS
  	pyrowave_decoder_decode_is_ready
  	pyrowave_decoder_decode_is_ready_with_sideband
  	pyrowave_decoder_decode_gpu_buffer
 +	pyrowave_decoder_decode_gpu_buffers_batch
++	pyrowave_decoder_warmup
  	pyrowave_decoder_decode_cpu_buffer_synchronous
  	pyrowave_decoder_destroy
  	pyrowave_decoder_set_cdf53v2
 diff --git a/pyrowave.h b/pyrowave.h
-index 2ab904c..e5a8722 100644
+index d33e425..b815206 100644
 --- a/pyrowave.h
 +++ b/pyrowave.h
-@@ -673,6 +673,13 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+@@ -604,8 +604,9 @@ typedef struct pyrowave_decoder_create_info
+ 
+ // Selects CDF 5/3 Decoder V2 (compute path only).
+ // mode 0 = off (standard idwt.comp), mode 1 = scalar planes (idwt_cdf53v2.comp, R8/R8/R8),
+-// mode 2 = R8 luma + dual RG8 chroma (R8_UNORM plane 0, R8G8_UNORM plane 1, plane 2 ignored; 4:2:0 only).
+-// Quad-packed wavelet_dequant modes stay disabled to keep vendor wavelet_dequant unmodified.
++// mode 2 = R8 luma + dual RG8 chroma (R8_UNORM plane 0, R8G8_UNORM plane 1, plane 2 ignored; 4:2:0 only),
++// mode 3 = quad-packed internal levels 0-3 (RGBA16F) + scalar R8/R8/R8 planes (4:2:0 or 4:4:4),
++// mode 4 = quad-packed internal levels 0-3 (RGBA16F) + R8 luma + dual RG8 chroma (4:2:0 only).
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_decoder_set_cdf53v2(pyrowave_decoder decoder, int mode);
+ 
+@@ -653,6 +654,20 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
                                     const pyrowave_gpu_sync_operation *release,
                                     const pyrowave_gpu_buffers *buffers);
  
@@ -25,14 +38,21 @@ index 2ab904c..e5a8722 100644
 +                                          const pyrowave_gpu_buffers * const *buffers,
 +                                          size_t count);
 +
++// Pre-compiles Vulkan compute pipelines for a set of initialized decoders into
++// the active command buffer (or submits and waits if no command buffer is set).
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_decoder_warmup(pyrowave_decoder *decoders,
++                        const pyrowave_gpu_buffers * const *buffers,
++                        size_t count);
++
  // A command buffer must not be set on pyrowave_device.
  PYROWAVE_PUBLIC_API pyrowave_result
  pyrowave_decoder_decode_cpu_buffer_synchronous(pyrowave_decoder decoder, const pyrowave_cpu_buffer *buffers);
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
-index afdedf0..a8e518e 100644
+index 2799045..bd0cf2d 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
-@@ -872,6 +872,44 @@ void pyrowave_image_destroy(pyrowave_image image)
+@@ -942,6 +942,44 @@ void pyrowave_image_destroy(pyrowave_image image)
  	device->next_frame_context();
  }
  
@@ -77,7 +97,7 @@ index afdedf0..a8e518e 100644
  struct pyrowave_encoder_opaque
  {
  	Device *device = nullptr;
-@@ -880,6 +918,12 @@ struct pyrowave_encoder_opaque
+@@ -950,6 +988,12 @@ struct pyrowave_encoder_opaque
  	Fence queued_fence;
  	BufferHandle queued_meta;
  	BufferHandle queued_bitstream;
@@ -90,7 +110,7 @@ index afdedf0..a8e518e 100644
  	ChromaSubsampling chroma = {};
  	int width = 0;
  	int height = 0;
-@@ -887,6 +931,8 @@ struct pyrowave_encoder_opaque
+@@ -957,6 +1001,8 @@ struct pyrowave_encoder_opaque
  	// For scaling path.
  	ImageHandle scaler_planes[3];
  	VideoScaler scaler;
@@ -99,7 +119,7 @@ index afdedf0..a8e518e 100644
  };
  
  pyrowave_result
-@@ -924,12 +970,32 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
+@@ -994,12 +1040,32 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
  	return PYROWAVE_SUCCESS;
  }
  
@@ -137,7 +157,7 @@ index afdedf0..a8e518e 100644
  
  static bool wrap_view(Device *device, const pyrowave_image_view &view, ImageHandle &wrapped_image,
                        ImageViewHandle &wrapped_view,
-@@ -1024,80 +1090,88 @@ static void pyrowave_device_signal_semaphore(Device *device, CommandBuffer::Type
+@@ -1094,80 +1160,88 @@ static void pyrowave_device_signal_semaphore(Device *device, CommandBuffer::Type
  }
  
  static pyrowave_result
@@ -288,7 +308,7 @@ index afdedf0..a8e518e 100644
  
  	auto ret = encoder->encoder.encode(*cmd, views, bitstream_buffers);
  	if (!ret)
-@@ -1111,41 +1185,65 @@ pyrowave_encoder_encode_gpu_synchronous_inner(pyrowave_encoder encoder,
+@@ -1181,41 +1255,65 @@ pyrowave_encoder_encode_gpu_synchronous_inner(pyrowave_encoder encoder,
  		for (size_t i = 0; i < release->num_images; i++)
  		{
  			cmd->release_image_barrier(*release->images[i].image->img,
@@ -371,7 +391,7 @@ index afdedf0..a8e518e 100644
  pyrowave_result
  pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
                                          const pyrowave_gpu_sync_operation *acquire,
-@@ -1164,10 +1262,10 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
+@@ -1234,10 +1332,10 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
  
  pyrowave_result
  pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
@@ -386,7 +406,7 @@ index afdedf0..a8e518e 100644
  {
  	Util::set_thread_logging_interface(&null_logger);
  
-@@ -1204,28 +1302,28 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+@@ -1274,28 +1372,28 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
  	pyrowave_device_wait_semaphore(device, encoder->pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
  
  	auto cmd =
@@ -425,7 +445,7 @@ index afdedf0..a8e518e 100644
  	}
  
  	VideoScaler::RescaleInfo info = {};
-@@ -1238,7 +1336,6 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+@@ -1308,7 +1406,6 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
  
  	if (scaling_info->view.view_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
  	{
@@ -433,7 +453,7 @@ index afdedf0..a8e518e 100644
  		WrappedViewBuffers wrapped;
  		pyrowave_gpu_buffers buffers = {};
  
-@@ -1269,7 +1366,6 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+@@ -1339,7 +1436,6 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
  			return PYROWAVE_ERROR_INVALID_ARGUMENT;
  		}
  
@@ -441,7 +461,7 @@ index afdedf0..a8e518e 100644
  		info.num_output_planes = 1;
  		for (int i = 0; i < 3; i++)
  		{
-@@ -1288,15 +1384,14 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+@@ -1358,15 +1454,14 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
  	}
  	else if (format_ycbcr_num_planes(scaling_info->view.view_format) == 1)
  	{
@@ -460,7 +480,7 @@ index afdedf0..a8e518e 100644
  		for (int i = 0; i < 3; i++)
  			info.output_planes[i] = &encoder->scaler_planes[i]->get_view();
  		info.num_output_planes = 3;
-@@ -1304,7 +1399,6 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+@@ -1374,7 +1469,6 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
  	}
  	else
  	{
@@ -468,7 +488,7 @@ index afdedf0..a8e518e 100644
  		device->submit_discard(cmd);
  		return PYROWAVE_ERROR_INVALID_ARGUMENT;
  	}
-@@ -1312,25 +1406,16 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+@@ -1382,25 +1476,16 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
  	for (int i = 0; i < 3; i++)
  	{
  		cmd->image_barrier(*encoder->scaler_planes[i],
@@ -499,7 +519,7 @@ index afdedf0..a8e518e 100644
  }
  
  pyrowave_result
-@@ -1572,12 +1657,40 @@ struct pyrowave_decoder_opaque
+@@ -1625,12 +1710,40 @@ struct pyrowave_decoder_opaque
  	pyrowave_device pyro_device = nullptr;
  	Decoder decoder;
  	ImageHandle planes[3];
@@ -540,7 +560,7 @@ index afdedf0..a8e518e 100644
  bool pyrowave_decoder_device_prefers_fragment_path(pyrowave_device device)
  {
  	Util::set_thread_logging_interface(&null_logger);
-@@ -1673,8 +1786,9 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+@@ -1726,8 +1839,9 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
  	auto *device = decoder->device;
  	device->next_frame_context();
  
@@ -552,7 +572,7 @@ index afdedf0..a8e518e 100644
  		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
  
  	// Just use normal graphics queue here since the result will likely be consumed there.
-@@ -1709,7 +1823,7 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+@@ -1762,7 +1876,7 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
  		}
  	}
  
@@ -561,7 +581,7 @@ index afdedf0..a8e518e 100644
  	if (!ret)
  	{
  		device->submit_discard(cmd);
-@@ -1745,6 +1859,85 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+@@ -1798,6 +1912,167 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
  	return PYROWAVE_SUCCESS;
  }
  
@@ -623,12 +643,69 @@ index afdedf0..a8e518e 100644
 +		             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 +		cmd->end_region();
 +
-+		for (size_t i = 0; i < count; i++)
++		static const bool batch_interleave = []() {
++			const char *env = getenv("PYROWAVE_BATCH_INTERLEAVE");
++			return !(env && env[0] == '0');
++		}();
++		if (batch_interleave)
 +		{
-+			if (!decoders[i]->decoder.decode_dequant_and_idwt(*cmd, *wrapped[i]))
++			for (size_t i = 0; i < count; i++)
 +			{
-+				device->submit_discard(cmd);
-+				return PYROWAVE_ERROR_INVALID_ARGUMENT;
++				if (!decoders[i]->decoder.decode_idwt_validate(*wrapped[i]))
++				{
++					device->submit_discard(cmd);
++					return PYROWAVE_ERROR_INVALID_ARGUMENT;
++				}
++			}
++			cmd->begin_barrier_batch();
++			for (size_t i = 0; i < count; i++)
++				decoders[i]->decoder.decode_dequant_barriers(*cmd);
++			cmd->end_barrier_batch();
++			for (size_t i = 0; i < count; i++)
++			{
++				if (!decoders[i]->decoder.decode_dequant(*cmd, false))
++				{
++					device->submit_discard(cmd);
++					return PYROWAVE_ERROR_INVALID_ARGUMENT;
++				}
++			}
++			cmd->barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++			for (int level = PyroWave::Decoder::num_levels() - 1; level >= 0; level--)
++			{
++				for (size_t i = 0; i < count; i++)
++				{
++					if (!decoders[i]->decoder.decode_idwt_level(*cmd, *wrapped[i], level))
++					{
++						device->submit_discard(cmd);
++						return PYROWAVE_ERROR_INVALID_ARGUMENT;
++					}
++				}
++				if (level > 0)
++				{
++					cmd->begin_barrier_batch();
++					for (size_t i = 0; i < count; i++)
++						decoders[i]->decoder.decode_idwt_level_barrier(*cmd, level);
++					cmd->end_barrier_batch();
++				}
++				else
++				{
++					cmd->barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++					             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++				}
++			}
++			for (size_t i = 0; i < count; i++)
++				decoders[i]->decoder.mark_decoded();
++		}
++		else
++		{
++			for (size_t i = 0; i < count; i++)
++			{
++				if (!decoders[i]->decoder.decode_dequant_and_idwt(*cmd, *wrapped[i]))
++				{
++					device->submit_discard(cmd);
++					return PYROWAVE_ERROR_INVALID_ARGUMENT;
++				}
 +			}
 +		}
 +	}
@@ -644,23 +721,241 @@ index afdedf0..a8e518e 100644
 +	return PYROWAVE_SUCCESS;
 +}
 +
++pyrowave_result
++pyrowave_decoder_warmup(pyrowave_decoder *decoders,
++                        const pyrowave_gpu_buffers * const *buffers,
++                        size_t count)
++{
++	if (!decoders || !buffers || count == 0 || count > 8)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	for (size_t i = 0; i < count; i++)
++	{
++		if (!decoders[i] || !buffers[i])
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		decoders[i]->decoder.prepare_warmup_payload();
++	}
++
++	const pyrowave_result res = pyrowave_decoder_decode_gpu_buffers_batch(decoders, buffers, count);
++	if (res != PYROWAVE_SUCCESS)
++		return res;
++
++	for (size_t i = 0; i < count; i++)
++		decoders[i]->decoder.clear();
++
++	return PYROWAVE_SUCCESS;
++}
++
  pyrowave_result
  pyrowave_decoder_decode_cpu_buffer_synchronous(pyrowave_decoder decoder, const pyrowave_cpu_buffer *buffers)
  {
 diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
-index 5d6ad3c..9ae2cbf 100644
+index 5d6ad3c..9ae9cd7 100644
 --- a/pyrowave_decoder.cpp
 +++ b/pyrowave_decoder.cpp
-@@ -64,6 +64,8 @@ struct Decoder::Impl final : public WaveletBuffers
+@@ -47,7 +47,6 @@ struct Decoder::Impl final : public WaveletBuffers
+ 
+ 	bool decode_packet(const BitstreamHeader *header);
+ 
+-	bool dequant(CommandBuffer &cmd);
+ 	bool idwt(CommandBuffer &cmd, const ViewBuffers &views);
+ 	bool idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views);
+ 	void init_block_meta() override;
+@@ -59,11 +58,41 @@ struct Decoder::Impl final : public WaveletBuffers
+ 
+ 	bool cdf53v2 = false;
+ 	bool dual_chroma_output = false;
++	bool quad_packed = false;
++	static constexpr int MaxPackedLevels = 4;
++	Vulkan::ImageHandle packed_img;
++	Vulkan::ImageViewHandle packed_layer_views[NumComponents][MaxPackedLevels];
++	Vulkan::ImageViewHandle packed_ll_views[NumComponents][MaxPackedLevels];
++	bool allocate_packed();
++	const Vulkan::ImageView &band_view(int component, int level) const
++	{
++		return (quad_packed && level < MaxPackedLevels)
++			? *packed_layer_views[component][level]
++			: *component_layer_views[component][level];
++	}
+ 	bool can_cdf53v2(bool need_dual = false) const
+ 	{
  		return legall53 && !fragment_path && (!need_dual || chroma == ChromaSubsampling::Chroma420);
  	}
  	bool idwt_cdf53v2(CommandBuffer &cmd, const ViewBuffers &views);
 +	bool idwt_cdf53v2_level(CommandBuffer &cmd, const ViewBuffers &views, int input_level);
 +	bool idwt_cdf97_level(CommandBuffer &cmd, const ViewBuffers &views, int input_level);
++	void dequant_barriers(CommandBuffer &cmd);
++	bool dequant(CommandBuffer &cmd, bool run_barriers = true);
++	void idwt_level_ll_barrier(CommandBuffer &cmd, int input_level);
++	bool idwt_validate(const ViewBuffers &views) const
++	{
++		if (cdf53v2)
++		{
++			if (!views.planes[0] || !views.planes[1] || (!dual_chroma_output && !views.planes[2]))
++				return false;
++			if (dual_chroma_output &&
++			    (chroma != ChromaSubsampling::Chroma420 || views.planes[1]->get_format() != VK_FORMAT_R8G8_UNORM))
++				return false;
++			return true;
++		}
++		return views.planes[0] && views.planes[1] && views.planes[2];
++	}
  };
  
  Decoder::Decoder()
-@@ -715,20 +717,16 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
+@@ -296,7 +325,34 @@ void Decoder::Impl::init_block_meta()
+ 	payload_data_cpu.reserve(1024 * 1024);
+ }
+ 
+-bool Decoder::Impl::dequant(CommandBuffer &cmd)
++void Decoder::Impl::dequant_barriers(CommandBuffer &cmd)
++{
++	if (!quad_packed || !wavelet_img_low_res)
++	{
++		cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++
++	if (wavelet_img_low_res)
++	{
++		cmd.image_barrier(*wavelet_img_low_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++
++	if (quad_packed && packed_img)
++	{
++		cmd.image_barrier(*packed_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++}
++
++bool Decoder::Impl::dequant(CommandBuffer &cmd, bool run_barriers)
+ {
+ 	DequantizerPushData push = {};
+ 
+@@ -317,73 +373,74 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
+ 		return false;
+ 	}
+ 
+-	if (payload_r8_image && payload_r16_image && payload_r32_image)
+-		cmd.set_program(shaders.wavelet_dequant[2]);
+-	else if (use_readonly_texel_buffer)
+-		cmd.set_program(shaders.wavelet_dequant[1]);
+-	else
+-		cmd.set_program(shaders.wavelet_dequant[0]);
++	const int storage_mode = (payload_r8_image && payload_r16_image && payload_r32_image) ? 2 :
++	                         (use_readonly_texel_buffer ? 1 : 0);
+ 
+ 	cmd.begin_region("DWT dequant");
+ 	auto start_dequant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 
+-	cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+-	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+-	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-	                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	if (run_barriers)
++	{
++		cmd.begin_barrier_batch();
++		dequant_barriers(cmd);
++		cmd.end_barrier_batch();
++	}
++
++	static const bool gpu_markers = getenv("PYROWAVE_GPU_MARKERS") != nullptr;
+ 
+-	if (wavelet_img_low_res)
++	cmd.set_storage_buffer(0, 1, *dequant_offset_buffer);
++	if (payload_r8_image && payload_r16_image && payload_r32_image)
+ 	{
+-		cmd.image_barrier(*wavelet_img_low_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+-		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+-		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-		                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		cmd.set_texture(0, 2, payload_r32_image->get_view());
++		cmd.set_texture(0, 3, payload_r16_image->get_view());
++		cmd.set_texture(0, 4, payload_r8_image->get_view());
+ 	}
++	else if (use_readonly_texel_buffer)
++	{
++		cmd.set_buffer_view(0, 2, *payload_u32_view);
++		cmd.set_buffer_view(0, 3, *payload_u16_view);
++		cmd.set_buffer_view(0, 4, *payload_u8_view);
++	}
++	else
++		cmd.set_storage_buffer(0, 2, *payload_data);
+ 
+ 	// De-quantize
+ 	for (int level = 0; level < DecompositionLevels; level++)
+ 	{
++		cmd.set_program((quad_packed && level < MaxPackedLevels)
++			? shaders.wavelet_dequant_packed[storage_mode]
++			: shaders.wavelet_dequant[storage_mode]);
++		push.resolution.x = wavelet_img_high_res->get_width(level);
++		push.resolution.y = wavelet_img_high_res->get_height(level);
++		const uint32_t wg_x = (push.resolution.x + 31) / 32;
++		const uint32_t wg_y = (push.resolution.y + 31) / 32;
++
+ 		for (int component = 0; component < NumComponents; component++)
+ 		{
+ 			// Ignore top-level CbCr when doing 420 subsampling.
+ 			if (level == 0 && component != 0 && chroma == ChromaSubsampling::Chroma420)
+ 				continue;
+ 
+-			char label[128];
+-			snprintf(label, sizeof(label), "level %d - component %d", level, component);
+-			cmd.begin_region(label);
++			if (gpu_markers)
++			{
++				char label[64];
++				snprintf(label, sizeof(label), "level %d - component %d", level, component);
++				cmd.begin_region(label);
++			}
++
++			cmd.set_storage_texture(0, 0, band_view(component, level));
+ 
+ 			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+ 			{
+-				push.resolution.x = wavelet_img_high_res->get_width(level);
+-				push.resolution.y = wavelet_img_high_res->get_height(level);
+ 				push.output_layer = band;
+ 				push.block_offset_32x32 = block_meta[component][level][band].block_offset_32x32;
+ 				push.block_stride_32x32 = block_meta[component][level][band].block_stride_32x32;
+ 				cmd.push_constants(&push, 0, sizeof(push));
+-
+-				cmd.set_storage_texture(0, 0, *component_layer_views[component][level]);
+-				cmd.set_storage_buffer(0, 1, *dequant_offset_buffer);
+-
+-				if (payload_r8_image && payload_r16_image && payload_r32_image)
+-				{
+-					cmd.set_texture(0, 2, payload_r32_image->get_view());
+-					cmd.set_texture(0, 3, payload_r16_image->get_view());
+-					cmd.set_texture(0, 4, payload_r8_image->get_view());
+-				}
+-				else if (use_readonly_texel_buffer)
+-				{
+-					cmd.set_buffer_view(0, 2, *payload_u32_view);
+-					cmd.set_buffer_view(0, 3, *payload_u16_view);
+-					cmd.set_buffer_view(0, 4, *payload_u8_view);
+-				}
+-				else
+-					cmd.set_storage_buffer(0, 2, *payload_data);
+-
+-				cmd.dispatch((push.resolution.x + 31) / 32, (push.resolution.y + 31) / 32, 1);
++				cmd.dispatch(wg_x, wg_y, 1);
+ 			}
+ 
+-			cmd.end_region();
++			if (gpu_markers)
++				cmd.end_region();
+ 		}
+ 	}
+ 
+@@ -715,20 +772,16 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
  	return true;
  }
  
@@ -682,11 +977,12 @@ index 5d6ad3c..9ae2cbf 100644
  
  	struct
  	{
-@@ -737,126 +735,148 @@ bool Decoder::Impl::idwt_cdf53v2(CommandBuffer &cmd, const ViewBuffers &views)
+@@ -737,128 +790,164 @@ bool Decoder::Impl::idwt_cdf53v2(CommandBuffer &cmd, const ViewBuffers &views)
  		ivec2 output_offset;
  	} push = {};
  
 -	for (int input_level = DecompositionLevels - 1; input_level >= 0; input_level--)
++	static const bool gpu_markers = getenv("PYROWAVE_GPU_MARKERS") != nullptr;
 +	cmd.set_specialization_constant_mask(7);
 +	for (int c = 0; c < NumComponents; c++)
  	{
@@ -723,14 +1019,17 @@ index 5d6ad3c..9ae2cbf 100644
 +		if (dual && c == 2)
 +			continue;
 +		cmd.set_program(shaders.idwt_cdf53v2[precision][dual ? 1 : 0]);
-+		const ImageView &output = final_pass ? *views.planes[c] : *component_ll_views[c][input_level - 1];
-+		cmd.set_texture(0, 0, *component_layer_views[c][input_level], *mirror_repeat_sampler);
++		const bool packed_ll = !final_pass && quad_packed && (input_level - 1 < MaxPackedLevels);
++		const ImageView &output = final_pass ? *views.planes[c] :
++		                          packed_ll ? *packed_ll_views[c][input_level - 1] :
++		                                      *component_ll_views[c][input_level - 1];
++		cmd.set_texture(0, 0, band_view(c, input_level), *mirror_repeat_sampler);
 +		if (dual)
-+			cmd.set_texture(0, 2, *component_layer_views[2][input_level], *mirror_repeat_sampler);
++			cmd.set_texture(0, 2, band_view(2, input_level), *mirror_repeat_sampler);
 +		cmd.set_storage_texture(0, 1, output);
 +		cmd.set_specialization_constant(0, final_pass);
-+		cmd.set_specialization_constant(1, false);
-+		cmd.set_specialization_constant(2, false);
++		cmd.set_specialization_constant(1, packed_ll);
++		cmd.set_specialization_constant(2, quad_packed && input_level < MaxPackedLevels);
 +		push.band_size.x = int(component_layer_views[c][input_level]->get_view_width());
 +		push.band_size.y = int(component_layer_views[c][input_level]->get_view_height());
 +		push.output_size.x = int(output.get_view_width());
@@ -738,18 +1037,20 @@ index 5d6ad3c..9ae2cbf 100644
 +		push.output_offset = ivec2(0);
 +		cmd.push_constants(&push, 0, sizeof(push));
  
--			char label[64];
--			snprintf(label, sizeof(label), "iDWT 5/3 v2 level %d, component %d", input_level, c);
--			cmd.begin_region(label);
++		if (gpu_markers)
++		{
+ 			char label[64];
+ 			snprintf(label, sizeof(label), "iDWT 5/3 v2 level %d, component %d", input_level, c);
+ 			cmd.begin_region(label);
 -			cmd.dispatch((push.band_size.x + 15) / 16, (push.band_size.y + 15) / 16, 1);
 -			cmd.end_region();
--		}
+ 		}
 -		cmd.set_specialization_constant_mask(0);
-+		char label[64];
-+		snprintf(label, sizeof(label), "iDWT 5/3 v2 level %d, component %d", input_level, c);
-+		cmd.begin_region(label);
+-		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+-		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 +		cmd.dispatch((push.band_size.x + 15) / 16, (push.band_size.y + 15) / 16, 1);
-+		cmd.end_region();
++		if (gpu_markers)
++			cmd.end_region();
 +	}
 +	cmd.set_specialization_constant_mask(0);
 +	return true;
@@ -764,17 +1065,19 @@ index 5d6ad3c..9ae2cbf 100644
 +	{
 +		LOGE("Dual chroma output needs 4:2:0 and an RG8 plane 1.\n");
 +		return false;
-+	}
-+
+ 	}
+ 
 +	auto start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 +	for (int input_level = DecompositionLevels - 1; input_level >= 0; input_level--)
 +	{
 +		if (!idwt_cdf53v2_level(cmd, views, input_level))
 +			return false;
- 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
- 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
- 	}
--
++		if (input_level > 0)
++			idwt_level_ll_barrier(cmd, input_level);
++		else
++			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
  	auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
  	device->register_time_interval("GPU", std::move(start_idwt), std::move(end_idwt), "iDWT");
  	return true;
@@ -901,6 +1204,8 @@ index 5d6ad3c..9ae2cbf 100644
 +}
  
 -		cmd.set_specialization_constant_mask(0);
+-		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+-		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 +bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
 +{
 +	if (cdf53v2)
@@ -913,10 +1218,74 @@ index 5d6ad3c..9ae2cbf 100644
 +	{
 +		if (!idwt_cdf97_level(cmd, views, input_level))
 +			return false;
- 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
- 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		if (input_level > 0)
++			idwt_level_ll_barrier(cmd, input_level);
++		else
++			cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
  	}
-@@ -1152,6 +1172,38 @@ bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)
+ 
+ 	auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+@@ -1128,12 +1217,56 @@ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampl
+ 	return true;
+ }
+ 
++bool Decoder::Impl::allocate_packed()
++{
++	if (packed_img)
++		return true;
++	auto info = ImageCreateInfo::immutable_2d_image(aligned_width / 4, aligned_height / 4, VK_FORMAT_R16G16B16A16_SFLOAT);
++	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
++	info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++	info.layers = NumFrequencyBandsPerLevel * NumComponents;
++	info.layout = ImageLayout::General;
++	info.levels = MaxPackedLevels;
++	packed_img = device->create_image(info);
++	if (!packed_img)
++		return false;
++	device->set_name(*packed_img, "wavelet-buffer-quad-packed");
++	for (int level = 0; level < MaxPackedLevels; level++)
++	{
++		for (int component = 0; component < NumComponents; component++)
++		{
++			ImageViewCreateInfo view_info = {};
++			view_info.image = packed_img.get();
++			view_info.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
++			view_info.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++			view_info.base_level = level;
++			view_info.levels = 1;
++			view_info.base_layer = 4 * component;
++			view_info.layers = 4;
++			packed_layer_views[component][level] = device->create_image_view(view_info);
++			view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
++			view_info.layers = 1;
++			packed_ll_views[component][level] = device->create_image_view(view_info);
++		}
++	}
++	return true;
++}
++
+ bool Decoder::set_cdf53v2(int mode)
+ {
+-	if (mode < 0 || mode > 2 || (mode && !impl->can_cdf53v2(mode == 2)))
++	if (mode < 0 || mode > 4)
++		return false;
++	const bool need_dual = (mode == 2 || mode == 4);
++	if (mode && !impl->can_cdf53v2(need_dual))
++		return false;
++	const bool need_packed = (mode >= 3);
++	if (need_packed && Configuration::get().get_precision() == 2)
++		return false;
++	if (need_packed && !impl->allocate_packed())
+ 		return false;
+ 	impl->cdf53v2 = mode != 0;
+-	impl->dual_chroma_output = mode == 2;
++	impl->quad_packed = need_packed;
++	impl->dual_chroma_output = need_dual;
+ 	return true;
+ }
+ 
+@@ -1152,6 +1285,90 @@ bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)
  	return impl->decode(cmd, views);
  }
  
@@ -935,6 +1304,58 @@ index 5d6ad3c..9ae2cbf 100644
 +		memcpy(cmd.update_buffer(*impl->dequant_offset_buffer, 0, bytes),
 +		       impl->dequant_offset_buffer_cpu.data(), bytes);
 +	}
++}
++
++void Decoder::decode_dequant_barriers(Vulkan::CommandBuffer &cmd)
++{
++	impl->dequant_barriers(cmd);
++}
++
++bool Decoder::decode_dequant(Vulkan::CommandBuffer &cmd, bool run_barriers)
++{
++	return impl->dequant(cmd, run_barriers);
++}
++
++bool Decoder::decode_idwt_validate(const ViewBuffers &views) const
++{
++	return impl->idwt_validate(views);
++}
++
++void Decoder::Impl::idwt_level_ll_barrier(CommandBuffer &cmd, int input_level)
++{
++	if (input_level <= 0)
++		return;
++	const bool packed_ll = cdf53v2 && quad_packed && (input_level - 1 < MaxPackedLevels);
++	const Image &ll_image = packed_ll
++		? packed_ll_views[0][input_level - 1]->get_image()
++		: component_ll_views[0][input_level - 1]->get_image();
++	cmd.image_barrier(ll_image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++	                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++}
++
++void Decoder::decode_idwt_level_barrier(Vulkan::CommandBuffer &cmd, int input_level)
++{
++	impl->idwt_level_ll_barrier(cmd, input_level);
++}
++
++bool Decoder::decode_idwt_level(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, int input_level)
++{
++	return impl->cdf53v2
++		? impl->idwt_cdf53v2_level(cmd, views, input_level)
++		: impl->idwt_cdf97_level(cmd, views, input_level);
++}
++
++void Decoder::mark_decoded()
++{
++	impl->decoded_frame_for_current_sequence = true;
++}
++
++void Decoder::prepare_warmup_payload()
++{
++	impl->clear();
++	if (impl->payload_data_cpu.empty())
++		impl->payload_data_cpu.resize(16, 0);
 +}
 +
 +bool Decoder::decode_dequant_and_idwt(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)
@@ -956,10 +1377,10 @@ index 5d6ad3c..9ae2cbf 100644
  {
  	return impl->decode_is_ready(allow_partial_frame);
 diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
-index 7212c32..f65a8f4 100644
+index 7212c32..d0b84ee 100644
 --- a/pyrowave_decoder.hpp
 +++ b/pyrowave_decoder.hpp
-@@ -39,6 +39,14 @@ public:
+@@ -39,6 +39,22 @@ public:
  	// Views must be created with VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT.
  	bool decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views);
  
@@ -969,8 +1390,485 @@ index 7212c32..f65a8f4 100644
 +	//    pyramid stays hot in GPU L2 cache instead of thrashing across views at every level.
 +	bool is_fragment_path() const;
 +	void decode_upload(Vulkan::CommandBuffer &cmd);
++	void decode_dequant_barriers(Vulkan::CommandBuffer &cmd);
++	bool decode_dequant(Vulkan::CommandBuffer &cmd, bool run_barriers = true);
++	bool decode_idwt_validate(const ViewBuffers &views) const;
++	bool decode_idwt_level(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, int input_level);
++	void decode_idwt_level_barrier(Vulkan::CommandBuffer &cmd, int input_level);
++	void mark_decoded();
++	void prepare_warmup_payload();
++	static constexpr int num_levels() { return 5; }
 +	bool decode_dequant_and_idwt(Vulkan::CommandBuffer &cmd, const ViewBuffers &views);
 +
  	bool decode_is_ready(bool allow_partial_frame) const;
  
  	// A more refined version of decode_is_ready() that allows a bit more control.
+diff --git a/shaders/wavelet_dequant.comp b/shaders/wavelet_dequant.comp
+index ebce604..31c3aee 100644
+--- a/shaders/wavelet_dequant.comp
++++ b/shaders/wavelet_dequant.comp
+@@ -161,6 +161,7 @@ mat2x4 decode_payload(uint code_word, uint q_bits, uint offset, uint block_index
+ 
+ shared uint shared_sign_offset;
+ shared uint shared_plane_byte_offsets[16];
++shared uint shared_byte_cost[16];
+ shared uint shared_sign_scan[128 / 4];
+ 
+ const int MaxScaleExp = 4;
+@@ -278,10 +279,32 @@ void main()
+         msbs |= msbs_shift;
+         uint byte_cost = bitCount(lsbs) + bitCount(msbs) + q_bits * 8;
+ 
+-        uint byte_scan = offset_u32 * 4 + 8 + 3 * bitCount(ballot) + subgroupInclusiveAdd(byte_cost);
+-        if (local_index == 15)
+-            shared_sign_offset = 8 * byte_scan;
+-        shared_plane_byte_offsets[local_index] = byte_scan - byte_cost;
++        if (gl_SubgroupSize >= 16u)
++        {
++            uint byte_scan = offset_u32 * 4 + 8 + 3 * bitCount(ballot) + subgroupInclusiveAdd(byte_cost);
++            if (local_index == 15)
++                shared_sign_offset = 8 * byte_scan;
++            shared_plane_byte_offsets[local_index] = byte_scan - byte_cost;
++        }
++        else
++        {
++            shared_byte_cost[local_index] = byte_cost;
++        }
++    }
++
++    if (gl_SubgroupSize < 16u)
++    {
++        barrier();
++        if (local_index == 0)
++        {
++            uint accum = offset_u32 * 4 + 8 + 3 * bitCount(ballot);
++            for (int k = 0; k < 16; k++)
++            {
++                shared_plane_byte_offsets[k] = accum;
++                accum += shared_byte_cost[k];
++            }
++            shared_sign_offset = 8 * accum;
++        }
+     }
+ 
+     barrier();
+diff --git a/shaders/wavelet_dequant_packed.comp b/shaders/wavelet_dequant_packed.comp
+new file mode 100644
+index 0000000..eb04373
+--- /dev/null
++++ b/shaders/wavelet_dequant_packed.comp
+@@ -0,0 +1,414 @@
++#version 450
++// Copyright (c) 2025 Hans-Kristian Arntzen
++// SPDX-License-Identifier: MIT
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_vote : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_shuffle_relative : require
++#extension GL_EXT_samplerless_texture_functions : require
++
++#if STORAGE_MODE == 0
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_EXT_shader_16bit_storage : require
++#endif
++
++layout(local_size_x = 128) in;
++
++layout(set = 0, binding = 0) writeonly uniform image2DArray uDequantImg;
++
++layout(set = 0, binding = 1) readonly buffer PayloadOffsets
++{
++    uint data[];
++} payload_offsets;
++
++#if STORAGE_MODE == 0
++layout(set = 0, binding = 2) readonly buffer Payloads
++{
++    uint data[];
++} payload_data_u32;
++
++layout(set = 0, binding = 2) readonly buffer Payloads16
++{
++    uint16_t data[];
++} payload_data_u16;
++
++layout(set = 0, binding = 2) readonly buffer Payloads8
++{
++    uint8_t data[];
++} payload_data_u8;
++#elif STORAGE_MODE == 1
++layout(set = 0, binding = 2) uniform usamplerBuffer PayloadU32;
++layout(set = 0, binding = 3) uniform mediump usamplerBuffer PayloadU16;
++layout(set = 0, binding = 4) uniform mediump usamplerBuffer PayloadU8;
++#else
++layout(set = 0, binding = 2) uniform utexture2D PayloadU32;
++layout(set = 0, binding = 3) uniform mediump utexture2D PayloadU16;
++layout(set = 0, binding = 4) uniform mediump utexture2D PayloadU8;
++#endif
++
++#include "dwt_swizzle.h"
++#include "dwt_quant_scale.h"
++#include "constants.h"
++
++layout(push_constant) uniform Registers
++{
++    ivec2 resolution;
++    int output_layer;
++    int block_offset_32x32;
++    int block_stride_32x32;
++} registers;
++
++#if STORAGE_MODE == 1
++uint read_payload_u8(int coord)
++{
++	return texelFetch(PayloadU8, coord).x;
++}
++
++uint read_payload_u16(int coord)
++{
++	return texelFetch(PayloadU16, coord).x;
++}
++
++uint read_payload_u32(int coord)
++{
++	return texelFetch(PayloadU32, coord).x;
++}
++#elif STORAGE_MODE == 2
++uint read_payload_u8(uint coord)
++{
++	uint x = bitfieldExtract(coord, 0, 12);
++	uint y = bitfieldExtract(coord, 12, 20);
++	return texelFetch(PayloadU8, ivec2(x, y), 0).x;
++}
++
++uint read_payload_u16(uint coord)
++{
++	uint x = bitfieldExtract(coord, 0, 11);
++	uint y = bitfieldExtract(coord, 11, 21);
++	return texelFetch(PayloadU16, ivec2(x, y), 0).x;
++}
++
++uint read_payload_u32(uint coord)
++{
++	uint x = bitfieldExtract(coord, 0, 10);
++	uint y = bitfieldExtract(coord, 10, 22);
++	return texelFetch(PayloadU32, ivec2(x, y), 0).x;
++}
++#endif
++
++mat2x4 decode_payload(uint code_word, uint q_bits, uint offset, uint block_index)
++{
++    bool empty_block = code_word == 0;
++    if (empty_block)
++        return mat2x4(vec4(0.0), vec4(0.0));
++
++    int bit_offset = 2 * int(block_index);
++
++    // First, we need to compute the offset that our 4x2 block starts on.
++    uint lsbs = code_word & 0x5555u;
++    uint msbs = code_word & 0xaaaau;
++    uint msbs_shift = msbs >> 1;
++    msbs |= msbs_shift;
++
++    uint byte_offset =
++        bitCount(bitfieldExtract(lsbs, 0, bit_offset)) +
++        bitCount(bitfieldExtract(msbs, 0, bit_offset)) +
++        q_bits * block_index + offset;
++
++#if STORAGE_MODE == 0
++    // Eagerly load the data to keep latency down.
++    // Also forces the descriptor to be loaded early.
++    uint payload = uint(payload_data_u8.data[byte_offset]);
++#else
++	uint payload = read_payload_u8(int(byte_offset));
++#endif
++
++    uint local_control_word = bitfieldExtract(code_word, bit_offset, 2);
++    int decoded_abs[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
++    int plane_iterations = int(q_bits + local_control_word);
++
++    for (int q = plane_iterations - 1; q >= 0; q--)
++    {
++        for (int b = 0; b < 8; b++)
++        {
++            int decoded = int(bitfieldExtract(payload, b, 1));
++            decoded_abs[b] = bitfieldInsert(decoded_abs[b], decoded, q, 1);
++        }
++        byte_offset++;
++#if STORAGE_MODE == 0
++        payload = uint(payload_data_u8.data[byte_offset]);
++#else
++        payload = read_payload_u8(int(byte_offset));
++#endif
++    }
++
++    mat2x4 m;
++
++    for (int i = 0; i < 4; i++)
++    {
++        for (int j = 0; j < 2; j++)
++        {
++            float v = float(decoded_abs[i * 2 + j]);
++            if (v != 0.0)
++                v += 0.5;
++            m[j][i] = v;
++        }
++    }
++
++    return m;
++}
++
++shared uint shared_sign_offset;
++shared uint shared_plane_byte_offsets[16];
++shared uint shared_byte_cost[16];
++shared uint shared_sign_scan[128 / 4];
++
++const int MaxScaleExp = 4;
++
++float decode_quant(uint quant_code)
++{
++    // Custom FP formulation for numbers in (0, 16) range.
++    int e = MaxScaleExp - int(quant_code >> 3);
++    int m = int(quant_code) & 0x7;
++    float inv_quant = (1.0 / (8.0 * 1024.0 * 1024.0)) * float((8 + m) * (1 << (20 + e)));
++    return inv_quant;
++}
++
++uint scan_subgroups(uint v)
++{
++    for (uint i = 1; i < gl_NumSubgroups; i *= 2)
++    {
++        uint up = subgroupShuffleUp(v, i);
++        v += gl_SubgroupInvocationID >= i ? up : 0;
++    }
++
++    return v;
++}
++
++void scan_subgroups_fallback(uint local_index)
++{
++    barrier();
++
++    // Slow LDS fallback for devices with wave size smaller than 16.
++    bool active_lane = local_index < gl_NumSubgroups;
++
++    uint v = 0;
++    if (active_lane)
++        v = shared_sign_scan[local_index];
++
++    for (uint i = 1; i < gl_NumSubgroups; i *= 2)
++    {
++        uint up = 0;
++        bool do_work = local_index >= i && active_lane;
++        if (do_work)
++            up = shared_sign_scan[local_index - i];
++
++		// Resolve write-after-read hazard.
++        barrier();
++
++        if (do_work)
++        {
++            v += up;
++            shared_sign_scan[local_index] = v;
++        }
++
++        barrier();
++    }
++}
++
++
++void main()
++{
++    uint local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
++
++    int block_index_32x32 = int(registers.block_offset_32x32 +
++        gl_WorkGroupID.y * registers.block_stride_32x32 +
++        gl_WorkGroupID.x);
++
++    uint block_local_index = bitfieldExtract(local_index, 0, 3);
++    uint block_x = bitfieldExtract(local_index, 3, 2);
++    uint block_y = bitfieldExtract(local_index, 5, 2);
++    uint linear_block = block_y * 4 + block_x;
++
++    // Each thread individually decodes 8 values.
++    ivec2 local_coord = unswizzle8x8(block_local_index << 3);
++
++    ivec2 coord = ivec2(gl_WorkGroupID.xy) * 32;
++    coord += 8 * ivec2(block_x, block_y);
++    coord += local_coord;
++
++    uint offset_u32 = payload_offsets.data[block_index_32x32];
++
++    if (offset_u32 == ~0u)
++    {
++        ivec2 quad = coord >> 1;
++        imageStore(uDequantImg, ivec3(quad, registers.output_layer), vec4(0.0));
++        imageStore(uDequantImg, ivec3(quad + ivec2(1, 0), registers.output_layer), vec4(0.0));
++        return;
++    }
++
++#if STORAGE_MODE == 0
++    uint ballot = payload_data_u32.data[offset_u32] & 0xffff;
++    uint q_code = payload_data_u32.data[offset_u32 + 1] & 0xff;
++#else
++    uint ballot = read_payload_u16(2 * int(offset_u32));
++    uint q_code = read_payload_u8(4 * int(offset_u32) + 4);
++#endif
++
++    if (local_index < 16)
++    {
++        uint control_word = 0;
++        uint q_bits = 0;
++
++        if (bitfieldExtract(ballot, int(local_index), 1) != 0)
++        {
++            uint local_code_offset = bitCount(bitfieldExtract(ballot, 0, int(local_index)));
++#if STORAGE_MODE == 0
++            control_word = uint(payload_data_u16.data[offset_u32 * 2 + 4 + local_code_offset]);
++            q_bits = uint(payload_data_u8.data[offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset]) & 0xfu;
++#else
++            control_word = read_payload_u16(int(offset_u32 * 2 + 4 + local_code_offset));
++            q_bits = read_payload_u8(int(offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset)) & 0xfu;
++#endif
++        }
++
++        uint lsbs = control_word & 0x5555u;
++        uint msbs = control_word & 0xaaaau;
++        uint msbs_shift = msbs >> 1;
++        msbs |= msbs_shift;
++        uint byte_cost = bitCount(lsbs) + bitCount(msbs) + q_bits * 8;
++
++        if (gl_SubgroupSize >= 16u)
++        {
++            uint byte_scan = offset_u32 * 4 + 8 + 3 * bitCount(ballot) + subgroupInclusiveAdd(byte_cost);
++            if (local_index == 15)
++                shared_sign_offset = 8 * byte_scan;
++            shared_plane_byte_offsets[local_index] = byte_scan - byte_cost;
++        }
++        else
++        {
++            shared_byte_cost[local_index] = byte_cost;
++        }
++    }
++
++    if (gl_SubgroupSize < 16u)
++    {
++        barrier();
++        if (local_index == 0)
++        {
++            uint accum = offset_u32 * 4 + 8 + 3 * bitCount(ballot);
++            for (int k = 0; k < 16; k++)
++            {
++                shared_plane_byte_offsets[k] = accum;
++                accum += shared_byte_cost[k];
++            }
++            shared_sign_offset = 8 * accum;
++        }
++    }
++
++    barrier();
++
++    mat2x4 v;
++    int significant_count;
++
++    if (bitfieldExtract(ballot, int(linear_block), 1) != 0)
++    {
++        uint local_code_offset = bitCount(bitfieldExtract(ballot, 0, int(linear_block)));
++
++#if STORAGE_MODE == 0
++        uint control_word = uint(payload_data_u16.data[offset_u32 * 2 + 4 + local_code_offset]);
++        uint control_word2 = uint(payload_data_u8.data[offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset]);
++#else
++        uint control_word = read_payload_u16(int(offset_u32 * 2 + 4 + local_code_offset));
++        uint control_word2 = read_payload_u8(int(offset_u32 * 4 + 8 + bitCount(ballot) * 2 + local_code_offset));
++#endif
++
++        v = decode_payload(control_word, control_word2 & 0xfu,
++            shared_plane_byte_offsets[linear_block], block_local_index);
++
++        significant_count = 0;
++        for (int j = 0; j < 2; j++)
++            for (int i = 0; i < 4; i++)
++                significant_count += int(v[j][i] != 0.0);
++
++        float q = decode_quant(q_code);
++        float inv_scale = q * decode_quant_scale(bitfieldExtract(control_word2, QUANT_SCALE_OFFSET - 16, QUANT_SCALE_BITS));
++
++        v *= inv_scale;
++    }
++    else
++    {
++        v = mat2x4(vec4(0.0), vec4(0.0));
++        significant_count = 0;
++    }
++
++    // Figure out how many significant coefficients we have.
++    int significant_scan = subgroupInclusiveAdd(significant_count);
++    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1)
++        shared_sign_scan[gl_SubgroupID] = significant_scan;
++
++    if (gl_NumSubgroups <= 8)
++    {
++        barrier();
++		if (gl_SubgroupSize <= 32)
++		{
++			// Should be more robust since not all compilers properly understand the shuffle up pattern.
++			// AMD is known to understand it well.
++			if (local_index < gl_NumSubgroups)
++				shared_sign_scan[local_index] = subgroupInclusiveAdd(shared_sign_scan[local_index]);
++		}
++		else
++		{
++			if (local_index < gl_NumSubgroups)
++				shared_sign_scan[local_index] = scan_subgroups(shared_sign_scan[local_index]);
++		}
++        barrier();
++    }
++    else
++    {
++        scan_subgroups_fallback(local_index);
++    }
++
++    // Compute where we need to start reading sign bits from.
++    uint sign_offset = shared_sign_offset + significant_scan - significant_count;
++    if (gl_SubgroupID != 0)
++        sign_offset += shared_sign_scan[gl_SubgroupID - 1];
++
++    // Read out all sign bits we could possibly access per thread.
++    // On AMD at least, this 64-bit load should be vectorizable.
++#if STORAGE_MODE == 0
++    uint sign_word = payload_data_u32.data[sign_offset / 32 + 0];
++    uint sign_word_upper = payload_data_u32.data[sign_offset / 32 + 1];
++#else
++    uint sign_word = read_payload_u32(int(sign_offset / 32 + 0));
++    uint sign_word_upper = read_payload_u32(int(sign_offset / 32 + 1));
++#endif
++
++    uint masked_sign_offset = sign_offset & 31u;
++    if (masked_sign_offset != 0)
++    {
++        sign_word >>= masked_sign_offset;
++        sign_word |= sign_word_upper << (32 - masked_sign_offset);
++    }
++
++    int sign_counter = 0;
++
++    // Clock out the sign bits as needed.
++    for (int i = 0; i < 4; i++)
++    {
++        for (int j = 0; j < 2; j++)
++        {
++            if (v[j][i] != 0.0)
++            {
++                v[j][i] *= 1.0 - 2.0 * float(bitfieldExtract(sign_word, sign_counter, 1));
++                sign_counter++;
++            }
++        }
++    }
++
++    // Write output.
++    ivec2 quad = coord >> 1;
++    imageStore(uDequantImg, ivec3(quad, registers.output_layer), vec4(v[0][0], v[0][1], v[1][0], v[1][1]));
++    imageStore(uDequantImg, ivec3(quad + ivec2(1, 0), registers.output_layer), vec4(v[0][2], v[0][3], v[1][2], v[1][3]));
++}

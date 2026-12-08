@@ -51,10 +51,11 @@ class VrActivity : Activity() {
         val host = intent?.getStringExtra(EXTRA_HOST)?.takeIf { it.isNotEmpty() }
             ?: prefs.getString(KEY_HOST, DEFAULT_HOST)
             ?: DEFAULT_HOST
+        val savedResHeight = migrateLegacyResolutionPref(prefs)
         val reqHeight = if (intent?.hasExtra(EXTRA_RES_HEIGHT) == true) {
             intent.getIntExtra(EXTRA_RES_HEIGHT, 0)
         } else {
-            prefs.getInt(KEY_RES_HEIGHT, 0)
+            savedResHeight
         }
         val reqHz = if (intent?.hasExtra(EXTRA_REFRESH_HZ) == true) {
             intent.getIntExtra(EXTRA_REFRESH_HZ, 0)
@@ -68,6 +69,32 @@ class VrActivity : Activity() {
         }
         val autoConnect = intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) == true
         return LaunchConfig(host, reqHeight, reqHz, floorCm, autoConnect)
+    }
+
+    /**
+     * One-time migration from pre-1:1 resolution presets (which stored targetHeight / 1.5)
+     * to 1:1 target heights. Leaves custom/unknown values and Auto (0) untouched.
+     */
+    private fun migrateLegacyResolutionPref(prefs: android.content.SharedPreferences): Int {
+        val rawHeight = prefs.getInt(KEY_RES_HEIGHT, 0)
+        if (prefs.getBoolean("res_preset_1to1_migrated", false)) {
+            return rawHeight
+        }
+        val migratedHeight = when (rawHeight) {
+            1920 -> 2880
+            2400 -> 3600
+            2880 -> 4320
+            3414 -> 5120
+            else -> rawHeight
+        }
+        prefs.edit()
+            .putInt(KEY_RES_HEIGHT, migratedHeight)
+            .putBoolean("res_preset_1to1_migrated", true)
+            .apply()
+        if (migratedHeight != rawHeight) {
+            android.util.Log.i("pyrolinkvr", "Migrated saved resolution preset $rawHeight -> $migratedHeight (1:1)")
+        }
+        return migratedHeight
     }
 
     private lateinit var status: TextView

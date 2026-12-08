@@ -1,0 +1,23 @@
+# PyrolinkVR PyroWave patch series (applied in exact order on top of codec/vendor/)
+# Lines starting with '#' and blank lines are ignored by all build-codec scripts.
+# Generated SPIR-V (shaders/slangmosh.hpp) is staged from codec/overlay/ after this series.
+
+# 1. Build & packaging
+build/linux-soname.patch
+
+# 2. Bitstream wire format (isolated for bitstream-version auditing)
+bitstream/cdf53-v2.patch
+
+# 3. C-API lifecycle & diagnostics
+c-api/contexts-and-diagnostics.patch
+
+# 4. Decoder throughput & hardware workarounds
+decoder/perf-and-packed-decode.patch
+decoder/linear-payload-fallback.patch
+
+# 5. Encoder quality, RDO, foveation & throughput
+encoder/rdo-and-foveation.patch
+encoder/batch-and-ring-pipeline.patch
+
+# Disabled / experimental (uncomment to test):
+# disabled/adreno-ssbo.patch

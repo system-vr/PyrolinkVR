@@ -11,6 +11,7 @@
 
 #include "pyrowave.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -216,7 +217,13 @@ public:
         char version[16]{"v" PYROLINKVR_STR(PYROLINKVR_VER_MAJOR) "." PYROLINKVR_STR(PYROLINKVR_VER_MINOR)};
     };
 
-    void SetHudVisible(bool visible) { hud_visible_.store(visible, std::memory_order_relaxed); }
+    void SetHudVisible(bool visible) {
+        const bool prev = hud_visible_.exchange(visible, std::memory_order_relaxed);
+        if (!visible && prev) {
+            hud_sparkline_head_ = 0;
+            hud_sparkline_count_ = 0;
+        }
+    }
     bool hud_visible() const { return hud_visible_.load(std::memory_order_relaxed); }
     void SetWhiteFade(float fade) { white_fade_ = fade; }
     void UpdateHudText(const char* text);
@@ -340,9 +347,13 @@ private:
     bool direct_fdm_inited_[2]{};
     bool direct_fdm_last_half_only_[2]{};
 
-    // HUD overlay resources (800x232 RGBA, futuristic cyan/magenta telemetry HUD)
-    static constexpr uint32_t kHudWidth = 800;
-    static constexpr uint32_t kHudHeight = 232;
+    // HUD overlay resources (768x320 RGBA, 2.4:1 cyberpunk telemetry HUD + 60-sample sparkline)
+    static constexpr uint32_t kHudWidth = 768;
+    static constexpr uint32_t kHudHeight = 320;
+    static constexpr size_t kHudSparklineSamples = 60;
+    std::array<float, kHudSparklineSamples> hud_sparkline_{};
+    size_t hud_sparkline_head_ = 0;
+    size_t hud_sparkline_count_ = 0;
     std::atomic<bool> hud_visible_{false};
     std::atomic<bool> luma_sharpen_{true};
     bool hud_upload_pending_ = false;

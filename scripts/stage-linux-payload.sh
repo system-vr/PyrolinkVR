@@ -71,5 +71,13 @@ if [ -f "$driver_pkg/bin/linux64/pyrolinkvr.cfg" ]; then
 fi
 cp "$repo/scripts/install-driver.sh" "$appdir/install-driver.sh"
 
+overlay_so="$repo/overlay/build/linux64/libpyrolinkvr_overlay.so"
+if [ ! -f "$overlay_so" ] && [ -f "$repo/scripts/build-overlay.sh" ]; then
+    bash "$repo/scripts/build-overlay.sh"
+fi
+if [ -f "$overlay_so" ]; then
+    cp "$overlay_so" "$appdir/libpyrolinkvr_overlay.so"
+fi
+
 cp "$repo/LICENSE" "$repo/THIRD-PARTY-NOTICES.md" "$appdir/"
 chmod 755 "$appdir/PyrolinkVR" "$appdir/pyrolinkvr-stream" "$appdir/install-driver.sh"

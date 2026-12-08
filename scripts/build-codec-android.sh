@@ -65,13 +65,30 @@ cp -a "$repo/codec/vendor/." "$stage/"
 rm -f "$stage/VENDORED.md"
 ln -sfn "$granite" "$stage/Granite"
 
-if [ -d "$repo/codec/patches" ]; then
+patch_dir="$repo/codec/patches"
+if [ -d "$patch_dir" ]; then
     git -C "$stage" init -q
-    for p in "$repo"/codec/patches/*.patch; do
-        [ -e "$p" ] || continue
-        log "Applying $(basename "$p")"
-        git -C "$stage" apply --unsafe-paths --whitespace=nowarn "$p"
+    find "$stage" -type f -exec grep -Il '' {} + | while IFS= read -r f; do
+        sed -i 's/\r$//' "$f"
     done
+    series_file="$patch_dir/series"
+    [ -f "$series_file" ] || die "codec patch series manifest not found: $series_file"
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line="$(printf '%s' "$raw_line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "$line" ] && continue
+        case "$line" in \#*) continue ;; esac
+        patch_path="$patch_dir/$line"
+        [ -f "$patch_path" ] || die "patch listed in series not found: $line"
+        log "Applying $line"
+        git -C "$stage" apply --unsafe-paths --whitespace=nowarn "$patch_path" \
+            || die "failed to apply $line"
+    done < "$series_file"
+fi
+
+overlay_dir="$repo/codec/overlay"
+if [ -d "$overlay_dir" ]; then
+    log "Applying codec overlay"
+    cp -a "$overlay_dir/." "$stage/"
 fi
 
 log "Configuring android-arm64 (API 29)"

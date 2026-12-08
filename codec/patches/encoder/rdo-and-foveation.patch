@@ -1,0 +1,749 @@
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+index 8ec02e1..11ac0f1 100644
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -48,4 +48,7 @@ EXPORTS
+ 	pyrowave_decoder_decode_cpu_buffer_synchronous
+ 	pyrowave_decoder_destroy
+ 	pyrowave_decoder_set_cdf53v2
++	pyrowave_encoder_set_spatial_roi
++	pyrowave_encoder_warmup
++	pyrowave_encoder_set_efficiency_tuning
+ 
+diff --git a/pyrowave.h b/pyrowave.h
+index b815206..bf6011e 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -584,6 +584,46 @@ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
+ 		int bands, uint32_t *words, size_t word_count);
+ 
++typedef enum pyrowave_spatial_roi_mode
++{
++	PYROWAVE_SPATIAL_ROI_NONE = 0,
++	PYROWAVE_SPATIAL_ROI_FOCUS = 1,
++	PYROWAVE_SPATIAL_ROI_PERIPHERAL_DONUT = 2,
++	PYROWAVE_SPATIAL_ROI_MODE_INT_MAX = 0x7fffffff
++} pyrowave_spatial_roi_mode;
++
++typedef struct pyrowave_spatial_roi
++{
++	pyrowave_spatial_roi_mode mode;
++	float rect[4];
++	float weights[4];
++} pyrowave_spatial_roi;
++
++// Configures per-8x8-block RDO distortion weighting for subsequent encodes.
++// Pass NULL or PYROWAVE_SPATIAL_ROI_NONE to restore uniform weighting.
++PYROWAVE_PUBLIC_API void
++pyrowave_encoder_set_spatial_roi(pyrowave_encoder encoder, const pyrowave_spatial_roi *roi);
++
++// Pre-compiles scaler and wavelet encoder compute pipelines without enqueueing a readback frame.
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_encoder_warmup(pyrowave_encoder encoder);
++
++typedef struct pyrowave_efficiency_tuning
++{
++	// Minimum RDO bucket [0..127] always applied regardless of remaining byte budget (0 = disabled).
++	uint32_t min_rdo_bucket;
++	// Sub-threshold dead-zone bias added to 1.0 on level-0 HF subbands (0.0 = disabled, e.g. 0.25).
++	float level0_hf_deadzone;
++	// Outer-edge RDO weight multipliers for PeripheralDonut mode on level-0/1 HF and chroma (1.0 = disabled).
++	float periph_hf_outer_scale;
++	float periph_chroma_outer_scale;
++} pyrowave_efficiency_tuning;
++
++// Configures optional encoder-only efficiency tuning (VBR quality ceiling, level-0 HF dead-zone,
++// and peripheral HF/chroma outer attenuation). Pass NULL to restore upstream defaults.
++PYROWAVE_PUBLIC_API void
++pyrowave_encoder_set_efficiency_tuning(pyrowave_encoder encoder, const pyrowave_efficiency_tuning *tuning);
++
+ // Implementation ensures GPU is idle before destroying objects.
+ PYROWAVE_PUBLIC_API void
+ pyrowave_encoder_destroy(pyrowave_encoder encoder);
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index bd0cf2d..8d9a62f 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -1696,6 +1696,141 @@ pyrowave_encoder_packetize(pyrowave_encoder encoder, pyrowave_packet *packets, s
+ 			encoder, packets, packet_boundary, 0, out_packets, bitstream, size);
+ }
+ 
++void pyrowave_encoder_set_spatial_roi(pyrowave_encoder encoder, const pyrowave_spatial_roi *roi)
++{
++	if (!encoder)
++		return;
++	Encoder::SpatialRoi cfg = {};
++	if (roi && roi->mode != PYROWAVE_SPATIAL_ROI_NONE)
++	{
++		cfg.mode = int32_t(roi->mode);
++		for (int i = 0; i < 4; i++)
++		{
++			cfg.rect[i] = roi->rect[i];
++			cfg.weights[i] = roi->weights[i];
++		}
++	}
++	encoder->encoder.set_spatial_roi(cfg);
++}
++
++void pyrowave_encoder_set_efficiency_tuning(pyrowave_encoder encoder, const pyrowave_efficiency_tuning *tuning)
++{
++	if (!encoder)
++		return;
++	Encoder::EfficiencyTuning cfg = {};
++	if (tuning)
++	{
++		cfg.min_rdo_bucket = tuning->min_rdo_bucket <= 127u ? tuning->min_rdo_bucket : 127u;
++		cfg.level0_hf_deadzone = tuning->level0_hf_deadzone > 0.0f ? (tuning->level0_hf_deadzone < 1.0f ? tuning->level0_hf_deadzone : 1.0f) : 0.0f;
++		cfg.periph_hf_outer_scale = tuning->periph_hf_outer_scale > 0.0f ? tuning->periph_hf_outer_scale : 1.0f;
++		cfg.periph_chroma_outer_scale = tuning->periph_chroma_outer_scale > 0.0f ? tuning->periph_chroma_outer_scale : 1.0f;
++	}
++	encoder->encoder.set_efficiency_tuning(cfg);
++}
++
++pyrowave_result
++pyrowave_encoder_warmup(pyrowave_encoder encoder)
++{
++	if (!encoder)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	Util::set_thread_logging_interface(&null_logger);
++
++	auto *device = encoder->device;
++	device->next_frame_context();
++
++	if (!encoder->scaler_planes[0])
++	{
++		auto pinfo = ImageCreateInfo::immutable_2d_image(encoder->width, encoder->height, VK_FORMAT_R8_UNORM);
++		pinfo.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++		pinfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++		encoder->scaler_planes[0] = device->create_image(pinfo);
++		if (encoder->chroma == ChromaSubsampling::Chroma420)
++		{
++			pinfo.width /= 2;
++			pinfo.height /= 2;
++		}
++		encoder->scaler_planes[1] = device->create_image(pinfo);
++		encoder->scaler_planes[2] = device->create_image(pinfo);
++	}
++	for (auto &plane : encoder->scaler_planes)
++		if (!plane)
++			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++
++	auto dummy_info = ImageCreateInfo::immutable_2d_image(16, 16, VK_FORMAT_R8G8B8A8_UNORM);
++	dummy_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++	auto dummy_img = device->create_image(dummy_info);
++	if (!dummy_img)
++		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++
++	const VkDeviceSize meta_bytes = encoder->encoder.get_meta_required_size();
++	const VkDeviceSize target_bytes = 65536u;
++	const VkDeviceSize bitstream_bytes = target_bytes + meta_bytes;
++	BufferCreateInfo bufinfo = {};
++	bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++	bufinfo.domain = BufferDomain::Device;
++	bufinfo.size = meta_bytes;
++	auto warm_meta = device->create_buffer(bufinfo);
++	bufinfo.size = bitstream_bytes;
++	auto warm_bitstream = device->create_buffer(bufinfo);
++	if (!warm_meta || !warm_bitstream)
++		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++
++	auto cmd = device->request_command_buffer(encoder->pyro_device->queue_type);
++	cmd->image_barrier(*dummy_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++	                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++	                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	for (int i = 0; i < 3; i++)
++	{
++		cmd->image_barrier(*encoder->scaler_planes[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++	}
++
++	VkRect2D crop = { { 0, 0 }, { 16u, 16u } };
++	VideoScaler::RescaleInfo sinfo = {};
++	sinfo.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++	sinfo.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++	sinfo.crop_rect = &crop;
++	sinfo.force_linear_filtering = true;
++	sinfo.input = &dummy_img->get_view();
++	for (int i = 0; i < 3; i++)
++		sinfo.output_planes[i] = &encoder->scaler_planes[i]->get_view();
++	sinfo.num_output_planes = 3;
++	encoder->scaler.set_ycbcr_chroma_midpoint(0.5f);
++	encoder->scaler.rescale(*cmd, sinfo);
++
++	for (int i = 0; i < 3; i++)
++	{
++		cmd->image_barrier(*encoder->scaler_planes[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
++
++	ViewBuffers views = {};
++	for (int i = 0; i < 3; i++)
++		views.planes[i] = &encoder->scaler_planes[i]->get_view();
++	Encoder::BitstreamBuffers bb = {};
++	bb.meta.buffer = warm_meta.get();
++	bb.meta.size = meta_bytes;
++	bb.bitstream.buffer = warm_bitstream.get();
++	bb.bitstream.size = bitstream_bytes;
++	bb.target_size = target_bytes;
++
++	if (!encoder->encoder.encode(*cmd, views, bb))
++	{
++		device->submit_discard(cmd);
++		return PYROWAVE_ERROR_GENERIC;
++	}
++	encoder->encoder.reset_sequence();
++
++	Fence fence;
++	device->submit(cmd, &fence);
++	if (fence)
++		fence->wait();
++	device->next_frame_context();
++	return PYROWAVE_SUCCESS;
++}
++
+ void pyrowave_encoder_destroy(pyrowave_encoder encoder)
+ {
+ 	auto *device = encoder->device;
+diff --git a/pyrowave_common.cpp b/pyrowave_common.cpp
+index 5b0e79d..7547acc 100644
+--- a/pyrowave_common.cpp
++++ b/pyrowave_common.cpp
+@@ -279,9 +279,19 @@ bool WaveletBuffers::init(Device *device_, int width_, int height_, ChromaSubsam
+ 	if (use_readonly_texel_buffer)
+ 		LOGI("Using texel buffers instead of SSBO.\n");
+ 
+-	shaders = Shaders<>(*device, layout, [this](const char *, const char *env) {
++	shaders = Shaders<>(*device, layout, [this](const char *name, const char *env) {
+ 		if (strcmp(env, "FP16") == 0)
++		{
++			if (name && strcmp(name, "wavelet_quant") == 0)
++			{
++				static const bool fp16_rdo = []() {
++					const char *e = getenv("PYROWAVE_FP16_RDO");
++					return !(e && e[0] == '0');
++				}();
++				return (fp16_rdo && device->get_device_features().vk12_features.shaderFloat16) ? 1 : 0;
++			}
+ 			return device->get_device_features().vk12_features.shaderFloat16 ? 1 : 0;
++		}
+ 		return 0;
+ 	});
+ 
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index ada9797..047d60d 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -36,6 +36,12 @@ struct QuantizerPushData
+ 	int32_t block_stride;
+ 	float rdo_distortion_scale;
+ 	float rdo_discard_scale;
++	int32_t roi_mode;
++	float deadzone_bias;
++	int32_t mask_flags;
++	int32_t roi_pad2;
++	vec4 roi_rect;
++	vec4 roi_weights;
+ };
+ 
+ struct BlockPackingPushData
+@@ -107,6 +113,11 @@ struct Encoder::Impl final : public WaveletBuffers
+ 	void compute_block_active_words(int bands, uint32_t *words, size_t word_count, const void *mapped_meta) const;
+ 
+ 	uint32_t sequence_count = 0;
++	Encoder::SpatialRoi spatial_roi = {};
++	Encoder::EfficiencyTuning efficiency_tuning = {};
++	float quant_resolution_table[DecompositionLevels][NumComponents][4] = {};
++	float rdo_distortion_scale_table[DecompositionLevels][NumComponents][4] = {};
++	float rdo_discard_scale_table[DecompositionLevels][NumComponents][4] = {};
+ };
+ 
+ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
+@@ -115,11 +126,14 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
+ 	float horiz_midpoint = (band & 1) ? 0.75f : 0.25f;
+ 	float vert_midpoint = (band & 2) ? 0.75f : 0.25f;
+ 
+-	// Normal PC monitors.
+-	constexpr float dpi = 96.0f;
+-	// Compromise between couch gaming and desktop.
+-	constexpr float viewing_distance = 1.0f;
+-	constexpr float cpd_nyquist = 0.34f * viewing_distance * dpi;
++	// VR headset CSF model:
++	// Upstream's 96 dpi @ 1 m monitor model (32.6 cpd) discounted level-0 detail up to 10x-75x.
++	// Apply the VR headset model for real VR view heights (>= 480 px); tiny test crops keep 32.64 cpd.
++	static const float cpd_override = [] { const char *v = getenv("PYROWAVE_CPD_NYQUIST"); return v ? float(atof(v)) : 0.0f; }();
++	const float panel_scale = std::max(1.0f, float(height) / 2208.0f);
++	const float cpd_nyquist = cpd_override > 0.0f ? cpd_override
++	                        : (height >= 480 ? 0.5f * float(height) / 99.0f * panel_scale
++	                                         : 0.34f * 1.0f * 96.0f);
+ 
+ 	float cpd = std::sqrt(horiz_midpoint * horiz_midpoint + vert_midpoint * vert_midpoint) *
+ 	                  cpd_nyquist * std::exp2(-float(level));
+@@ -129,12 +143,16 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
+ 
+ 	float csf = 2.6f * (0.0192f + 0.114f * cpd) * std::exp(-std::pow(0.114f * cpd, 1.1f));
+ 
++	if (height >= 480 && level >= 3)
++		csf *= 6.0f;
++
++	static const float chroma_csf_420 = [] { const char *v = getenv("PYROWAVE_CHROMA_CSF"); return v ? float(atof(v)) : 1.6f; }();
+ 	// Heavily discount chroma quality.
+ 	if (component != 0 && level != DecompositionLevels - 1)
+ 	{
+ 		// Consider chroma a little more important if we're not subsampling.
+ 		if (chroma == ChromaSubsampling::Chroma420)
+-			csf *= 0.6f;
++			csf *= (height >= 480 ? chroma_csf_420 : 0.6f);
+ 	}
+ 
+ 	// Due to filtering, distortion in lower bands will result in more noise power.
+@@ -195,6 +213,21 @@ void Encoder::Impl::init_block_meta()
+ {
+ 	WaveletBuffers::init_block_meta();
+ 
++	for (int level = 0; level < DecompositionLevels; level++)
++	{
++		for (int component = 0; component < NumComponents; component++)
++		{
++			for (int band = 0; band < 4; band++)
++			{
++				float qres = get_quant_resolution(level, component, band);
++				quant_resolution_table[level][component][band] = 1.0f / decode_quant(encode_quant(1.0f / qres));
++				float scale = get_quant_rdo_distortion_scale(level, component, band) * (1.0f / 256.0f);
++				rdo_distortion_scale_table[level][component][band] = scale;
++				rdo_discard_scale_table[level][component][band] = height >= 480 ? scale : 1.0f;
++			}
++		}
++	}
++
+ 	BufferCreateInfo info;
+ 	info.domain = BufferDomain::Device;
+ 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+@@ -338,10 +371,18 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ 	{
+ 		uint32_t target_payload_size;
+ 		uint32_t num_blocks_per_subdivision;
++		uint32_t min_rdo_bucket;
+ 	} push = {};
+ 
++	static const int rdo_floor_env = [] {
++		const char *v = getenv("PYROWAVE_RDO_FLOOR");
++		return (v && *v) ? atoi(v) : -1;
++	}();
++	uint32_t min_bucket = rdo_floor_env >= 0 ? uint32_t(std::min(rdo_floor_env, 127)) : efficiency_tuning.min_rdo_bucket;
++
+ 	push.target_payload_size = target_payload_size / sizeof(uint32_t);
+ 	push.num_blocks_per_subdivision = compute_block_count_per_subdivision(block_count_32x32);
++	push.min_rdo_bucket = min_bucket;
+ 	cmd.push_constants(&push, 0, sizeof(push));
+ 	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+ 	cmd.set_storage_buffer(0, 1, *quant_buffer);
+@@ -436,7 +477,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ {
+ 	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	cmd.begin_region("DWT quantize");
+-	cmd.set_program(shaders.wavelet_quant);
++	cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
+ 
+ 	cmd.set_specialization_constant_mask(0);
+ 	if (device->supports_subgroup_size_log2(true, 3, 7))
+@@ -466,8 +507,6 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 
+ 			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
+ 			{
+-				float quant_res = quant_scale < 0.0f ? get_quant_resolution(level, component, band) : quant_scale;
+-
+ 				push.resolution.x = wavelet_img_high_res->get_width(level);
+ 				push.resolution.y = wavelet_img_high_res->get_height(level);
+ 				push.resolution_8x8_blocks.x = (push.resolution.x + 7) / 8;
+@@ -475,9 +514,11 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 				push.inv_resolution.x = 1.0f / float(push.resolution.x);
+ 				push.inv_resolution.y = 1.0f / float(push.resolution.y);
+ 				push.input_layer = float(band);
+-				push.quant_resolution = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
+-				push.rdo_distortion_scale = get_quant_rdo_distortion_scale(level, component, band) * (1.0f / 256.0f);
+-				push.rdo_discard_scale = height >= 480 ? push.rdo_distortion_scale : 1.0f;
++				push.quant_resolution = quant_scale < 0.0f
++					? quant_resolution_table[level][component][band]
++					: 1.0f / decode_quant(encode_quant(1.0f / quant_scale));
++				push.rdo_distortion_scale = rdo_distortion_scale_table[level][component][band];
++				push.rdo_discard_scale = rdo_discard_scale_table[level][component][band];
+ 
+ 				int blocks_x = (push.resolution.x + 31) / 32;
+ 				int blocks_y = (push.resolution.y + 31) / 32;
+@@ -485,6 +526,63 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 				push.block_offset = block_meta[component][level][band].block_offset_8x8;
+ 				push.block_stride = block_meta[component][level][band].block_stride_8x8;
+ 
++				// Keep the coarsest LL DC band spatially uniform so base luminance/color is never attenuated.
++				bool apply_roi = spatial_roi.mode != 0 && !(level == DecompositionLevels - 1 && band == 0);
++				push.roi_mode = apply_roi ? spatial_roi.mode : 0;
++				static const float dz_env = [] {
++					const char *v = getenv("PYROWAVE_HF_DEADZONE");
++					return (v && *v) ? float(atof(v)) : -1.0f;
++				}();
++				float dz_base = dz_env >= 0.0f ? std::max(0.0f, std::min(dz_env, 1.0f)) : efficiency_tuning.level0_hf_deadzone;
++				if (dz_base > 0.0f && band >= 1)
++				{
++					if (component != 0)
++					{
++						// Stronger chroma HF dead-zone (level 0 + level 1) shifts bit budget toward luma sharpness.
++						if (level == 0)
++							push.deadzone_bias = dz_base * 1.65f;
++						else if (level == 1)
++							push.deadzone_bias = dz_base * 0.75f;
++						else
++							push.deadzone_bias = 0.0f;
++						float chroma_rdo = (spatial_roi.mode == 2) ? 0.82f : 0.90f;
++						push.rdo_distortion_scale *= chroma_rdo;
++						push.rdo_discard_scale *= chroma_rdo;
++					}
++					else if (level == 0)
++					{
++						push.deadzone_bias = (band == 3 ? dz_base * 1.35f : dz_base);
++					}
++					else
++					{
++						push.deadzone_bias = 0.0f;
++					}
++				}
++				else
++				{
++					push.deadzone_bias = 0.0f;
++				}
++				push.mask_flags = (apply_roi && spatial_roi.mode == 2 && efficiency_tuning.periph_hf_outer_scale < 0.99f)
++					? 3
++					: 0;
++				push.roi_rect = apply_roi
++					? vec4(spatial_roi.rect[0], spatial_roi.rect[1], spatial_roi.rect[2], spatial_roi.rect[3])
++					: vec4(0.0f);
++				float outer_weight = spatial_roi.weights[2];
++				if (apply_roi && spatial_roi.mode == 2)
++				{
++					if (component != 0)
++						outer_weight *= efficiency_tuning.periph_chroma_outer_scale;
++					else if (level == 0 && band >= 1)
++						outer_weight *= (band == 3 ? efficiency_tuning.periph_hf_outer_scale * 0.80f : efficiency_tuning.periph_hf_outer_scale);
++					else if (level == 1 && band >= 1)
++						outer_weight *= (0.5f + 0.5f * efficiency_tuning.periph_hf_outer_scale);
++					outer_weight = std::max(0.01f, outer_weight);
++				}
++				push.roi_weights = apply_roi
++					? vec4(spatial_roi.weights[0], spatial_roi.weights[1], outer_weight, spatial_roi.weights[3])
++					: vec4(1.0f);
++
+ 				cmd.push_constants(&push, 0, sizeof(push));
+ 
+ 				cmd.set_texture(0, 0, *component_layer_views[component][level], *border_sampler);
+@@ -1332,6 +1430,21 @@ void Encoder::compute_block_active_words(int bands, uint32_t *words, size_t word
+ 	impl->compute_block_active_words(bands, words, word_count, mapped_meta);
+ }
+ 
++void Encoder::set_spatial_roi(const SpatialRoi &roi)
++{
++	impl->spatial_roi = roi;
++}
++
++void Encoder::set_efficiency_tuning(const EfficiencyTuning &tuning)
++{
++	impl->efficiency_tuning = tuning;
++}
++
++void Encoder::reset_sequence()
++{
++	impl->sequence_count = 0;
++}
++
+ Encoder::~Encoder()
+ {
+ }
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+index 7e1c089..e975332 100644
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -82,6 +82,25 @@ public:
+ 	// It may be advantageous to add some FEC to these packets only, rather than error correcting the entire bitstream.
+ 	size_t compute_num_critical_packets(int bands, const void *mapped_meta, size_t packet_boundary, size_t padding_size = 0) const;
+ 
++	struct SpatialRoi
++	{
++		int32_t mode = 0;
++		float rect[4] = {};
++		float weights[4] = {};
++	};
++
++	struct EfficiencyTuning
++	{
++		uint32_t min_rdo_bucket = 0;
++		float level0_hf_deadzone = 0.0f;
++		float periph_hf_outer_scale = 1.0f;
++		float periph_chroma_outer_scale = 1.0f;
++	};
++
++	void set_spatial_roi(const SpatialRoi &roi);
++	void set_efficiency_tuning(const EfficiencyTuning &tuning);
++	void reset_sequence();
++
+ private:
+ 	struct Impl;
+ 	std::unique_ptr<Impl> impl;
+diff --git a/shaders/resolve_rate_control.comp b/shaders/resolve_rate_control.comp
+index 0b8f8e2..9e86b65 100644
+--- a/shaders/resolve_rate_control.comp
++++ b/shaders/resolve_rate_control.comp
+@@ -33,10 +33,13 @@ layout(push_constant) uniform Registers
+ {
+     uint target_payload_size;
+     uint num_blocks_per_subdivision;
++    uint min_rdo_bucket;
+ } registers;
+ 
+ void main()
+ {
++    uint bucket_id = gl_WorkGroupID.x >> 4;
++    bool force_bucket = bucket_id < registers.min_rdo_bucket;
+     int required_savings_per_bucket = int(buckets.consumed_payload) - int(registers.target_payload_size);
+     if (gl_WorkGroupID.x != 0)
+     {
+@@ -54,13 +57,13 @@ void main()
+             return;
+     }
+ 
+-    // If all previous buckets can complete the job, skip.
+-    if (required_savings_per_bucket <= 0)
++    // If all previous buckets can complete the job and this bucket is above the quality ceiling floor, skip.
++    if (!force_bucket && required_savings_per_bucket <= 0)
+         return;
+ 
+     uint total_saved = 0;
+ 
+-    for (uint i = 0; i < registers.num_blocks_per_subdivision && total_saved < required_savings_per_bucket; i += gl_SubgroupSize)
++    for (uint i = 0; i < registers.num_blocks_per_subdivision && (force_bucket || total_saved < required_savings_per_bucket); i += gl_SubgroupSize)
+     {
+         RDOperation op = RDOperation(0, 0);
+         if (i + gl_SubgroupInvocationID < registers.num_blocks_per_subdivision)
+@@ -71,7 +74,7 @@ void main()
+ 
+         uint scan_saving = subgroupInclusiveAdd(saving);
+ 
+-        bool should_apply_quant = total_saved + scan_saving - saving < required_savings_per_bucket;
++        bool should_apply_quant = force_bucket || (total_saved + scan_saving - saving < required_savings_per_bucket);
+         if (should_apply_quant && saving != 0)
+             atomicMax(quant_data.data[block_offset], op.quant);
+ 
+diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
+index 96e30cf..68faaf8 100644
+--- a/shaders/wavelet_quant.comp
++++ b/shaders/wavelet_quant.comp
+@@ -12,6 +12,10 @@
+ #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+ #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+ 
++#ifndef USE_FP16_RDO
++#define USE_FP16_RDO 0
++#endif
++
+ #include "dwt_quant_scale.h"
+ #include "constants.h"
+ 
+@@ -68,8 +72,52 @@ layout(push_constant) uniform Registers
+     int block_stride;
+     float rdo_distortion_scale;
+     float rdo_discard_scale;
++    int roi_mode;
++    float deadzone_bias;
++    int mask_flags;
++    int roi_pad2;
++    vec4 roi_rect;
++    vec4 roi_weights;
+ } registers;
+ 
++float compute_roi_scale(vec2 block_uv, out bool zero_core)
++{
++    zero_core = false;
++    if (registers.roi_mode == 1)
++    {
++        vec2 d = (block_uv - registers.roi_rect.xy) * registers.roi_rect.zw;
++        float t = smoothstep(0.0, 1.0, min(length(d), 1.0));
++        return max(mix(registers.roi_weights.x, registers.roi_weights.y, t), 0.01);
++    }
++    else if (registers.roi_mode == 2)
++    {
++        vec2 rect_center = 0.5 * (registers.roi_rect.xy + registers.roi_rect.zw);
++        vec2 rect_half = 0.5 * (registers.roi_rect.zw - registers.roi_rect.xy);
++        vec2 q = abs(block_uv - rect_center) - rect_half;
++        float sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
++        float block_pad = min(0.08, 4.0 * max(registers.inv_resolution.x, registers.inv_resolution.y));
++        // Bit 1: hard-zero non-LL coefficients strictly inside the focus overlap (with safety margin
++        // so the focus-to-peripheral feather border is never affected).
++        if ((registers.mask_flags & 2) != 0 && sd < -(0.04 + block_pad))
++            zero_core = true;
++        float w_in = mix(registers.roi_weights.x, registers.roi_weights.y,
++                         smoothstep(-0.05 - block_pad, 0.015, sd));
++        float outer_end = max(0.06, registers.roi_weights.w);
++        float w_out = mix(registers.roi_weights.y, registers.roi_weights.z,
++                          smoothstep(0.025, outer_end, sd));
++        float w = max(sd < 0.02 ? w_in : w_out, 0.01);
++        // Bit 0: radial lens-corner (HAM) RDO attenuation in the invisible outer diagonal corners.
++        if ((registers.mask_flags & 1) != 0)
++        {
++            float r = length((block_uv - vec2(0.5)) * 2.0);
++            float ham = mix(1.0, 0.02, smoothstep(0.92, 1.15, r));
++            w = max(w * ham, 0.01);
++        }
++        return w;
++    }
++    return 1.0;
++}
++
+ float max4(vec4 v)
+ {
+     vec2 v2 = max(v.xy, v.zw);
+@@ -111,40 +159,49 @@ void compute_quant_scale(float max_wave_texels, out uint quant_code, out float q
+     }
+ }
+ 
+-float compute_square_error(mat2x4 v, int q, out uint num_significant_values)
++mat2x4 quantize_wave8(mat2x4 abs_v, int q, out uint wave8_num_significants)
+ {
+-    v = mat2x4(abs(v[0]), abs(v[1]));
+-    mat2x4 iv = mat2x4(floor(ldexp(v[0], ivec4(-q))), trunc(ldexp(v[1], ivec4(-q))));
+-    num_significant_values = 0;
++    mat2x4 iv = mat2x4(floor(ldexp(abs_v[0], ivec4(-q))), trunc(ldexp(abs_v[1], ivec4(-q))));
++    uint num_significant_values = 0;
+     for (int j = 0; j < 2; j++)
+         for (int i = 0; i < 4; i++)
+             if (iv[j][i] != 0.0)
+                 num_significant_values++;
++    wave8_num_significants = subgroupClusteredAdd(num_significant_values, 8);
++    return iv;
++}
++
++float square_error_from_quantized(mat2x4 abs_v, mat2x4 iv, int q, float err_scale, float err_scale_sqrt)
++{
+     iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
+     iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
+     iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
+-    mat2x4 err = v - iv;
+-    num_significant_values = subgroupClusteredAdd(num_significant_values, 8);
+-    return (dot(err[0], err[0]) + dot(err[1], err[1])) * registers.rdo_distortion_scale;
++    mat2x4 err = abs_v - iv;
++#if USE_FP16_RDO
++    f16vec4 e0 = f16vec4(err[0] * err_scale_sqrt);
++    f16vec4 e1 = f16vec4(err[1] * err_scale_sqrt);
++    return float(dot(e0, e0) + dot(e1, e1));
++#else
++    return (dot(err[0], err[0]) + dot(err[1], err[1])) * err_scale;
++#endif
+ }
+ 
+ struct QuantResult
+ {
+-    float square_error;
+     int encode_cost_early;
+     int block4x2_shifted;
+     int encode_cost_late_bits;
+     int quality_planes;
+ };
+ 
+-QuantResult compute_quant_stats(mat2x4 v, int q, int msb, int block4x2_max, float inv_quant_squared)
++QuantResult compute_quant_cost(mat2x4 abs_v, int q, int msb, int block4x2_max, out mat2x4 iv)
+ {
+     block4x2_max >>= q;
+ 
+     uint wave8_num_significants;
+-    QuantResult result;
++    iv = quantize_wave8(abs_v, q, wave8_num_significants);
+ 
+-    result.square_error = compute_square_error(v, q, wave8_num_significants) * inv_quant_squared;
++    QuantResult result;
+     result.block4x2_shifted = block4x2_max;
+ 
+     result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
+@@ -170,8 +227,22 @@ float square(float v)
+     return v * v;
+ }
+ 
+-void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
++void encode_payload(ivec2 block_index_8x8, mat2x4 texels, float roi_scale)
+ {
++    if (registers.deadzone_bias > 0.0)
++    {
++        // Frame-invariant spatial hash of 8x8 block coordinates (breaks coherent block-edge chatter).
++        uint h = uint(block_index_8x8.x) * 747796405u + uint(block_index_8x8.y) * 2891336453u + registers.block_offset;
++        h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
++        float dither = (float((h >> 22u) ^ h) * (1.0 / 4294967296.0) - 0.5) * (0.28 * registers.deadzone_bias);
++        float dz = max(0.0, registers.deadzone_bias + dither);
++        // Continuous soft-threshold shrinkage eliminates the discontinuous 0 <-> (1+bias) cliff
++        // that causes temporal shimmer when peripheral coefficients hover near the dead-zone.
++        vec4 a0 = abs(texels[0]);
++        vec4 a1 = abs(texels[1]);
++        texels[0] = sign(texels[0]) * max(a0 - vec4(dz), vec4(0.0));
++        texels[1] = sign(texels[1]) * max(a1 - vec4(dz), vec4(0.0));
++    }
+     precise float max_subblock_texel = max(max4(abs(texels[0])), max4(abs(texels[1])));
+     precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
+     float quant_scale;
+@@ -204,8 +275,10 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+     }
+ 
+     int msb = findMSB(max_absolute_value);
++    mat2x4 abs_texels = mat2x4(abs(texels[0]), abs(texels[1]));
+ 
+-    QuantResult result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared);
++    mat2x4 q0_iv;
++    QuantResult result = compute_quant_cost(abs_texels, 0, msb, block4x2_max, q0_iv);
+     int scan = scan_clustered8(result.encode_cost_early);
+ 
+     uint global_offset = 0;
+@@ -238,10 +311,23 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+             uint16_t(result.encode_cost_late_bits));
+     }
+ 
++    float err_scale = registers.rdo_distortion_scale * inv_quant_squared;
++    float err_scale_sqrt = sqrt(max(err_scale, 0.0));
++    int prev_kept_cost = result.encode_cost_late_bits;
++    float prev_kept_error = 0.0;
+     for (int q = 1; q <= msb; q++)
+     {
+-        QuantResult quant_result = compute_quant_stats(texels, q, msb, block4x2_max, inv_quant_squared);
+-        float square_error = subgroupClusteredAdd(quant_result.square_error, 8);
++        mat2x4 q_iv;
++        QuantResult quant_result = compute_quant_cost(abs_texels, q, msb, block4x2_max, q_iv);
++        float square_error = prev_kept_error;
++        // encode_cost_late_bits is uniform across the 8-lane wave8 cluster, so all 8 lanes branch identically.
++        if (quant_result.encode_cost_late_bits != prev_kept_cost)
++        {
++            float sub_err = square_error_from_quantized(abs_texels, q_iv, q, err_scale, err_scale_sqrt);
++            square_error = subgroupClusteredAdd(sub_err, 8) * roi_scale;
++            prev_kept_cost = quant_result.encode_cost_late_bits;
++            prev_kept_error = square_error;
++        }
+ 
+         if ((gl_SubgroupInvocationID & 7u) == 0)
+         {
+@@ -254,7 +340,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+     // Distortion for throwing away everything: rdo_discard_scale applies the
+     // band weight the kept-plane errors above carry (docs/ENCODER-CSF.md).
+     float square_error = subgroupClusteredAdd((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, 8) *
+-        registers.rdo_discard_scale;
++        registers.rdo_discard_scale * roi_scale;
+     if ((gl_SubgroupInvocationID & 7u) == 0)
+         block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
+ 
+@@ -315,5 +401,11 @@ void main()
+     precise vec4 scaled_texels1 = texels1 * registers.quant_resolution;
+     bool in_bounds = all(lessThan(block_index, registers.resolution_8x8_blocks));
+     if (in_bounds)
+-        encode_payload(block_index, mat2x4(scaled_texels0, scaled_texels1));
++    {
++        vec2 block_center_uv = (vec2(ivec2(gl_WorkGroupID.xy) * 32 + 8 * ivec2(block_x, block_y)) + vec2(4.0)) * registers.inv_resolution;
++        bool zero_core = false;
++        float roi_scale = compute_roi_scale(block_center_uv, zero_core);
++        mat2x4 block_texels = zero_core ? mat2x4(0.0) : mat2x4(scaled_texels0, scaled_texels1);
++        encode_payload(block_index, block_texels, roi_scale);
++    }
+ }
+\ No newline at end of file

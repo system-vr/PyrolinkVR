@@ -486,12 +486,14 @@ class VrLobbyUi(
         textPaint.textSize = 18f
         textPaint.color = Color.parseColor("#D4E4F4")
         canvas.drawText("Render Resolution (per-eye height)", 634f, 260f, textPaint)
+        // 1:1 target per-eye vertical resolutions (at SteamVR 100%).
+        // If SteamVR's Global Resolution slider is >100%, the PC host divides by sqrt(supersampleScale).
         val resChoices = listOf(
             0 to ("Auto" to null),
-            1920 to ("2880p" to "(1920)"),
-            2400 to ("3600p" to "(2400)"),
-            2880 to ("4320p" to "(2880)"),
-            3414 to ("5120p" to "(3414)")
+            2160 to ("2160p" to null),
+            2880 to ("2880p" to null),
+            3600 to ("3600p" to null),
+            5120 to ("5120p" to null)
         )
         drawOptionRow("res", 634f, 276f, 598f, 84f, resChoices, resHeight) { chosen ->
             resHeight = chosen

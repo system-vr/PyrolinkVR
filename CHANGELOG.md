@@ -4,6 +4,23 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.104
+
+1:1 render resolution presets, SteamVR slider compensation, and Steam Frame fixes.
+
+- **1:1 Render Resolution & Migration:**
+  - Simplified VR lobby resolution presets to 1:1 target per-eye vertical heights (`Auto`, `2160p`, `2880p`, `3600p`, `5120p`) in `VrLobbyUi.kt` with a one-time legacy preference migration (`1920 → 2880`, `2400 → 3600`, `2880 → 4320`, `3414 → 5120`) in `VrActivity.kt`.
+  - Raised the SteamVR driver `client_request.txt` height clamp from `4320` to `5600` (`vr_config.h`, `hmd_device.h`).
+  - Added `steamvr.vrsettings` `supersampleScale` compensation and `Auto` (`0 0`) override reset in `OpticsCacheSync.cs`, plus SteamVR restart prompting on resolution changes in `HostSessionService.cs`.
+- **SteamVR Dashboard Overlay & Single-Source-of-Truth Live Controls:**
+  - Added a SteamVR bottom-tray dashboard icon and `1280×800` quick-control panel (`overlay/pyrolinkvr_overlay.cpp`, `SteamVrDashboardOverlayService.cs`, `SteamVrDashboardRenderer.cs`) styled to match PyrolinkVR's dark cyberpunk theme, using a persistent headless D3D11 texture on Windows (`SetOverlayTexture`) for zero-flash updates.
+  - Added typed live-state APIs and `LiveStateChanged` synchronization in `HostSessionService.cs` (`SetBitrateMbps`, `SetHudOverlay`, `SetMotionReprojectionMode`, `DisconnectClient`) so the desktop UI and SteamVR dashboard overlay stay bidirectionally in sync.
+  - Defaulted `ShowInSteamVrDashboard` to `true` in `GlobalStreamerSettingsStore.cs`.
+- **Streamer UI Layout & Dropdown Fixes:**
+  - Updated `MainWindow.axaml` and `App.axaml` (`1040×760` default, `StretchCombo`, 2-column Motion Reprojection + Reprojection Backend layout) so right-side dropdowns never clip or get overlapped by vertical scrollbars.
+- **In-VR Performance HUD Upgrade:**
+  - Upgraded the in-VR Performance HUD (`presenter.h`, `presenter.cpp`) to a `768×320` (2.4:1) chamfered cyberpunk layout with drop-shadowed typography, 3 metric cards (`FRAME RATE`, `BITRATE`, `LATENCY`), pipeline breakdown bars, `MOTION REPROJ` + `DROPS`, and a zero-allocation 60-sample (`15s`) latency sparkline.
+
 ## 0.103
 
 Full **Valve Steam Frame** compatibility: native SteamOS ARM64 (`SteamRT4`) client, `XR_VALVE_frame_controller_interaction` bindings, and shared OpenXR/audio hardening.

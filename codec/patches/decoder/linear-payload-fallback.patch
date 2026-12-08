@@ -1,6 +1,5 @@
-# Fix null payload buffer-view crash on linear-texture fallback, validate 4K rowPitch, and add PYROWAVE_DISABLE_LINEAR_PAYLOAD=1
 diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
-index 9ae9cd7..03c331e 100644
+index 9ae9cd7..c3434da 100644
 --- a/pyrowave_decoder.cpp
 +++ b/pyrowave_decoder.cpp
 @@ -7,6 +7,7 @@

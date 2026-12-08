@@ -108,3 +108,11 @@ manifest as part of the same commit and say so in the message.
 }
 
 Write-Host "Vendored codec matches the manifest ($($expected.Count) files)."
+
+$patchHelper = Join-Path $PSScriptRoot 'codec-patches.ps1'
+if (Test-Path $patchHelper) {
+    & $patchHelper -Verify
+    if ($LASTEXITCODE -ne 0) {
+        throw "Codec patch series verification failed."
+    }
+}

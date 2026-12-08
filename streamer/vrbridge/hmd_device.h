@@ -85,7 +85,7 @@ public:
         std::ifstream req(appdata_pyro_path("client_request.txt"));
         int req_h = 0, req_hz = 0;
         if (req >> req_h >> req_hz) {
-            if (req_h >= 480 && req_h <= 4320) {
+            if (req_h >= 480 && req_h <= 5600) {
                 config_.height = req_h;
                 config_.width = req_h * 2;
             }

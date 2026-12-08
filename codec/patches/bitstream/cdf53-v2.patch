@@ -1,0 +1,810 @@
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+index 03de530..abbd41d 100644
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -45,4 +45,5 @@ EXPORTS
+ 	pyrowave_decoder_decode_gpu_buffer
+ 	pyrowave_decoder_decode_cpu_buffer_synchronous
+ 	pyrowave_decoder_destroy
++	pyrowave_decoder_set_cdf53v2
+ 
+diff --git a/pyrowave.h b/pyrowave.h
+index 4bd2975..d33e425 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -374,6 +374,13 @@ PYROWAVE_PUBLIC_API void pyrowave_image_destroy(pyrowave_image image);
+ ////
+ 
+ // Encoder API
++typedef enum pyrowave_wavelet
++{
++	PYROWAVE_WAVELET_CDF97 = 0,
++	PYROWAVE_WAVELET_CDF53 = 1,
++	PYROWAVE_WAVELET_INT_MAX = 0x7fffffff
++} pyrowave_wavelet;
++
+ typedef struct pyrowave_encoder_create_info
+ {
+ 	pyrowave_device device;
+@@ -381,6 +388,7 @@ typedef struct pyrowave_encoder_create_info
+ 	int width;
+ 	int height;
+ 	pyrowave_chroma_subsampling chroma;
++	pyrowave_wavelet wavelet;
+ } pyrowave_encoder_create_info;
+ 
+ typedef struct pyrowave_packet
+@@ -590,8 +598,17 @@ typedef struct pyrowave_decoder_create_info
+ 	int height;
+ 	pyrowave_chroma_subsampling chroma;
+ 	bool fragment_path;
++	// CDF 5/3 is compute-path only: fragment_path with CDF53 is rejected.
++	pyrowave_wavelet wavelet;
+ } pyrowave_decoder_create_info;
+ 
++// Selects CDF 5/3 Decoder V2 (compute path only).
++// mode 0 = off (standard idwt.comp), mode 1 = scalar planes (idwt_cdf53v2.comp, R8/R8/R8),
++// mode 2 = R8 luma + dual RG8 chroma (R8_UNORM plane 0, R8G8_UNORM plane 1, plane 2 ignored; 4:2:0 only).
++// Quad-packed wavelet_dequant modes stay disabled to keep vendor wavelet_dequant unmodified.
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_decoder_set_cdf53v2(pyrowave_decoder decoder, int mode);
++
+ // Fragment path is optimized for typical mobile GPUs which have weak compute support.
+ // iDWT is instead computed entirely in traditional render passes and fragment shaders.
+ // This path is *not* recommended for desktop-class chips.
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 2c535ad..cef2e36 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -909,7 +909,7 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
+ 	enc->width = info->width;
+ 	enc->height = info->height;
+ 
+-	if (!enc->encoder.init(&info->device->device, info->width, info->height, enc->chroma))
++	if (!enc->encoder.init(&info->device->device, info->width, info->height, enc->chroma, info->wavelet == PYROWAVE_WAVELET_CDF53))
+ 	{
+ 		delete enc;
+ 		return PYROWAVE_ERROR_GENERIC;
+@@ -976,6 +976,11 @@ bool WrappedViewBuffers::wrap(Device *device, const pyrowave_gpu_buffers *buffer
+ {
+ 	for (int i = 0; i < 3; i++)
+ 	{
++		if (i == 2 && buffers->planes[2].image == VK_NULL_HANDLE)
++		{
++			planes[2] = nullptr;
++			continue;
++		}
+ 		if (!wrap_view(device, buffers->planes[i], wrapped_images[i], image_views[i], usage))
+ 			return false;
+ 		planes[i] = image_views[i].get();
+@@ -1582,7 +1587,14 @@ pyrowave_decoder_create(const pyrowave_decoder_create_info *info, pyrowave_decod
+ 	dec->width = info->width;
+ 	dec->height = info->height;
+ 
+-	if (!dec->decoder.init(dec->device, info->width, info->height, dec->chroma, info->fragment_path))
++	if (info->wavelet == PYROWAVE_WAVELET_CDF53 && info->fragment_path)
++	{
++		delete dec;
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	}
++
++	if (!dec->decoder.init(dec->device, info->width, info->height, dec->chroma, info->fragment_path,
++	                       info->wavelet == PYROWAVE_WAVELET_CDF53))
+ 	{
+ 		delete dec;
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+@@ -1592,6 +1604,13 @@ pyrowave_decoder_create(const pyrowave_decoder_create_info *info, pyrowave_decod
+ 	return PYROWAVE_SUCCESS;
+ }
+ 
++pyrowave_result pyrowave_decoder_set_cdf53v2(pyrowave_decoder decoder, int mode)
++{
++	if (!decoder)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	return decoder->decoder.set_cdf53v2(mode) ? PYROWAVE_SUCCESS : PYROWAVE_ERROR_NOT_IMPLEMENTED;
++}
++
+ void pyrowave_decoder_clear(pyrowave_decoder decoder)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+diff --git a/pyrowave_common.hpp b/pyrowave_common.hpp
+index 657cb89..70efd9e 100644
+--- a/pyrowave_common.hpp
++++ b/pyrowave_common.hpp
+@@ -32,6 +32,7 @@ static_assert(sizeof(BitstreamHeader) == 8, "BitstreamHeader is not 8 bytes.");
+ enum
+ {
+ 	BITSTREAM_EXTENDED_CODE_START_OF_FRAME = 0,
++	BITSTREAM_EXTENDED_CODE_START_OF_FRAME_CDF53 = 1,
+ };
+ 
+ enum
+@@ -156,6 +157,7 @@ private:
+ 
+ struct WaveletBuffers
+ {
++	bool legall53 = false;
+ 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool fragment_path);
+ 
+ 	Vulkan::Device *device = nullptr;
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+index f300dc2..5d6ad3c 100644
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -56,6 +56,14 @@ struct Decoder::Impl final : public WaveletBuffers
+ 	void upload_payload(CommandBuffer &cmd);
+ 
+ 	void check_linear_texture_support();
++
++	bool cdf53v2 = false;
++	bool dual_chroma_output = false;
++	bool can_cdf53v2(bool need_dual = false) const
++	{
++		return legall53 && !fragment_path && (!need_dual || chroma == ChromaSubsampling::Chroma420);
++	}
++	bool idwt_cdf53v2(CommandBuffer &cmd, const ViewBuffers &views);
+ };
+ 
+ Decoder::Decoder()
+@@ -189,8 +197,16 @@ bool Decoder::Impl::push_packet(const void *data_, size_t size)
+ 				last_seq = header->sequence;
+ 			}
+ 
+-			if (seq->code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME)
++			if (seq->code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME ||
++			    seq->code == BITSTREAM_EXTENDED_CODE_START_OF_FRAME_CDF53)
+ 			{
++				int stream_wavelet = int(seq->code);
++				int decoder_wavelet = legall53 ? 1 : 0;
++				if (stream_wavelet != decoder_wavelet)
++				{
++					LOGE("Wavelet mismatch: stream is %d, decoder is %d.\n", stream_wavelet, decoder_wavelet);
++					return false;
++				}
+ 				if (seq->width_minus_1 + 1 != width || seq->height_minus_1 + 1 != height)
+ 				{
+ 					LOGE("Dimension mismatch in seq packet, (%d, %d) != (%d, %d)\n",
+@@ -699,8 +715,78 @@ bool Decoder::Impl::idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views)
+ 	return true;
+ }
+ 
++bool Decoder::Impl::idwt_cdf53v2(CommandBuffer &cmd, const ViewBuffers &views)
++{
++	if (!views.planes[0] || !views.planes[1] || (!dual_chroma_output && !views.planes[2]))
++		return false;
++	if (dual_chroma_output &&
++	    (chroma != ChromaSubsampling::Chroma420 || views.planes[1]->get_format() != VK_FORMAT_R8G8_UNORM))
++	{
++		LOGE("Dual chroma output needs 4:2:0 and an RG8 plane 1.\n");
++		return false;
++	}
++
++	const int precision = Configuration::get().get_precision();
++	cmd.enable_subgroup_size_control(false);
++	auto start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++
++	struct
++	{
++		ivec2 band_size;
++		ivec2 output_size;
++		ivec2 output_offset;
++	} push = {};
++
++	for (int input_level = DecompositionLevels - 1; input_level >= 0; input_level--)
++	{
++		cmd.set_specialization_constant_mask(7);
++		for (int c = 0; c < NumComponents; c++)
++		{
++			const bool subsampled = chroma == ChromaSubsampling::Chroma420 && c != 0;
++			if (subsampled && input_level == 0)
++				continue;
++			const bool final_pass = input_level == (subsampled ? 1 : 0);
++			const bool dual = dual_chroma_output && subsampled && final_pass;
++			if (dual && c == 2)
++				continue;
++			cmd.set_program(shaders.idwt_cdf53v2[precision][dual ? 1 : 0]);
++			const ImageView &output = final_pass ? *views.planes[c] : *component_ll_views[c][input_level - 1];
++			cmd.set_texture(0, 0, *component_layer_views[c][input_level], *mirror_repeat_sampler);
++			if (dual)
++				cmd.set_texture(0, 2, *component_layer_views[2][input_level], *mirror_repeat_sampler);
++			cmd.set_storage_texture(0, 1, output);
++			cmd.set_specialization_constant(0, final_pass);
++			cmd.set_specialization_constant(1, false);
++			cmd.set_specialization_constant(2, false);
++			push.band_size.x = int(component_layer_views[c][input_level]->get_view_width());
++			push.band_size.y = int(component_layer_views[c][input_level]->get_view_height());
++			push.output_size.x = int(output.get_view_width());
++			push.output_size.y = int(output.get_view_height());
++			push.output_offset = ivec2(0);
++			cmd.push_constants(&push, 0, sizeof(push));
++
++			char label[64];
++			snprintf(label, sizeof(label), "iDWT 5/3 v2 level %d, component %d", input_level, c);
++			cmd.begin_region(label);
++			cmd.dispatch((push.band_size.x + 15) / 16, (push.band_size.y + 15) / 16, 1);
++			cmd.end_region();
++		}
++		cmd.set_specialization_constant_mask(0);
++		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
++
++	auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_idwt), std::move(end_idwt), "iDWT");
++	return true;
++}
++
+ bool Decoder::Impl::idwt(CommandBuffer &cmd, const ViewBuffers &views)
+ {
++	if (cdf53v2)
++		return idwt_cdf53v2(cmd, views);
++	if (!views.planes[0] || !views.planes[1] || !views.planes[2])
++		return false;
+ 	cmd.set_program(shaders.idwt[Configuration::get().get_precision()]);
+ 	cmd.enable_subgroup_size_control(false);
+ 
+@@ -991,7 +1077,7 @@ void Decoder::Impl::check_linear_texture_support()
+ 		LOGI("Using linear textures instead of texel buffers.\n");
+ }
+ 
+-bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma_, bool fragment_path_)
++bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma_, bool fragment_path_, bool legall53_)
+ {
+ 	auto ops = device->get_device_features().vk11_props.subgroupSupportedOperations;
+ 	constexpr VkSubgroupFeatureFlags required_features =
+@@ -1016,6 +1102,13 @@ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampl
+ 		return false;
+ 	}
+ 
++	if (legall53_ && fragment_path_)
++	{
++		LOGE("CDF 5/3 is compute-path only.\n");
++		return false;
++	}
++	impl->legall53 = legall53_;
++
+ 	if (!impl->init(device, width, height, chroma_, fragment_path_))
+ 	{
+ 		LOGE("Failed to initialize.\n");
+@@ -1035,6 +1128,15 @@ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampl
+ 	return true;
+ }
+ 
++bool Decoder::set_cdf53v2(int mode)
++{
++	if (mode < 0 || mode > 2 || (mode && !impl->can_cdf53v2(mode == 2)))
++		return false;
++	impl->cdf53v2 = mode != 0;
++	impl->dual_chroma_output = mode == 2;
++	return true;
++}
++
+ void Decoder::clear()
+ {
+ 	impl->clear();
+diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
+index 7232bd5..7212c32 100644
+--- a/pyrowave_decoder.hpp
++++ b/pyrowave_decoder.hpp
+@@ -26,7 +26,8 @@ public:
+ 	// iDWT is instead computed entirely in traditional render passes and fragment shaders.
+ 	// This path is *not* recommended for desktop-class chips.
+ 	bool init(Vulkan::Device *device, int width, int height,
+-	          ChromaSubsampling chroma, bool fragment_path = false);
++	          ChromaSubsampling chroma, bool fragment_path = false, bool legall53 = false);
++	bool set_cdf53v2(int mode);
+ 
+ 	static bool device_prefers_fragment_path(Vulkan::Device &device);
+ 
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index 1f84184..ada9797 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -35,6 +35,7 @@ struct QuantizerPushData
+ 	int32_t block_offset;
+ 	int32_t block_stride;
+ 	float rdo_distortion_scale;
++	float rdo_discard_scale;
+ };
+ 
+ struct BlockPackingPushData
+@@ -172,7 +173,22 @@ float Encoder::Impl::get_noise_power_normalized_quant_resolution(int level, int
+ 	if (component != 0)
+ 		bits--;
+ 
+-	return float(1 << bits);
++	float resolution = float(1 << bits);
++	if (legall53)
++	{
++		static const float hl_ratio[5] = { 1.027f, 0.797f, 0.698f, 0.668f, 0.660f };
++		static const float hh_ratio[5] = { 1.382f, 0.953f, 0.763f, 0.708f, 0.693f };
++		static const float ll_ratio = 0.629f;
++		int l = std::min(std::max(level, 0), 4);
++		if (band == 0)
++			resolution *= ll_ratio;
++		else if (band < 3)
++			resolution *= hl_ratio[l];
++		else
++			resolution *= hh_ratio[l];
++	}
++
++	return resolution;
+ }
+ 
+ void Encoder::Impl::init_block_meta()
+@@ -461,6 +477,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 				push.input_layer = float(band);
+ 				push.quant_resolution = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
+ 				push.rdo_distortion_scale = get_quant_rdo_distortion_scale(level, component, band) * (1.0f / 256.0f);
++				push.rdo_discard_scale = height >= 480 ? push.rdo_distortion_scale : 1.0f;
+ 
+ 				int blocks_x = (push.resolution.x + 31) / 32;
+ 				int blocks_y = (push.resolution.y + 31) / 32;
+@@ -505,8 +522,10 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
+ 
+ 	// Only need simple 2-lane swaps.
+ 	cmd.set_subgroup_size_log2(true, 2, 7);
+-	cmd.set_specialization_constant_mask(1);
++	cmd.set_specialization_constant_mask(7);
+ 	cmd.set_specialization_constant(0, false);
++	cmd.set_specialization_constant(1, legall53);
++	cmd.set_specialization_constant(2, false);
+ 
+ 	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 
+@@ -1107,7 +1126,7 @@ size_t Encoder::Impl::packetize(Packet *packets, size_t packet_boundary, size_t
+ 	header.height_minus_1 = height - 1;
+ 	header.sequence = reinterpret_cast<const BitstreamHeader *>(input_bitstream + meta[0].offset_u32)->sequence;
+ 	header.extended = 1;
+-	header.code = BITSTREAM_EXTENDED_CODE_START_OF_FRAME;
++	header.code = legall53 ? BITSTREAM_EXTENDED_CODE_START_OF_FRAME_CDF53 : BITSTREAM_EXTENDED_CODE_START_OF_FRAME;
+ 	header.total_blocks = num_non_zero_blocks;
+ 	header.chroma_resolution = chroma == ChromaSubsampling::Chroma444 ? CHROMA_RESOLUTION_444 : CHROMA_RESOLUTION_420;
+ 
+@@ -1226,7 +1245,7 @@ Encoder::Encoder()
+ 	impl.reset(new Impl);
+ }
+ 
+-bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling chroma_)
++bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling chroma_, bool legall53_)
+ {
+ 	auto ops = device->get_device_features().vk11_props.subgroupSupportedOperations;
+ 	constexpr VkSubgroupFeatureFlags required_features =
+@@ -1256,6 +1275,7 @@ bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling ch
+ 	    !device->supports_subgroup_size_log2(true, 6, 6))
+ 		return false;
+ 
++	impl->legall53 = legall53_;
+ 	return impl->init(device, width_, height_, chroma_, false);
+ }
+ 
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+index 355f82c..7e1c089 100644
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -34,7 +34,7 @@ public:
+ 		size_t target_size;
+ 	};
+ 
+-	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma);
++	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool legall53 = false);
+ 	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+ 
+ 	// Debug hackery
+diff --git a/shaders/dwt.comp b/shaders/dwt.comp
+index 3d03093..6b0937e 100644
+--- a/shaders/dwt.comp
++++ b/shaders/dwt.comp
+@@ -12,6 +12,10 @@ layout(set = 0, binding = 0) uniform mediump sampler2D uTexture;
+ layout(set = 0, binding = 1) writeonly uniform mediump image2DArray uOutput;
+ 
+ layout(constant_id = 0) const bool DCShift = false;
++// XRW Experiment 2: CDF 5/3 (LeGall) lifting instead of CDF 9/7, same tile, apron and passes.
++layout(constant_id = 1) const bool LEGALL53 = false;
++// XRW Experiment 3: lifting Haar (d = odd - even, a = even + d/2), no K scaling, no apron dependence.
++layout(constant_id = 2) const bool HAAR = false;
+ 
+ layout(push_constant) uniform Registers
+ {
+@@ -103,16 +107,36 @@ void forward_transform8x2()
+         values[i] = v;
+     }
+ 
+-    // CDF 9/7 lifting steps.
+-    // Arith go brrr.
+-    for (int i = 1; i < PADDED_SIZE - 1; i += 2)
+-        values[i] += ALPHA * (values[i - 1] + values[i + 1]);
+-    for (int i = 2; i < PADDED_SIZE - 2; i += 2)
+-        values[i] += BETA * (values[i - 1] + values[i + 1]);
+-    for (int i = 3; i < PADDED_SIZE - 3; i += 2)
+-        values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+-    for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+-        values[i] += DELTA * (values[i - 1] + values[i + 1]);
++    if (HAAR)
++    {
++        // Haar forward: d = odd - even, a = even + d/2.
++        for (int i = 0; i < PADDED_SIZE - 1; i += 2)
++        {
++            values[i + 1] -= values[i];
++            values[i] += FLOAT(0.5) * values[i + 1];
++        }
++    }
++    else if (LEGALL53)
++    {
++        // CDF 5/3 lifting: predict (odd -= (even_l + even_r) / 2), update (even += (odd_l + odd_r) / 4).
++        for (int i = 1; i < PADDED_SIZE - 1; i += 2)
++            values[i] -= FLOAT(0.5) * (values[i - 1] + values[i + 1]);
++        for (int i = 2; i < PADDED_SIZE - 2; i += 2)
++            values[i] += FLOAT(0.25) * (values[i - 1] + values[i + 1]);
++    }
++    else
++    {
++        // CDF 9/7 lifting steps.
++        // Arith go brrr.
++        for (int i = 1; i < PADDED_SIZE - 1; i += 2)
++            values[i] += ALPHA * (values[i - 1] + values[i + 1]);
++        for (int i = 2; i < PADDED_SIZE - 2; i += 2)
++            values[i] += BETA * (values[i - 1] + values[i + 1]);
++        for (int i = 3; i < PADDED_SIZE - 3; i += 2)
++            values[i] += GAMMA * (values[i - 1] + values[i + 1]);
++        for (int i = 4; i < PADDED_SIZE - 4; i += 2)
++            values[i] += DELTA * (values[i - 1] + values[i + 1]);
++    }
+ 
+     // Avoid WAR hazard.
+     barrier();
+@@ -122,9 +146,12 @@ void forward_transform8x2()
+         VEC2 a = values[2 * i + 0];
+         VEC2 b = values[2 * i + 1];
+ 
+-        // Filter kernel rescale.
+-        a *= inv_K;
+-        b *= K;
++        // Filter kernel rescale (9/7 only; 5/3 is used unscaled, as in JPEG 2000).
++        if (!LEGALL53 && !HAAR)
++        {
++            a *= inv_K;
++            b *= K;
++        }
+ 
+         // Transpose the 2x2 block.
+         VEC2 t0 = VEC2(a.x, b.x);
+@@ -154,16 +181,35 @@ void forward_transform4x2(bool active_lane, int y_offset)
+             values[i] = v;
+         }
+ 
+-        // CDF 9/7 lifting steps.
+-        // Arith go brrr.
+-        for (int i = 1; i < PADDED_SIZE - 1; i += 2)
+-            values[i] += ALPHA * (values[i - 1] + values[i + 1]);
+-        for (int i = 2; i < PADDED_SIZE - 2; i += 2)
+-            values[i] += BETA * (values[i - 1] + values[i + 1]);
+-        for (int i = 3; i < PADDED_SIZE - 3; i += 2)
+-            values[i] += GAMMA * (values[i - 1] + values[i + 1]);
+-        for (int i = 4; i < PADDED_SIZE - 4; i += 2)
+-            values[i] += DELTA * (values[i - 1] + values[i + 1]);
++        if (HAAR)
++        {
++            for (int i = 0; i < PADDED_SIZE - 1; i += 2)
++            {
++                values[i + 1] -= values[i];
++                values[i] += FLOAT(0.5) * values[i + 1];
++            }
++        }
++        else if (LEGALL53)
++        {
++            // CDF 5/3 lifting: predict (odd -= (even_l + even_r) / 2), update (even += (odd_l + odd_r) / 4).
++            for (int i = 1; i < PADDED_SIZE - 1; i += 2)
++                values[i] -= FLOAT(0.5) * (values[i - 1] + values[i + 1]);
++            for (int i = 2; i < PADDED_SIZE - 2; i += 2)
++                values[i] += FLOAT(0.25) * (values[i - 1] + values[i + 1]);
++        }
++        else
++        {
++            // CDF 9/7 lifting steps.
++            // Arith go brrr.
++            for (int i = 1; i < PADDED_SIZE - 1; i += 2)
++                values[i] += ALPHA * (values[i - 1] + values[i + 1]);
++            for (int i = 2; i < PADDED_SIZE - 2; i += 2)
++                values[i] += BETA * (values[i - 1] + values[i + 1]);
++            for (int i = 3; i < PADDED_SIZE - 3; i += 2)
++                values[i] += GAMMA * (values[i - 1] + values[i + 1]);
++            for (int i = 4; i < PADDED_SIZE - 4; i += 2)
++                values[i] += DELTA * (values[i - 1] + values[i + 1]);
++        }
+     }
+ 
+     // Avoid WAR hazard.
+@@ -176,9 +222,12 @@ void forward_transform4x2(bool active_lane, int y_offset)
+             VEC2 a = values[2 * i + 0];
+             VEC2 b = values[2 * i + 1];
+ 
+-            // Filter kernel rescale.
+-            a *= inv_K;
+-            b *= K;
++            // Filter kernel rescale (9/7 only; 5/3 is used unscaled, as in JPEG 2000).
++            if (!LEGALL53 && !HAAR)
++            {
++                a *= inv_K;
++                b *= K;
++            }
+ 
+             // Transpose the 2x2 block.
+             VEC2 t0 = VEC2(a.x, b.x);
+diff --git a/shaders/idwt_cdf53v2.comp b/shaders/idwt_cdf53v2.comp
+new file mode 100644
+index 0000000..a957eff
+--- /dev/null
++++ b/shaders/idwt_cdf53v2.comp
+@@ -0,0 +1,246 @@
++#version 450
++// Copyright (c) 2025 Hans-Kristian Arntzen
++// Copyright (c) 2026 PyrolinkVR contributors
++// SPDX-License-Identifier: MIT
++//
++// Register-only inverse CDF 5/3 (LeGall), one level per dispatch: Decoder V2.
++// idwt.comp loads a 32x32 tile plus a 9/7-sized apron into shared memory, transposes it twice and
++// needs four workgroup barriers; on Adreno 740 that costs about 3x the pair-local Haar pass. 5/3
++// synthesis reaches only one coefficient to each side, so here each invocation rebuilds a 4x4 output
++// block (a 2x2 coefficient quad of each band) straight from the band texels around it, with no
++// shared memory, barrier or transpose. Neighbouring invocations re-fetch the overlap through the
++// texture cache instead.
++//
++// Arithmetic and FP16 rounding points follow idwt.comp at precision 1: vertical lifting, round,
++// horizontal lifting, round, store. Lifting, per dimension, for lows s and highs d of one band:
++//   s'[i] = s[i] - (d[i-1] + d[i]) / 4,  x[2i] = s'[i],  x[2i+1] = d[i] + (s'[i] + s'[i+1]) / 2
++// Boundary extension is the one idwt.comp gets from its mirrored-repeat gathers:
++//   s[N] = s[N-1],  d[-1] = d[0],  d[N] = d[N-2]   (lows never need s[-1] here).
++//
++// Bands: layer 0 = LL, 1 = high in x (HL), 2 = high in y (LH), 3 = HH.
++//
++//   FINAL         output is a decoded plane: add the DC shift and guard stores against the plane
++//                 size, which may be smaller than the aligned pyramid.
++//   PACK_OUTPUT   write 2x2 output quads, one texel each ((0,0), (1,0), (0,1), (1,1) in RGBA): four
++//                 stores per invocation instead of sixteen. RGBA8 for the final luma plane, RGBA16F
++//                 for an LL intermediate that the next level reads with PACKED_INPUT.
++//   PACKED_INPUT  every band holds 2x2 coefficient quads at half size, as wavelet_dequant.comp
++//                 writes them with PACKED (and this shader with PACK_OUTPUT for LL): 25 fetches per
++//                 invocation instead of 49.
++//   DUAL          (compile-time variant) the final 4:2:0 chroma pass rebuilds Cb (uBands) and Cr
++//                 (uBands2) together and stores them as one texel, Cb in R and Cr in G: an RG8
++//                 plane (decoder mode 4), or the right half of the packed YCbCr image (mode 5,
++//                 output_offset = (width / 2, 0)).
++//                 With PACK_OUTPUT too (mode 6), two horizontally adjacent pixels per texel,
++//                 (Cb, Cr) of the left one in RG and of the right one in BA.
++#extension GL_EXT_control_flow_attributes : require
++#if FP16
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#endif
++#if !FP16 && PRECISION == 0
++#undef PRECISION
++#define PRECISION 1
++#endif
++#if FP16 && PRECISION == 0
++#define FLOAT float16_t
++#define VEC4 f16vec4
++#else
++#define FLOAT float
++#define VEC4 vec4
++#endif
++
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(constant_id = 0) const bool FINAL = false;
++layout(constant_id = 1) const bool PACK_OUTPUT = false;
++layout(constant_id = 2) const bool PACKED_INPUT = false;
++
++layout(set = 0, binding = 0) uniform mediump sampler2DArray uBands;
++layout(set = 0, binding = 1) writeonly mediump uniform image2D uOutput;
++#if DUAL
++layout(set = 0, binding = 2) uniform mediump sampler2DArray uBands2;
++#endif
++
++layout(push_constant) uniform Registers
++{
++	ivec2 band_size;     // coefficients per band, also when PACKED_INPUT
++	ivec2 output_size;   // texels this pass may write, before output_offset
++	ivec2 output_offset; // added to every store (mode 5 chroma: the right half of the image)
++};
++
++FLOAT intermediate(FLOAT v)
++{
++#if PRECISION == 2
++	return v;
++#elif FP16
++	return FLOAT(float16_t(v));
++#else
++	return FLOAT(unpackHalf2x16(packHalf2x16(vec2(float(v), 0.0))).x);
++#endif
++}
++
++// Four output samples 2*i0 .. 2*i0+3 from lows s[i0..i0+2] and highs d[i0-1..i0+2].
++void synthesize(FLOAT s0, FLOAT s1, FLOAT s2, FLOAT dm, FLOAT d0, FLOAT d1, FLOAT d2, out FLOAT x[4])
++{
++	FLOAT e0 = s0 - FLOAT(0.25) * (dm + d0);
++	FLOAT e1 = s1 - FLOAT(0.25) * (d0 + d1);
++	FLOAT e2 = s2 - FLOAT(0.25) * (d1 + d2);
++	x[0] = e0;
++	x[1] = d0 + FLOAT(0.5) * (e0 + e1);
++	x[2] = e1;
++	x[3] = d1 + FLOAT(0.5) * (e1 + e2);
++}
++
++// Coefficients around the invocation's quad, G[ry + 1][rx + 1] for offsets -1..2 from 2 * quad.
++// A low dimension only uses offsets 0..2, a high one -1..2. Everything below is unrolled with
++// literal bounds so the four 4x4 arrays stay in registers.
++#define MIRROR_HIGH(v, n) ((v) < 0 ? 0 : ((v) >= (n) ? 2 * (n) - 2 - (v) : (v)))
++#define LOAD_SCALAR(G, BAND, HX, HY) \
++	[[unroll]] for (int ry = (HY) ? -1 : 0; ry <= 2; ry++) \
++		[[unroll]] for (int rx = (HX) ? -1 : 0; rx <= 2; rx++) \
++		{ \
++			int x_ = c0.x + rx, y_ = c0.y + ry; \
++			x_ = (HX) ? MIRROR_HIGH(x_, band_size.x) : min(x_, band_size.x - 1); \
++			y_ = (HY) ? MIRROR_HIGH(y_, band_size.y) : min(y_, band_size.y - 1); \
++			G[ry + 1][rx + 1] = FLOAT(texelFetch(bands, ivec3(x_, y_, BAND), 0).x); \
++		}
++// Quad offsets -1..1 hold coefficient offsets -1 (quad -1, odd), 0..1 (quad 0) and 2 (quad 1, even).
++// Edges mirror by copying rows and columns: d[-1] = d[0], d[N] = d[N-2], s[N] = s[N-1].
++#define LOAD_PACKED(G, BAND, HX, HY) \
++	[[unroll]] for (int qy = (HY) ? -1 : 0; qy <= 1; qy++) \
++		[[unroll]] for (int qx = (HX) ? -1 : 0; qx <= 1; qx++) \
++		{ \
++			vec4 t_ = texelFetch(bands, ivec3(clamp(quad + ivec2(qx, qy), ivec2(0), quads - 1), BAND), 0); \
++			[[unroll]] for (int e = 0; e < 4; e++) \
++			{ \
++				int rx = 2 * qx + (e & 1), ry = 2 * qy + (e >> 1); \
++				if (rx >= ((HX) ? -1 : 0) && rx <= 2 && ry >= ((HY) ? -1 : 0) && ry <= 2) \
++					G[ry + 1][rx + 1] = FLOAT(t_[e]); \
++			} \
++		} \
++	[[unroll]] for (int r = 0; r < 4; r++) \
++	{ \
++		if ((HX) && left) G[r][0] = G[r][1]; \
++		if (right) G[r][3] = G[r][(HX) ? 1 : 2]; \
++	} \
++	[[unroll]] for (int r = 0; r < 4; r++) \
++	{ \
++		if ((HY) && top) G[0][r] = G[1][r]; \
++		if (bottom) G[3][r] = G[(HY) ? 1 : 2][r]; \
++	}
++
++// The 4x4 output block of one component for the invocation's coefficient quad.
++void reconstruct(mediump sampler2DArray bands, ivec2 quad, FLOAT dc, out FLOAT rows[4][4])
++{
++	ivec2 c0 = 2 * quad;
++	FLOAT LL[4][4], HL[4][4], LH[4][4], HH[4][4];
++	if (PACKED_INPUT)
++	{
++		ivec2 quads = band_size >> 1;
++		bool left = c0.x == 0, top = c0.y == 0;
++		bool right = c0.x + 2 >= band_size.x, bottom = c0.y + 2 >= band_size.y;
++		LOAD_PACKED(LL, 0, false, false)
++		LOAD_PACKED(HL, 1, true, false)
++		LOAD_PACKED(LH, 2, false, true)
++		LOAD_PACKED(HH, 3, true, true)
++	}
++	else
++	{
++		LOAD_SCALAR(LL, 0, false, false)
++		LOAD_SCALAR(HL, 1, true, false)
++		LOAD_SCALAR(LH, 2, false, true)
++		LOAD_SCALAR(HH, 3, true, true)
++	}
++
++	// Vertical pass: low columns (LL over LH) and high columns (HL over HH), rows 4*quad.y .. +3.
++	FLOAT low_cols[3][4], high_cols[4][4];
++	for (int k = 0; k < 3; k++)
++	{
++		FLOAT col[4];
++		synthesize(LL[1][k + 1], LL[2][k + 1], LL[3][k + 1],
++		           LH[0][k + 1], LH[1][k + 1], LH[2][k + 1], LH[3][k + 1], col);
++		for (int r = 0; r < 4; r++)
++			low_cols[k][r] = intermediate(col[r]);
++	}
++	for (int k = 0; k < 4; k++)
++	{
++		FLOAT col[4];
++		synthesize(HL[1][k], HL[2][k], HL[3][k], HH[0][k], HH[1][k], HH[2][k], HH[3][k], col);
++		for (int r = 0; r < 4; r++)
++			high_cols[k][r] = intermediate(col[r]);
++	}
++
++	// Horizontal pass, one output row at a time.
++	for (int r = 0; r < 4; r++)
++	{
++		FLOAT x[4];
++		synthesize(low_cols[0][r], low_cols[1][r], low_cols[2][r],
++		           high_cols[0][r], high_cols[1][r], high_cols[2][r], high_cols[3][r], x);
++		for (int k = 0; k < 4; k++)
++			rows[r][k] = intermediate(x[k]) + dc;
++	}
++}
++
++void main()
++{
++	ivec2 quad = ivec2(gl_GlobalInvocationID.xy);
++	if (any(greaterThanEqual(2 * quad, band_size)))
++		return;
++
++	const FLOAT dc = FINAL ? FLOAT(0.5) : FLOAT(0.0);
++	FLOAT rows[4][4];
++	reconstruct(uBands, quad, dc, rows);
++#if DUAL
++	FLOAT rows2[4][4];
++	reconstruct(uBands2, quad, dc, rows2);
++#endif
++
++	// Workgroup-uniform: interior groups of the final plane store without per-pixel checks.
++#if DUAL
++	// Mode 6: PACK_OUTPUT stores horizontal pixel pairs.
++	ivec2 group_end = (ivec2(gl_WorkGroupID.xy) + 1) * ivec2(gl_WorkGroupSize.xy) * (PACK_OUTPUT ? ivec2(2, 4) : ivec2(4));
++#else
++	ivec2 group_end = (ivec2(gl_WorkGroupID.xy) + 1) * ivec2(gl_WorkGroupSize.xy) * (PACK_OUTPUT ? 2 : 4);
++#endif
++	bool guarded = FINAL && any(greaterThan(group_end, output_size));
++
++#if DUAL
++	if (PACK_OUTPUT)
++	{
++		// Mode 6: (Cb, Cr) of two horizontally adjacent pixels per texel, 8 stores instead of 16.
++		for (int r = 0; r < 4; r++)
++			for (int k = 0; k < 2; k++)
++			{
++				ivec2 pair = ivec2(2, 4) * quad + ivec2(k, r);
++				if (!guarded || all(lessThan(pair, output_size)))
++					imageStore(uOutput, output_offset + pair,
++							   VEC4(rows[r][2 * k], rows2[r][2 * k], rows[r][2 * k + 1], rows2[r][2 * k + 1]));
++			}
++	}
++	else
++#endif
++	if (PACK_OUTPUT)
++	{
++		for (int qy = 0; qy < 2; qy++)
++			for (int qx = 0; qx < 2; qx++)
++			{
++				ivec2 texel = 2 * quad + ivec2(qx, qy);
++				if (!guarded || all(lessThan(texel, output_size)))
++					imageStore(uOutput, output_offset + texel, VEC4(rows[2 * qy][2 * qx], rows[2 * qy][2 * qx + 1],
++					                                rows[2 * qy + 1][2 * qx], rows[2 * qy + 1][2 * qx + 1]));
++			}
++	}
++	else
++	{
++		for (int r = 0; r < 4; r++)
++			for (int k = 0; k < 4; k++)
++			{
++				ivec2 pixel = 4 * quad + ivec2(k, r);
++				if (!guarded || all(lessThan(pixel, output_size)))
++#if DUAL
++					imageStore(uOutput, output_offset + pixel, VEC4(rows[r][k], rows2[r][k], 0.0, 0.0));
++#else
++					imageStore(uOutput, output_offset + pixel, VEC4(rows[r][k]));
++#endif
++			}
++	}
++}
+diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
+index 70794e7..96e30cf 100644
+--- a/shaders/wavelet_quant.comp
++++ b/shaders/wavelet_quant.comp
+@@ -67,6 +67,7 @@ layout(push_constant) uniform Registers
+     int block_offset;
+     int block_stride;
+     float rdo_distortion_scale;
++    float rdo_discard_scale;
+ } registers;
+ 
+ float max4(vec4 v)
+@@ -250,8 +251,10 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+         }
+     }
+ 
+-    // Record distortion for throwing away everything.
+-    float square_error = subgroupClusteredAdd((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, 8);
++    // Distortion for throwing away everything: rdo_discard_scale applies the
++    // band weight the kept-plane errors above carry (docs/ENCODER-CSF.md).
++    float square_error = subgroupClusteredAdd((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, 8) *
++        registers.rdo_discard_scale;
+     if ((gl_SubgroupInvocationID & 7u) == 0)
+         block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
+ 

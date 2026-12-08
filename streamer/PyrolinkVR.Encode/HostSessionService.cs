@@ -97,14 +97,20 @@ public sealed class HostSessionService : IDisposable
     private readonly object _stateLock = new();
     private readonly object _logLock = new();
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _activeClientCts;
     private Task<int>? _runTask;
     private BringUpStreamer? _activeStreamer;
     private DiscoveryResponder? _activeDiscovery;
     private SessionLogCollector? _logCollector;
     private volatile StreamerLogLevel _logLevel = StreamerLogLevel.Info;
+    private int _configuredMbps = 450;
+    private bool _hudOverlayEnabled;
     private bool _disposed;
 
     public StreamerLogLevel LogLevel => _logLevel;
+    public int ConfiguredMbps => Volatile.Read(ref _configuredMbps);
+    public bool HudOverlayEnabled => Volatile.Read(ref _hudOverlayEnabled);
+    public MotionReprojectionMode CurrentMotionReprojectionMode => _reprojectionMode;
 
     /// <summary>
     /// Settings that govern session log collection. Read when a session starts, so a change
@@ -294,6 +300,88 @@ public sealed class HostSessionService : IDisposable
         {
             EmitLog($"  reproj mode {mode}");
         }
+        if (changed) LiveStateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Synchronizes the session's live-control snapshot (bitrate, HUD, motion reprojection)
+    /// without issuing live encoder commands, e.g. when a new stream starts or a profile loads.
+    /// </summary>
+    public void SyncInitialLiveState(int targetMbps, bool hudOverlay, MotionReprojectionMode reprojMode)
+    {
+        Volatile.Write(ref _configuredMbps, Math.Clamp(targetMbps, 50, 4000));
+        Volatile.Write(ref _hudOverlayEnabled, hudOverlay);
+        _reprojectionMode = reprojMode;
+        LiveStateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Updates the target bitrate (Mbps) for the active stream (or stores it for the next stream)
+    /// and notifies all live-state observers (desktop UI and SteamVR dashboard overlay).
+    /// </summary>
+    public bool SetBitrateMbps(int targetMbps, out string? message)
+    {
+        int clamped = Math.Clamp(targetMbps, 50, 4000);
+        Volatile.Write(ref _configuredMbps, clamped);
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        bool ok;
+        if (s is not null)
+        {
+            ok = s.ApplyLiveCommand($"mbps {clamped}", out message);
+            if (ok && message is not null) EmitLog($"  {message}");
+        }
+        else
+        {
+            message = $"Target bitrate set to {clamped} Mbps";
+            ok = true;
+        }
+        LiveStateChanged?.Invoke();
+        return ok;
+    }
+
+    /// <summary>
+    /// Toggles the headset VR HUD overlay for the active stream (or stores it for the next stream)
+    /// and notifies all live-state observers.
+    /// </summary>
+    public bool SetHudOverlay(bool enabled, out string? message)
+    {
+        Volatile.Write(ref _hudOverlayEnabled, enabled);
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        bool ok;
+        if (s is not null)
+        {
+            ok = s.ApplyLiveCommand(enabled ? "hud on" : "hud off", out message);
+            if (ok && message is not null) EmitLog($"  {message}");
+        }
+        else
+        {
+            message = enabled ? "VR HUD Overlay: ON" : "VR HUD Overlay: OFF";
+            ok = true;
+        }
+        LiveStateChanged?.Invoke();
+        return ok;
+    }
+
+    /// <summary>
+    /// Disconnects only the currently connected headset stream so the host returns to
+    /// standby listening instead of stopping the entire host service.
+    /// </summary>
+    public bool DisconnectClient()
+    {
+        CancellationTokenSource? clientCts;
+        lock (_stateLock) clientCts = _activeClientCts;
+        if (clientCts is null) return false;
+        try
+        {
+            clientCts.Cancel();
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -339,6 +427,7 @@ public sealed class HostSessionService : IDisposable
 
     public event Action<HostSessionStatus>? StatusChanged;
     public event Action<HostTelemetrySnapshot>? TelemetryUpdated;
+    public event Action? LiveStateChanged;
     public event Action<string>? LogMessage;
     public event Action<DiscoveryPayload>? PairRequested;
 
@@ -444,7 +533,33 @@ public sealed class HostSessionService : IDisposable
             return false;
         }
         var ok = s.ApplyLiveCommand(command, out summary);
-        if (ok && summary is not null) EmitLog($"  {summary}");
+        if (ok)
+        {
+            if (summary is not null) EmitLog($"  {summary}");
+            if (!string.IsNullOrWhiteSpace(command))
+            {
+                var parts = command.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2 && parts[0].Equals("mbps", StringComparison.OrdinalIgnoreCase)
+                    && int.TryParse(parts[1], out var parsedMbps))
+                {
+                    Volatile.Write(ref _configuredMbps, Math.Clamp(parsedMbps, 50, 4000));
+                    LiveStateChanged?.Invoke();
+                }
+                else if (parts.Length >= 2 && parts[0].Equals("hud", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (parts[1].Equals("on", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Volatile.Write(ref _hudOverlayEnabled, true);
+                        LiveStateChanged?.Invoke();
+                    }
+                    else if (parts[1].Equals("off", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Volatile.Write(ref _hudOverlayEnabled, false);
+                        LiveStateChanged?.Invoke();
+                    }
+                }
+            }
+        }
         return ok;
     }
 
@@ -585,7 +700,15 @@ public sealed class HostSessionService : IDisposable
 
                     var syncResult = OpticsCacheSync.SyncFiles(stateDir, clientOptics, reqHeight, reqHz, clientDevice);
                     if (reqHeight > 0 || reqHz > 0)
-                        EmitLog($"  client req  height={reqHeight} hz={reqHz}");
+                    {
+                        var svScale = OpticsCacheSync.ReadSteamVrAreaSupersampleScale(null);
+                        var driverBase = reqHeight > 0
+                            ? Math.Clamp((int)Math.Round(reqHeight / Math.Sqrt(Math.Max(0.25, svScale))), 480, 5600)
+                            : 0;
+                        EmitLog(string.Create(
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            $"  client req  height={reqHeight} hz={reqHz} (SteamVR {svScale * 100.0:F0}% -> driver base {driverBase})"));
+                    }
                     if (clientOptics.HasValue)
                     {
                         var fl = clientOptics.Value.FovLeft;
@@ -609,9 +732,8 @@ public sealed class HostSessionService : IDisposable
                         EmitLog($"  {regResult.Note}");
 
                     var vrProbe = ScreenCaptureFactory.TryCreateVr(out var vrProbeReason);
-                    // Only ask to restart SteamVR when actual headset optics or device profile changed
-                    // (not when only the client's resolution/Hz hint changed).
-                    if (vrProbe is not null && (syncResult.OpticsWritten || syncResult.DeviceWritten))
+                    // Ask to restart SteamVR whenever headset optics, device profile, or render resolution/Hz changed.
+                    if (vrProbe is not null && (syncResult.OpticsWritten || syncResult.DeviceWritten || syncResult.RequestWritten))
                     {
                         var reason = $"SteamVR is running with a stale optics/display cache ({syncResult.Summary}).";
                         var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;
@@ -799,8 +921,26 @@ public sealed class HostSessionService : IDisposable
                     ? "  path        GPU (BGRA upload + GPU colour convert + GPU encode)"
                     : "  path        CPU fallback (BGRA -> NV12 on CPU)");
 
-                RunStreamingLoop(streamer, handshake, options, codedWidth, codedHeight, layout, clientKey, ref clientDevice, stageLabel, config.Continuous, config.AutoApprovePairing, ct);
-                lock (_stateLock) _activeStreamer = null;
+                SyncInitialLiveState(options.BitrateMbps, options.ShowHudOverlay, _reprojectionMode);
+
+                using var clientCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                lock (_stateLock) _activeClientCts = clientCts;
+                try
+                {
+                    RunStreamingLoop(streamer, handshake, options, codedWidth, codedHeight, layout, clientKey, ref clientDevice, stageLabel, config.Continuous, config.AutoApprovePairing, clientCts.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    EmitLog("  client disconnected by host; returning to standby.");
+                }
+                finally
+                {
+                    lock (_stateLock)
+                    {
+                        _activeClientCts = null;
+                        _activeStreamer = null;
+                    }
+                }
                 consecutiveFaults = 0;
 
                 if (config.Continuous && !ct.IsCancellationRequested)

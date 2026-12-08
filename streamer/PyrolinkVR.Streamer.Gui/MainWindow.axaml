@@ -2,8 +2,8 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="PyrolinkVR.Streamer.Gui.MainWindow"
         Title="PyrolinkVR Streamer"
-        Width="860" Height="620"
-        MinWidth="760" MinHeight="480"
+        Width="1040" Height="760"
+        MinWidth="920" MinHeight="640"
         Icon="avares://PyrolinkVR/Assets/pyrolinkvr_logo_256.png"
         WindowStartupLocation="CenterScreen">
   <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,*" Margin="14">
@@ -152,10 +152,10 @@
                     IsVisible="True"
                     VerticalScrollBarVisibility="Auto"
                     HorizontalScrollBarVisibility="Disabled">
-        <Grid ColumnDefinitions="*,*" VerticalAlignment="Top" Margin="0,0,4,4">
+        <Grid ColumnDefinitions="*,14,*" VerticalAlignment="Top" Margin="0,2,0,4">
 
           <!-- Left Column: Bitrate & Sharpness -->
-          <Border Grid.Column="0" Classes="Card" Margin="0,0,8,0" Padding="12,10" VerticalAlignment="Top">
+          <Border Grid.Column="0" Classes="Card" Padding="12,10" VerticalAlignment="Top">
             <StackPanel Spacing="5">
               <TextBlock Classes="SectionTitle" Text="// BITRATE &amp; SHARPNESS" Margin="0,0,0,2" />
 
@@ -207,27 +207,29 @@
                               IsCheckedChanged="OnSmoothJitterBufferChanged" />
               </Grid>
 
-              <Grid x:Name="MotionReprojectionModeRow" Classes="SettingRow" ColumnDefinitions="*,120"
-                    ToolTip.Tip="Locks stream cadence to half the display refresh rate (e.g. 45 FPS @ 90 Hz) with 1.4x bits/frame when a GPU-bound game hovers below full refresh rate.">
-                <TextBlock Text="Motion Reprojection" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ComboBox x:Name="MotionReprojectionModeCombo" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="1"
-                          SelectionChanged="OnMotionReprojectionModeChanged">
-                  <ComboBoxItem Content="Off" Tag="Off" />
-                  <ComboBoxItem Content="Auto" Tag="Auto" />
-                  <ComboBoxItem Content="Always On" Tag="On" />
-                </ComboBox>
-              </Grid>
+              <Grid ColumnDefinitions="*,12,*">
+                <StackPanel x:Name="MotionReprojectionModeRow" Grid.Column="0" Spacing="4"
+                            ToolTip.Tip="Locks stream cadence to half the display refresh rate (e.g. 45 FPS @ 90 Hz) with 1.4x bits/frame when a GPU-bound game hovers below full refresh rate.">
+                  <TextBlock Classes="FieldLabel" Text="Motion Reprojection" />
+                  <ComboBox x:Name="MotionReprojectionModeCombo" Classes="StretchCombo" SelectedIndex="1"
+                            SelectionChanged="OnMotionReprojectionModeChanged">
+                    <ComboBoxItem Content="Off" Tag="Off" />
+                    <ComboBoxItem Content="Auto" Tag="Auto" />
+                    <ComboBoxItem Content="Always On" Tag="On" />
+                  </ComboBox>
+                </StackPanel>
 
-              <Grid x:Name="ReprojectionBackendRow" Classes="SettingRow" ColumnDefinitions="*,165"
-                    ToolTip.Tip="Headset-side motion reprojection backend when half-rate lock is active.">
-                <TextBlock Text="Reprojection Backend" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ComboBox x:Name="ReprojectionBackendCombo" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="0"
-                          SelectionChanged="OnReprojectionBackendChanged">
-                  <ComboBoxItem Content="Auto (Recommended)" Tag="Auto" />
-                  <ComboBoxItem Content="OpenXR SpaceWarp" Tag="OpenXrSpaceWarp" />
-                  <ComboBoxItem Content="Optical Flow" Tag="OpticalFlow" />
-                  <ComboBoxItem Content="Half-Rate Lock" Tag="HalfRateLock" />
-                </ComboBox>
+                <StackPanel x:Name="ReprojectionBackendRow" Grid.Column="2" Spacing="4"
+                            ToolTip.Tip="Headset-side motion reprojection backend when half-rate lock is active.">
+                  <TextBlock Classes="FieldLabel" Text="Reprojection Backend" />
+                  <ComboBox x:Name="ReprojectionBackendCombo" Classes="StretchCombo" SelectedIndex="0"
+                            SelectionChanged="OnReprojectionBackendChanged">
+                    <ComboBoxItem Content="Auto (Recommended)" Tag="Auto" />
+                    <ComboBoxItem Content="OpenXR SpaceWarp" Tag="OpenXrSpaceWarp" />
+                    <ComboBoxItem Content="Optical Flow" Tag="OpticalFlow" />
+                    <ComboBoxItem Content="Half-Rate Lock" Tag="HalfRateLock" />
+                  </ComboBox>
+                </StackPanel>
               </Grid>
 
               <Grid x:Name="HudOverlayRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
@@ -235,11 +237,18 @@
                 <ToggleSwitch x:Name="HudOverlayToggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"
                               IsCheckedChanged="OnHudOverlayChanged" />
               </Grid>
+
+              <Grid x:Name="SteamVrDashboardTrayRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
+                    ToolTip.Tip="Adds a PyrolinkVR quick-settings icon to the bottom SteamVR dashboard tray while SteamVR is running.">
+                <TextBlock Text="SteamVR Dashboard Icon" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="SteamVrDashboardTrayToggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"
+                              IsCheckedChanged="OnSteamVrDashboardTrayChanged" />
+              </Grid>
             </StackPanel>
           </Border>
 
           <!-- Right Column: Foveated Streaming & Adaptation -->
-          <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Top">
+          <StackPanel Grid.Column="2" Spacing="8" VerticalAlignment="Top">
             <Border Classes="Card" Padding="12,10">
               <StackPanel Spacing="6">
                 <Grid ColumnDefinitions="*,Auto">
@@ -326,31 +335,31 @@
                     IsVisible="False"
                     VerticalScrollBarVisibility="Auto"
                     HorizontalScrollBarVisibility="Disabled">
-        <Grid ColumnDefinitions="*,*" VerticalAlignment="Top" Margin="0,0,4,4">
-          <Border Grid.Column="0" Classes="Card" Margin="0,0,8,0" Padding="12,10" VerticalAlignment="Top">
+        <Grid ColumnDefinitions="*,14,*" VerticalAlignment="Top" Margin="0,2,0,4">
+          <Border Grid.Column="0" Classes="Card" Padding="12,10" VerticalAlignment="Top">
             <StackPanel Spacing="8">
               <TextBlock Classes="SectionTitle" Text="// AUDIO &amp; MICROPHONE" />
-              <Grid x:Name="AudioOutputRow" Classes="SettingRow" ColumnDefinitions="115,*">
-                <TextBlock Text="PC Audio Out" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ComboBox x:Name="AudioOutputCombo" Grid.Column="1" HorizontalAlignment="Stretch" />
+              <Grid x:Name="AudioOutputRow" Classes="SettingRow" ColumnDefinitions="130,10,*">
+                <TextBlock Classes="FieldLabel" Text="PC Audio Out" />
+                <ComboBox x:Name="AudioOutputCombo" Grid.Column="2" Classes="StretchCombo" />
               </Grid>
-              <Grid x:Name="MicTargetRow" Classes="SettingRow" ColumnDefinitions="115,*">
-                <TextBlock Text="Headset Mic Sink" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ComboBox x:Name="MicTargetCombo" Grid.Column="1" HorizontalAlignment="Stretch" />
+              <Grid x:Name="MicTargetRow" Classes="SettingRow" ColumnDefinitions="130,10,*">
+                <TextBlock Classes="FieldLabel" Text="Headset Mic Sink" />
+                <ComboBox x:Name="MicTargetCombo" Grid.Column="2" Classes="StretchCombo" />
               </Grid>
             </StackPanel>
           </Border>
 
-          <Border Grid.Column="1" Classes="Card" Padding="12,10" VerticalAlignment="Top">
+          <Border Grid.Column="2" Classes="Card" Padding="12,10" VerticalAlignment="Top">
             <StackPanel Spacing="5">
               <TextBlock Classes="SectionTitle" Text="// SECURITY &amp; DIAGNOSTICS" Margin="0,0,0,2" />
               <Grid x:Name="AutoApproveRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
                 <TextBlock Text="Auto-Approve LAN Pairing" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
                 <ToggleSwitch x:Name="AutoApproveToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Prompt" />
               </Grid>
-              <Grid x:Name="LogLevelRow" Classes="SettingRow" ColumnDefinitions="*,120">
-                <TextBlock Text="Log Level" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ComboBox x:Name="LogLevelCombo" Grid.Column="1" HorizontalAlignment="Stretch" SelectedIndex="0"
+              <Grid x:Name="LogLevelRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
+                <TextBlock Classes="FieldLabel" Text="Log Level" />
+                <ComboBox x:Name="LogLevelCombo" Grid.Column="2" Classes="StretchCombo" SelectedIndex="0"
                           SelectionChanged="OnLogLevelChanged">
                   <ComboBoxItem Content="Info" />
                   <ComboBoxItem Content="Debug" />
@@ -376,10 +385,10 @@
                 <ToggleSwitch x:Name="AutoZipSessionLogsToggle" Grid.Column="1" IsChecked="False"
                               OnContent="On" OffContent="Off" IsCheckedChanged="OnAutoZipSessionLogsChanged" />
               </Grid>
-              <Grid x:Name="SessionLogRetentionRow" Classes="SettingRow" ColumnDefinitions="*,120">
-                <TextBlock Text="Keep Bundles" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC"
+              <Grid x:Name="SessionLogRetentionRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
+                <TextBlock Classes="FieldLabel" Text="Keep Bundles"
                            ToolTip.Tip="Older bundles are deleted once either limit is exceeded." />
-                <ComboBox x:Name="SessionLogRetentionCombo" Grid.Column="1" HorizontalAlignment="Stretch"
+                <ComboBox x:Name="SessionLogRetentionCombo" Grid.Column="2" Classes="StretchCombo"
                           SelectionChanged="OnSessionLogRetentionChanged">
                   <ComboBoxItem Content="10" />
                   <ComboBoxItem Content="20" />
@@ -387,10 +396,10 @@
                   <ComboBoxItem Content="100" />
                 </ComboBox>
               </Grid>
-              <Grid x:Name="ClientLogSizeRow" Classes="SettingRow" ColumnDefinitions="*,120">
-                <TextBlock Text="Headset Log Size" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC"
+              <Grid x:Name="ClientLogSizeRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
+                <TextBlock Classes="FieldLabel" Text="Headset Log Size"
                            ToolTip.Tip="How much of the headset's log to pull at the end of a session, from the end." />
-                <ComboBox x:Name="ClientLogSizeCombo" Grid.Column="1" HorizontalAlignment="Stretch"
+                <ComboBox x:Name="ClientLogSizeCombo" Grid.Column="2" Classes="StretchCombo"
                           SelectionChanged="OnClientLogSizeChanged">
                   <ComboBoxItem Content="256 KB" />
                   <ComboBoxItem Content="512 KB" />

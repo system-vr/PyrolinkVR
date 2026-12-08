@@ -1146,13 +1146,13 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hud_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hud_pipeline_layout_, 0, 1,
                                 &hud_descriptor_set_, 0, nullptr);
-        // Place the HUD as a 1.62m x 0.47m planar panel in head space at 2.5m depth, pitched
-        // slightly below eye line, and project through this eye's true canting and FoV so
-        // angled displays (e.g. Play For Dream MR) fuse cleanly without cross-eye strain.
+        // Place the HUD as a 1.56m x 0.65m (2.4:1, matching 768x320) planar panel in head space
+        // at 2.5m depth, pitched slightly below eye line, and project through this eye's true
+        // canting and FoV so angled displays (e.g. Play For Dream MR) fuse cleanly without strain.
         const float q_inv[4] = {-opt.rel_quat[0], -opt.rel_quat[1], -opt.rel_quat[2], opt.rel_quat[3]};
-        const float p00_head[3] = {-0.81f - opt.head_offset[0], -0.44f - opt.head_offset[1], -2.5f - opt.head_offset[2]};
-        const float pu_head[3]  = { 1.62f,  0.0f,   0.0f};
-        const float pv_head[3]  = { 0.0f,  -0.47f,  0.0f};
+        const float p00_head[3] = {-0.78f - opt.head_offset[0], -0.36f - opt.head_offset[1], -2.5f - opt.head_offset[2]};
+        const float pu_head[3]  = { 1.56f,  0.0f,   0.0f};
+        const float pv_head[3]  = { 0.0f,  -0.65f,  0.0f};
         float p00_eye[3], pu_eye[3], pv_eye[3];
         rotate_vec(q_inv, p00_head, p00_eye);
         rotate_vec(q_inv, pu_head, pu_eye);
@@ -1278,9 +1278,9 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
             out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
         };
         const float q_inv[4] = {-opt.rel_quat[0], -opt.rel_quat[1], -opt.rel_quat[2], opt.rel_quat[3]};
-        const float p00_head[3] = {-0.81f - opt.head_offset[0], -0.44f - opt.head_offset[1], -2.5f - opt.head_offset[2]};
-        const float pu_head[3]  = { 1.62f,  0.0f,   0.0f};
-        const float pv_head[3]  = { 0.0f,  -0.47f,  0.0f};
+        const float p00_head[3] = {-0.78f - opt.head_offset[0], -0.36f - opt.head_offset[1], -2.5f - opt.head_offset[2]};
+        const float pu_head[3]  = { 1.56f,  0.0f,   0.0f};
+        const float pv_head[3]  = { 0.0f,  -0.65f,  0.0f};
         float p00_eye[3], pu_eye[3], pv_eye[3];
         rotate_vec(q_inv, p00_head, p00_eye);
         rotate_vec(q_inv, pu_head, pu_eye);
@@ -2572,52 +2572,46 @@ void Presenter::UpdateHud(const HudStats& s) {
     WaitForHudStagingIdle();
     auto* px = static_cast<uint32_t*>(hud_staging_mapped_);
 
-    // ABGR (0xAABBGGRR) matching VK_FORMAT_R8G8B8A8_UNORM on little-endian ARM64.
-    constexpr uint32_t kClear   = 0x00000000;
-    constexpr uint32_t kBgTop   = 0xE81C1109; // cyber navy gradient top
-    constexpr uint32_t kBgBot   = 0xEB120A06; // cyber navy gradient bottom
-    constexpr uint32_t kCyan    = 0xFFFFE500; // #00E5FF electric cyan
-    constexpr uint32_t kCyanMid = 0xFFB89614; // muted cyan frame
-    constexpr uint32_t kCyanDim = 0xFF5C4212; // subtle hairline cyan
-    constexpr uint32_t kMag     = 0xFFEF46D9; // #D946EF vibrant magenta
-    constexpr uint32_t kMagDim  = 0xFF641D52; // dark magenta pill bg
-    constexpr uint32_t kWhite   = 0xFFFAF6F0;
-    constexpr uint32_t kLabel   = 0xFFD4C4B0;
-    constexpr uint32_t kMuted   = 0xFF887460;
-    constexpr uint32_t kGood    = 0xFF9EE62E; // #2EE69E cyber mint
-    constexpr uint32_t kWarn    = 0xFF3CC2FF; // #FFC23C amber
-    constexpr uint32_t kBad     = 0xFF5C4BFF; // #FF4B5C crimson
-    constexpr uint32_t kOffSeg  = 0xFF342214; // unlit LED segment
+    // Record latest total latency sample into the 60-sample (15s @ 4 Hz) zero-alloc sparkline ring.
+    const float lat_sample = static_cast<float>(std::clamp(s.latency_ms, 0.0, 80.0));
+    hud_sparkline_[hud_sparkline_head_] = lat_sample;
+    hud_sparkline_head_ = (hud_sparkline_head_ + 1) % kHudSparklineSamples;
+    if (hud_sparkline_count_ < kHudSparklineSamples) {
+        ++hud_sparkline_count_;
+    }
+
+    // ABGR (0xAABBGGRR) matching VK_FORMAT_R8G8B8A8_UNORM on little-endian ARM64/x86_64.
+    // Official PyrolinkVR palette tokens (matching App.axaml, MainWindow.axaml, VrLobbyUi.kt).
+    constexpr uint32_t kOuterBgTop    = 0xDC190D07; // #070D19 @ 86% alpha
+    constexpr uint32_t kOuterBgBot    = 0xE2110805; // #050811 @ 89% alpha
+    constexpr uint32_t kHeaderBg      = 0xE82E1A0D; // #0D1A2E @ 91% alpha
+    constexpr uint32_t kCardBg        = 0xE229170D; // #0D1729 @ 89% alpha
+    constexpr uint32_t kInsetBg       = 0xEC221308; // #081322 @ 93% alpha
+    constexpr uint32_t kCyanBright    = 0xFFFFE500; // #00E5FF
+    constexpr uint32_t kCyanText      = 0xFFEED322; // #22D3EE
+    constexpr uint32_t kCyanBorderDim = 0xFF90740E; // #0E7490
+    constexpr uint32_t kMagentaAccent = 0xFFEF46D9; // #D946EF
+    constexpr uint32_t kMagentaText   = 0xFFF979E8; // #E879F9
+    constexpr uint32_t kPurpleBorder  = 0xFFA8216B; // #6B21A8
+    constexpr uint32_t kMagChipBg     = 0xFF42163A;
+    constexpr uint32_t kCyanChipBg    = 0xFF3E2A0B;
+    constexpr uint32_t kOffChipBg     = 0xFF20140A;
+    constexpr uint32_t kTextPrimary   = 0xFFFAF6F0; // #F0F6FA
+    constexpr uint32_t kTextMuted     = 0xFFC0A27E; // #7EA2C0
+    constexpr uint32_t kGood          = 0xFF9EE62E; // #2EE69E
+    constexpr uint32_t kAmberWarn     = 0xFF24BFFB; // #FBBF24
+    constexpr uint32_t kRoseAlert     = 0xFF5E3FF4; // #F43F5E
+    constexpr uint32_t kOffSeg        = 0xFF342214;
+    constexpr uint32_t kDropShadow    = 0xD00D0602; // #02060D @ 82% alpha
 
     const int W = (int)kHudWidth;
     const int H = (int)kHudHeight;
-    constexpr int kCut = 14; // main chamfered corners (TL & BR)
-    constexpr int kSubCut = 6;
+    std::memset(px, 0, size_t(W) * size_t(H) * sizeof(uint32_t));
 
-    // Chamfered octagon backdrop + subtle vertical gradient + outer cyan rim
-    for (int y = 0; y < H; y++) {
-        const uint32_t bg_row = (y < H / 2) ? kBgTop : kBgBot;
-        for (int x = 0; x < W; x++) {
-            const int d_tl = x + y;
-            const int d_br = (W - 1 - x) + (H - 1 - y);
-            const int d_tr = (W - 1 - x) + y;
-            const int d_bl = x + (H - 1 - y);
-            if (d_tl < kCut || d_br < kCut || d_tr < kSubCut || d_bl < kSubCut) {
-                px[(uint32_t)y * kHudWidth + (uint32_t)x] = kClear;
-                continue;
-            }
-            const bool on_outer = (y == 0 || y == H - 1 || x == 0 || x == W - 1 ||
-                                   d_tl == kCut || d_tl == kCut + 1 ||
-                                   d_br == kCut || d_br == kCut + 1 ||
-                                   d_tr == kSubCut || d_bl == kSubCut);
-            if (on_outer) {
-                const bool mag_corner = (x > W - 90 && y < 30) || (x < 90 && y > H - 30);
-                px[(uint32_t)y * kHudWidth + (uint32_t)x] = mag_corner ? kMag : kCyan;
-            } else {
-                px[(uint32_t)y * kHudWidth + (uint32_t)x] = bg_row;
-            }
-        }
-    }
+    auto put_px = [&](int x, int y, uint32_t col) {
+        if (x < 0 || y < 0 || x >= W || y >= H) return;
+        px[(uint32_t)y * kHudWidth + (uint32_t)x] = col;
+    };
 
     auto fill_rect = [&](int x, int y, int w, int h, uint32_t col) {
         const int x0 = std::max(0, x);
@@ -2625,8 +2619,9 @@ void Presenter::UpdateHud(const HudStats& s) {
         const int x1 = std::min(W, x + w);
         const int y1 = std::min(H, y + h);
         for (int yy = y0; yy < y1; yy++) {
+            uint32_t* row = px + (uint32_t)yy * kHudWidth + (uint32_t)x0;
             for (int xx = x0; xx < x1; xx++) {
-                px[(uint32_t)yy * kHudWidth + (uint32_t)xx] = col;
+                *row++ = col;
             }
         }
     };
@@ -2638,7 +2633,31 @@ void Presenter::UpdateHud(const HudStats& s) {
         fill_rect(x + w - 1, y, 1, h, col);
     };
 
-    auto draw_text_scaled = [&](int x, int y, const char* text, uint32_t col, int scale) {
+    // Chamfered cyberpunk panel (cut on top-left and bottom-right corners) with optional vertical gradient.
+    auto draw_chamfer_panel = [&](int x0, int y0, int pw, int ph, int cut,
+                                  uint32_t fill_top, uint32_t fill_bot,
+                                  uint32_t border, int border_px) {
+        const int x1 = x0 + pw - 1;
+        const int y1 = y0 + ph - 1;
+        for (int y = y0; y <= y1; y++) {
+            if (y < 0 || y >= H) continue;
+            const int dy_top = y - y0;
+            const int dy_bot = y1 - y;
+            const int left_cut  = (dy_top < cut) ? (cut - dy_top) : 0;
+            const int right_cut = (dy_bot < cut) ? (cut - dy_bot) : 0;
+            const int rx0 = std::max(0, x0 + left_cut);
+            const int rx1 = std::min(W - 1, x1 - right_cut);
+            const uint32_t fill_row = (dy_top * 2 < ph) ? fill_top : fill_bot;
+            for (int x = rx0; x <= rx1; x++) {
+                const bool is_edge =
+                    (dy_top < border_px) || (dy_bot < border_px) ||
+                    (x - (x0 + left_cut) < border_px) || ((x1 - right_cut) - x < border_px);
+                px[(uint32_t)y * kHudWidth + (uint32_t)x] = is_edge ? border : fill_row;
+            }
+        }
+    };
+
+    auto draw_text_raw = [&](int x, int y, const char* text, uint32_t col, int scale) {
         if (!text) return;
         const int adv = 5 * scale + 1;
         for (const char* p = text; *p; p++) {
@@ -2655,268 +2674,212 @@ void Presenter::UpdateHud(const HudStats& s) {
         }
     };
 
-    auto draw_text = [&](int x, int y, const char* text, uint32_t col) {
-        draw_text_scaled(x, y, text, col, 2);
+    // High-contrast shadowed typography for crisp VR legibility over bright or dark scenes.
+    auto draw_text_scaled = [&](int x, int y, const char* text, uint32_t col, int scale) {
+        if (!text) return;
+        if (scale >= 2) {
+            draw_text_raw(x + 1, y + 1, text, kDropShadow, scale);
+        }
+        draw_text_raw(x, y, text, col, scale);
     };
 
     auto draw_right = [&](int right_x, int y, const char* text, uint32_t col, int scale = 2) {
         if (!text) return;
         const int adv = 5 * scale + 1;
         const int len = (int)std::strlen(text);
-        const int w = len > 0 ? (len * adv - 1) : 0;
-        draw_text_scaled(right_x - w, y, text, col, scale);
+        const int tw = len > 0 ? (len * adv - 1) : 0;
+        draw_text_scaled(right_x - tw, y, text, col, scale);
     };
 
     auto pick_ms_color = [&](double v, double warn_ms, double bad_ms) -> uint32_t {
-        if (v > bad_ms) return kBad;
-        if (v > warn_ms) return kWarn;
+        if (v > bad_ms) return kRoseAlert;
+        if (v > warn_ms) return kAmberWarn;
         return kGood;
     };
 
     auto draw_chip = [&](int x, int y, int w, int h, const char* label, bool on, uint32_t active_col) {
-        fill_rect(x, y, w, h, on ? kMagDim : 0xFF20160E);
-        if (on && active_col == kCyan) fill_rect(x, y, w, h, 0xFF42300E);
-        draw_outline_rect(x, y, w, h, on ? active_col : kCyanDim);
+        uint32_t bg = kOffChipBg;
+        if (on) bg = (active_col == kMagentaAccent) ? kMagChipBg : kCyanChipBg;
+        fill_rect(x, y, w, h, bg);
+        draw_outline_rect(x, y, w, h, on ? active_col : kCyanBorderDim);
         const int len = (int)std::strlen(label);
         const int tw = len * 6 - 1;
-        draw_text_scaled(x + (w - tw) / 2, y + (h - 7) / 2, label, on ? active_col : kMuted, 1);
+        draw_text_raw(x + (w - tw) / 2, y + (h - 7) / 2, label, on ? active_col : kTextMuted, 1);
     };
 
-    auto draw_wifi = [&](int ox, int oy, uint32_t col) {
-        fill_rect(ox + 5, oy + 9, 4, 2, col);
-        fill_rect(ox + 3, oy + 6, 8, 2, col);
-        fill_rect(ox + 4, oy + 5, 6, 1, kBgTop);
-        fill_rect(ox + 1, oy + 3, 12, 2, col);
-        fill_rect(ox + 3, oy + 4, 8, 1, kBgTop);
-        fill_rect(ox + 0, oy + 0, 14, 2, col);
-        fill_rect(ox + 2, oy + 1, 10, 1, kBgTop);
-    };
+    // 1. Outer chamfered cyberpunk frame (760x312 inset by 4 px) + signature magenta corner bars
+    draw_chamfer_panel(4, 4, W - 8, H - 8, 16, kOuterBgTop, kOuterBgBot, kCyanBright, 2);
+    fill_rect(24, 4, 72, 3, kMagentaAccent);
+    fill_rect(W - 96, H - 7, 72, 3, kMagentaAccent);
 
-    // Diagonal futuristic stripe motif along left edge (matching HUD reference)
-    for (int sy = 44; sy < H - 24; sy += 11) {
-        for (int dy = 0; dy < 5; dy++) {
-            fill_rect(8 + dy, sy + dy, 4, 1, (sy > H - 80) ? kMag : kCyanMid);
-        }
-    }
-
-    // --- Header strip ---
-    fill_rect(18, 37, W - 36, 1, kCyanDim);
-    fill_rect(18, 37, 170, 2, kCyan);
-    fill_rect(W - 188, 37, 170, 2, kMag);
-
-    draw_text_scaled(22, 13, "PYROLINKVR // HUD", kCyan, 2);
-    draw_chip(216, 11, 44, 18, "LIVE", true, kMag);
+    // 2. Header strip (y = 14..52)
+    draw_chamfer_panel(16, 14, W - 32, 38, 8, kHeaderBg, kHeaderBg, kCyanBorderDim, 1);
+    draw_text_scaled(28, 25, "PYROLINKVR // HUD", kCyanText, 2);
+    draw_chip(222, 24, 40, 18, "LIVE", true, kMagentaAccent);
 
     const char* band_str = "Wi-Fi";
-    if (s.wifi_freq_mhz >= 5925) band_str = "6 GHz";
-    else if (s.wifi_freq_mhz >= 4900) band_str = "5 GHz";
-    else if (s.wifi_freq_mhz >= 2400) band_str = "2.4 GHz";
+    if (s.wifi_freq_mhz >= 5925) band_str = "6G";
+    else if (s.wifi_freq_mhz >= 4900) band_str = "5G";
+    else if (s.wifi_freq_mhz >= 2400) band_str = "2.4G";
     char wifi_hdr[48];
     const bool rssi_ok = (s.wifi_rssi_dbm != -127 && s.wifi_rssi_dbm >= -120 && s.wifi_rssi_dbm <= 0);
     if (s.wifi_link_mbps > 0 && rssi_ok) {
-        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm | %dM", band_str, s.wifi_rssi_dbm, s.wifi_link_mbps);
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm %dM", band_str, s.wifi_rssi_dbm, s.wifi_link_mbps);
     } else if (s.wifi_link_mbps > 0) {
-        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s | %d Mbps", band_str, s.wifi_link_mbps);
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %d Mbps", band_str, s.wifi_link_mbps);
     } else if (rssi_ok) {
-        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm | --", band_str, s.wifi_rssi_dbm);
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm", band_str, s.wifi_rssi_dbm);
     } else {
-        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s | -- Mbps", band_str);
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s --", band_str);
     }
-    const int wh_w = (int)std::strlen(wifi_hdr) * 11 - 1;
-    const int wh_x = std::max(286, 286 + (292 - (18 + wh_w)) / 2 + 18);
-    draw_wifi(wh_x - 18, 14, kCyan);
-    draw_text(wh_x, 12, wifi_hdr, kWhite);
+    draw_text_scaled(276, 26, wifi_hdr, kTextPrimary, 2);
 
-    draw_chip(596, 11, 40, 18, "FS", s.foveated_streaming, kCyan);
-    draw_chip(641, 11, 46, 18, "EYE", s.eye_tracking, kGood);
-    draw_chip(692, 11, 44, 18, "444", s.chroma_444, kMag);
-    draw_chip(741, 11, 44, 18, "ABR", s.has_pc_stats && s.motion_abr, kCyan);
-
-    // Column dividers
-    fill_rect(266, 46, 1, H - 58, kCyanDim);
-    fill_rect(560, 46, 1, H - 58, kCyanDim);
+    draw_chip(560, 24, 38, 18, "FS",  s.foveated_streaming, kCyanText);
+    draw_chip(603, 24, 44, 18, "EYE", s.eye_tracking, kGood);
+    draw_chip(652, 24, 42, 18, "444", s.chroma_444, kMagentaAccent);
+    draw_chip(699, 24, 42, 18, "ABR", s.has_pc_stats && s.motion_abr, kCyanText);
 
     char val[64];
+    char sub[64];
 
-    // --- Left panel: Circular FPS Ring Gauge + Core Metrics ---
-    const int fps_disp = (int)std::lround(s.present_fps > 0.0 ? s.present_fps : s.stream_fps);
+    // 3. Primary Metrics Row: 3 chamfered mini-cards (y = 62..162, h = 100, w = 236, gap = 14)
     const int tgt_fps = s.target_fps > 0 ? s.target_fps : 90;
-    const float fps_ratio = std::clamp((float)fps_disp / (float)tgt_fps, 0.0f, 1.0f);
-    const bool fps_warn = (s.target_fps > 0 && s.present_fps < double(s.target_fps) * 0.88) ||
-                          (s.stream_fps > 0.5 && s.present_fps > 0.0 && s.stream_fps < s.present_fps * 0.85);
-    const uint32_t fps_col = fps_warn ? kWarn : kCyan;
+    const double fps_val = s.present_fps > 0.0 ? s.present_fps : s.stream_fps;
+    uint32_t fps_col = kCyanText;
+    if (fps_val < double(tgt_fps) - 15.0)      fps_col = kRoseAlert;
+    else if (fps_val < double(tgt_fps) - 5.0)  fps_col = kAmberWarn;
 
-    constexpr int kCx = 74;
-    constexpr int kCy = 104;
-    constexpr float kROut = 42.0f;
-    constexpr float kRIn = 31.0f;
-    constexpr float kPi = 3.14159265f;
-    const float sweep = fps_ratio * 2.0f * kPi;
-    for (int dy = -43; dy <= 43; dy++) {
-        for (int dx = -43; dx <= 43; dx++) {
-            const float d = std::sqrt((float)(dx * dx + dy * dy));
-            if (d < kRIn || d > kROut) continue;
-            // Angle clockwise starting from 12 o'clock (-Y)
-            float ang = std::atan2((float)dx, (float)-dy);
-            if (ang < 0.0f) ang += 2.0f * kPi;
-            uint32_t c = kOffSeg;
-            if (ang <= sweep) {
-                c = (ang > sweep - 0.45f && sweep > 0.5f) ? kMag : fps_col;
-            }
-            px[(uint32_t)(kCy + dy) * kHudWidth + (uint32_t)(kCx + dx)] = c;
-        }
-    }
-    snprintf(val, sizeof(val), "%d", fps_disp);
-    const int fscale = (std::strlen(val) <= 2) ? 3 : 2;
-    const int fw = (int)std::strlen(val) * (5 * fscale + 1) - 1;
-    draw_text_scaled(kCx - fw / 2, kCy - (fscale == 3 ? 13 : 9), val, kWhite, fscale);
-    draw_text_scaled(kCx - 9, kCy + 11, "FPS", kCyan, 1);
+    // Card 1: FRAME RATE (x = 16, cyan border)
+    draw_chamfer_panel(16, 62, 236, 100, 10, kCardBg, kCardBg, kCyanBorderDim, 2);
+    draw_text_raw(30, 74, "FRAME RATE", kTextMuted, 1);
+    snprintf(val, sizeof(val), "%.1f FPS", fps_val);
+    draw_text_scaled(30, 94, val, fps_col, 3);
+    snprintf(sub, sizeof(sub), "TGT %dHz  REP %.0f%%", tgt_fps, s.repeat_percent);
+    draw_text_raw(30, 142, sub, s.repeat_percent > 5.0 ? kAmberWarn : kTextMuted, 1);
 
-    // Core stats beside ring
-    constexpr int kL_X = 128;
-    constexpr int kL_R = 258;
-    const uint32_t lat_col = pick_ms_color(s.latency_ms, 34.0, 55.0);
-    draw_text_scaled(kL_X, 50, "LATENCY", kMuted, 1);
-    if (s.latency_ms > 0.0) snprintf(val, sizeof(val), "%.0f ms", s.latency_ms);
-    else snprintf(val, sizeof(val), "-- ms");
-    draw_right(kL_R, 59, val, lat_col);
-
-    draw_text_scaled(kL_X, 82, "BITRATE", kMuted, 1);
-    if (s.has_pc_stats && s.bitrate_mbps > 0.0) snprintf(val, sizeof(val), "%.0fM", s.bitrate_mbps);
-    else snprintf(val, sizeof(val), "-- M");
-    draw_right(kL_R, 91, val, kMag);
-
-    const uint32_t rep_col = s.repeat_percent > 10.0 ? kBad : (s.repeat_percent > 2.5 ? kWarn : kWhite);
-    draw_text_scaled(kL_X, 114, "REPROJ", kMuted, 1);
-    char rep_sub[32];
-    if (s.repeat_load_percent >= 0.5) {
-        snprintf(rep_sub, sizeof(rep_sub), "L%.0f P%.0f LD%.0f",
-                 s.repeat_link_percent, s.repeat_pc_percent, s.repeat_load_percent);
+    // Card 2: BITRATE (x = 266, purple border)
+    draw_chamfer_panel(266, 62, 236, 100, 10, kCardBg, kCardBg, kPurpleBorder, 2);
+    draw_text_raw(280, 74, "BITRATE", kTextMuted, 1);
+    if (s.has_pc_stats && s.bitrate_mbps > 0.0) snprintf(val, sizeof(val), "%.0f Mbps", s.bitrate_mbps);
+    else snprintf(val, sizeof(val), "-- Mbps");
+    draw_text_scaled(280, 94, val, kMagentaText, 3);
+    if (s.has_pc_stats && s.motion_abr) {
+        snprintf(sub, sizeof(sub), "M-ABR %d%%  %s", s.motion_pct, s.chroma_444 ? "4:4:4" : "4:2:0");
     } else {
-        snprintf(rep_sub, sizeof(rep_sub), "L%.0f P%.0f",
-                 s.repeat_link_percent, s.repeat_pc_percent);
+        snprintf(sub, sizeof(sub), "M-ABR OFF  %s", s.chroma_444 ? "4:4:4" : "4:2:0");
     }
-    const uint32_t rep_sub_col = (s.repeat_link_percent >= 0.5 || s.repeat_pc_percent >= 0.5 || s.repeat_load_percent >= 0.5)
-        ? kCyan : kMuted;
-    draw_text_scaled(kL_X, 126, rep_sub, rep_sub_col, 1);
-    snprintf(val, sizeof(val), "%.0f%%", s.repeat_percent);
-    draw_right(kL_R, 123, val, rep_col);
+    draw_text_raw(280, 142, sub, kTextMuted, 1);
 
-    draw_text_scaled(kL_X, 146, "DROPPED", kMuted, 1);
-    snprintf(val, sizeof(val), "%llu", (unsigned long long)s.frames_dropped);
-    draw_right(kL_R, 155, val, s.frames_dropped > 0 ? kBad : kGood);
+    // Card 3: LATENCY (x = 516, cyan border)
+    draw_chamfer_panel(516, 62, 236, 100, 10, kCardBg, kCardBg, kCyanBorderDim, 2);
+    draw_text_raw(530, 74, "LATENCY", kTextMuted, 1);
+    uint32_t lat_col = kTextPrimary;
+    if (s.latency_ms > 55.0)      lat_col = kRoseAlert;
+    else if (s.latency_ms > 34.0) lat_col = kAmberWarn;
+    if (s.latency_ms > 0.0) snprintf(val, sizeof(val), "%.1f ms", s.latency_ms);
+    else snprintf(val, sizeof(val), "-- ms");
+    draw_text_scaled(530, 94, val, lat_col, 3);
+    snprintf(sub, sizeof(sub), "ENC %.1f  NET %.1f  DEC %.1f", s.encoding_ms, s.networking_ms, s.decoding_ms);
+    draw_text_raw(530, 142, sub, kTextMuted, 1);
 
-    // Bottom-left delivery health bar
-    draw_text_scaled(26, 174, "FRAME DELIVERY", kMuted, 1);
-    const double delivery_pct = std::clamp(100.0 - s.repeat_percent, 0.0, 100.0);
-    snprintf(val, sizeof(val), "%.0f%%", delivery_pct);
-    draw_right(kL_R, 174, val, delivery_pct > 95.0 ? kGood : kWarn, 1);
-    draw_outline_rect(26, 187, 232, 13, kCyanDim);
-    const int health_lit = std::clamp((int)std::lround(delivery_pct / 100.0 * 14.0), 0, 14);
-    for (int i = 0; i < 14; i++) {
-        uint32_t sc = (i < health_lit) ? ((i >= 11) ? kMag : kCyan) : kOffSeg;
-        fill_rect(29 + i * 16, 190, 13, 7, sc);
-    }
+    // 4. Bottom Row (y = 174..304, h = 130): Left Breakdown Card + Right 60-Sample Sparkline
+    draw_chamfer_panel(16, 174, 360, 130, 10, kCardBg, kCardBg, kPurpleBorder, 2);
+    draw_text_raw(30, 185, "PIPELINE BREAKDOWN", kCyanText, 1);
 
-    // --- Center panel: Segmented LED Pipeline Timing Bars ---
-    constexpr int kC_X = 278;
-    constexpr int kC_R = 550;
-    draw_text_scaled(kC_X, 46, "PIPELINE TIMING", kCyan, 1);
-    if (s.latency_ms > 0.0) snprintf(val, sizeof(val), "TOTAL %.1f ms", s.latency_ms);
-    else snprintf(val, sizeof(val), "TOTAL -- ms");
-    draw_right(kC_R, 46, val, kWhite, 1);
-
-    auto draw_stage_bar = [&](int row_y, const char* name, double ms, bool valid,
-                              double max_ms, double warn_ms, double bad_ms, uint32_t bar_col) {
-        draw_text_scaled(kC_X, row_y, name, kLabel, 2);
-        if (valid) snprintf(val, sizeof(val), "%.1f ms", ms);
-        else snprintf(val, sizeof(val), "-- ms");
-        draw_right(kC_R, row_y, val, valid ? pick_ms_color(ms, warn_ms, bad_ms) : kMuted, 2);
-
-        const int bar_y = row_y + 17;
-        draw_outline_rect(kC_X, bar_y, 272, 11, kCyanDim);
-        const int segs = 16;
-        const int lit = valid ? std::clamp((int)std::ceil(ms / max_ms * segs), 1, segs) : 0;
-        for (int i = 0; i < segs; i++) {
-            uint32_t sc = kOffSeg;
-            if (i < lit) {
-                sc = (ms > bad_ms) ? kBad : ((ms > warn_ms && i > segs / 2) ? kWarn : bar_col);
-            }
-            fill_rect(kC_X + 3 + i * 16 + (i / 4) * 2, bar_y + 2, 13, 7, sc);
+    auto draw_mini_stage = [&](int row_y, const char* name, double ms, bool valid,
+                               double max_ms, double warn_ms, double bad_ms, uint32_t bar_col) {
+        draw_text_raw(30, row_y + 2, name, kTextMuted, 1);
+        const int bx = 76;
+        const int bw = 200;
+        fill_rect(bx, row_y + 1, bw, 9, kOffSeg);
+        if (valid && ms > 0.0) {
+            const int fill_w = std::clamp((int)std::lround(ms / max_ms * bw), 2, bw);
+            const uint32_t sc = (ms > bad_ms) ? kRoseAlert : ((ms > warn_ms) ? kAmberWarn : bar_col);
+            fill_rect(bx, row_y + 1, fill_w, 9, sc);
         }
+        if (valid) snprintf(val, sizeof(val), "%.1fms", ms);
+        else snprintf(val, sizeof(val), "--");
+        draw_right(362, row_y + 2, val, valid ? pick_ms_color(ms, warn_ms, bad_ms) : kTextMuted, 1);
     };
 
-    draw_stage_bar(66,  "GAME",     s.game_ms,       s.has_pc_stats,          16.0, 8.0, 14.0, kGood);
-    draw_stage_bar(102, "ENCODE",   s.encoding_ms,   s.has_pc_stats,          12.0, 6.0, 11.0, kCyan);
-    draw_stage_bar(138, "NETWORK",  s.networking_ms, s.networking_ms > 0.0,   12.0, 5.0, 10.0, kMag);
-    draw_stage_bar(174, "DECODE",   s.decoding_ms,   true,                    10.0, 5.0,  9.0, kCyan);
+    draw_mini_stage(200, "GAME", s.game_ms,       s.has_pc_stats,        16.0, 8.0, 14.0, kGood);
+    draw_mini_stage(216, "ENC",  s.encoding_ms,   s.has_pc_stats,        12.0, 6.0, 11.0, kCyanText);
+    draw_mini_stage(232, "NET",  s.networking_ms, s.networking_ms > 0.0, 12.0, 5.0, 10.0, kMagentaAccent);
+    draw_mini_stage(248, "DEC",  s.decoding_ms,   true,                  10.0, 5.0,  9.0, kCyanText);
 
-    // --- Right panel: Subsystem Matrix + Dot-Matrix + GPU Footer ---
-    constexpr int kR_X = 572;
-    constexpr int kR_R = 782;
-
-    draw_text_scaled(kR_X, 46, "TARGET", kLabel, 2);
-    snprintf(val, sizeof(val), "%d Hz", tgt_fps);
-    draw_right(kR_R, 46, val, kWhite);
-
-    draw_text_scaled(kR_X, 67, "M-ABR", kLabel, 2);
-    if (!s.has_pc_stats) {
-        draw_right(kR_R, 67, "--", kMuted);
-    } else if (!s.motion_abr) {
-        draw_right(kR_R, 67, "OFF", kMuted);
-    } else if (s.motion_pct < 98) {
-        snprintf(val, sizeof(val), "%d%%", s.motion_pct);
-        draw_right(kR_R, 67, val, kMag);
-    } else {
-        draw_right(kR_R, 67, "100%", kCyan);
-    }
-
-    draw_text_scaled(kR_X, 88, "EYE TRK", kLabel, 2);
-    draw_right(kR_R, 88, s.eye_tracking ? "ACTIVE" : "OFF", s.eye_tracking ? kGood : kMuted);
-
-    draw_text_scaled(kR_X, 109, "CHROMA", kLabel, 2);
-    draw_right(kR_R, 109, s.chroma_444 ? "4:4:4" : "4:2:0", s.chroma_444 ? kMag : kCyan);
-
-    draw_text_scaled(kR_X, 130, "M-REPR", kLabel, 2);
+    // Motion Reprojection & Drops summary line
+    const char* reproj_str = "OFF";
+    uint32_t reproj_col = kTextMuted;
     if (!s.has_pc_stats && !s.reproj_active) {
-        draw_right(kR_R, 130, "--", kMuted);
+        reproj_str = "--";
     } else if (s.reproj_mode == 2) {
-        draw_right(kR_R, 130, "ON", kMag);
+        reproj_str = "ON";
+        reproj_col = kMagentaText;
     } else if (s.reproj_mode == 1) {
-        draw_right(kR_R, 130, s.reproj_active ? "AUTO:ON" : "AUTO:OFF", s.reproj_active ? kWarn : kCyan);
+        reproj_str = s.reproj_active ? "AUTO:ON" : "AUTO:OFF";
+        reproj_col = s.reproj_active ? kAmberWarn : kCyanText;
     } else if (s.reproj_active) {
-        draw_right(kR_R, 130, "ON", kMag);
-    } else {
-        draw_right(kR_R, 130, "OFF", kMuted);
+        reproj_str = "ON";
+        reproj_col = kMagentaText;
     }
+    snprintf(val, sizeof(val), "MOTION REPROJ: %s", reproj_str);
+    draw_text_raw(30, 268, val, reproj_col, 1);
+    snprintf(val, sizeof(val), "DROPS: %llu", (unsigned long long)s.frames_dropped);
+    draw_right(362, 268, val, s.frames_dropped > 0 ? kRoseAlert : kGood, 1);
 
-    // Bottom-right 10x4 cyan/magenta dot-matrix spectrum + GPU/version readout
-    const double rate_norm = s.has_pc_stats && s.bitrate_mbps > 0.0
-        ? std::clamp(s.bitrate_mbps / 1500.0, 0.15, 1.0)
-        : 0.25;
-    for (int col = 0; col < 10; col++) {
-        const int col_lit = (col < (int)std::lround(rate_norm * 10.0))
-            ? (1 + (col * 3 + tgt_fps) % 4)
-            : 0;
-        for (int row = 0; row < 4; row++) {
-            const int inv_r = 3 - row;
-            const bool active = inv_r < col_lit;
-            const uint32_t dc = !active ? kOffSeg : (col >= 6 ? kMag : kCyan);
-            fill_rect(kR_X + col * 10, 156 + row * 9, 6, 6, dc);
-        }
-    }
-    snprintf(val, sizeof(val), "%.0fM", s.bitrate_mbps);
-    draw_right(kR_R, 158, "LINK LOAD", kMuted, 1);
-    draw_right(kR_R, 170, s.has_pc_stats ? val : "--", kCyan, 2);
-
+    // GPU & Version footer
     const char* gpu_short = s.gpu_name;
     if (std::strncmp(gpu_short, "NVIDIA GeForce ", 15) == 0) gpu_short += 15;
     else if (std::strncmp(gpu_short, "NVIDIA ", 7) == 0) gpu_short += 7;
     else if (std::strncmp(gpu_short, "AMD Radeon ", 11) == 0) gpu_short += 11;
     char footer[64];
-    if (gpu_short[0] != '\0') snprintf(footer, sizeof(footer), "%.14s | %s", gpu_short, s.version);
+    if (gpu_short[0] != '\0') snprintf(footer, sizeof(footer), "%.20s  |  %s", gpu_short, s.version);
     else snprintf(footer, sizeof(footer), "PyrolinkVR %s", s.version);
-    draw_text_scaled(kR_X, 200, footer, kMuted, 1);
+    draw_text_raw(30, 286, footer, kTextMuted, 1);
+
+    // Right 60-sample Latency Sparkline (x = 390, y = 174, w = 362, h = 130)
+    constexpr int kSx = 390;
+    constexpr int kSy = 174;
+    constexpr int kSw = 362;
+    constexpr int kSh = 130;
+    draw_chamfer_panel(kSx, kSy, kSw, kSh, 10, kInsetBg, kInsetBg, kCyanBorderDim, 2);
+    draw_text_raw(kSx + 14, kSy + 11, "LATENCY HISTORY (15s)", kCyanText, 1);
+
+    const float budget_ms = 35.0f;
+    const float max_graph_ms = 65.0f;
+    snprintf(val, sizeof(val), "BUDGET %.0fms", budget_ms);
+    draw_right(kSx + kSw - 14, kSy + 11, val, kTextMuted, 1);
+
+    const int gx = kSx + 12;
+    const int gy = kSy + 26;
+    const int gw = kSw - 24;
+    const int gh = kSh - 38;
+
+    // Subtle dashed horizontal budget reference line
+    const float budget_norm = std::clamp(budget_ms / max_graph_ms, 0.0f, 1.0f);
+    const int budget_y = gy + gh - 1 - static_cast<int>(budget_norm * (gh - 1));
+    for (int x = gx; x < gx + gw; x += 6) {
+        put_px(x, budget_y, kTextMuted);
+        put_px(x + 1, budget_y, kTextMuted);
+        put_px(x + 2, budget_y, kTextMuted);
+    }
+
+    if (hud_sparkline_count_ > 0) {
+        const int bar_step = std::max(2, gw / (int)kHudSparklineSamples);
+        const int bar_w = std::max(1, bar_step - 1);
+        const size_t start_idx = (hud_sparkline_head_ + kHudSparklineSamples - hud_sparkline_count_) % kHudSparklineSamples;
+        for (size_t i = 0; i < hud_sparkline_count_; ++i) {
+            const float sample = hud_sparkline_[(start_idx + i) % kHudSparklineSamples];
+            const float norm = std::clamp(sample / max_graph_ms, 0.0f, 1.0f);
+            const int bar_h = std::max(2, static_cast<int>(norm * gh));
+            const int bx = gx + static_cast<int>(i) * bar_step;
+            const int by = gy + gh - bar_h;
+            uint32_t bar_col = kCyanText;
+            if (sample > 55.0f)      bar_col = kRoseAlert;
+            else if (sample > 35.0f) bar_col = kAmberWarn;
+            fill_rect(bx, by, bar_w, bar_h, bar_col);
+        }
+    }
 
     hud_upload_pending_ = true;
 }

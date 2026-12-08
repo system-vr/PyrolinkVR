@@ -1,0 +1,1327 @@
+diff --git a/pyrowave.h b/pyrowave.h
+index bf6011e..60b1784 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -544,6 +544,13 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+                                                const pyrowave_scaled_encode_info *scaling_info,
+                                                const pyrowave_rate_control *rate_control);
+ 
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
++                                         const pyrowave_gpu_sync_operation *acquire,
++                                         const pyrowave_scaled_encode_info *scaling_infos,
++                                         const pyrowave_rate_control *rate_controls,
++                                         size_t count);
++
+ // A command buffer must not be set on pyrowave_device.
+ PYROWAVE_PUBLIC_API pyrowave_result
+ pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder, const pyrowave_cpu_buffer *buffers,
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 8d9a62f..d56a73c 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -980,29 +980,56 @@ struct CachedViewBuffersEntry
+ 	bool valid = false;
+ };
+ 
++struct EncodeRingSlot
++{
++	Fence fence;
++	BufferHandle meta_host;
++	BufferHandle meta_gpu;
++	VkDeviceSize meta_capacity = 0;
++	BufferHandle bitstream_host;
++	BufferHandle bitstream_gpu;
++	VkDeviceSize bitstream_capacity = 0;
++	VkDeviceSize bitstream_size = 0;
++};
++
+ struct pyrowave_encoder_opaque
+ {
++	static constexpr int EncodeRingDepth = 3;
++
+ 	Device *device = nullptr;
+ 	pyrowave_device pyro_device = nullptr;
+ 	Encoder encoder;
+-	Fence queued_fence;
+-	BufferHandle queued_meta;
+-	BufferHandle queued_bitstream;
+-	BufferHandle cached_meta_host;
+-	BufferHandle cached_meta_gpu;
+-	VkDeviceSize cached_meta_size = 0;
+-	BufferHandle cached_bitstream_host;
+-	BufferHandle cached_bitstream_gpu;
+-	VkDeviceSize cached_bitstream_size = 0;
++	EncodeRingSlot encode_ring[EncodeRingDepth];
++	int ring_head = 0;
++	int ring_count = 0;
++	int last_retired_slot = 0;
++	bool has_last_retired = false;
+ 	ChromaSubsampling chroma = {};
+ 	int width = 0;
+ 	int height = 0;
+ 
+ 	// For scaling path.
+ 	ImageHandle scaler_planes[3];
++	ImageHandle staged_plane;
++	uint32_t staged_width = 0;
++	uint32_t staged_height = 0;
++	VkFormat staged_format = VK_FORMAT_UNDEFINED;
+ 	VideoScaler scaler;
++	VideoScaler scaler_stage2;
+ 	CachedScaledView scaled_view_cache[4];
+ 	int scaled_view_next = 0;
++
++	~pyrowave_encoder_opaque()
++	{
++		for (auto &slot : encode_ring)
++		{
++			if (slot.fence)
++			{
++				slot.fence->wait();
++				slot.fence.reset();
++			}
++		}
++	}
+ };
+ 
+ pyrowave_result
+@@ -1035,6 +1062,7 @@ pyrowave_encoder_create(const pyrowave_encoder_create_info *info, pyrowave_encod
+ 	ResourceLayout layout;
+ 	Shaders<> shaders(info->device->device, layout, 0);
+ 	enc->scaler.set_program(shaders.scaler);
++	enc->scaler_stage2.set_program(shaders.scaler);
+ 
+ 	*encoder = enc;
+ 	return PYROWAVE_SUCCESS;
+@@ -1159,6 +1187,33 @@ static void pyrowave_device_signal_semaphore(Device *device, CommandBuffer::Type
+ 	}
+ }
+ 
++static EncodeRingSlot *pyrowave_encoder_acquire_read_slot(pyrowave_encoder encoder, bool consume)
++{
++	int slot_idx = -1;
++	if (encoder->ring_count > 0)
++		slot_idx = encoder->ring_head;
++	else if (encoder->has_last_retired)
++		slot_idx = encoder->last_retired_slot;
++	else
++		return nullptr;
++
++	auto &slot = encoder->encode_ring[slot_idx];
++	if (slot.fence)
++	{
++		slot.fence->wait();
++		slot.fence.reset();
++	}
++
++	if (consume && encoder->ring_count > 0)
++	{
++		encoder->last_retired_slot = slot_idx;
++		encoder->has_last_retired = true;
++		encoder->ring_head = (encoder->ring_head + 1) % pyrowave_encoder_opaque::EncodeRingDepth;
++		encoder->ring_count--;
++	}
++	return &slot;
++}
++
+ static pyrowave_result
+ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+                                           CommandBufferHandle &cmd,
+@@ -1168,14 +1223,31 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ {
+ 	auto *device = encoder->device;
+ 
+-	if (encoder->queued_fence)
++	const auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
++	if (target_bitstream_size > UINT32_MAX || target_bitstream_size == 0)
++	{
++		device->submit_discard(cmd);
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	}
++
++	if (encoder->ring_count >= pyrowave_encoder_opaque::EncodeRingDepth)
++	{
++		// Overwrite oldest unconsumed slot after fencing it.
++		LOGW("Encode ring full (%d frames in flight); retiring oldest unconsumed frame.\n",
++		     encoder->ring_count);
++		pyrowave_encoder_acquire_read_slot(encoder, true);
++	}
++
++	const int slot_idx = (encoder->ring_head + encoder->ring_count) % pyrowave_encoder_opaque::EncodeRingDepth;
++	auto &slot = encoder->encode_ring[slot_idx];
++	if (slot.fence)
+ 	{
+-		encoder->queued_fence->wait();
+-		encoder->queued_fence.reset();
++		slot.fence->wait();
++		slot.fence.reset();
+ 	}
+ 
+ 	const VkDeviceSize meta_bytes = encoder->encoder.get_meta_required_size();
+-	if (!encoder->cached_meta_host || encoder->cached_meta_size < meta_bytes)
++	if (!slot.meta_host || slot.meta_capacity < meta_bytes)
+ 	{
+ 		BufferCreateInfo bufinfo = {};
+ 		bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+@@ -1183,33 +1255,25 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ 		                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+ 		bufinfo.size = meta_bytes;
+ 		bufinfo.domain = BufferDomain::CachedHost;
+-		encoder->cached_meta_host = device->create_buffer(bufinfo);
+-		if (!encoder->cached_meta_host)
++		slot.meta_host = device->create_buffer(bufinfo);
++		if (!slot.meta_host)
+ 		{
+ 			device->submit_discard(cmd);
+ 			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+ 		}
+ 		bufinfo.domain = BufferDomain::Device;
+-		encoder->cached_meta_gpu = device->create_buffer(bufinfo);
+-		if (!encoder->cached_meta_gpu)
++		slot.meta_gpu = device->create_buffer(bufinfo);
++		if (!slot.meta_gpu)
+ 		{
+-			encoder->cached_meta_host.reset();
++			slot.meta_host.reset();
+ 			device->submit_discard(cmd);
+ 			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+ 		}
+-		encoder->cached_meta_size = meta_bytes;
+-	}
+-	encoder->queued_meta = encoder->cached_meta_host;
+-
+-	const auto target_bitstream_size = rate_control->maximum_bitstream_size & ~VkDeviceSize(3u);
+-	if (target_bitstream_size > UINT32_MAX || target_bitstream_size == 0)
+-	{
+-		device->submit_discard(cmd);
+-		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		slot.meta_capacity = meta_bytes;
+ 	}
+ 
+ 	const VkDeviceSize bitstream_bytes = target_bitstream_size + meta_bytes;
+-	if (!encoder->cached_bitstream_host || encoder->cached_bitstream_size < bitstream_bytes)
++	if (!slot.bitstream_host || slot.bitstream_capacity < bitstream_bytes)
+ 	{
+ 		const VkDeviceSize alloc_bytes = bitstream_bytes + (bitstream_bytes >> 2);
+ 		BufferCreateInfo bufinfo = {};
+@@ -1218,28 +1282,28 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ 		                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+ 		bufinfo.size = alloc_bytes;
+ 		bufinfo.domain = BufferDomain::CachedHost;
+-		encoder->cached_bitstream_host = device->create_buffer(bufinfo);
+-		if (!encoder->cached_bitstream_host)
++		slot.bitstream_host = device->create_buffer(bufinfo);
++		if (!slot.bitstream_host)
+ 		{
+ 			device->submit_discard(cmd);
+ 			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+ 		}
+ 		bufinfo.domain = BufferDomain::Device;
+-		encoder->cached_bitstream_gpu = device->create_buffer(bufinfo);
+-		if (!encoder->cached_bitstream_gpu)
++		slot.bitstream_gpu = device->create_buffer(bufinfo);
++		if (!slot.bitstream_gpu)
+ 		{
+-			encoder->cached_bitstream_host.reset();
++			slot.bitstream_host.reset();
+ 			device->submit_discard(cmd);
+ 			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+ 		}
+-		encoder->cached_bitstream_size = alloc_bytes;
++		slot.bitstream_capacity = alloc_bytes;
+ 	}
+-	encoder->queued_bitstream = encoder->cached_bitstream_host;
++	slot.bitstream_size = bitstream_bytes;
+ 
+ 	Encoder::BitstreamBuffers bitstream_buffers = {};
+-	bitstream_buffers.meta.buffer = encoder->cached_meta_gpu.get();
++	bitstream_buffers.meta.buffer = slot.meta_gpu.get();
+ 	bitstream_buffers.meta.size = meta_bytes;
+-	bitstream_buffers.bitstream.buffer = encoder->cached_bitstream_gpu.get();
++	bitstream_buffers.bitstream.buffer = slot.bitstream_gpu.get();
+ 	bitstream_buffers.bitstream.size = bitstream_bytes;
+ 	bitstream_buffers.target_size = target_bitstream_size;
+ 
+@@ -1262,8 +1326,8 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ 		}
+ 	}
+ 
+-	cmd->copy_buffer(*encoder->queued_meta, 0, *encoder->cached_meta_gpu, 0, meta_bytes);
+-	cmd->copy_buffer(*encoder->queued_bitstream, 0, *encoder->cached_bitstream_gpu, 0, bitstream_bytes);
++	cmd->copy_buffer(*slot.meta_host, 0, *slot.meta_gpu, 0, meta_bytes);
++	cmd->copy_buffer(*slot.bitstream_host, 0, *slot.bitstream_gpu, 0, bitstream_bytes);
+ 
+ 	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+ 	             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+@@ -1274,8 +1338,9 @@ pyrowave_encoder_record_and_submit_encode(pyrowave_encoder encoder,
+ 		device->submit_external(encoder->pyro_device->queue_type);
+ 	}
+ 	else
+-		device->submit(cmd, &encoder->queued_fence);
++		device->submit(cmd, &slot.fence);
+ 
++	encoder->ring_count++;
+ 	pyrowave_device_signal_semaphore(device, encoder->pyro_device->queue_type, release);
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1330,6 +1395,159 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
+ 	return pyrowave_encoder_encode_gpu_synchronous_inner(encoder, acquire, release, views, rate_control);
+ }
+ 
++static void rescale_rgb_to_ycbcr_staged_batch(
++	Device *device,
++	CommandBuffer &cmd,
++	pyrowave_encoder *encoders,
++	const ImageView *const *src_views,
++	const pyrowave_scaled_encode_info *scaling_infos,
++	size_t count)
++{
++	bool staged[8] = {};
++	bool any_staged = false;
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		const auto &scaling_info = scaling_infos[k];
++		const auto *src_view = src_views[k];
++
++		const uint32_t src_w = scaling_info.crop_rect
++			? scaling_info.crop_rect->extent.width
++			: src_view->get_image().get_width();
++		const uint32_t src_h = scaling_info.crop_rect
++			? scaling_info.crop_rect->extent.height
++			: src_view->get_image().get_height();
++
++		// Granite's 8-tap Hann-windowed sinc scaler clamps ratio at 2x; stage >2x downscales
++		// through a single half-resolution RGBA8 intermediate (Stage 1 on enc->scaler, Stage 2
++		// 3-plane RGB->YCbCr on enc->scaler_stage2) so:
++		//  - Each VideoScaler sees a constant (in, out) size pair -> 0 weight-table misses/frame
++		//  - Stage 2 is 1 dispatch/eye instead of 3, using proper texelFetch + 2x2 quad chroma
++		//  - Stage 1 skips dither so dark scenes are never double-dithered
++		//  - Overload (force_linear_filtering) also stages into 2x+ratio/2 bilinear passes.
++		const bool need_stage =
++			(src_w > uint32_t(enc->width) * 2u || src_h > uint32_t(enc->height) * 2u);
++		if (!need_stage)
++			continue;
++
++		uint32_t mid_w = std::max<uint32_t>(uint32_t(enc->width), (src_w + 1u) / 2u);
++		uint32_t mid_h = std::max<uint32_t>(uint32_t(enc->height), (src_h + 1u) / 2u);
++		mid_w = std::min<uint32_t>(mid_w, uint32_t(enc->width) * 2u);
++		mid_h = std::min<uint32_t>(mid_h, uint32_t(enc->height) * 2u);
++		mid_w = std::max<uint32_t>(2u, (mid_w + 1u) & ~1u);
++		mid_h = std::max<uint32_t>(2u, (mid_h + 1u) & ~1u);
++
++		// Always allocate the RGB intermediate as R8G8B8A8_UNORM (universally STORAGE_BIT
++		// capable, even when Stage 1's input view is an _SRGB view for hardware EOTF).
++		constexpr VkFormat kStageFmt = VK_FORMAT_R8G8B8A8_UNORM;
++		if (!enc->staged_plane ||
++		    enc->staged_width != mid_w || enc->staged_height != mid_h ||
++		    enc->staged_format != kStageFmt)
++		{
++			auto sinfo = ImageCreateInfo::immutable_2d_image(mid_w, mid_h, kStageFmt);
++			sinfo.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++			sinfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++			enc->staged_plane = device->create_image(sinfo);
++			enc->staged_width = mid_w;
++			enc->staged_height = mid_h;
++			enc->staged_format = kStageFmt;
++		}
++
++		if (enc->staged_plane)
++		{
++			staged[k] = true;
++			any_staged = true;
++		}
++	}
++
++	if (any_staged)
++	{
++		cmd.begin_barrier_batch();
++		for (size_t k = 0; k < count; k++)
++		{
++			if (!staged[k]) continue;
++			cmd.image_barrier(*encoders[k]->staged_plane, VK_IMAGE_LAYOUT_UNDEFINED,
++			                  VK_IMAGE_LAYOUT_GENERAL,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		}
++		cmd.end_barrier_batch();
++	}
++
++	// Stage 1 for staged views (1-plane RGBA8, no dither) and direct 3-plane pass for non-staged views.
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		const auto &scaling_info = scaling_infos[k];
++		VideoScaler::RescaleInfo info = {};
++		info.input = src_views[k];
++		info.input_color_space = scaling_info.input_color_space;
++		info.output_color_space = scaling_info.output_color_space;
++		info.crop_rect = scaling_info.crop_rect;
++		info.skip_dither = staged[k] ? true : (scaling_info.skip_dither != 0);
++		info.force_linear_filtering = (scaling_info.force_linear_filtering != 0);
++		if (staged[k])
++		{
++			info.num_output_planes = 1;
++			info.output_planes[0] = &enc->staged_plane->get_view();
++		}
++		else
++		{
++			info.num_output_planes = 3;
++			enc->scaler.set_ycbcr_chroma_midpoint(scaling_info.ycbcr_chroma_midpoint);
++			for (int i = 0; i < 3; i++)
++				info.output_planes[i] = &enc->scaler_planes[i]->get_view();
++		}
++		enc->scaler.rescale(cmd, info);
++	}
++
++	if (!any_staged)
++		return;
++
++	// Single shared barrier across all staged views (e.g. L+R peripheral eyes) before Stage 2.
++	cmd.begin_barrier_batch();
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!staged[k]) continue;
++		cmd.image_barrier(*encoders[k]->staged_plane, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
++	cmd.end_barrier_batch();
++
++	// Stage 2: single 3-plane RGB->YCbCr dispatch per eye on dedicated scaler_stage2 (0 weight misses).
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!staged[k]) continue;
++		auto *enc = encoders[k];
++		const auto &scaling_info = scaling_infos[k];
++		VideoScaler::RescaleInfo stage2 = {};
++		stage2.input = &enc->staged_plane->get_view();
++		stage2.input_color_space = scaling_info.output_color_space;
++		stage2.output_color_space = scaling_info.output_color_space;
++		stage2.crop_rect = nullptr;
++		stage2.skip_dither = (scaling_info.skip_dither != 0);
++		stage2.force_linear_filtering = (scaling_info.force_linear_filtering != 0);
++		stage2.num_output_planes = 3;
++		for (int i = 0; i < 3; i++)
++			stage2.output_planes[i] = &enc->scaler_planes[i]->get_view();
++		enc->scaler_stage2.set_ycbcr_chroma_midpoint(scaling_info.ycbcr_chroma_midpoint);
++		enc->scaler_stage2.rescale(cmd, stage2);
++	}
++}
++
++static void rescale_rgb_to_ycbcr_staged(
++	Device *device,
++	CommandBuffer &cmd,
++	pyrowave_encoder enc,
++	const ImageView *src_view,
++	const pyrowave_scaled_encode_info &scaling_info)
++{
++	rescale_rgb_to_ycbcr_staged_batch(device, cmd, &enc, &src_view, &scaling_info, 1);
++}
++
+ pyrowave_result
+ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+                                                const pyrowave_gpu_sync_operation *acquire,
+@@ -1461,11 +1679,7 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+ 			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+ 		}
+ 
+-		info.input = cached_view;
+-		for (int i = 0; i < 3; i++)
+-			info.output_planes[i] = &encoder->scaler_planes[i]->get_view();
+-		info.num_output_planes = 3;
+-		encoder->scaler.rescale(*cmd, info);
++		rescale_rgb_to_ycbcr_staged(device, *cmd, encoder, cached_view, *scaling_info);
+ 	}
+ 	else
+ 	{
+@@ -1488,6 +1702,229 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
+ 	return pyrowave_encoder_record_and_submit_encode(encoder, cmd, release, buffers, rate_control);
+ }
+ 
++pyrowave_result
++pyrowave_encoder_encode_gpu_scaled_batch(pyrowave_encoder *encoders,
++                                         const pyrowave_gpu_sync_operation *acquire,
++                                         const pyrowave_scaled_encode_info *scaling_infos,
++                                         const pyrowave_rate_control *rate_controls,
++                                         size_t count)
++{
++	if (!encoders || !scaling_infos || !rate_controls || count == 0 || count > 8)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	Util::set_thread_logging_interface(&null_logger);
++	auto *pyro_device = encoders[0] ? encoders[0]->pyro_device : nullptr;
++	auto *device = encoders[0] ? encoders[0]->device : nullptr;
++	if (!pyro_device || !device || pyro_device->cmd)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k] || encoders[k]->pyro_device != pyro_device)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		if (scaling_infos[k].intermediate_plane_format != VK_FORMAT_R8_UNORM &&
++		    scaling_infos[k].intermediate_plane_format != VK_FORMAT_R16_UNORM)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		if (format_ycbcr_num_planes(scaling_infos[k].view.view_format) != 1)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++		if ((rate_controls[k].maximum_bitstream_size & ~VkDeviceSize(3u)) == 0 ||
++		    (rate_controls[k].maximum_bitstream_size & ~VkDeviceSize(3u)) > UINT32_MAX)
++			return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	}
++
++	device->next_frame_context();
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		if (!enc->scaler_planes[0])
++		{
++			auto info = ImageCreateInfo::immutable_2d_image(
++				enc->width, enc->height, scaling_infos[k].intermediate_plane_format);
++			info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++			info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++			enc->scaler_planes[0] = device->create_image(info);
++			if (enc->chroma == ChromaSubsampling::Chroma420)
++			{
++				info.width /= 2;
++				info.height /= 2;
++			}
++			enc->scaler_planes[1] = device->create_image(info);
++			enc->scaler_planes[2] = device->create_image(info);
++		}
++		for (auto &plane : enc->scaler_planes)
++			if (!plane)
++				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++	}
++
++	EncodeRingSlot *slots[8] = {};
++	VkDeviceSize meta_bytes_arr[8] = {};
++	VkDeviceSize target_bytes_arr[8] = {};
++	VkDeviceSize bitstream_bytes_arr[8] = {};
++	const ImageView *cached_inputs[8] = {};
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		if (enc->ring_count >= pyrowave_encoder_opaque::EncodeRingDepth)
++		{
++			LOGW("Encode ring full (%d frames in flight); retiring oldest unconsumed frame.\n",
++			     enc->ring_count);
++			pyrowave_encoder_acquire_read_slot(enc, true);
++		}
++
++		const int slot_idx = (enc->ring_head + enc->ring_count) % pyrowave_encoder_opaque::EncodeRingDepth;
++		auto &slot = enc->encode_ring[slot_idx];
++		if (slot.fence)
++		{
++			slot.fence->wait();
++			slot.fence.reset();
++		}
++
++		const VkDeviceSize meta_bytes = enc->encoder.get_meta_required_size();
++		if (!slot.meta_host || slot.meta_capacity < meta_bytes)
++		{
++			BufferCreateInfo bufinfo = {};
++			bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++			                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
++			                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++			bufinfo.size = meta_bytes;
++			bufinfo.domain = BufferDomain::CachedHost;
++			slot.meta_host = device->create_buffer(bufinfo);
++			if (!slot.meta_host)
++				return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++			bufinfo.domain = BufferDomain::Device;
++			slot.meta_gpu = device->create_buffer(bufinfo);
++			if (!slot.meta_gpu)
++			{
++				slot.meta_host.reset();
++				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++			}
++			slot.meta_capacity = meta_bytes;
++		}
++
++		const VkDeviceSize target_bitstream_size = rate_controls[k].maximum_bitstream_size & ~VkDeviceSize(3u);
++		const VkDeviceSize bitstream_bytes = target_bitstream_size + meta_bytes;
++		if (!slot.bitstream_host || slot.bitstream_capacity < bitstream_bytes)
++		{
++			const VkDeviceSize alloc_bytes = bitstream_bytes + (bitstream_bytes >> 2);
++			BufferCreateInfo bufinfo = {};
++			bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++			                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
++			                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++			bufinfo.size = alloc_bytes;
++			bufinfo.domain = BufferDomain::CachedHost;
++			slot.bitstream_host = device->create_buffer(bufinfo);
++			if (!slot.bitstream_host)
++				return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++			bufinfo.domain = BufferDomain::Device;
++			slot.bitstream_gpu = device->create_buffer(bufinfo);
++			if (!slot.bitstream_gpu)
++			{
++				slot.bitstream_host.reset();
++				return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++			}
++			slot.bitstream_capacity = alloc_bytes;
++		}
++		slot.bitstream_size = bitstream_bytes;
++
++		cached_inputs[k] = wrap_view_cached(enc, scaling_infos[k].view, VK_IMAGE_USAGE_SAMPLED_BIT);
++		if (!cached_inputs[k])
++			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
++
++		slots[k] = &slot;
++		meta_bytes_arr[k] = meta_bytes;
++		target_bytes_arr[k] = target_bitstream_size;
++		bitstream_bytes_arr[k] = bitstream_bytes;
++	}
++
++	pyrowave_device_wait_semaphore(device, pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	auto cmd = device->request_command_buffer(pyro_device->queue_type);
++
++	if (acquire && acquire->num_images > 0)
++	{
++		for (size_t i = 0; i < acquire->num_images; i++)
++		{
++			cmd->acquire_image_barrier(*acquire->images[i].image->img,
++			                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++			                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++			                           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
++			                           acquire->images[i].queue_family_index);
++		}
++	}
++
++	cmd->begin_barrier_batch();
++	for (size_t k = 0; k < count; k++)
++	{
++		for (int i = 0; i < 3; i++)
++		{
++			cmd->image_barrier(*encoders[k]->scaler_planes[i], VK_IMAGE_LAYOUT_UNDEFINED,
++			                   VK_IMAGE_LAYOUT_GENERAL,
++			                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++			                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		}
++	}
++	cmd->end_barrier_batch();
++
++	rescale_rgb_to_ycbcr_staged_batch(device, *cmd, encoders, cached_inputs, scaling_infos, count);
++
++	cmd->begin_barrier_batch();
++	for (size_t k = 0; k < count; k++)
++	{
++		for (int i = 0; i < 3; i++)
++		{
++			cmd->image_barrier(*encoders[k]->scaler_planes[i],
++			                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++			                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++			                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		}
++	}
++	cmd->end_barrier_batch();
++
++	Encoder *batch_encoders[8] = {};
++	ViewBuffers batch_views[8] = {};
++	Encoder::BitstreamBuffers batch_bitstreams[8] = {};
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *enc = encoders[k];
++		auto *slot = slots[k];
++		batch_encoders[k] = &enc->encoder;
++		for (int i = 0; i < 3; i++)
++			batch_views[k].planes[i] = &enc->scaler_planes[i]->get_view();
++
++		batch_bitstreams[k].meta.buffer = slot->meta_gpu.get();
++		batch_bitstreams[k].meta.size = meta_bytes_arr[k];
++		batch_bitstreams[k].bitstream.buffer = slot->bitstream_gpu.get();
++		batch_bitstreams[k].bitstream.size = bitstream_bytes_arr[k];
++		batch_bitstreams[k].target_size = target_bytes_arr[k];
++	}
++
++	if (!Encoder::encode_batch(*cmd, batch_encoders, batch_views, batch_bitstreams, count))
++	{
++		device->submit_discard(cmd);
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++	}
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto *slot = slots[k];
++		cmd->copy_buffer(*slot->meta_host, 0, *slot->meta_gpu, 0, meta_bytes_arr[k]);
++		cmd->copy_buffer(*slot->bitstream_host, 0, *slot->bitstream_gpu, 0, bitstream_bytes_arr[k]);
++	}
++
++	cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++	             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
++
++	Fence batch_fence;
++	device->submit(cmd, &batch_fence);
++	for (size_t k = 0; k < count; k++)
++	{
++		slots[k]->fence = batch_fence;
++		encoders[k]->ring_count++;
++	}
++	return PYROWAVE_SUCCESS;
++}
++
+ pyrowave_result
+ pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder, const pyrowave_cpu_buffer *buffers,
+ 										const pyrowave_rate_control *rate_control)
+@@ -1576,14 +2013,12 @@ pyrowave_encoder_compute_num_packets_with_padding(
+ 		pyrowave_encoder encoder, size_t packet_boundary, size_t padding_size, size_t *num_packets)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, false);
++	if (!slot || !slot->meta_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	// This isn't really a "map". It just returns the persistently mapped pointer.
+-	auto *mapped_meta = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
++	auto *mapped_meta = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
+ 	*num_packets = encoder->encoder.compute_num_packets(mapped_meta, packet_boundary, padding_size);
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1604,14 +2039,12 @@ pyrowave_encoder_compute_num_critical_packets(
+ 	if (bands < 0 || bands > 4)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, false);
++	if (!slot || !slot->meta_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+ 	// This isn't really a "map". It just returns the persistently mapped pointer.
+-	auto *mapped_meta = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
++	auto *mapped_meta = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
+ 	*num_packets = encoder->encoder.compute_num_critical_packets(bands, mapped_meta, packet_boundary, padding_size);
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1622,14 +2055,12 @@ pyrowave_encoder_packetize_with_padding(
+ 		size_t *out_packets, void *bitstream, size_t size)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta || !encoder->queued_bitstream)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, true);
++	if (!slot || !slot->meta_host || !slot->bitstream_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+-	auto *mapped_meta = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
+-	auto *mapped_bitstream = encoder->device->map_host_buffer(*encoder->queued_bitstream, MEMORY_ACCESS_READ_BIT);
++	auto *mapped_meta = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
++	auto *mapped_bitstream = encoder->device->map_host_buffer(*slot->bitstream_host, MEMORY_ACCESS_READ_BIT);
+ 
+ 	*out_packets = encoder->encoder.packetize(
+ 		reinterpret_cast<Encoder::Packet *>(packets), packet_boundary, bitstream,
+@@ -1644,16 +2075,14 @@ pyrowave_encoder_get_mapped_raw_bitstream(
+ 		const void **mapped_metadata, size_t *mapped_metadata_size)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta || !encoder->queued_bitstream)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, true);
++	if (!slot || !slot->meta_host || !slot->bitstream_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+-	*mapped_bitstream = encoder->device->map_host_buffer(*encoder->queued_bitstream, MEMORY_ACCESS_READ_BIT);
+-	*mapped_metadata = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
+-	*mapped_bitstream_size = encoder->queued_bitstream->get_create_info().size;
+-	*mapped_metadata_size = encoder->queued_meta->get_create_info().size;
++	*mapped_bitstream = encoder->device->map_host_buffer(*slot->bitstream_host, MEMORY_ACCESS_READ_BIT);
++	*mapped_metadata = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
++	*mapped_bitstream_size = slot->bitstream_host->get_create_info().size;
++	*mapped_metadata_size = slot->meta_host->get_create_info().size;
+ 
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1677,13 +2106,11 @@ pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
+ 	if (bands < 0 || bands > 4)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 
+-	if (encoder->queued_fence)
+-		encoder->queued_fence->wait();
+-
+-	if (!encoder->queued_meta)
++	auto *slot = pyrowave_encoder_acquire_read_slot(encoder, false);
++	if (!slot || !slot->meta_host)
+ 		return PYROWAVE_ERROR_GENERIC;
+ 
+-	const void *mapped_metadata = encoder->device->map_host_buffer(*encoder->queued_meta, MEMORY_ACCESS_READ_BIT);
++	const void *mapped_metadata = encoder->device->map_host_buffer(*slot->meta_host, MEMORY_ACCESS_READ_BIT);
+ 	encoder->encoder.compute_block_active_words(bands, words, word_count, mapped_metadata);
+ 	return PYROWAVE_SUCCESS;
+ }
+@@ -1791,7 +2218,7 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+ 	sinfo.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+ 	sinfo.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+ 	sinfo.crop_rect = &crop;
+-	sinfo.force_linear_filtering = true;
++	sinfo.force_linear_filtering = false;
+ 	sinfo.input = &dummy_img->get_view();
+ 	for (int i = 0; i < 3; i++)
+ 		sinfo.output_planes[i] = &encoder->scaler_planes[i]->get_view();
+@@ -1799,6 +2226,58 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+ 	encoder->scaler.set_ycbcr_chroma_midpoint(0.5f);
+ 	encoder->scaler.rescale(*cmd, sinfo);
+ 
++	// Pre-compile the staged downscale pipeline variants (1-plane Stage 1 + 3-plane Stage 2,
++	// sinc & linear, plus sRGB-input variant) so the first peripheral frame and overload toggles
++	// never stall on pipeline creation.
++	auto warm_src_info = ImageCreateInfo::immutable_2d_image(64, 64, VK_FORMAT_R8G8B8A8_UNORM);
++	warm_src_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++	auto warm_src_srgb_info = ImageCreateInfo::immutable_2d_image(64, 64, VK_FORMAT_R8G8B8A8_SRGB);
++	warm_src_srgb_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++	auto warm_mid_info = ImageCreateInfo::immutable_2d_image(32, 32, VK_FORMAT_R8G8B8A8_UNORM);
++	warm_mid_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++	warm_mid_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++	auto warm_src = device->create_image(warm_src_info);
++	auto warm_src_srgb = device->create_image(warm_src_srgb_info);
++	auto warm_mid = device->create_image(warm_mid_info);
++	if (warm_src && warm_src_srgb && warm_mid)
++	{
++		cmd->image_barrier(*warm_src, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		cmd->image_barrier(*warm_src_srgb, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		cmd->image_barrier(*warm_mid, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		for (int lin = 0; lin < 2; lin++)
++		{
++			VideoScaler::RescaleInfo w1 = {};
++			w1.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++			w1.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++			w1.skip_dither = true;
++			w1.force_linear_filtering = (lin != 0);
++			w1.num_output_planes = 1;
++			w1.output_planes[0] = &warm_mid->get_view();
++			w1.input = &warm_src->get_view();
++			encoder->scaler.rescale(*cmd, w1);
++			w1.input = &warm_src_srgb->get_view();
++			encoder->scaler.rescale(*cmd, w1);
++		}
++		cmd->image_barrier(*warm_mid, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		for (int lin = 0; lin < 2; lin++)
++		{
++			VideoScaler::RescaleInfo w2 = sinfo;
++			w2.crop_rect = nullptr;
++			w2.input = &warm_mid->get_view();
++			w2.force_linear_filtering = (lin != 0);
++			encoder->scaler_stage2.set_ycbcr_chroma_midpoint(0.5f);
++			encoder->scaler_stage2.rescale(*cmd, w2);
++		}
++	}
++
+ 	for (int i = 0; i < 3; i++)
+ 	{
+ 		cmd->image_barrier(*encoder->scaler_planes[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+index 047d60d..39b601b 100644
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -86,10 +86,16 @@ struct Encoder::Impl final : public WaveletBuffers
+ 	bool encode_quant_and_coding(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+ 
+ 	bool dwt(CommandBuffer &cmd, const ViewBuffers &views);
++	bool dwt_level_dispatch(CommandBuffer &cmd, const ViewBuffers &views, int output_level);
+ 	bool quant(CommandBuffer &cmd, float quant_scale);
++	bool quant_dispatch(CommandBuffer &cmd, float quant_scale);
+ 	bool analyze_rdo(CommandBuffer &cmd);
++	bool analyze_rdo_dispatch(CommandBuffer &cmd);
++	void analyze_rdo_finalize_dispatch(CommandBuffer &cmd);
+ 	bool resolve_rdo(CommandBuffer &cmd, size_t target_payload_size);
++	bool resolve_rdo_dispatch(CommandBuffer &cmd, size_t target_payload_size);
+ 	bool block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
++	bool block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+ 
+ 	float get_noise_power_normalized_quant_resolution(int level, int component, int band) const;
+ 	float get_quant_resolution(int level, int component, int band) const;
+@@ -257,10 +263,8 @@ void Encoder::Impl::init_block_meta()
+ 	device->set_name(*bucket_buffer, "bucket-buffer");
+ }
+ 
+-bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
++bool Encoder::Impl::block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+ {
+-	cmd.begin_region("DWT block packing");
+-	auto start_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	cmd.set_program(shaders.block_packing);
+ 	cmd.set_storage_buffer(0, 0, *buffers.bitstream.buffer, buffers.bitstream.offset, buffers.bitstream.size);
+ 	cmd.set_storage_buffer(0, 1, *buffers.meta.buffer, buffers.meta.offset, buffers.meta.size);
+@@ -322,6 +326,16 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 		}
+ 	}
+ 
++	return true;
++}
++
++bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
++{
++	cmd.begin_region("DWT block packing");
++	auto start_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	if (!block_packing_dispatch(cmd, buffers, quant_scale))
++		return false;
++
+ 	auto end_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+@@ -333,12 +347,8 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
++bool Encoder::Impl::resolve_rdo_dispatch(CommandBuffer &cmd, size_t target_payload_size)
+ {
+-	cmd.begin_region("DWT resolve");
+-
+-	auto start_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-
+ 	if (target_payload_size >= sizeof(BitstreamSequenceHeader))
+ 		target_payload_size -= sizeof(BitstreamSequenceHeader);
+ 
+@@ -387,6 +397,17 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ 	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+ 	cmd.set_storage_buffer(0, 1, *quant_buffer);
+ 	cmd.dispatch(NumRDOBuckets * BlockSpaceSubdivision, 1, 1);
++	cmd.set_specialization_constant_mask(0);
++	return true;
++}
++
++bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
++{
++	cmd.begin_region("DWT resolve");
++
++	auto start_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	if (!resolve_rdo_dispatch(cmd, target_payload_size))
++		return false;
+ 
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+@@ -394,14 +415,11 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+ 
+ 	auto end_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	device->register_time_interval("GPU", std::move(start_resolve), std::move(end_resolve), "Resolve");
+-	cmd.set_specialization_constant_mask(0);
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
++bool Encoder::Impl::analyze_rdo_dispatch(CommandBuffer &cmd)
+ {
+-	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-	cmd.begin_region("DWT analyze");
+ 	cmd.set_program(shaders.analyze_rate_control);
+ 
+ 	if (device->supports_subgroup_size_log2(true, 4, 6))
+@@ -458,11 +476,29 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 		}
+ 	}
+ 
+-	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+-	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	return true;
++}
+ 
++void Encoder::Impl::analyze_rdo_finalize_dispatch(CommandBuffer &cmd)
++{
+ 	cmd.set_program(shaders.analyze_rate_control_finalize);
++	if (device->supports_subgroup_size_log2(true, 4, 6))
++		cmd.set_subgroup_size_log2(true, 4, 6);
++	cmd.set_storage_buffer(0, 0, *bucket_buffer);
+ 	cmd.dispatch(1, 1, 1);
++}
++
++bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
++{
++	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT analyze");
++	if (!analyze_rdo_dispatch(cmd))
++		return false;
++
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++
++	analyze_rdo_finalize_dispatch(cmd);
+ 
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+@@ -473,10 +509,8 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
++bool Encoder::Impl::quant_dispatch(CommandBuffer &cmd, float quant_scale)
+ {
+-	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+-	cmd.begin_region("DWT quantize");
+ 	cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
+ 
+ 	cmd.set_specialization_constant_mask(0);
+@@ -597,6 +631,16 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 		}
+ 	}
+ 
++	return true;
++}
++
++bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
++{
++	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT quantize");
++	if (!quant_dispatch(cmd, quant_scale))
++		return false;
++
+ 	cmd.end_region();
+ 	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+@@ -606,7 +650,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+ 	return true;
+ }
+ 
+-bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
++bool Encoder::Impl::dwt_level_dispatch(CommandBuffer &cmd, const ViewBuffers &views, int output_level)
+ {
+ 	struct Push
+ 	{
+@@ -615,102 +659,106 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
+ 		uvec2 aligned_resolution;
+ 	} push = {};
+ 
+-	// Forward transforms.
+ 	cmd.set_program(shaders.dwt[Configuration::get().get_precision()]);
+-
+-	// Only need simple 2-lane swaps.
+ 	cmd.set_subgroup_size_log2(true, 2, 7);
+ 	cmd.set_specialization_constant_mask(7);
+ 	cmd.set_specialization_constant(0, false);
+ 	cmd.set_specialization_constant(1, legall53);
+ 	cmd.set_specialization_constant(2, false);
+ 
+-	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	if (output_level > 0)
++	{
++		push.resolution = uvec2(component_ll_views[0][output_level - 1]->get_view_width(),
++		                        component_ll_views[0][output_level - 1]->get_view_height());
++		push.aligned_resolution = push.resolution;
++	}
++	else
++	{
++		push.resolution = uvec2(views.planes[0]->get_view_width(), views.planes[0]->get_view_height());
++		push.aligned_resolution.x = aligned_width;
++		push.aligned_resolution.y = aligned_height;
++	}
+ 
+-	for (int output_level = 0; output_level < DecompositionLevels; output_level++)
++	push.inv_resolution.x = 1.0f / float(push.resolution.x);
++	push.inv_resolution.y = 1.0f / float(push.resolution.y);
++	cmd.push_constants(&push, 0, sizeof(push));
++
++	if (output_level == 0)
+ 	{
+-		if (output_level > 0)
++		cmd.set_specialization_constant(0, true);
++
++		if (chroma == ChromaSubsampling::Chroma444)
+ 		{
+-			push.resolution = uvec2(component_ll_views[0][output_level - 1]->get_view_width(),
+-			                        component_ll_views[0][output_level - 1]->get_view_height());
+-			push.aligned_resolution = push.resolution;
++			for (int c = 0; c < NumComponents; c++)
++			{
++				char label[64];
++				snprintf(label, sizeof(label), "DWT level 0, component %u", c);
++				cmd.begin_region(label);
++				cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
++				cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
++				cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
++				cmd.end_region();
++			}
+ 		}
+ 		else
+ 		{
+-			push.resolution = uvec2(views.planes[0]->get_view_width(), views.planes[0]->get_view_height());
+-			push.aligned_resolution.x = aligned_width;
+-			push.aligned_resolution.y = aligned_height;
++			cmd.set_texture(0, 0, *views.planes[0], *mirror_repeat_sampler);
++			cmd.set_storage_texture(0, 1, *component_layer_views[0][output_level]);
++			cmd.begin_region("DWT level 0 Y");
++			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
++			cmd.end_region();
+ 		}
+-
+-		push.inv_resolution.x = 1.0f / float(push.resolution.x);
+-		push.inv_resolution.y = 1.0f / float(push.resolution.y);
+-		cmd.push_constants(&push, 0, sizeof(push));
+-
+-		if (output_level == 0)
++	}
++	else
++	{
++		for (int c = 0; c < NumComponents; c++)
+ 		{
+-			cmd.set_specialization_constant(0, true);
+-
+-			if (chroma == ChromaSubsampling::Chroma444)
++			if (chroma == ChromaSubsampling::Chroma420 && c != 0 && output_level == 1)
+ 			{
+-				for (int c = 0; c < NumComponents; c++)
+-				{
+-					char label[64];
+-					snprintf(label, sizeof(label), "DWT level 0, component %u", c);
+-					cmd.begin_region(label);
+-					cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
+-					cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
+-					cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-					cmd.end_region();
+-				}
++				push.resolution = uvec2(views.planes[c]->get_view_width(), views.planes[c]->get_view_height());
++				push.aligned_resolution.x = aligned_width >> output_level;
++				push.aligned_resolution.y = aligned_height >> output_level;
++				push.inv_resolution.x = 1.0f / float(push.resolution.x);
++				push.inv_resolution.y = 1.0f / float(push.resolution.y);
++				cmd.push_constants(&push, 0, sizeof(push));
++				cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
++				cmd.set_specialization_constant(0, true);
+ 			}
+ 			else
+ 			{
+-				cmd.set_texture(0, 0, *views.planes[0], *mirror_repeat_sampler);
+-				cmd.set_storage_texture(0, 1, *component_layer_views[0][output_level]);
+-				cmd.begin_region("DWT level 0 Y");
+-				cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-				cmd.end_region();
++				cmd.set_texture(0, 0, *component_ll_views[c][output_level - 1], *mirror_repeat_sampler);
+ 			}
+-		}
+-		else
+-		{
+-			for (int c = 0; c < NumComponents; c++)
+-			{
+-				if (chroma == ChromaSubsampling::Chroma420 && c != 0 && output_level == 1)
+-				{
+-					push.resolution = uvec2(views.planes[c]->get_view_width(), views.planes[c]->get_view_height());
+-					push.aligned_resolution.x = aligned_width >> output_level;
+-					push.aligned_resolution.y = aligned_height >> output_level;
+-					push.inv_resolution.x = 1.0f / float(push.resolution.x);
+-					push.inv_resolution.y = 1.0f / float(push.resolution.y);
+-					cmd.push_constants(&push, 0, sizeof(push));
+-					cmd.set_texture(0, 0, *views.planes[c], *mirror_repeat_sampler);
+-					cmd.set_specialization_constant(0, true);
+-				}
+-				else
+-				{
+-					cmd.set_texture(0, 0, *component_ll_views[c][output_level - 1], *mirror_repeat_sampler);
+-				}
+ 
+-				cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
++			cmd.set_storage_texture(0, 1, *component_layer_views[c][output_level]);
+ 
+-				char label[64];
+-				snprintf(label, sizeof(label), "DWT level %u, component %u", output_level, c);
+-				cmd.begin_region(label);
+-				cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
+-				cmd.end_region();
+-			}
++			char label[64];
++			snprintf(label, sizeof(label), "DWT level %u, component %u", output_level, c);
++			cmd.begin_region(label);
++			cmd.dispatch((push.aligned_resolution.x + 31) / 32, (push.aligned_resolution.y + 31) / 32, 1);
++			cmd.end_region();
+ 		}
++	}
++
++	cmd.set_specialization_constant(0, false);
++	cmd.set_specialization_constant_mask(0);
++	return true;
++}
++
++bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
++{
++	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++
++	for (int output_level = 0; output_level < DecompositionLevels; output_level++)
++	{
++		if (!dwt_level_dispatch(cmd, views, output_level))
++			return false;
+ 
+ 		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+ 		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+-
+-		cmd.set_specialization_constant(0, false);
+ 	}
+ 
+ 	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+ 	device->register_time_interval("GPU", std::move(start_dwt), std::move(end_dwt), "DWT");
+-	cmd.set_specialization_constant_mask(0);
+ 	return true;
+ }
+ 
+@@ -1382,6 +1430,139 @@ bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const Bitstre
+ 	return impl->encode(cmd, views, buffers);
+ }
+ 
++bool Encoder::encode_batch(CommandBuffer &cmd, Encoder *const *encoders,
++                           const ViewBuffers *views, const BitstreamBuffers *buffers, size_t count)
++{
++	if (!encoders || !views || !buffers || count == 0)
++		return false;
++	if (count == 1)
++		return encoders[0]->impl->encode(cmd, views[0], buffers[0]);
++
++	auto *device = encoders[0]->impl->device;
++
++	cmd.begin_barrier_batch();
++	for (size_t k = 0; k < count; k++)
++	{
++		auto &imp = *encoders[k]->impl;
++		imp.sequence_count = (imp.sequence_count + 1) & SequenceCountMask;
++
++		cmd.image_barrier(*imp.wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++		if (imp.wavelet_img_low_res)
++		{
++			cmd.image_barrier(*imp.wavelet_img_low_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
++			                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++		}
++	}
++	cmd.end_barrier_batch();
++
++	for (size_t k = 0; k < count; k++)
++	{
++		auto &imp = *encoders[k]->impl;
++		cmd.fill_buffer(*imp.payload_data, 0, 0, 2 * sizeof(uint32_t));
++		cmd.fill_buffer(*imp.bucket_buffer, 0);
++		cmd.fill_buffer(*imp.quant_buffer, 0);
++	}
++
++	cmd.enable_subgroup_size_control(true);
++
++	auto start_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	for (int output_level = 0; output_level < DecompositionLevels; output_level++)
++	{
++		for (size_t k = 0; k < count; k++)
++		{
++			if (!encoders[k]->impl->dwt_level_dispatch(cmd, views[k], output_level))
++			{
++				cmd.enable_subgroup_size_control(false);
++				return false;
++			}
++		}
++		cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++		            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
++	auto end_dwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_dwt), std::move(end_dwt), "DWT");
++
++	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT quantize batch");
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k]->impl->quant_dispatch(cmd, -1.0f))
++		{
++			cmd.enable_subgroup_size_control(false);
++			return false;
++		}
++	}
++	cmd.end_region();
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	auto end_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_quant), std::move(end_quant), "Quant");
++
++	auto start_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT analyze batch");
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k]->impl->analyze_rdo_dispatch(cmd))
++		{
++			cmd.enable_subgroup_size_control(false);
++			return false;
++		}
++	}
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	for (size_t k = 0; k < count; k++)
++		encoders[k]->impl->analyze_rdo_finalize_dispatch(cmd);
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	cmd.end_region();
++	auto end_analyze = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_analyze), std::move(end_analyze), "Analyze");
++
++	auto start_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT resolve batch");
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k]->impl->resolve_rdo_dispatch(cmd, buffers[k].target_size))
++		{
++			cmd.enable_subgroup_size_control(false);
++			return false;
++		}
++	}
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	cmd.end_region();
++	auto end_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	device->register_time_interval("GPU", std::move(start_resolve), std::move(end_resolve), "Resolve");
++
++	auto start_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.begin_region("DWT block packing batch");
++	for (size_t k = 0; k < count; k++)
++	{
++		if (!encoders[k]->impl->block_packing_dispatch(cmd, buffers[k], -1.0f))
++		{
++			cmd.enable_subgroup_size_control(false);
++			return false;
++		}
++	}
++	auto end_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
++	            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
++	device->register_time_interval("GPU", std::move(start_packing), std::move(end_packing), "Packing");
++	cmd.end_region();
++
++	cmd.enable_subgroup_size_control(false);
++	return true;
++}
++
+ const Vulkan::ImageView &Encoder::get_wavelet_band(int component, int level)
+ {
+ 	return *impl->component_layer_views[component][level];
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+index e975332..d5446ed 100644
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -36,6 +36,8 @@ public:
+ 
+ 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma, bool legall53 = false);
+ 	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
++	static bool encode_batch(Vulkan::CommandBuffer &cmd, Encoder *const *encoders,
++	                         const ViewBuffers *views, const BitstreamBuffers *buffers, size_t count);
+ 
+ 	// Debug hackery
+ 	const Vulkan::ImageView &get_wavelet_band(int component, int level);

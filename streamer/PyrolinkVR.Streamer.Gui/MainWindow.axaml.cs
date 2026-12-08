@@ -89,6 +89,7 @@ public sealed partial class MainWindow : Window
 
         _session.StatusChanged += status => Dispatcher.UIThread.Post(() => ApplySessionStatus(status));
         _session.TelemetryUpdated += snap => Dispatcher.UIThread.Post(() => ApplyTelemetry(snap));
+        _session.LiveStateChanged += OnSessionLiveStateChanged;
         _session.LogMessage += line => Dispatcher.UIThread.Post(() => AppendLog(line));
         _session.PairRequested += req => Dispatcher.UIThread.Post(() => ShowPairingRequest(req));
         _session.ConfirmSteamVrRestart = ConfirmSteamVrRestart;
@@ -151,8 +152,40 @@ public sealed partial class MainWindow : Window
         Hide();
     }
 
+    private void OnSessionLiveStateChanged()
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_initializing) return;
+            _applyingProfile = true;
+            try
+            {
+                int mbps = _session.ConfiguredMbps;
+                if (Math.Abs(MbpsSlider.Value - mbps) >= 0.5)
+                    MbpsSlider.Value = mbps;
+                bool hud = _session.HudOverlayEnabled;
+                if (HudOverlayToggle.IsChecked != hud)
+                    HudOverlayToggle.IsChecked = hud;
+                int reprojIdx = _session.CurrentMotionReprojectionMode switch
+                {
+                    MotionReprojectionMode.Off => 0,
+                    MotionReprojectionMode.On => 2,
+                    _ => 1,
+                };
+                if (MotionReprojectionModeCombo.SelectedIndex != reprojIdx)
+                    MotionReprojectionModeCombo.SelectedIndex = reprojIdx;
+                UpdateLabels();
+            }
+            finally
+            {
+                _applyingProfile = false;
+            }
+        });
+    }
+
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _session.LiveStateChanged -= OnSessionLiveStateChanged;
         if (_ownsSession)
             _session.Dispose();
     }
@@ -363,8 +396,8 @@ public sealed partial class MainWindow : Window
         if (!_session.IsRunning) return;
         if (ReferenceEquals(sender, MbpsSlider))
         {
-            if (_liveTuning.TryCreateBitrateCommand(MbpsSlider.Value, out var cmd))
-                _session.ApplyLiveCommand(cmd, out _);
+            if (_liveTuning.TryCreateBitrateCommand(MbpsSlider.Value, out _))
+                _session.SetBitrateMbps((int)Math.Round(MbpsSlider.Value), out _);
         }
         else if (ReferenceEquals(sender, PeriphSlider) && PeriphRow.IsEnabled)
         {
@@ -398,7 +431,7 @@ public sealed partial class MainWindow : Window
         UpdateProfileBadge();
         if (!_session.IsRunning) return;
         var on = HudOverlayToggle.IsChecked == true;
-        _session.ApplyLiveCommand(on ? "hud on" : "hud off", out _);
+        _session.SetHudOverlay(on, out _);
     }
 
     private void OnSharpnessOptionChanged(object? sender, RoutedEventArgs e)
@@ -462,7 +495,7 @@ public sealed partial class MainWindow : Window
 
     private void OnMotionReprojectionModeChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (MotionReprojectionModeCombo is null || _initializing) return;
+        if (MotionReprojectionModeCombo is null || _initializing || _applyingProfile) return;
         var mode = MotionReprojectionModeCombo.SelectedIndex switch
         {
             0 => MotionReprojectionMode.Off,
@@ -507,6 +540,15 @@ public sealed partial class MainWindow : Window
     {
         if (_initializing) return;
         UpdateGlobalSettings(s => s with { AutoCollectSessionLogs = CollectSessionLogsToggle.IsChecked == true });
+    }
+
+    private void OnSteamVrDashboardTrayChanged(object? sender, RoutedEventArgs e)
+    {
+        if (SteamVrDashboardTrayToggle is null || _initializing) return;
+        bool enabled = SteamVrDashboardTrayToggle.IsChecked == true;
+        UpdateGlobalSettings(s => s with { ShowInSteamVrDashboard = enabled });
+        if (Avalonia.Application.Current is App app)
+            app.SetSteamVrDashboardEnabled(enabled);
     }
 
     private void OnRedactSessionLogsChanged(object? sender, RoutedEventArgs e)
@@ -554,6 +596,7 @@ public sealed partial class MainWindow : Window
         CollectSessionLogsToggle.IsChecked = settings.AutoCollectSessionLogs;
         RedactSessionLogsToggle.IsChecked = settings.RedactSessionLogs;
         AutoZipSessionLogsToggle.IsChecked = settings.AutoZipSessionLogs;
+        SteamVrDashboardTrayToggle.IsChecked = settings.ShowInSteamVrDashboard;
         SessionLogRetentionCombo.SelectedIndex = settings.SessionLogRetentionCount switch
         {
             <= 10 => 0,

@@ -1,0 +1,18 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 45cb2c6..ef2e937 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -155,6 +155,13 @@ if (${PROJECT_IS_TOP_LEVEL})
+             SOVERSION ${PYROWAVE_API_VERSION_MAJOR}
+             DLL_NAME_WITH_SOVERSION ON)
+ 
++    # DLL_NAME_WITH_SOVERSION only affects DLLs, so on Linux the artifact would be
++    # libpyrowave-shared.so.0.6.0 and the managed loader (which asks for
++    # libpyrowave-shared-0) would not find it. Pin the base name instead.
++    if (NOT WIN32)
++        set_target_properties(pyrowave-shared PROPERTIES OUTPUT_NAME pyrowave-shared-0)
++    endif()
++
+     install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/pyrowave.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/pyrowave)
+     install(TARGETS pyrowave-shared EXPORT pyrowave-sharedConfig
+             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

@@ -706,6 +706,49 @@ public static class SteamVrEnvironment
     }
 
     /// <summary>
+    /// Every existing <c>steamvr.vrsettings</c> discovered from <c>openvrpaths.vrpath</c>'s
+    /// <c>config</c> array and installed Steam roots (<c>&lt;Steam&gt;/config/steamvr.vrsettings</c>),
+    /// ordered newest first.
+    /// </summary>
+    public static IReadOnlyList<string> FindSteamVrSettingsPaths()
+    {
+        var candidates = new List<string>();
+        foreach (var cfgDir in GetOpenVrConfigDirectories())
+        {
+            var vrpath = Path.Combine(cfgDir, "openvrpaths.vrpath");
+            if (!File.Exists(vrpath)) continue;
+            try
+            {
+                var doc = JsonNode.Parse(File.ReadAllText(vrpath));
+                if (doc?["config"] is JsonArray arr)
+                {
+                    foreach (var item in arr)
+                    {
+                        var dir = item?.GetValue<string>();
+                        if (!string.IsNullOrWhiteSpace(dir))
+                            candidates.Add(Path.Combine(dir, "steamvr.vrsettings"));
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore malformed vrpath; SteamLocator roots below still act as fallback.
+            }
+        }
+
+        foreach (var root in SteamLocator.FindRoots())
+            candidates.Add(Path.Combine(root, "config", "steamvr.vrsettings"));
+
+        var cmp = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        return candidates
+            .Where(File.Exists)
+            .Select(Path.GetFullPath)
+            .Distinct(cmp)
+            .OrderByDescending(File.GetLastWriteTimeUtc)
+            .ToList();
+    }
+
+    /// <summary>
     /// Parses the timestamp that prefixes every <c>vrserver.txt</c> line.
     /// </summary>
     /// <remarks>

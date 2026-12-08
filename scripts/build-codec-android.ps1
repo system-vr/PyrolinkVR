@@ -99,11 +99,37 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to link Granite into $stage" }
 $patchDir = Join-Path $repo 'codec\patches'
 if (Test-Path $patchDir) {
     & git -C $stage init -q
-    Get-ChildItem $patchDir -Filter '*.patch' | Sort-Object Name | ForEach-Object {
-        Write-Host "Applying patch $($_.Name)"
-        & git -C $stage apply --unsafe-paths --whitespace=nowarn $_.FullName
-        if ($LASTEXITCODE -ne 0) { throw "Failed to apply patch $($_.Name)" }
+    Get-ChildItem $stage -Recurse -File | ForEach-Object {
+        $bytes = [System.IO.File]::ReadAllBytes($_.FullName)
+        if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { return }
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        if ($text.Contains("`r`n")) {
+            [System.IO.File]::WriteAllText($_.FullName, ($text -replace "`r`n", "`n"),
+                (New-Object System.Text.UTF8Encoding $false))
+        }
     }
+    $seriesFile = Join-Path $patchDir 'series'
+    if (-not (Test-Path $seriesFile)) {
+        throw "Codec patch series manifest not found: $seriesFile"
+    }
+    $patchEntries = Get-Content $seriesFile |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -and -not $_.StartsWith('#') }
+    foreach ($rel in $patchEntries) {
+        $patchPath = Join-Path $patchDir ($rel -replace '/', '\')
+        if (-not (Test-Path $patchPath)) {
+            throw "Patch listed in series not found: $rel ($patchPath)"
+        }
+        Write-Host "Applying patch $rel"
+        & git -C $stage apply --unsafe-paths --whitespace=nowarn $patchPath
+        if ($LASTEXITCODE -ne 0) { throw "Failed to apply patch $rel" }
+    }
+}
+
+$overlayDir = Join-Path $repo 'codec\overlay'
+if (Test-Path $overlayDir) {
+    Write-Host "Applying codec overlay $overlayDir"
+    Copy-Item -Path (Join-Path $overlayDir '*') -Destination $stage -Recurse -Force
 }
 
 # --- configure + build ----------------------------------------------------------------
@@ -127,7 +153,7 @@ $so = Join-Path $out 'libpyrowave-shared-0.so'
 if (-not (Test-Path $so)) {
     # Check by name rather than globbing: a glob would happily match a differently-named
     # artifact and hide a patch that failed to apply.
-    throw "Build reported success but $so is missing (codec/patches/0014-linux-soname.patch may not have applied)"
+    throw "Build reported success but $so is missing (codec/patches/build/linux-soname.patch may not have applied)"
 }
 Write-Host "Built $so ($('{0:N0}' -f (Get-Item $so).Length) bytes)"
 

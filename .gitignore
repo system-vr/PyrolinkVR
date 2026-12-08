@@ -71,4 +71,5 @@ client-android/native/shaders/*.spv
 .avalonia-build-tasks/
 
 # Local Steam Frame / CMake build staging & release archives
-build/
+/build/
+overlay/build/
