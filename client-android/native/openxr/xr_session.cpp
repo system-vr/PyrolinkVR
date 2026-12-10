@@ -484,12 +484,36 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
          (unsigned long long)req.minApiVersionSupported, (unsigned long long)req.maxApiVersionSupported);
 
     // --- Vulkan instance, created through OpenXR ---
+    // SteamVR/OpenXR on Steam Frame caps XR_KHR_vulkan_enable2 instance creation at
+    // Vulkan 1.2 even though Turnip reports 1.4. Clamp to 1.2 within [min, max].
+    uint32_t target_vk_api = VK_API_VERSION_1_2;
+    const uint32_t min_vk_api = VK_MAKE_API_VERSION(
+        0,
+        XR_VERSION_MAJOR(req.minApiVersionSupported),
+        XR_VERSION_MINOR(req.minApiVersionSupported),
+        0);
+    const uint32_t max_vk_api = VK_MAKE_API_VERSION(
+        0,
+        XR_VERSION_MAJOR(req.maxApiVersionSupported),
+        XR_VERSION_MINOR(req.maxApiVersionSupported),
+        0);
+    if (target_vk_api > max_vk_api && max_vk_api >= VK_API_VERSION_1_0) {
+        target_vk_api = max_vk_api;
+    }
+    if (target_vk_api < min_vk_api) {
+        target_vk_api = min_vk_api;
+    }
+    CLOG("Vulkan instance target apiVersion: %u.%u (runtime [%u.%u .. %u.%u])",
+         VK_API_VERSION_MAJOR(target_vk_api), VK_API_VERSION_MINOR(target_vk_api),
+         VK_API_VERSION_MAJOR(min_vk_api), VK_API_VERSION_MINOR(min_vk_api),
+         VK_API_VERSION_MAJOR(max_vk_api), VK_API_VERSION_MINOR(max_vk_api));
+
     vk_app_info_ = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     vk_app_info_.pApplicationName = "PyrolinkVR";
     vk_app_info_.applicationVersion = 1;
     vk_app_info_.pEngineName = "PyrolinkVR";
     vk_app_info_.engineVersion = 1;
-    vk_app_info_.apiVersion = VK_API_VERSION_1_3;
+    vk_app_info_.apiVersion = target_vk_api;
 
     vk_instance_info_ = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     vk_instance_info_.pApplicationInfo = &vk_app_info_;
@@ -531,8 +555,9 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
 
     VkPhysicalDeviceProperties phys_props{};
     vkGetPhysicalDeviceProperties(physical_, &phys_props);
-    const bool is_vk12 = phys_props.apiVersion >= VK_API_VERSION_1_2;
-    const bool is_vk13 = phys_props.apiVersion >= VK_API_VERSION_1_3;
+    const uint32_t effective_vk_api = std::min(phys_props.apiVersion, vk_app_info_.apiVersion);
+    const bool is_vk12 = effective_vk_api >= VK_API_VERSION_1_2;
+    const bool is_vk13 = effective_vk_api >= VK_API_VERSION_1_3;
 
     std::vector<VkExtensionProperties> dev_exts;
     uint32_t dev_ext_count = 0;

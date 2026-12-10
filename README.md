@@ -9,10 +9,10 @@ Targets: **Play For Dream MR**, with native **Windows** and
 
 Pre-built release artifacts are attached to GitHub Releases (`v*` tags):
 
-### Windows (`PyrolinkVR-<version>-setup.exe` or portable `.zip`)
+### Windows — Installer (`PyrolinkVR-<version>-setup.exe`, Recommended)
 
 1. Close SteamVR if it is running.
-2. **Installer:** Download and run `PyrolinkVR-<version>-setup.exe`.
+2. Download and run `PyrolinkVR-<version>-setup.exe`.
    - Installs per-user under `%LocalAppData%\Programs\PyrolinkVR` (no admin required).
    - Prompts whether to start resident in the system tray or as a normal window, and
      optionally enables start-at-login.
@@ -20,11 +20,14 @@ Pre-built release artifacts are attached to GitHub Releases (`v*` tags):
      OpenXR implicit eye/face layer (`pyrolinkvr_openxr_layer.dll`).
    - To uninstall: use **Add or remove programs**, which also unregisters the SteamVR
      driver and OpenXR layer.
-   - **Portable (no install):** Extract `PyrolinkVR-<version>-win-x64-portable.zip` and run
-     `PyrolinkVR.exe` directly. For optional SteamVR VR mode, close SteamVR and run
-     `vrdriver\pyrolinkvr\install-driver.ps1` (if PowerShell blocks the script, run
-     `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first).
 3. Launch **PyrolinkVR**, open **PyrolinkVR** on your headset, and tap **Connect**.
+
+### Windows — Portable / No-Install (`PyrolinkVR-<version>-win-x64-portable.zip`)
+
+1. Extract `PyrolinkVR-<version>-win-x64-portable.zip` anywhere and run `PyrolinkVR.exe` directly.
+2. For SteamVR VR mode, close SteamVR and run `vrdriver\pyrolinkvr\install-driver.ps1`
+   (if PowerShell blocks the script, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` first).
+3. Open **PyrolinkVR** on your headset and tap **Connect**.
 
 ### Linux — Portable / No-Install Archives (`-portable.zip` / `-portable.tar.gz`)
 

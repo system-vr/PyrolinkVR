@@ -4,6 +4,20 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.105
+
+Steam Frame launcher hardening, Vulkan 1.2 instance clamping, rotated log exports, and categorized codec patch management.
+
+- **Steam Frame (`SteamRT4` ARM64) Launch & Compatibility:**
+  - Added the `pyrolinkvr-frame.sh` launcher wrapper (`client-linux/pyrolinkvr-frame.sh`, staged at the zip root and referenced by `pyrolinkvr-frame.desktop`) to strip Steam non-Steam-app overrides (`LD_LIBRARY_PATH`, `MESA_GL_VERSION_OVERRIDE`, `MESA_GLSL_VERSION_OVERRIDE`), restore `+x` permissions after GUI `.zip` extraction, fall back to `/opt/steamvr/steamxr_linuxarm64.json` when no OpenXR runtime manifest is configured, and capture stdout/stderr to `~/.local/share/pyrolinkvr/console.log` (rotated to `console.previous.log`).
+  - Clamped OpenXR Vulkan instance creation in `client-android/native/openxr/xr_session.cpp` to `VK_API_VERSION_1_2` within the runtime's supported `[min, max]` range and gated `is_vk12`/`is_vk13` feature checks against `std::min(phys_props.apiVersion, vk_app_info_.apiVersion)` for SteamVR/OpenXR compatibility on Turnip Mesa.
+- **Steam Frame Log Rotation & Export:**
+  - Added startup `client.log` → `client.previous.log` rotation in `client-linux/main.cpp` and per-line `fflush()` on Linux in `client-android/native/log.cpp` so crash and post-handshake disconnect logs are never lost or overwritten on relaunch.
+  - Updated **Export Logs** (`client-linux/main.cpp`) to copy `client.previous.log`, `console.log`, and `console.previous.log` into `~/Downloads/` alongside `pyrolinkvr-client.log`, and to send a combined tail bundle (46 KB total, fitting inside `UploadLogFileToHost`'s 48 KB UDP `PLOG` cap) to the PC streamer in one click.
+- **Codec Patch Restructure & CI Hygiene:**
+  - Reorganized `codec/patches/` from flat numbered diffs into a categorized hierarchy (`build/`, `bitstream/`, `c-api/`, `decoder/`, `encoder/`, `disabled/`) governed by `codec/patches/series`, separated generated `shaders/slangmosh.hpp` into `codec/overlay/shaders/`, and added `scripts/codec-patches.ps1` (`-Verify`, `-Open`, `-Export`) wired into `scripts/check-vendor-integrity.ps1`.
+  - Anchored `/build/` to the repository root in `.gitignore` so `codec/patches/build/linux-soname.patch` is always tracked across CI and release builds.
+
 ## 0.104
 
 1:1 render resolution presets, SteamVR slider compensation, and Steam Frame fixes.

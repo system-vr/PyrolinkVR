@@ -2,7 +2,7 @@
 Type=Application
 Name=PyrolinkVR
 Comment=Low-latency PC VR streaming client for Steam Frame
-Exec=bin/pyrolinkvr-frame
+Exec=pyrolinkvr-frame.sh
 Icon=pyrolinkvr
 Terminal=false
 Categories=Game;Utility;

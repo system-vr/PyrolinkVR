@@ -295,6 +295,22 @@ sessions do not accumulate. Snapshots and final bundles share that budget.
   are replaced before anything is written. Turn it off on the Audio & System tab only if
   you need the raw values, and read the bundle before you attach it.
 
+### Steam Frame (SteamOS ARM64)
+
+- **Always launch via `pyrolinkvr-frame.sh`:** When adding PyrolinkVR as a non-Steam app
+  on Steam Frame, point Steam at `pyrolinkvr-frame.sh` at the root of the extracted zip —
+  not `bin/pyrolinkvr-frame`. The wrapper strips Steam's `LD_LIBRARY_PATH` and `MESA_*`
+  overrides (which break native ARM64 Mesa/Turnip), restores executable bits if a GUI
+  archiver stripped them, and captures stdout/stderr (Vulkan loader, Granite, and SteamVR
+  client output) to `~/.local/share/pyrolinkvr/console.log`.
+- **Crash and disconnect logs survive relaunch:** Every startup rotates `client.log` to
+  `client.previous.log` and `console.log` to `console.previous.log` under
+  `~/.local/share/pyrolinkvr/`.
+- **Exporting logs from the VR lobby:** Selecting **Export Logs** copies all four files
+  (`pyrolinkvr-client.log`, `pyrolinkvr-client.previous.log`, `pyrolinkvr-console.log`,
+  and `pyrolinkvr-console.previous.log`) into `~/Downloads/` and uploads a combined tail
+  bundle directly to the PC streamer (`%LOCALAPPDATA%\PyrolinkVR\logs\client-upload-*.log`).
+
 ### Also include
 
 1. The device info line from probe launch (or its failure text).

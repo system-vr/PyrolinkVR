@@ -11,6 +11,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -30,6 +31,85 @@ bool CopyFileTo(const std::string& src_path, const std::string& dst_path) {
     if (!out.is_open()) return false;
     out << in.rdbuf();
     return out.good();
+}
+
+// Appends up to max_bytes from the tail of src_path into out with a clear section banner.
+bool AppendLogTail(std::ofstream& out,
+                   const std::filesystem::path& src_path,
+                   const char* section_title,
+                   std::uintmax_t max_bytes) {
+    std::error_code ec;
+    if (!std::filesystem::exists(src_path, ec) || !std::filesystem::is_regular_file(src_path, ec)) {
+        return false;
+    }
+    const std::uintmax_t file_size = std::filesystem::file_size(src_path, ec);
+    if (ec || file_size == 0) {
+        return false;
+    }
+
+    std::ifstream in(src_path, std::ios::binary);
+    if (!in) {
+        return false;
+    }
+
+    const bool truncated = file_size > max_bytes;
+    if (truncated) {
+        in.seekg(static_cast<std::streamoff>(file_size - max_bytes), std::ios::beg);
+    }
+
+    out << "\n===== " << section_title
+        << (truncated ? " (tail)" : "")
+        << " (" << src_path.filename().string() << ") =====\n";
+
+    char buf[8192];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        const std::streamsize n = in.gcount();
+        if (n > 0) {
+            out.write(buf, n);
+        }
+    }
+    out << "\n";
+    return true;
+}
+
+// Copies a sibling log file into downloads_dir if it exists and is non-empty.
+void CopyOptionalLogToDownloads(const std::filesystem::path& src_path,
+                                const std::filesystem::path& downloads_dir,
+                                const char* dest_name) {
+    std::error_code ec;
+    if (!std::filesystem::exists(src_path, ec) || std::filesystem::file_size(src_path, ec) == 0) {
+        return;
+    }
+    std::filesystem::copy_file(
+        src_path,
+        downloads_dir / dest_name,
+        std::filesystem::copy_options::overwrite_existing,
+        ec);
+}
+
+// Builds a combined temporary log file containing previous/console logs + current client.log
+// for one-click UDP upload to the PC streamer.
+std::string BuildCombinedUploadLog(const std::string& current_log_path) {
+    const std::filesystem::path current_path(current_log_path);
+    const std::filesystem::path log_dir = current_path.parent_path();
+    const std::filesystem::path bundle_path = log_dir / "client.export-bundle.tmp.log";
+
+    std::ofstream out(bundle_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return current_log_path;
+    }
+
+    // Stay strictly within UploadLogFileToHost's 48 KB tail cap (~46 KB payload + banners)
+    // so previous-session crash/console logs at the top of the bundle are never truncated.
+    AppendLogTail(out, log_dir / "client.previous.log",  "PREVIOUS SESSION CLIENT LOG",  20 * 1024);
+    AppendLogTail(out, log_dir / "console.previous.log", "PREVIOUS SESSION CONSOLE LOG",  6 * 1024);
+    AppendLogTail(out, log_dir / "console.log",          "CURRENT SESSION CONSOLE LOG",   6 * 1024);
+    AppendLogTail(out, current_path,                     "CURRENT SESSION CLIENT LOG",   14 * 1024);
+
+    out.flush();
+    out.close();
+    return bundle_path.string();
 }
 
 } // namespace
@@ -56,6 +136,22 @@ int main(int argc, char** argv) {
     const std::string config_dir = pyrolinkvr::linux_platform::GetConfigDir();
     const std::string log_path = data_dir + "/client.log";
     const std::string identity_path = config_dir + "/identity.ed25519";
+
+    // Rotate existing client.log -> client.previous.log so relaunching after a crash
+    // or disconnect never overwrites the previous session's diagnostic log.
+    {
+        std::string prev_log_path = log_path;
+        const size_t dot = prev_log_path.rfind(".log");
+        if (dot != std::string::npos && dot + 4 == prev_log_path.size()) {
+            prev_log_path.replace(dot, 4, ".previous.log");
+        } else {
+            prev_log_path += ".previous";
+        }
+        std::error_code ec;
+        if (std::filesystem::exists(log_path, ec)) {
+            std::filesystem::rename(log_path, prev_log_path, ec);
+        }
+    }
 
     pyrolinkvr::SetLogPath(log_path);
     pyrolinkvr::LogSetStage("linux:startup");
@@ -110,8 +206,14 @@ int main(int argc, char** argv) {
     };
     cb.on_export_log = [&]() {
         pyrolinkvr::LogFlush();
-        const std::string dl_path = pyrolinkvr::linux_platform::GetDownloadsDir() + "/pyrolinkvr-client.log";
+        const std::filesystem::path downloads_dir(pyrolinkvr::linux_platform::GetDownloadsDir());
+        const std::string dl_path = (downloads_dir / "pyrolinkvr-client.log").string();
         const bool copied = CopyFileTo(log_path, dl_path);
+
+        const std::filesystem::path log_dir = std::filesystem::path(log_path).parent_path();
+        CopyOptionalLogToDownloads(log_dir / "client.previous.log",  downloads_dir, "pyrolinkvr-client.previous.log");
+        CopyOptionalLogToDownloads(log_dir / "console.log",          downloads_dir, "pyrolinkvr-console.log");
+        CopyOptionalLogToDownloads(log_dir / "console.previous.log", downloads_dir, "pyrolinkvr-console.previous.log");
 
         std::string target_host = active_host;
         if (target_host.empty()) {
@@ -129,7 +231,12 @@ int main(int argc, char** argv) {
                     engine.UpdateLobbyPixels(ui_ptr->pixels(), ui_ptr->byte_size());
                 }
             }
-            uploaded = pyrolinkvr::UploadLogFileToHost(target_host, 40221, log_path);
+            const std::string upload_path = BuildCombinedUploadLog(log_path);
+            uploaded = pyrolinkvr::UploadLogFileToHost(target_host, 40221, upload_path);
+            if (upload_path != log_path) {
+                std::error_code ec;
+                std::filesystem::remove(upload_path, ec);
+            }
         }
         if (ui_ptr) {
             if (uploaded) {

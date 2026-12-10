@@ -102,6 +102,9 @@ void AppendFile(const char* text) {
     if (!g_log_file) return;
     fputs(text, g_log_file);
     fputc('\n', g_log_file);
+#if !defined(__ANDROID__) && !defined(_MSC_VER)
+    fflush(g_log_file);
+#endif
 }
 
 } // namespace
