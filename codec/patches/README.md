@@ -29,7 +29,7 @@ upstream or from us — and it makes an upstream re-pin a manual merge.
 | Patch | Concern |
 | --- | --- |
 | `build/linux-soname.patch` | Pin `OUTPUT_NAME` to `pyrowave-shared-0` on non-Windows so Linux/Android SONAME matches Windows |
-| `bitstream/cdf53-v2.patch` | CDF 5.3 v2 entropy tables (source-only; compiled SPIR-V lives in `codec/overlay/`) |
+| `bitstream/wavelet-profile.patch` | Wavelet-profile entropy coding (source-only; compiled SPIR-V lives in `codec/overlay/`) |
 | `c-api/contexts-and-diagnostics.patch` | Per-frame context handles, device-create error-path leak fix, and failure logging |
 | `decoder/perf-and-packed-decode.patch` | Decoder pipeline perf, quad-packed decode, low-latency barriers, subgroups, and batch barriers |
 | `decoder/linear-payload-fallback.patch` | Fix linear payload fallback on devices without texel-buffer support |

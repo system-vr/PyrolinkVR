@@ -54,6 +54,8 @@ class VrLobbyUi(
         private set
 
     private val discoveredHosts = LinkedHashMap<String, String>() // ip -> name
+    private var usbAvailable: Boolean = false
+    private var preferUsb: Boolean = true
     private var statusText: String = "SYSTEM READY // Point controller and pull Trigger to connect"
     private var statusIsError: Boolean = false
     private var turnOffAnimation: Boolean = initialTurnOffAnimation
@@ -108,6 +110,14 @@ class VrLobbyUi(
 
     fun removeDiscoveredHost(ip: String): Boolean {
         if (discoveredHosts.remove(ip) == null) return false
+        dirty = true
+        return true
+    }
+
+    fun setUsbAvailable(available: Boolean): Boolean {
+        if (usbAvailable == available) return false
+        usbAvailable = available
+        if (available) preferUsb = true
         dirty = true
         return true
     }
@@ -393,7 +403,7 @@ class VrLobbyUi(
         canvas.drawText("// PC STREAMER HOST", 48f, 222f, textPaint)
 
         var rowY = 242f
-        if (discoveredHosts.isEmpty()) {
+        if (!usbAvailable && discoveredHosts.isEmpty()) {
             val emptyBox = RectF(46f, rowY, 574f, rowY + 130f)
             btnFillPaint.color = Color.parseColor("#07101D")
             btnStrokePaint.color = Color.parseColor("#16324B")
@@ -406,9 +416,24 @@ class VrLobbyUi(
             canvas.drawText("Waiting for PC Streamer broadcast...", emptyBox.centerX(), rowY + 55f, textPaint)
             textPaint.textSize = 16f
             textPaint.color = Color.parseColor("#4F708F")
-            canvas.drawText("Or connect directly via Manual IP below", emptyBox.centerX(), rowY + 88f, textPaint)
+            canvas.drawText("Or connect via Direct USB / Manual IP below", emptyBox.centerX(), rowY + 88f, textPaint)
         } else {
             var idx = 0
+            if (usbAvailable) {
+                val r = RectF(46f, rowY, 574f, rowY + 78f)
+                drawButton(
+                    "host_usb", r,
+                    "▶  PC Connected via USB",
+                    "DIRECT USB 3 // ZERO JITTER (127.0.0.1)",
+                    selected = true,
+                    accentHex = "#10B981",
+                    textSize = 21f
+                ) {
+                    onConnect("127.0.0.1", resHeight, refreshHz, floorCm)
+                }
+                rowY += 90f
+                idx++
+            }
             for ((hip, hname) in discoveredHosts) {
                 if (idx >= 3) break
                 val r = RectF(46f, rowY, 574f, rowY + 78f)
@@ -452,18 +477,34 @@ class VrLobbyUi(
             dirty = true
         }
 
+        val manualLabel = if (hostIp.isNotBlank()) "▶  CONNECT $hostIp" else "▶  CONNECT WI-FI"
         drawButton(
             "connect_manual",
-            RectF(46f, 628f, 574f, 688f),
-            "▶  CONNECT TO $hostIp",
-            selected = true,
+            RectF(46f, 628f, 386f, 688f),
+            manualLabel,
+            selected = !usbAvailable,
             accentHex = "#00E5FF",
-            textSize = 21f
+            textSize = 19f
         ) {
             if (hostIp.isNotBlank()) {
                 onConnect(hostIp, resHeight, refreshHz, floorCm)
             } else {
                 setStatus("Enter a valid streamer IP first.", isError = true)
+            }
+        }
+
+        drawButton(
+            "connect_usb",
+            RectF(398f, 628f, 574f, 688f),
+            if (usbAvailable) "⚡ DIRECT USB" else "DIRECT USB",
+            selected = usbAvailable,
+            accentHex = if (usbAvailable) "#10B981" else "#64748B",
+            textSize = 18f
+        ) {
+            if (usbAvailable) {
+                onConnect("127.0.0.1", resHeight, refreshHz, floorCm)
+            } else {
+                setStatus("Plug in USB 3 cable & enable USB debugging", isError = true)
             }
         }
 
@@ -543,8 +584,15 @@ class VrLobbyUi(
         drawButton("export_log", RectF(26f, 720f, 206f, 774f), "EXPORT LOG", accentHex = "#D946EF", textSize = 18f) {
             onExportLog()
         }
-        drawButton("speed_test", RectF(220f, 720f, 400f, 774f), "SPEED TEST", accentHex = "#00E5FF", textSize = 18f) {
-            onSpeedTest(hostIp.trim())
+        val useUsbForSpeedTest = usbAvailable && (preferUsb || hostIp.isBlank())
+        drawButton(
+            "speed_test",
+            RectF(220f, 720f, 400f, 774f),
+            if (useUsbForSpeedTest) "USB SPEED TEST" else "SPEED TEST",
+            accentHex = if (useUsbForSpeedTest) "#10B981" else "#00E5FF",
+            textSize = if (useUsbForSpeedTest) 16f else 18f
+        ) {
+            onSpeedTest(if (useUsbForSpeedTest) "127.0.0.1" else hostIp.trim())
         }
         drawButton(
             "turn_off_animation",

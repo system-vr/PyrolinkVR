@@ -30,7 +30,7 @@ struct Shaders
 	Program idwt_haar_pairs[3][3] = {};
 	Program wavelet_dequant_haar0[3] = {};
 	Program idwt_haar32[3][2] = {};
-	Program idwt_cdf53v2[3][2] = {};
+	Program idwt_wavelet_pass[3][2] = {};
 	Shaders() = default;
 
 	template <typename Device, typename Layout, typename Resolver>
@@ -37445,65 +37445,65 @@ Shaders<Program, Shader>::Shaders(Device &device, Layout &layout, const Resolver
 		layout.unserialize(reflection_bank + 16008, 348);
 		this->idwt_haar32[2][1] = device.request_program(spirv_bank + 160177, 47336, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 0)
+	if (resolver("idwt_wavelet_pass", "FP16") == 0)
 	{
 		layout.unserialize(reflection_bank + 17052, 348);
-		this->idwt_cdf53v2[0][0] = device.request_program(spirv_bank + 190829, 42588, &layout);
+		this->idwt_wavelet_pass[0][0] = device.request_program(spirv_bank + 190829, 42588, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 0)
+	if (resolver("idwt_wavelet_pass", "FP16") == 0)
 	{
 		layout.unserialize(reflection_bank + 17052, 348);
-		this->idwt_cdf53v2[1][0] = device.request_program(spirv_bank + 190829, 42588, &layout);
+		this->idwt_wavelet_pass[1][0] = device.request_program(spirv_bank + 190829, 42588, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 0)
+	if (resolver("idwt_wavelet_pass", "FP16") == 0)
 	{
 		layout.unserialize(reflection_bank + 17400, 348);
-		this->idwt_cdf53v2[2][0] = device.request_program(spirv_bank + 201476, 42308, &layout);
+		this->idwt_wavelet_pass[2][0] = device.request_program(spirv_bank + 201476, 42308, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 0)
+	if (resolver("idwt_wavelet_pass", "FP16") == 0)
 	{
 		layout.unserialize(reflection_bank + 17748, 348);
-		this->idwt_cdf53v2[0][1] = device.request_program(spirv_bank + 212053, 82340, &layout);
+		this->idwt_wavelet_pass[0][1] = device.request_program(spirv_bank + 212053, 82340, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 0)
+	if (resolver("idwt_wavelet_pass", "FP16") == 0)
 	{
 		layout.unserialize(reflection_bank + 17748, 348);
-		this->idwt_cdf53v2[1][1] = device.request_program(spirv_bank + 212053, 82340, &layout);
+		this->idwt_wavelet_pass[1][1] = device.request_program(spirv_bank + 212053, 82340, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 0)
+	if (resolver("idwt_wavelet_pass", "FP16") == 0)
 	{
 		layout.unserialize(reflection_bank + 18096, 348);
-		this->idwt_cdf53v2[2][1] = device.request_program(spirv_bank + 232638, 81796, &layout);
+		this->idwt_wavelet_pass[2][1] = device.request_program(spirv_bank + 232638, 81796, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 1)
+	if (resolver("idwt_wavelet_pass", "FP16") == 1)
 	{
 		layout.unserialize(reflection_bank + 18444, 348);
-		this->idwt_cdf53v2[0][0] = device.request_program(spirv_bank + 253087, 43944, &layout);
+		this->idwt_wavelet_pass[0][0] = device.request_program(spirv_bank + 253087, 43944, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 1)
+	if (resolver("idwt_wavelet_pass", "FP16") == 1)
 	{
 		layout.unserialize(reflection_bank + 18792, 348);
-		this->idwt_cdf53v2[1][0] = device.request_program(spirv_bank + 264073, 42424, &layout);
+		this->idwt_wavelet_pass[1][0] = device.request_program(spirv_bank + 264073, 42424, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 1)
+	if (resolver("idwt_wavelet_pass", "FP16") == 1)
 	{
 		layout.unserialize(reflection_bank + 17400, 348);
-		this->idwt_cdf53v2[2][0] = device.request_program(spirv_bank + 201476, 42308, &layout);
+		this->idwt_wavelet_pass[2][0] = device.request_program(spirv_bank + 201476, 42308, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 1)
+	if (resolver("idwt_wavelet_pass", "FP16") == 1)
 	{
 		layout.unserialize(reflection_bank + 19140, 348);
-		this->idwt_cdf53v2[0][1] = device.request_program(spirv_bank + 274679, 85016, &layout);
+		this->idwt_wavelet_pass[0][1] = device.request_program(spirv_bank + 274679, 85016, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 1)
+	if (resolver("idwt_wavelet_pass", "FP16") == 1)
 	{
 		layout.unserialize(reflection_bank + 19488, 348);
-		this->idwt_cdf53v2[1][1] = device.request_program(spirv_bank + 295933, 82008, &layout);
+		this->idwt_wavelet_pass[1][1] = device.request_program(spirv_bank + 295933, 82008, &layout);
 	}
-	if (resolver("idwt_cdf53v2", "FP16") == 1)
+	if (resolver("idwt_wavelet_pass", "FP16") == 1)
 	{
 		layout.unserialize(reflection_bank + 18096, 348);
-		this->idwt_cdf53v2[2][1] = device.request_program(spirv_bank + 232638, 81796, &layout);
+		this->idwt_wavelet_pass[2][1] = device.request_program(spirv_bank + 232638, 81796, &layout);
 	}
 }
 }

@@ -5,6 +5,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-portable.ps1 -SkipPayload
 param(
     [switch]$SkipPayload,
+    [switch]$SkipAdb,
+    [switch]$RequireAdb,
     [string[]]$RestoreSource = @()
 )
 
@@ -15,6 +17,8 @@ $version = (Get-Content (Join-Path $repo 'VERSION') -Raw).Trim()
 
 if (-not $SkipPayload) {
     $payloadArgs = @{ Mode = 'window'; Channel = 'portable' }
+    if ($SkipAdb) { $payloadArgs.SkipAdb = $true }
+    if ($RequireAdb) { $payloadArgs.RequireAdb = $true }
     if ($RestoreSource.Count -gt 0) { $payloadArgs.RestoreSource = $RestoreSource }
     & (Join-Path $PSScriptRoot 'build-installer-payload.ps1') @payloadArgs
     if ($LASTEXITCODE -ne 0) { throw 'build-installer-payload.ps1 failed' }

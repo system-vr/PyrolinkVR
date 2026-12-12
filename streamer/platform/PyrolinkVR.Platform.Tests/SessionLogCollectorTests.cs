@@ -484,4 +484,53 @@ public sealed class SessionLogCollectorTests : IDisposable
         Assert.NotNull(bundle);
         Assert.Contains(bundle!.Notes, n => n.Contains("vrserver.txt not found"));
     }
+
+    [Fact]
+    public void Snapshot_Includes_Previous_Streamer_Log_After_Session_Rotation()
+    {
+        WriteStreamerLog(
+            ConsoleLog.SessionStartMarker("s1"),
+            "session faulted: test",
+            ConsoleLog.SessionEndMarker("s1"),
+            ConsoleLog.SessionStartMarker("s2"),
+            "standby waiting for headset");
+
+        var collector = NewCollector();
+        collector.BeginSession("s1");
+        collector.EndSession();
+
+        collector.BeginSession("s2");
+        var snapshot = collector.CaptureSnapshot();
+
+        Assert.NotNull(snapshot);
+        var prevPath = Path.Combine(snapshot!.Directory, SessionLogCollector.StreamerPreviousLogFileName);
+        Assert.True(File.Exists(prevPath));
+        var prevText = File.ReadAllText(prevPath);
+        Assert.Contains("session faulted: test", prevText);
+        Assert.DoesNotContain("standby waiting for headset", prevText);
+        Assert.Contains(snapshot.Files, f => Path.GetFileName(f) == SessionLogCollector.StreamerPreviousLogFileName);
+    }
+
+    [Fact]
+    public void Snapshot_Includes_Previous_Streamer_Log_After_Abandoned_Session()
+    {
+        WriteStreamerLog(
+            ConsoleLog.SessionStartMarker("s1"),
+            "abandoned fault trace",
+            ConsoleLog.SessionEndMarker("s1"),
+            ConsoleLog.SessionStartMarker("s2"),
+            "new standby session");
+
+        var collector = NewCollector();
+        collector.BeginSession("s1");
+        collector.AbandonSession();
+
+        collector.BeginSession("s2");
+        var snapshot = collector.CaptureSnapshot();
+
+        Assert.NotNull(snapshot);
+        var prevPath = Path.Combine(snapshot!.Directory, SessionLogCollector.StreamerPreviousLogFileName);
+        Assert.True(File.Exists(prevPath));
+        Assert.Contains("abandoned fault trace", File.ReadAllText(prevPath));
+    }
 }

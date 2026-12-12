@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace pyrolinkvr {
@@ -87,14 +89,53 @@ constexpr uint32_t kTextColor = 0xF0F4FFFFu;
 constexpr uint32_t kMutedTextColor = 0xA0B2D6FFu;
 constexpr uint32_t kErrorTextColor = 0xFF6B6BFFu;
 constexpr uint32_t kAccentTextColor = 0xFF9955FFu;
+constexpr uint32_t kProgressTrackColor = 0x0D1220FFu;
+constexpr uint32_t kProgressFillColor = 0x10B981FFu;
+
+constexpr int kRefreshChoices[] = {0, 72, 90, 120, 144};
+
+int NextRefreshHz(int current) {
+    for (size_t i = 0; i < std::size(kRefreshChoices); ++i) {
+        if (kRefreshChoices[i] == current) {
+            return kRefreshChoices[(i + 1) % std::size(kRefreshChoices)];
+        }
+    }
+    return 72;
+}
 
 } // namespace
+
+bool LinuxLobbyUi::IsValidIpv4(const std::string& ip) {
+    if (ip.empty() || ip.size() > 15) return false;
+    int parts = 0;
+    size_t i = 0;
+    while (i < ip.size()) {
+        if (parts >= 4) return false;
+        int val = 0;
+        int digits = 0;
+        while (i < ip.size() && ip[i] != '.') {
+            if (ip[i] < '0' || ip[i] > '9') return false;
+            val = val * 10 + (ip[i] - '0');
+            if (++digits > 3 || val > 255) return false;
+            ++i;
+        }
+        if (digits == 0) return false;
+        ++parts;
+        if (i < ip.size()) {
+            if (ip[i] != '.') return false;
+            ++i;
+            if (i == ip.size()) return false; // trailing dot
+        }
+    }
+    return parts == 4;
+}
 
 LinuxLobbyUi::LinuxLobbyUi(std::string version, std::string last_host_ip, bool disable_animation, Callbacks cb)
     : version_(std::move(version)),
       last_host_ip_(std::move(last_host_ip)),
       disable_animation_(disable_animation),
       cb_(std::move(cb)),
+      base_pixels_(static_cast<size_t>(kWidth) * kHeight * 4, 0),
       pixels_(static_cast<size_t>(kWidth) * kHeight * 4, 0) {
     RebuildLayout();
 }
@@ -111,31 +152,110 @@ void LinuxLobbyUi::SetHosts(const std::vector<DiscoveredHost>& hosts) {
     }
     if (!changed) return;
     hosts_ = hosts;
-    RebuildLayout();
-    dirty_ = true;
+    if (view_mode_ == ViewMode::Main) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
 }
 
 void LinuxLobbyUi::SetStatus(const std::string& text, bool is_error) {
     if (status_ == text && status_is_error_ == is_error) return;
     status_ = text;
     status_is_error_ = is_error;
-    dirty_ = true;
+    layout_dirty_ = true;
 }
 
 void LinuxLobbyUi::SetLastHostIp(const std::string& ip) {
     if (last_host_ip_ == ip) return;
     last_host_ip_ = ip;
+    if (view_mode_ == ViewMode::Main) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
+}
+
+void LinuxLobbyUi::SetRefreshHz(int hz) {
+    if (req_refresh_hz_ == hz) return;
+    req_refresh_hz_ = hz;
+    if (view_mode_ == ViewMode::Main) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
+}
+
+void LinuxLobbyUi::SetFloorCm(int cm) {
+    const int clamped = std::clamp(cm, 0, 220);
+    if (floor_cm_ == clamped) return;
+    floor_cm_ = clamped;
+    if (view_mode_ == ViewMode::Main) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
+}
+
+void LinuxLobbyUi::SetPairingHost(const std::string& host_or_empty) {
+    if (host_or_empty.empty()) {
+        if (view_mode_ == ViewMode::Pairing) {
+            pairing_host_.clear();
+            view_mode_ = ViewMode::Main;
+            RebuildLayout();
+            layout_dirty_ = true;
+        }
+        return;
+    }
+    if (view_mode_ == ViewMode::Pairing && pairing_host_ == host_or_empty) return;
+    pairing_host_ = host_or_empty;
+    view_mode_ = ViewMode::Pairing;
     RebuildLayout();
-    dirty_ = true;
+    layout_dirty_ = true;
+}
+
+void LinuxLobbyUi::SetSpeedTestStats(const SpeedTestWorker::Stats& stats, const std::string& target_host) {
+    speed_test_stats_ = stats;
+    if (!target_host.empty()) speed_test_host_ = target_host;
+    if (stats.ui_active && view_mode_ != ViewMode::SpeedTest) {
+        view_mode_ = ViewMode::SpeedTest;
+        RebuildLayout();
+    } else if (!stats.ui_active && view_mode_ == ViewMode::SpeedTest) {
+        view_mode_ = ViewMode::Main;
+        RebuildLayout();
+    } else if (view_mode_ == ViewMode::SpeedTest) {
+        RebuildLayout();
+    }
+    layout_dirty_ = true;
+}
+
+int LinuxLobbyUi::HitTestButton(int x, int y) const {
+    if (x < 0 || y < 0) return -1;
+    for (size_t i = 0; i < buttons_.size(); ++i) {
+        const auto& b = buttons_[i];
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 void LinuxLobbyUi::UpdateHover(float u, float v) {
     const int nx = (u >= 0.0f && u <= 1.0f) ? static_cast<int>(u * kWidth) : -1;
     const int ny = (v >= 0.0f && v <= 1.0f) ? static_cast<int>(v * kHeight) : -1;
-    if (nx != hover_x_ || ny != hover_y_) {
+    const int new_btn = HitTestButton(nx, ny);
+
+    if (new_btn != hovered_btn_) {
+        hovered_btn_ = new_btn;
         hover_x_ = nx;
         hover_y_ = ny;
-        dirty_ = true;
+        layout_dirty_ = true;
+        return;
+    }
+
+    const bool visibility_changed = ((nx >= 0) != (drawn_cursor_x_ >= 0));
+    const int dx = std::abs(nx - drawn_cursor_x_);
+    const int dy = std::abs(ny - drawn_cursor_y_);
+    if (visibility_changed || (nx >= 0 && (dx >= 4 || dy >= 4))) {
+        hover_x_ = nx;
+        hover_y_ = ny;
+        cursor_dirty_ = true;
     }
 }
 
@@ -145,8 +265,6 @@ void LinuxLobbyUi::HandleClick(float u, float v) {
     const int cy = static_cast<int>(v * kHeight);
     for (const auto& b : buttons_) {
         if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
-            // Copy callback before invoking: handlers such as ANIMATION call
-            // RebuildLayout(), which clears buttons_ and would destroy b.on_click mid-call.
             auto cb = b.on_click;
             if (cb) cb();
             return;
@@ -156,13 +274,116 @@ void LinuxLobbyUi::HandleClick(float u, float v) {
 
 void LinuxLobbyUi::RebuildLayout() {
     buttons_.clear();
+    hovered_btn_ = -1;
 
-    // Check up front whether last_host_ip_ is already among the first 4 discovered hosts.
-    // Reserve row 3 for RECONNECT LAST PC when it is not, so buttons never exceed 4 rows
-    // (max bottom y = 190 + 3*86 + 72 = 520, cleanly above the status banner at y = 574).
+    if (view_mode_ == ViewMode::ManualIp) {
+        const char* rows[4][3] = {
+            {"1", "2", "3"},
+            {"4", "5", "6"},
+            {"7", "8", "9"},
+            {".", "0", "DEL"},
+        };
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                const std::string key = rows[r][c];
+                buttons_.push_back({
+                    72 + c * 244,
+                    272 + r * 72,
+                    224,
+                    60,
+                    key,
+                    [this, key]() {
+                        if (key == "DEL") {
+                            if (!ip_draft_.empty()) ip_draft_.pop_back();
+                        } else if (ip_draft_.size() < 15) {
+                            ip_draft_ += key;
+                        }
+                        layout_dirty_ = true;
+                    },
+                    false,
+                    3
+                });
+            }
+        }
+        buttons_.push_back({
+            820, 272, 388, 72, "CLEAR",
+            [this]() {
+                ip_draft_.clear();
+                layout_dirty_ = true;
+            },
+            false, 3
+        });
+        buttons_.push_back({
+            820, 364, 388, 72, "BACK",
+            [this]() {
+                view_mode_ = ViewMode::Main;
+                RebuildLayout();
+                layout_dirty_ = true;
+            },
+            false, 3
+        });
+        buttons_.push_back({
+            820, 456, 388, 92, "CONNECT",
+            [this]() {
+                if (!IsValidIpv4(ip_draft_)) {
+                    SetStatus("INVALID IPV4 ADDRESS", true);
+                    return;
+                }
+                const std::string target = ip_draft_;
+                view_mode_ = ViewMode::Main;
+                RebuildLayout();
+                layout_dirty_ = true;
+                if (cb_.on_connect) cb_.on_connect(target);
+            },
+            true, 3
+        });
+        return;
+    }
+
+    if (view_mode_ == ViewMode::SpeedTest) {
+        buttons_.push_back({
+            72, 668, 360, 72,
+            speed_test_stats_.completed ? "BACK" : "STOP / BACK",
+            [this]() {
+                view_mode_ = ViewMode::Main;
+                RebuildLayout();
+                layout_dirty_ = true;
+                if (cb_.on_stop_speed_test) cb_.on_stop_speed_test();
+            },
+            false, 3
+        });
+        if (speed_test_stats_.completed || !speed_test_stats_.error.empty()) {
+            const std::string host = speed_test_host_;
+            buttons_.push_back({
+                460, 668, 360, 72, "RE-RUN",
+                [this, host]() {
+                    if (cb_.on_start_speed_test && !host.empty()) cb_.on_start_speed_test(host);
+                },
+                true, 3
+            });
+        }
+        return;
+    }
+
+    if (view_mode_ == ViewMode::Pairing) {
+        buttons_.push_back({
+            490, 440, 300, 64, "CANCEL",
+            [this]() {
+                pairing_host_.clear();
+                view_mode_ = ViewMode::Main;
+                RebuildLayout();
+                layout_dirty_ = true;
+                if (cb_.on_cancel_pairing) cb_.on_cancel_pairing();
+            },
+            false, 3
+        });
+        return;
+    }
+
+    // ViewMode::Main
     bool already_listed = false;
     if (!last_host_ip_.empty()) {
-        const size_t check_count = std::min<size_t>(hosts_.size(), 4);
+        const size_t check_count = std::min<size_t>(hosts_.size(), 3);
         for (size_t i = 0; i < check_count; ++i) {
             if (hosts_[i].ip == last_host_ip_) {
                 already_listed = true;
@@ -172,20 +393,21 @@ void LinuxLobbyUi::RebuildLayout() {
     }
 
     const bool show_reconnect_row = !last_host_ip_.empty() && !already_listed;
-    const size_t max_rows = std::min<size_t>(hosts_.size(), show_reconnect_row ? 3u : 4u);
+    const size_t max_rows = std::min<size_t>(hosts_.size(), show_reconnect_row ? 2u : 3u);
     for (size_t i = 0; i < max_rows; ++i) {
         const std::string ip = hosts_[i].ip;
         const std::string title = hosts_[i].name.empty() ? ip : (hosts_[i].name + " (" + ip + ")");
         buttons_.push_back({
             72,
-            190 + static_cast<int>(i) * 86,
+            180 + static_cast<int>(i) * 80,
             1136,
-            72,
+            68,
             "CONNECT: " + title,
             [this, ip]() {
                 if (cb_.on_connect) cb_.on_connect(ip);
             },
-            true
+            true,
+            3
         });
     }
 
@@ -193,18 +415,98 @@ void LinuxLobbyUi::RebuildLayout() {
         const std::string ip = last_host_ip_;
         buttons_.push_back({
             72,
-            190 + static_cast<int>(max_rows) * 86,
+            180 + static_cast<int>(max_rows) * 80,
             1136,
-            72,
+            68,
             "RECONNECT LAST PC: " + ip,
             [this, ip]() {
                 if (cb_.on_connect) cb_.on_connect(ip);
             },
-            true
+            true,
+            3
         });
     }
 
-    // Bottom action bar
+    // Settings row (y = 502, h = 58)
+    const int set_y = 502;
+    buttons_.push_back({
+        72, set_y, 230, 58, "MANUAL IP",
+        [this]() {
+            ip_draft_ = last_host_ip_;
+            view_mode_ = ViewMode::ManualIp;
+            RebuildLayout();
+            layout_dirty_ = true;
+        },
+        false, 2
+    });
+    const std::string hz_label = (req_refresh_hz_ <= 0)
+        ? "HZ: AUTO"
+        : ("HZ: " + std::to_string(req_refresh_hz_));
+    buttons_.push_back({
+        318, set_y, 230, 58, hz_label,
+        [this]() {
+            req_refresh_hz_ = NextRefreshHz(req_refresh_hz_);
+            RebuildLayout();
+            layout_dirty_ = true;
+            if (cb_.on_change_refresh_hz) cb_.on_change_refresh_hz(req_refresh_hz_);
+        },
+        false, 2
+    });
+    const std::string floor_label = (floor_cm_ <= 0)
+        ? "FLOOR: AUTO"
+        : ("FLOOR: " + std::to_string(floor_cm_) + " CM");
+    buttons_.push_back({
+        564, set_y, 250, 58, floor_label,
+        [this]() {
+            floor_cm_ = 0;
+            RebuildLayout();
+            layout_dirty_ = true;
+            if (cb_.on_change_floor_cm) cb_.on_change_floor_cm(floor_cm_);
+        },
+        false, 2
+    });
+    buttons_.push_back({
+        824, set_y, 64, 58, "-",
+        [this]() {
+            floor_cm_ = std::max(0, floor_cm_ - 5);
+            RebuildLayout();
+            layout_dirty_ = true;
+            if (cb_.on_change_floor_cm) cb_.on_change_floor_cm(floor_cm_);
+        },
+        false, 3
+    });
+    buttons_.push_back({
+        898, set_y, 64, 58, "+",
+        [this]() {
+            floor_cm_ = std::min(220, floor_cm_ + 5);
+            RebuildLayout();
+            layout_dirty_ = true;
+            if (cb_.on_change_floor_cm) cb_.on_change_floor_cm(floor_cm_);
+        },
+        false, 3
+    });
+    buttons_.push_back({
+        978, set_y, 230, 58, "SPEED TEST",
+        [this]() {
+            std::string target = last_host_ip_;
+            if (target.empty() && !hosts_.empty()) target = hosts_.front().ip;
+            if (target.empty()) {
+                SetStatus("ENTER OR DISCOVER A PC HOST FIRST", true);
+                return;
+            }
+            speed_test_host_ = target;
+            speed_test_stats_ = SpeedTestWorker::Stats{};
+            speed_test_stats_.ui_active = true;
+            speed_test_stats_.running = true;
+            view_mode_ = ViewMode::SpeedTest;
+            RebuildLayout();
+            layout_dirty_ = true;
+            if (cb_.on_start_speed_test) cb_.on_start_speed_test(target);
+        },
+        false, 2
+    });
+
+    // Bottom action bar (y = 668, h = 72)
     const int bar_y = 668;
     buttons_.push_back({
         72, bar_y, 330, 72,
@@ -212,28 +514,25 @@ void LinuxLobbyUi::RebuildLayout() {
         [this]() {
             disable_animation_ = !disable_animation_;
             RebuildLayout();
-            dirty_ = true;
+            layout_dirty_ = true;
             if (cb_.on_toggle_animation) cb_.on_toggle_animation(disable_animation_);
         },
-        false
+        false, 3
     });
     buttons_.push_back({
-        422, bar_y, 240, 72,
-        "RECENTER",
+        422, bar_y, 240, 72, "RECENTER",
         [this]() { if (cb_.on_recenter) cb_.on_recenter(); },
-        false
+        false, 3
     });
     buttons_.push_back({
-        682, bar_y, 280, 72,
-        "EXPORT LOG",
+        682, bar_y, 280, 72, "EXPORT LOG",
         [this]() { if (cb_.on_export_log) cb_.on_export_log(); },
-        false
+        false, 3
     });
     buttons_.push_back({
-        982, bar_y, 226, 72,
-        "QUIT",
+        982, bar_y, 226, 72, "QUIT",
         [this]() { if (cb_.on_quit) cb_.on_quit(); },
-        false
+        false, 3
     });
 }
 
@@ -281,50 +580,130 @@ void LinuxLobbyUi::DrawText(int x, int y, const std::string& text, int scale, ui
     }
 }
 
-bool LinuxLobbyUi::RenderIfDirty() {
-    if (!dirty_) return false;
-    dirty_ = false;
+void LinuxLobbyUi::RestoreCursorFromBase() {
+    if (drawn_cursor_x_ < 0 || drawn_cursor_y_ < 0) return;
+    const int x0 = std::max(0, drawn_cursor_x_ - 6);
+    const int y0 = std::max(0, drawn_cursor_y_ - 6);
+    const int x1 = std::min<int>(kWidth, drawn_cursor_x_ + 6);
+    const int y1 = std::min<int>(kHeight, drawn_cursor_y_ + 6);
+    if (x1 <= x0 || y1 <= y0) return;
+    const size_t span_bytes = static_cast<size_t>(x1 - x0) * 4;
+    for (int py = y0; py < y1; ++py) {
+        const size_t off = (static_cast<size_t>(py) * kWidth + x0) * 4;
+        std::memcpy(pixels_.data() + off, base_pixels_.data() + off, span_bytes);
+    }
+}
 
-    // Background + outer frame
-    FillRect(0, 0, kWidth, kHeight, kBgColor);
-    StrokeRect(16, 16, kWidth - 32, kHeight - 32, 3, kBorderColor);
-
-    // Header
-    DrawText(72, 54, "PYROLINKVR  //  STEAM FRAME NATIVE", 4, kAccentTextColor);
-    DrawText(72, 102, "VERSION " + version_ + "   (LINUX ARM64)", 2, kMutedTextColor);
-    FillRect(72, 136, kWidth - 144, 2, kBorderColor);
-
-    // Section title
-    if (hosts_.empty() && last_host_ip_.empty()) {
-        FillRect(72, 190, 1136, 140, kCardColor);
-        StrokeRect(72, 190, 1136, 140, 2, kBorderColor);
-        DrawText(104, 232, "SCANNING LAN FOR PYROLINKVR PC STREAMER...", 3, kTextColor);
-        DrawText(104, 276, "START PYROLINKVR ON YOUR WINDOWS PC ON THE SAME NETWORK", 2, kMutedTextColor);
+void LinuxLobbyUi::StampCursor(int x, int y) {
+    if (x >= 0 && y >= 0) {
+        FillRect(x - 6, y - 6, 12, 12, kTextColor);
+        drawn_cursor_x_ = x;
+        drawn_cursor_y_ = y;
     } else {
-        DrawText(72, 156, "AVAILABLE PCS:", 2, kMutedTextColor);
+        drawn_cursor_x_ = -1;
+        drawn_cursor_y_ = -1;
+    }
+}
+
+bool LinuxLobbyUi::RenderIfDirty() {
+    if (!layout_dirty_ && !cursor_dirty_) return false;
+
+    if (layout_dirty_) {
+        layout_dirty_ = false;
+        cursor_dirty_ = false;
+
+        // Background + outer frame
+        FillRect(0, 0, kWidth, kHeight, kBgColor);
+        StrokeRect(16, 16, kWidth - 32, kHeight - 32, 3, kBorderColor);
+
+        // Header
+        DrawText(72, 54, "PYROLINKVR  //  STEAM FRAME NATIVE", 4, kAccentTextColor);
+        DrawText(72, 102, "VERSION " + version_ + "   (LINUX ARM64)", 2, kMutedTextColor);
+        FillRect(72, 136, kWidth - 144, 2, kBorderColor);
+
+        if (view_mode_ == ViewMode::Main) {
+            if (hosts_.empty() && last_host_ip_.empty()) {
+                FillRect(72, 180, 1136, 140, kCardColor);
+                StrokeRect(72, 180, 1136, 140, 2, kBorderColor);
+                DrawText(104, 222, "SCANNING LAN FOR PYROLINKVR PC STREAMER...", 3, kTextColor);
+                DrawText(104, 266, "START PYROLINKVR ON YOUR WINDOWS PC OR USE MANUAL IP BELOW", 2, kMutedTextColor);
+            } else {
+                DrawText(72, 152, "AVAILABLE PCS:", 2, kMutedTextColor);
+            }
+        } else if (view_mode_ == ViewMode::ManualIp) {
+            DrawText(72, 152, "MANUAL PC IPV4 ADDRESS:", 2, kMutedTextColor);
+            FillRect(72, 180, 1136, 72, kCardColor);
+            StrokeRect(72, 180, 1136, 72, 2, kAccentTextColor);
+            DrawText(104, 202, ip_draft_ + "_", 4, kTextColor);
+        } else if (view_mode_ == ViewMode::SpeedTest) {
+            FillRect(72, 180, 1136, 360, kCardColor);
+            StrokeRect(72, 180, 1136, 360, 2, kBorderColor);
+            DrawText(104, 208, "DOWNLOAD SPEED TEST  //  " + speed_test_host_, 3, kAccentTextColor);
+
+            char line1[128];
+            std::snprintf(line1, sizeof(line1), "CURRENT: %.0f MBPS    PEAK CLEAN: %.0f MBPS",
+                          speed_test_stats_.current_mbps, speed_test_stats_.peak_clean_mbps);
+            DrawText(104, 272, line1, 3, kTextColor);
+
+            char line2[128];
+            std::snprintf(line2, sizeof(line2), "LOSS: %.2f%%    JITTER: %.2f MS",
+                          speed_test_stats_.loss_pct, speed_test_stats_.jitter_ms);
+            DrawText(104, 330, line2, 3, kMutedTextColor);
+
+            if (!speed_test_stats_.error.empty()) {
+                DrawText(104, 384, "ERROR: " + speed_test_stats_.error, 2, kErrorTextColor);
+            } else {
+                DrawText(104, 384,
+                         speed_test_stats_.completed ? "COMPLETE" : "MEASURING LINK THROUGHPUT...",
+                         2, kMutedTextColor);
+            }
+
+            // Progress bar
+            FillRect(104, 430, 1072, 28, kProgressTrackColor);
+            StrokeRect(104, 430, 1072, 28, 2, kBorderColor);
+            const float prog = std::clamp(speed_test_stats_.progress, 0.0f, 1.0f);
+            const int fill_w = static_cast<int>(std::lround(prog * 1068.0f));
+            if (fill_w > 0) {
+                FillRect(106, 432, fill_w, 24, kProgressFillColor);
+            }
+        } else if (view_mode_ == ViewMode::Pairing) {
+            FillRect(160, 210, 960, 320, kCardColor);
+            StrokeRect(160, 210, 960, 320, 3, kAccentTextColor);
+            DrawText(220, 252, "ACCEPT PAIRING ON YOUR PC", 4, kAccentTextColor);
+            DrawText(220, 316, "HOST: " + pairing_host_, 3, kTextColor);
+            DrawText(220, 368, "CLICK APPROVE IN THE PYROLINKVR WINDOW ON YOUR PC", 2, kMutedTextColor);
+        }
+
+        // Buttons
+        for (size_t i = 0; i < buttons_.size(); ++i) {
+            const auto& b = buttons_[i];
+            const bool hovered = (static_cast<int>(i) == hovered_btn_);
+            const uint32_t fill = b.primary
+                ? (hovered ? kPrimaryHoverColor : kPrimaryColor)
+                : (hovered ? kBtnHoverColor : kBtnColor);
+            FillRect(b.x, b.y, b.w, b.h, fill);
+            StrokeRect(b.x, b.y, b.w, b.h, hovered ? 3 : 2, hovered ? kTextColor : kBorderColor);
+            const int text_y = b.y + std::max(8, (b.h - 7 * b.text_scale) / 2);
+            DrawText(b.x + 20, text_y, b.label, b.text_scale, kTextColor);
+        }
+
+        // Status banner (Main and ManualIp)
+        if (view_mode_ == ViewMode::Main || view_mode_ == ViewMode::ManualIp) {
+            FillRect(72, 574, 1136, 68, kCardColor);
+            StrokeRect(72, 574, 1136, 68, 2, status_is_error_ ? kErrorTextColor : kBorderColor);
+            DrawText(96, 598, status_, 2, status_is_error_ ? kErrorTextColor : kTextColor);
+        }
+
+        // Snapshot cursor-free base framebuffer before stamping the cursor dot
+        std::memcpy(base_pixels_.data(), pixels_.data(), pixels_.size());
+        StampCursor(hover_x_, hover_y_);
+        return true;
     }
 
-    // Buttons
-    for (const auto& b : buttons_) {
-        const bool hovered =
-            (hover_x_ >= b.x && hover_x_ <= b.x + b.w && hover_y_ >= b.y && hover_y_ <= b.y + b.h);
-        const uint32_t fill = b.primary
-            ? (hovered ? kPrimaryHoverColor : kPrimaryColor)
-            : (hovered ? kBtnHoverColor : kBtnColor);
-        FillRect(b.x, b.y, b.w, b.h, fill);
-        StrokeRect(b.x, b.y, b.w, b.h, hovered ? 3 : 2, hovered ? kTextColor : kBorderColor);
-        DrawText(b.x + 24, b.y + 24, b.label, 3, kTextColor);
-    }
-
-    // Status banner
-    FillRect(72, 574, 1136, 68, kCardColor);
-    StrokeRect(72, 574, 1136, 68, 2, status_is_error_ ? kErrorTextColor : kBorderColor);
-    DrawText(96, 598, status_, 2, status_is_error_ ? kErrorTextColor : kTextColor);
-
-    // Hover cursor dot
-    if (hover_x_ >= 0 && hover_y_ >= 0) {
-        FillRect(hover_x_ - 6, hover_y_ - 6, 12, 12, kTextColor);
-    }
+    // Fast path: only the cursor moved without changing hovered button
+    cursor_dirty_ = false;
+    RestoreCursorFromBase();
+    StampCursor(hover_x_, hover_y_);
     return true;
 }
 

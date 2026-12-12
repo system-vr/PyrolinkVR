@@ -249,6 +249,16 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
                     tracker_caps_.has_android_face = true;
                 } else if (strcmp(props[i].extensionName, XR_HTC_FACIAL_TRACKING_EXTENSION_NAME) == 0) {
                     tracker_caps_.has_htc_facial = true;
+                } else if (strcmp(props[i].extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0) {
+                    tracker_caps_.has_hand_tracking = true;
+#ifdef XR_EXT_hand_tracking_data_source
+                } else if (strcmp(props[i].extensionName, XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME) == 0) {
+                    tracker_caps_.has_hand_data_source = true;
+#endif
+#ifdef XR_META_simultaneous_hands_and_controllers
+                } else if (strcmp(props[i].extensionName, XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME) == 0) {
+                    tracker_caps_.has_simultaneous_hands = true;
+#endif
                 }
             }
         }
@@ -307,6 +317,15 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
     else if (tracker_caps_.has_fb_face1) extensions.push_back(XR_FB_FACE_TRACKING_EXTENSION_NAME);
     if (tracker_caps_.has_android_face) extensions.push_back(XR_ANDROID_FACE_TRACKING_EXTENSION_NAME);
     if (tracker_caps_.has_htc_facial) extensions.push_back(XR_HTC_FACIAL_TRACKING_EXTENSION_NAME);
+    if (tracker_caps_.has_hand_tracking) extensions.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+#ifdef XR_EXT_hand_tracking_data_source
+    if (tracker_caps_.has_hand_tracking && tracker_caps_.has_hand_data_source)
+        extensions.push_back(XR_EXT_HAND_TRACKING_DATA_SOURCE_EXTENSION_NAME);
+#endif
+#ifdef XR_META_simultaneous_hands_and_controllers
+    if (tracker_caps_.has_hand_tracking && tracker_caps_.has_simultaneous_hands)
+        extensions.push_back(XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME);
+#endif
 
     XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};
 #ifdef __ANDROID__
@@ -361,6 +380,11 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
     XrSystemFaceTrackingPropertiesFB fb_face1_props{XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES_FB};
     XrSystemFaceTrackingPropertiesANDROID android_face_props{XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES_ANDROID};
     XrSystemFacialTrackingPropertiesHTC htc_facial_props{XR_TYPE_SYSTEM_FACIAL_TRACKING_PROPERTIES_HTC};
+    XrSystemHandTrackingPropertiesEXT hand_props{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+#ifdef XR_META_simultaneous_hands_and_controllers
+    XrSystemSimultaneousHandsAndControllersPropertiesMETA sim_hands_props{
+        XR_TYPE_SYSTEM_SIMULTANEOUS_HANDS_AND_CONTROLLERS_PROPERTIES_META};
+#endif
 
     XrSystemProperties sys_props{XR_TYPE_SYSTEM_PROPERTIES};
     void** next_tail = &sys_props.next;
@@ -373,6 +397,10 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
     XrSystemSpaceWarpPropertiesFB sw_props{XR_TYPE_SYSTEM_SPACE_WARP_PROPERTIES_FB};
     if (has_fb_space_warp_) chain_prop(sw_props);
     if (tracker_caps_.has_htc_facial) chain_prop(htc_facial_props);
+    if (tracker_caps_.has_hand_tracking) chain_prop(hand_props);
+#ifdef XR_META_simultaneous_hands_and_controllers
+    if (tracker_caps_.has_hand_tracking && tracker_caps_.has_simultaneous_hands) chain_prop(sim_hands_props);
+#endif
 
     if (xrGetSystemProperties(instance_, system_id_, &sys_props) == XR_SUCCESS) {
         if (has_fb_space_warp_) {
@@ -415,6 +443,18 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
                 CLOG("XR_HTC_facial_tracking supported (eye=%d lip=%d)",
                      (int)tracker_caps_.supports_htc_eye, (int)tracker_caps_.supports_htc_lip);
             }
+        }
+        if (tracker_caps_.has_hand_tracking && hand_props.supportsHandTracking == XR_TRUE) {
+            tracker_caps_.supports_hand_tracking = true;
+#ifdef XR_META_simultaneous_hands_and_controllers
+            if (tracker_caps_.has_simultaneous_hands &&
+                sim_hands_props.supportsSimultaneousHandsAndControllers == XR_TRUE) {
+                tracker_caps_.supports_simultaneous_hands = true;
+            }
+#endif
+            CLOG("XR_EXT_hand_tracking supported (data_source=%d simultaneous=%d)",
+                 (int)tracker_caps_.has_hand_data_source,
+                 (int)tracker_caps_.supports_simultaneous_hands);
         }
     }
     traits_ = ReadLocalDeviceTraits(inst_props.runtimeName, sys_props.systemName);
@@ -1207,7 +1247,10 @@ bool XrSessionManager::CreateSwapchains(std::string& error) {
     // Create dedicated high-res focus swapchains for two-layer OpenXR foveated presentation
     // (1:1 focus pixels warped directly to panel without peripheral-swapchain downscaling).
     focus_layer_supported_ = false;
-    if (max_layer_count_ >= 2 && eye_count_ > 0) {
+    if (!traits_.allow_focus_layer) {
+        CLOG("focus layer disabled by device traits (family=%s); using single-layer presentation",
+             traits_.controller_family.c_str());
+    } else if (max_layer_count_ >= 2 && eye_count_ > 0) {
         bool all_focus_ok = true;
         for (uint32_t i = 0; i < eye_count_; i++) {
             XrEye& fe = focus_eyes_[i];
@@ -1718,6 +1761,8 @@ void XrSessionManager::ReadHands() {
                 floor_height_offset(), have_gaze, gaze_pose, face_eye_);
     trackers_.Sample(view_space_, frame_state_.predictedDisplayTime,
                      have_gaze, gaze_pose, face_eye_);
+    has_hand_tracking_packet_ = trackers_.SampleHands(
+        reference_space_, frame_state_.predictedDisplayTime, floor_height_offset(), hand_tracking_packet_);
 }
 
 bool XrSessionManager::AcquireEye(uint32_t eye, uint32_t& image_index) {

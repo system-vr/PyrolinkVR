@@ -347,6 +347,27 @@
                 <TextBlock Classes="FieldLabel" Text="Headset Mic Sink" />
                 <ComboBox x:Name="MicTargetCombo" Grid.Column="2" Classes="StretchCombo" />
               </Grid>
+              <Border Height="1" Background="#13293D" Margin="0,4,0,2" />
+              <TextBlock Classes="SectionTitle" Text="// CONTROLLER INPUT" Margin="0,0,0,2" />
+              <StackPanel x:Name="HapticsRow" Classes="SettingRow" Margin="0,2,0,0"
+                          ToolTip.Tip="Scales controller vibration strength (0% = Off, 100% = Default, 200% = Boost). Applies live.">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Haptics Strength" FontSize="12" Foreground="#DCE2EC" />
+                  <TextBlock x:Name="HapticsLabel" Grid.Column="1" Text="100%" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                </Grid>
+                <Slider x:Name="HapticsSlider" Minimum="0" Maximum="200" Value="100" TickFrequency="5" IsSnapToTickEnabled="True"
+                        ValueChanged="OnSliderChanged" />
+              </StackPanel>
+              <Grid x:Name="HandTrackingRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0" IsVisible="False"
+                    ToolTip.Tip="Off: disabled (zero overhead). Controller Fingers Only: finger curl while holding controllers. Hands + Controllers: bare-hand passthrough &amp; multimodal.">
+                <TextBlock Classes="FieldLabel" Text="Hand Tracking" />
+                <ComboBox x:Name="HandTrackingCombo" Grid.Column="2" Classes="StretchCombo"
+                          SelectedIndex="0" SelectionChanged="OnHandTrackingModeChanged">
+                  <ComboBoxItem Content="Off" />
+                  <ComboBoxItem Content="Controller Fingers Only" />
+                  <ComboBoxItem Content="Hands + Controllers (Auto)" />
+                </ComboBox>
+              </Grid>
             </StackPanel>
           </Border>
 

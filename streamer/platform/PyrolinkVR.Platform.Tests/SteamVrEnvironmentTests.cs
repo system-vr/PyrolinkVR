@@ -134,4 +134,22 @@ public class SteamVrEnvironmentTests
         Assert.Equal("/var/home/deck/.local/share/Steam", libs[0]);
         Assert.Equal("/run/media/mmcblk0p1/SteamLibrary", libs[1]);
     }
+
+    [Theory]
+    [InlineData(@"C:\Program Files\OpenXR-Toolkit\XR_APILAYER_NOVENDOR_toolkit.json", true)]
+    [InlineData(@"C:\Program Files\OpenXR-Quad-Views-Foveated\openxr-api-layer.json", true)]
+    [InlineData(@"C:\Program Files\Pimax\eye_trackers_layer.json", true)]
+    [InlineData(@"C:\Program Files\Steam\steamapps\common\SteamVR\steamvr_layer.json", false)]
+    [InlineData("", false)]
+    public void IsKnownConflictingOpenXrLayer_FlagsToolkitAndQuadViews(string manifestPath, bool expectedConflict)
+    {
+        Assert.Equal(expectedConflict, SteamVrEnvironment.IsKnownConflictingOpenXrLayer(manifestPath));
+    }
+
+    [Fact]
+    public void EnumerateEnabledOpenXrApiLayers_DoesNotThrow()
+    {
+        var layers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
+        Assert.NotNull(layers);
+    }
 }

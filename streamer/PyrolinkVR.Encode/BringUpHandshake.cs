@@ -482,6 +482,31 @@ public sealed class BringUpHandshakeHost : IDisposable
         private IPEndPoint? _lastAcceptedClient;
         private byte[]? _lastAcceptedKey;
         private long _lastAcceptedAtMs;
+        private readonly FramedTcpListener? _tcpListener;
+        private FramedTcpDatagramChannel? _pendingTcpChannel;
+        private readonly byte[] _tcpHandshakeBuf = new byte[4096];
+
+        /// <summary>True when the most recent accepted ClientHello arrived over the loopback USB TCP tunnel.</summary>
+        public bool LastHelloWasUsbTcp { get; private set; }
+
+        /// <summary>
+        /// Transfers ownership of the accepted USB TCP channel to <see cref="BringUpStreamer"/>.
+        /// Returns null when the last handshake arrived over UDP.
+        /// </summary>
+        public FramedTcpDatagramChannel? TakeUsbTcpChannel()
+        {
+            var ch = _pendingTcpChannel;
+            _pendingTcpChannel = null;
+            LastHelloWasUsbTcp = false;
+            return ch;
+        }
+
+        private static FramedTcpListener? TryCreateTcpListener(int port)
+        {
+            if (port <= 0) return null;
+            try { return new FramedTcpListener(port); }
+            catch { return null; }
+        }
 
         private BringUpHandshakeHost(UdpClient socket, int port, X25519KeyPair ownKeys, int canvasWidth, int canvasHeight,
             byte layout, byte focusXPct, byte focusYPct, byte periphPct, byte focusMultPct, bool chroma444)
@@ -498,16 +523,56 @@ public sealed class BringUpHandshakeHost : IDisposable
             _focusMultPct = focusMultPct;
             _chroma444 = chroma444;
             _speedTestHost = new UdpSpeedTestHost(IsAuthorizedSpeedTestPeer);
+            _tcpListener = TryCreateTcpListener(port);
         }
 
         private bool IsAuthorizedSpeedTestPeer(IPAddress ip)
         {
             if (IPAddress.IsLoopback(ip)) return true;
+            if (_externalSpeedTestAuth is not null && _externalSpeedTestAuth(ip)) return true;
             if (_authorizedSpeedTestPeers.TryGetValue(ip, out var atMs))
             {
                 if (Environment.TickCount64 - atMs <= 300_000) return true;
                 _authorizedSpeedTestPeers.TryRemove(ip, out _);
             }
+            return false;
+        }
+
+        private Func<IPAddress, bool>? _externalSpeedTestAuth;
+        private Action<IPAddress>? _onAcceptedHello;
+
+        /// <summary>
+        /// Configures session-spanning speed-test peer authorization and accepted-hello recording
+        /// so paired headsets remain authorized across standby/reconnects and Wi-Fi/USB-Ethernet switches.
+        /// </summary>
+        public void SetSpeedTestAuthorization(Func<IPAddress, bool>? isAuthorizedPeer, Action<IPAddress>? onAcceptedHello)
+        {
+            _externalSpeedTestAuth = isAuthorizedPeer;
+            _onAcceptedHello = onAcceptedHello;
+        }
+
+        public static bool IsPrivateOrLinkLocalLan(IPAddress address)
+        {
+            if (address.IsIPv4MappedToIPv6)
+                address = address.MapToIPv4();
+
+            if (IPAddress.IsLoopback(address))
+                return true;
+
+            if (address.AddressFamily == AddressFamily.InterNetwork)
+            {
+                byte[] b = address.GetAddressBytes();
+                return b[0] == 10
+                    || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+                    || (b[0] == 192 && b[1] == 168)
+                    || (b[0] == 169 && b[1] == 254);
+            }
+
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                return address.IsIPv6LinkLocal || (address.GetAddressBytes()[0] & 0xFE) == 0xFC;
+            }
+
             return false;
         }
 
@@ -759,39 +824,95 @@ public sealed class BringUpHandshakeHost : IDisposable
         optics = null;
         device = null;
         identity = null;
-        if (_disposed || !_socket.Client.Poll(0, SelectMode.SelectRead))
+        if (_disposed)
             return false;
 
-        IPEndPoint remote = new(IPAddress.Any, 0);
-        byte[] datagram;
-        try
+        if (_socket.Client.Poll(0, SelectMode.SelectRead))
         {
-            datagram = _socket.Receive(ref remote);
-        }
-        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
-        {
-            return false;
-        }
-        if (_speedTestHost.TryHandlePacket(datagram, remote))
-            return false;
-        if (TryHandleClientLogChunk(datagram, remote))
-            return false;
-        if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
-                out _, out _, out _, out _, out _, out optics, out device, out identity))
-            return false;
-        if (role != BringUpHandshake.RoleClientHello)
-            return false;
-        if (IsDuplicateHello(remote, publicKey))
-            return false;
+            IPEndPoint remote = new(IPAddress.Any, 0);
+            byte[] datagram;
+            try
+            {
+                datagram = _socket.Receive(ref remote);
+            }
+            catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionReset)
+            {
+                return false;
+            }
+            if (_speedTestHost.TryHandlePacket(datagram, remote))
+                return false;
+            if (TryHandleClientLogChunk(datagram, remote))
+                return false;
+            if (!BringUpHandshake.TryRead(datagram, out var role, out var publicKey, out var reqW, out var reqH, out _,
+                    out _, out _, out _, out _, out _, out optics, out device, out identity))
+                return false;
+            if (role != BringUpHandshake.RoleClientHello)
+                return false;
+            if (IsDuplicateHello(remote, publicKey))
+                return false;
 
-        _speedTestHost.StopActive();
-        LastClientSupportsMaxPayload = datagram.Length >= BringUpHandshake.FullMtuProbeUdpPayloadSize;
-        RememberAcceptedHello(remote, publicKey);
-        client = remote;
-        clientPublicKey = publicKey;
-        reqWidth = reqW;
-        reqHeight = reqH;
-        return true;
+            _speedTestHost.StopActive();
+            LastHelloWasUsbTcp = false;
+            LastClientSupportsMaxPayload = datagram.Length >= BringUpHandshake.FullMtuProbeUdpPayloadSize;
+            RememberAcceptedHello(remote, publicKey);
+            client = remote;
+            clientPublicKey = publicKey;
+            reqWidth = reqW;
+            reqHeight = reqH;
+            return true;
+        }
+
+        // Poll loopback TCP listener for direct USB 3 (adb reverse) connections.
+        if (_tcpListener is not null && _tcpListener.TryAccept(out var accepted) && accepted is not null)
+        {
+            _pendingTcpChannel?.Dispose();
+            _pendingTcpChannel = accepted;
+        }
+
+        if (_pendingTcpChannel is not null)
+        {
+            int n = _pendingTcpChannel.TryReceiveDatagram(_tcpHandshakeBuf, timeoutMs: 0);
+            if (n < 0)
+            {
+                _pendingTcpChannel.Dispose();
+                _pendingTcpChannel = null;
+                LastHelloWasUsbTcp = false;
+                return false;
+            }
+            if (n > 0)
+            {
+                if (UdpSpeedTestHost.IsStartPacket(_tcpHandshakeBuf.AsSpan(0, n)))
+                {
+                    var rawClient = _pendingTcpChannel.DetachTcpClient();
+                    var firstDatagram = _tcpHandshakeBuf.AsSpan(0, n).ToArray();
+                    _pendingTcpChannel.Dispose();
+                    _pendingTcpChannel = null;
+                    LastHelloWasUsbTcp = false;
+                    _ = _speedTestHost.HandleTcpSpeedTestAsync(rawClient, firstDatagram, CancellationToken.None);
+                    return false;
+                }
+
+                var remote = _pendingTcpChannel.RemoteEndPoint;
+                if (!BringUpHandshake.TryRead(_tcpHandshakeBuf.AsSpan(0, n), out var role, out var publicKey,
+                        out var reqW, out var reqH, out _, out _, out _, out _, out _, out _,
+                        out optics, out device, out identity))
+                    return false;
+                if (role != BringUpHandshake.RoleClientHello)
+                    return false;
+
+                _speedTestHost.StopActive();
+                LastHelloWasUsbTcp = true;
+                LastClientSupportsMaxPayload = true;
+                RememberAcceptedHello(remote, publicKey);
+                client = remote;
+                clientPublicKey = publicKey;
+                reqWidth = reqW;
+                reqHeight = reqH;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -813,6 +934,7 @@ public sealed class BringUpHandshakeHost : IDisposable
         _lastAcceptedAtMs = Environment.TickCount64;
         var ip = remote.Address.IsIPv4MappedToIPv6 ? remote.Address.MapToIPv4() : remote.Address;
         _authorizedSpeedTestPeers[ip] = _lastAcceptedAtMs;
+        _onAcceptedHello?.Invoke(ip);
     }
 
     /// <summary>Sends <see cref="BringUpHandshake.RoleHostReply"/> to <paramref name="remote"/>.</summary>
@@ -831,6 +953,12 @@ public sealed class BringUpHandshakeHost : IDisposable
         BringUpHandshake.Write(reply, BringUpHandshake.RoleHostReply, _ownKeys.PublicKey,
             canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct,
             chroma444, compositorFilter, clientLumaSharpen, smoothJitterBuffer);
+        if (LastHelloWasUsbTcp && _pendingTcpChannel is not null)
+        {
+            _pendingTcpChannel.EnqueueSend(reply, isVideo: false);
+            log?.Invoke($"viewer connected via USB ({remote})");
+            return;
+        }
         try
         {
             _socket.Send(reply, reply.Length, remote);
@@ -851,6 +979,11 @@ public sealed class BringUpHandshakeHost : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         var reply = new byte[BringUpHandshake.Size];
         BringUpHandshake.Write(reply, BringUpHandshake.RolePairingPending, _ownKeys.PublicKey, 0, 0, BringUpHandshake.LayoutMono);
+        if (LastHelloWasUsbTcp && _pendingTcpChannel is not null)
+        {
+            _pendingTcpChannel.EnqueueSend(reply, isVideo: false);
+            return;
+        }
         try
         {
             _socket.Send(reply, reply.Length, remote);
@@ -864,6 +997,9 @@ public sealed class BringUpHandshakeHost : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _pendingTcpChannel?.Dispose();
+        _pendingTcpChannel = null;
+        _tcpListener?.Dispose();
         _speedTestHost.Dispose();
         _socket.Dispose();
     }

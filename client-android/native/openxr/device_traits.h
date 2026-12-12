@@ -20,6 +20,7 @@ struct DeviceTraits {
     bool allow_fdm_foveation = true;
     bool allow_space_warp = true;
     bool allow_meta_eye_tracked_foveation = true;
+    bool allow_focus_layer = true;
     bool prefer_ext_eye_gaze = false;
     bool prefer_valve_frame_controller = false;
     bool bind_simple_controller = true;

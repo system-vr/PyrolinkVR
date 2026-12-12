@@ -34,20 +34,54 @@ if [[ ${#MISSING[@]} -eq 0 ]]; then
     exit 0
 fi
 
-# 2. Strip slow third-party APT repos (keeps /etc/apt/sources.list on 22.04 and
-#    /etc/apt/sources.list.d/ubuntu.sources on 24.04).
+apt_update_fast() {
+    sudo apt-get update -qq \
+        -o Acquire::Languages=none \
+        -o Acquire::Retries=3 \
+        -o Acquire::http::Timeout=15 \
+        -o Acquire::https::Timeout=15
+}
+
+has_candidate() {
+    local cand
+    cand="$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ { print $2; exit }')"
+    [[ -n "${cand}" && "${cand}" != "(none)" ]]
+}
+
+# 2. Back up /etc/apt/sources.list.d and strip only non-Ubuntu third-party repos
+#    using a content-based check (resilient to runner image filename changes).
+BACKUP_DIR=""
+cleanup_backup() {
+    if [[ -n "${BACKUP_DIR}" && -d "${BACKUP_DIR}" ]]; then
+        rm -rf "${BACKUP_DIR}"
+    fi
+}
+trap cleanup_backup EXIT
+
 if [[ "${KEEP_THIRD_PARTY}" -eq 0 && -d /etc/apt/sources.list.d ]]; then
-    sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
-        ! -name 'ubuntu.sources' \
-        -delete
+    BACKUP_DIR="$(mktemp -d)"
+    cp -a /etc/apt/sources.list.d/. "${BACKUP_DIR}/"
+
+    for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+        [[ -e "$f" ]] || continue
+        if grep -Eiq '(archive|security|ports)\.ubuntu\.com' "$f"; then
+            continue
+        fi
+        sudo rm -f "$f"
+    done
 fi
 
-# 3. Refresh only Ubuntu archive indexes (no translations, short timeout, 3 retries).
-sudo apt-get update -qq \
-    -o Acquire::Languages=none \
-    -o Acquire::Retries=3 \
-    -o Acquire::http::Timeout=15 \
-    -o Acquire::https::Timeout=15
+# 3. Refresh Ubuntu archive indexes.
+apt_update_fast
 
-# 4. Install only missing packages without bloated recommends.
+# 4. Fallback guard: if the first missing package has no install candidate (e.g. a
+#    future runner image uses a custom Ubuntu mirror URL), restore the backed-up
+#    sources and re-run apt-get update so CI never breaks.
+if [[ -n "${BACKUP_DIR}" ]] && ! has_candidate "${MISSING[0]}"; then
+    echo "ci-apt-install: no candidate for '${MISSING[0]}' after stripping third-party repos; restoring /etc/apt/sources.list.d" >&2
+    sudo cp -a "${BACKUP_DIR}/." /etc/apt/sources.list.d/
+    apt_update_fast
+fi
+
+# 5. Install only missing packages without bloated recommends.
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${MISSING[@]}"

@@ -1,5 +1,6 @@
 // GPU present path implementation. See presenter.h for the design rationale.
 #include "presenter.h"
+#include "clock.h"
 #include "log.h"
 
 #include <algorithm>
@@ -2569,16 +2570,27 @@ void Presenter::UpdateHudText(const char* text) {
 
 void Presenter::UpdateHud(const HudStats& s) {
     if (!hud_staging_mapped_) return;
-    WaitForHudStagingIdle();
-    auto* px = static_cast<uint32_t*>(hud_staging_mapped_);
 
-    // Record latest total latency sample into the 60-sample (15s @ 4 Hz) zero-alloc sparkline ring.
-    const float lat_sample = static_cast<float>(std::clamp(s.latency_ms, 0.0, 80.0));
+    // Always append latest latency sample into the 60-sample zero-alloc sparkline ring
+    // before throttling redraws so transient spikes are never missed.
+    const float lat_sample = static_cast<float>(std::clamp(s.latency_ms, 0.0, 200.0));
     hud_sparkline_[hud_sparkline_head_] = lat_sample;
     hud_sparkline_head_ = (hud_sparkline_head_ + 1) % kHudSparklineSamples;
     if (hud_sparkline_count_ < kHudSparklineSamples) {
         ++hud_sparkline_count_;
     }
+
+    // Throttle bitmap rasterization & Vulkan upload to 10 Hz (100 ms) so the HUD has
+    // negligible CPU/GPU overhead while profiling.
+    constexpr double kHudRedrawIntervalMs = 100.0;
+    const double now_ms = SteadyNowMs();
+    if (last_hud_upload_ms_ > 0.0 && (now_ms - last_hud_upload_ms_) < kHudRedrawIntervalMs) {
+        return;
+    }
+    last_hud_upload_ms_ = now_ms;
+
+    WaitForHudStagingIdle();
+    auto* px = static_cast<uint32_t*>(hud_staging_mapped_);
 
     // ABGR (0xAABBGGRR) matching VK_FORMAT_R8G8B8A8_UNORM on little-endian ARM64/x86_64.
     // Official PyrolinkVR palette tokens (matching App.axaml, MainWindow.axaml, VrLobbyUi.kt).
@@ -2607,11 +2619,6 @@ void Presenter::UpdateHud(const HudStats& s) {
     const int W = (int)kHudWidth;
     const int H = (int)kHudHeight;
     std::memset(px, 0, size_t(W) * size_t(H) * sizeof(uint32_t));
-
-    auto put_px = [&](int x, int y, uint32_t col) {
-        if (x < 0 || y < 0 || x >= W || y >= H) return;
-        px[(uint32_t)y * kHudWidth + (uint32_t)x] = col;
-    };
 
     auto fill_rect = [&](int x, int y, int w, int h, uint32_t col) {
         const int x0 = std::max(0, x);
@@ -2697,6 +2704,15 @@ void Presenter::UpdateHud(const HudStats& s) {
         return kGood;
     };
 
+    // Unified latency thresholds shared by the LATENCY card and the sparkline chart.
+    constexpr float kLatencyWarnMs  = 40.0f;
+    constexpr float kLatencyAlertMs = 55.0f;
+    auto latency_color = [&](float ms) -> uint32_t {
+        if (ms > kLatencyAlertMs) return kRoseAlert;
+        if (ms > kLatencyWarnMs)  return kAmberWarn;
+        return kCyanText;
+    };
+
     auto draw_chip = [&](int x, int y, int w, int h, const char* label, bool on, uint32_t active_col) {
         uint32_t bg = kOffChipBg;
         if (on) bg = (active_col == kMagentaAccent) ? kMagChipBg : kCyanChipBg;
@@ -2744,68 +2760,76 @@ void Presenter::UpdateHud(const HudStats& s) {
 
     // 3. Primary Metrics Row: 3 chamfered mini-cards (y = 62..162, h = 100, w = 236, gap = 14)
     const int tgt_fps = s.target_fps > 0 ? s.target_fps : 90;
+    const double target_hz = double(tgt_fps);
     const double fps_val = s.present_fps > 0.0 ? s.present_fps : s.stream_fps;
-    uint32_t fps_col = kCyanText;
-    if (fps_val < double(tgt_fps) - 15.0)      fps_col = kRoseAlert;
-    else if (fps_val < double(tgt_fps) - 5.0)  fps_col = kAmberWarn;
+    const uint32_t fps_col =
+        (fps_val < target_hz * 0.85) ? kRoseAlert :
+        (fps_val < target_hz * 0.96) ? kAmberWarn :
+                                       kCyanText;
 
     // Card 1: FRAME RATE (x = 16, cyan border)
     draw_chamfer_panel(16, 62, 236, 100, 10, kCardBg, kCardBg, kCyanBorderDim, 2);
     draw_text_raw(30, 74, "FRAME RATE", kTextMuted, 1);
-    snprintf(val, sizeof(val), "%.1f FPS", fps_val);
+    snprintf(val, sizeof(val), "%5.1f FPS", fps_val);
     draw_text_scaled(30, 94, val, fps_col, 3);
-    snprintf(sub, sizeof(sub), "TGT %dHz  REP %.0f%%", tgt_fps, s.repeat_percent);
+    snprintf(sub, sizeof(sub), "TGT %3dHz  REP %3.0f%%", tgt_fps, s.repeat_percent);
     draw_text_raw(30, 142, sub, s.repeat_percent > 5.0 ? kAmberWarn : kTextMuted, 1);
 
     // Card 2: BITRATE (x = 266, purple border)
     draw_chamfer_panel(266, 62, 236, 100, 10, kCardBg, kCardBg, kPurpleBorder, 2);
     draw_text_raw(280, 74, "BITRATE", kTextMuted, 1);
-    if (s.has_pc_stats && s.bitrate_mbps > 0.0) snprintf(val, sizeof(val), "%.0f Mbps", s.bitrate_mbps);
-    else snprintf(val, sizeof(val), "-- Mbps");
+    if (s.has_pc_stats && s.bitrate_mbps > 0.0) snprintf(val, sizeof(val), "%4.0f Mbps", s.bitrate_mbps);
+    else snprintf(val, sizeof(val), "  -- Mbps");
     draw_text_scaled(280, 94, val, kMagentaText, 3);
     if (s.has_pc_stats && s.motion_abr) {
-        snprintf(sub, sizeof(sub), "M-ABR %d%%  %s", s.motion_pct, s.chroma_444 ? "4:4:4" : "4:2:0");
+        snprintf(sub, sizeof(sub), "M-ABR %3d%%  %s", s.motion_pct, s.chroma_444 ? "4:4:4" : "4:2:0");
     } else {
-        snprintf(sub, sizeof(sub), "M-ABR OFF  %s", s.chroma_444 ? "4:4:4" : "4:2:0");
+        snprintf(sub, sizeof(sub), "M-ABR OFF   %s", s.chroma_444 ? "4:4:4" : "4:2:0");
     }
     draw_text_raw(280, 142, sub, kTextMuted, 1);
 
     // Card 3: LATENCY (x = 516, cyan border)
     draw_chamfer_panel(516, 62, 236, 100, 10, kCardBg, kCardBg, kCyanBorderDim, 2);
     draw_text_raw(530, 74, "LATENCY", kTextMuted, 1);
-    uint32_t lat_col = kTextPrimary;
-    if (s.latency_ms > 55.0)      lat_col = kRoseAlert;
-    else if (s.latency_ms > 34.0) lat_col = kAmberWarn;
-    if (s.latency_ms > 0.0) snprintf(val, sizeof(val), "%.1f ms", s.latency_ms);
-    else snprintf(val, sizeof(val), "-- ms");
+    const uint32_t lat_col = (s.latency_ms > 0.0) ? latency_color(static_cast<float>(s.latency_ms)) : kTextPrimary;
+    if (s.latency_ms > 0.0) snprintf(val, sizeof(val), "%5.1f ms", s.latency_ms);
+    else snprintf(val, sizeof(val), "   -- ms");
     draw_text_scaled(530, 94, val, lat_col, 3);
-    snprintf(sub, sizeof(sub), "ENC %.1f  NET %.1f  DEC %.1f", s.encoding_ms, s.networking_ms, s.decoding_ms);
+    snprintf(sub, sizeof(sub), "ENC %4.1f NET %4.1f DEC %4.1f", s.encoding_ms, s.networking_ms, s.decoding_ms);
     draw_text_raw(530, 142, sub, kTextMuted, 1);
 
     // 4. Bottom Row (y = 174..304, h = 130): Left Breakdown Card + Right 60-Sample Sparkline
     draw_chamfer_panel(16, 174, 360, 130, 10, kCardBg, kCardBg, kPurpleBorder, 2);
-    draw_text_raw(30, 185, "PIPELINE BREAKDOWN", kCyanText, 1);
+    draw_text_raw(30, 183, "PIPELINE BREAKDOWN", kCyanText, 1);
 
     auto draw_mini_stage = [&](int row_y, const char* name, double ms, bool valid,
                                double max_ms, double warn_ms, double bad_ms, uint32_t bar_col) {
-        draw_text_raw(30, row_y + 2, name, kTextMuted, 1);
+        draw_text_raw(30, row_y + 1, name, kTextMuted, 1);
         const int bx = 76;
         const int bw = 200;
-        fill_rect(bx, row_y + 1, bw, 9, kOffSeg);
+        fill_rect(bx, row_y, bw, 8, kOffSeg);
         if (valid && ms > 0.0) {
             const int fill_w = std::clamp((int)std::lround(ms / max_ms * bw), 2, bw);
             const uint32_t sc = (ms > bad_ms) ? kRoseAlert : ((ms > warn_ms) ? kAmberWarn : bar_col);
-            fill_rect(bx, row_y + 1, fill_w, 9, sc);
+            fill_rect(bx, row_y, fill_w, 8, sc);
         }
-        if (valid) snprintf(val, sizeof(val), "%.1fms", ms);
-        else snprintf(val, sizeof(val), "--");
-        draw_right(362, row_y + 2, val, valid ? pick_ms_color(ms, warn_ms, bad_ms) : kTextMuted, 1);
+        if (valid) snprintf(val, sizeof(val), "%5.1fms", ms);
+        else snprintf(val, sizeof(val), "     --");
+        draw_right(362, row_y + 1, val, valid ? pick_ms_color(ms, warn_ms, bad_ms) : kTextMuted, 1);
     };
 
-    draw_mini_stage(200, "GAME", s.game_ms,       s.has_pc_stats,        16.0, 8.0, 14.0, kGood);
-    draw_mini_stage(216, "ENC",  s.encoding_ms,   s.has_pc_stats,        12.0, 6.0, 11.0, kCyanText);
-    draw_mini_stage(232, "NET",  s.networking_ms, s.networking_ms > 0.0, 12.0, 5.0, 10.0, kMagentaAccent);
-    draw_mini_stage(248, "DEC",  s.decoding_ms,   true,                  10.0, 5.0,  9.0, kCyanText);
+    const double frame_period_ms = (target_hz > 0.0) ? (1000.0 / target_hz) : 11.11;
+    const double stages_sum_ms = s.game_ms + s.encoding_ms + s.networking_ms + s.decoding_ms;
+    const double wait_ms = std::max(0.0, s.latency_ms - stages_sum_ms);
+    const bool wait_valid = s.latency_ms > 0.0 && s.has_pc_stats;
+
+    draw_mini_stage(195, "GAME", s.game_ms,       s.has_pc_stats,        16.0, 8.0, 14.0, kGood);
+    draw_mini_stage(209, "ENC",  s.encoding_ms,   s.has_pc_stats,        12.0, 6.0, 11.0, kCyanText);
+    draw_mini_stage(223, "NET",  s.networking_ms, s.networking_ms > 0.0, 12.0, 5.0, 10.0, kMagentaAccent);
+    draw_mini_stage(237, "DEC",  s.decoding_ms,   true,                  10.0, 5.0,  9.0, kCyanText);
+    draw_mini_stage(251, "WAIT", wait_ms,         wait_valid,
+                    std::max(16.0, frame_period_ms * 2.0),
+                    frame_period_ms * 1.5, frame_period_ms * 2.2, kTextMuted);
 
     // Motion Reprojection & Drops summary line
     const char* reproj_str = "OFF";
@@ -2823,9 +2847,9 @@ void Presenter::UpdateHud(const HudStats& s) {
         reproj_col = kMagentaText;
     }
     snprintf(val, sizeof(val), "MOTION REPROJ: %s", reproj_str);
-    draw_text_raw(30, 268, val, reproj_col, 1);
+    draw_text_raw(30, 270, val, reproj_col, 1);
     snprintf(val, sizeof(val), "DROPS: %llu", (unsigned long long)s.frames_dropped);
-    draw_right(362, 268, val, s.frames_dropped > 0 ? kRoseAlert : kGood, 1);
+    draw_right(362, 270, val, s.frames_dropped > 0 ? kRoseAlert : kGood, 1);
 
     // GPU & Version footer
     const char* gpu_short = s.gpu_name;
@@ -2843,26 +2867,49 @@ void Presenter::UpdateHud(const HudStats& s) {
     constexpr int kSw = 362;
     constexpr int kSh = 130;
     draw_chamfer_panel(kSx, kSy, kSw, kSh, 10, kInsetBg, kInsetBg, kCyanBorderDim, 2);
-    draw_text_raw(kSx + 14, kSy + 11, "LATENCY HISTORY (15s)", kCyanText, 1);
+    draw_text_raw(kSx + 14, kSy + 11, "LATENCY HISTORY", kCyanText, 1);
 
-    const float budget_ms = 35.0f;
-    const float max_graph_ms = 65.0f;
-    snprintf(val, sizeof(val), "BUDGET %.0fms", budget_ms);
+    // Compute P95 / MAX over active ring and auto-scale Y-axis ceiling (min 40 ms, rounded to 10 ms).
+    float sample_max = 0.0f;
+    float sorted[kHudSparklineSamples];
+    size_t sample_count = 0;
+    if (hud_sparkline_count_ > 0) {
+        const size_t start_idx = (hud_sparkline_head_ + kHudSparklineSamples - hud_sparkline_count_) % kHudSparklineSamples;
+        for (size_t i = 0; i < hud_sparkline_count_; ++i) {
+            const float v = hud_sparkline_[(start_idx + i) % kHudSparklineSamples];
+            if (v > 0.0f) {
+                sorted[sample_count++] = v;
+                if (v > sample_max) sample_max = v;
+            }
+        }
+    }
+    float sample_p95 = 0.0f;
+    if (sample_count > 0) {
+        std::sort(sorted, sorted + sample_count);
+        const size_t idx = std::min(sample_count - 1, static_cast<size_t>(sample_count * 0.95f));
+        sample_p95 = sorted[idx];
+    }
+
+    const float target_ceil = std::max(40.0f, std::ceil(sample_max / 10.0f) * 10.0f);
+    if (target_ceil > hud_sparkline_ceil_ms_) {
+        hud_sparkline_ceil_ms_ = target_ceil; // Snap up immediately so spikes never clip
+    } else {
+        hud_sparkline_ceil_ms_ += (target_ceil - hud_sparkline_ceil_ms_) * 0.08f;
+    }
+    const float chart_max_ms = std::max(40.0f, hud_sparkline_ceil_ms_);
+
+    snprintf(val, sizeof(val), "P95 %4.1f  MAX %4.1f", sample_p95, sample_max);
     draw_right(kSx + kSw - 14, kSy + 11, val, kTextMuted, 1);
 
     const int gx = kSx + 12;
     const int gy = kSy + 26;
-    const int gw = kSw - 24;
+    const int gw = kSw - 52; // Leave room on right edge for Y-axis ceiling/floor labels
     const int gh = kSh - 38;
 
-    // Subtle dashed horizontal budget reference line
-    const float budget_norm = std::clamp(budget_ms / max_graph_ms, 0.0f, 1.0f);
-    const int budget_y = gy + gh - 1 - static_cast<int>(budget_norm * (gh - 1));
-    for (int x = gx; x < gx + gw; x += 6) {
-        put_px(x, budget_y, kTextMuted);
-        put_px(x + 1, budget_y, kTextMuted);
-        put_px(x + 2, budget_y, kTextMuted);
-    }
+    // Right-edge Y-axis ceiling and floor labels
+    snprintf(val, sizeof(val), "%3.0fms", chart_max_ms);
+    draw_right(kSx + kSw - 10, gy, val, kTextMuted, 1);
+    draw_right(kSx + kSw - 10, gy + gh - 7, "0ms", kTextMuted, 1);
 
     if (hud_sparkline_count_ > 0) {
         const int bar_step = std::max(2, gw / (int)kHudSparklineSamples);
@@ -2870,14 +2917,11 @@ void Presenter::UpdateHud(const HudStats& s) {
         const size_t start_idx = (hud_sparkline_head_ + kHudSparklineSamples - hud_sparkline_count_) % kHudSparklineSamples;
         for (size_t i = 0; i < hud_sparkline_count_; ++i) {
             const float sample = hud_sparkline_[(start_idx + i) % kHudSparklineSamples];
-            const float norm = std::clamp(sample / max_graph_ms, 0.0f, 1.0f);
+            const float norm = std::clamp(sample / chart_max_ms, 0.0f, 1.0f);
             const int bar_h = std::max(2, static_cast<int>(norm * gh));
             const int bx = gx + static_cast<int>(i) * bar_step;
             const int by = gy + gh - bar_h;
-            uint32_t bar_col = kCyanText;
-            if (sample > 55.0f)      bar_col = kRoseAlert;
-            else if (sample > 35.0f) bar_col = kAmberWarn;
-            fill_rect(bx, by, bar_w, bar_h, bar_col);
+            fill_rect(bx, by, bar_w, bar_h, latency_color(sample));
         }
     }
 

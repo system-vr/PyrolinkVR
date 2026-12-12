@@ -48,7 +48,7 @@ public class ProbeActivity extends Activity {
     public native static String nativeDecode(int width, int height, int frames, int mbps, int skip, int clearFirst, int decodeMode);
     public native static String nativeQuadDecode(int frames, int totalMbps, int borrowedCmd, int focusW, int focusH, int prec, int periphW, int periphH);
     // Banded encode/decode correctness check (grey-bar regression). packedMode: 0 = plain
-    // CDF 5/3, 1 = Decoder V2 unpacked, 2 = Decoder V2 quad-packed.
+    // CDF 5/3, 1 = wavelet-profile unpacked, 2 = wavelet-profile quad-packed.
     public native static String nativeBandProbe(int width, int height, int mbps, int packedMode);
     public native static String nativeNetwork(int port, int seconds);
     public native static String nativeLadder(int port, int stepSeconds, int maxSteps);
@@ -163,7 +163,7 @@ public class ProbeActivity extends Activity {
                 int bw = intent.getIntExtra("band_w", 2488);
                 int bh = intent.getIntExtra("band_h", 2304);
                 int bmbps = intent.getIntExtra("band_mbps", 600);
-                log("ADB band probe: " + bw + "x" + bh + ", cdf53v2 mode " + bandMode
+                log("ADB band probe: " + bw + "x" + bh + ", wavelet profile mode " + bandMode
                         + ", " + bmbps + " Mbps");
                 String r = safe(() -> nativeBandProbe(bw, bh, bmbps, bandMode));
                 log(r);

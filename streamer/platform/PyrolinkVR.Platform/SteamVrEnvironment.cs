@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Win32;
 
 namespace PyrolinkVR.Platform;
 
@@ -20,6 +22,14 @@ public readonly record struct SteamVrDriverRegistrationResult(
     string? Note);
 
 /// <summary>
+/// Read-only diagnostic descriptor for an enabled Windows OpenXR implicit API layer.
+/// </summary>
+public readonly record struct OpenXrApiLayerInfo(
+    string ManifestPath,
+    string Scope,
+    bool IsKnownConflict);
+
+/// <summary>
 /// Discovers the bundled SteamVR driver, registers it with OpenVR (<c>vrpathreg</c>) when
 /// needed, launches SteamVR across native/Flatpak Linux and Windows setups, and extracts
 /// actionable diagnostics from SteamVR logs when startup fails.
@@ -27,6 +37,65 @@ public readonly record struct SteamVrDriverRegistrationResult(
 public static class SteamVrEnvironment
 {
     private const string SteamVrAppId = "250820";
+    private const string OpenXrImplicitLayersKeyPath = @"SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit";
+
+    /// <summary>
+    /// Read-only enumeration of enabled Windows OpenXR implicit API layers from HKLM and HKCU.
+    /// Never mutates the registry or disables user layers.
+    /// </summary>
+    public static IReadOnlyList<OpenXrApiLayerInfo> EnumerateEnabledOpenXrApiLayers()
+    {
+        if (!OperatingSystem.IsWindows())
+            return Array.Empty<OpenXrApiLayerInfo>();
+
+        var results = new List<OpenXrApiLayerInfo>();
+        ReadOpenXrLayerKey(Registry.LocalMachine, "HKLM", results);
+        ReadOpenXrLayerKey(Registry.CurrentUser, "HKCU", results);
+        return results;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void ReadOpenXrLayerKey(
+        RegistryKey root,
+        string scope,
+        List<OpenXrApiLayerInfo> output)
+    {
+        try
+        {
+            using var key = root.OpenSubKey(OpenXrImplicitLayersKeyPath, writable: false);
+            if (key is null) return;
+
+            foreach (var valueName in key.GetValueNames())
+            {
+                if (string.IsNullOrWhiteSpace(valueName)) continue;
+                // Per the OpenXR Loader specification: DWORD 0 = enabled, non-zero = disabled.
+                var val = key.GetValue(valueName);
+                if (val is int dword && dword != 0) continue;
+
+                output.Add(new OpenXrApiLayerInfo(
+                    valueName,
+                    scope,
+                    IsKnownConflictingOpenXrLayer(valueName)));
+            }
+        }
+        catch
+        {
+            // Diagnostic only — never fail session startup on registry read errors.
+        }
+    }
+
+    internal static bool IsKnownConflictingOpenXrLayer(string manifestPath)
+    {
+        if (string.IsNullOrWhiteSpace(manifestPath))
+            return false;
+
+        return manifestPath.Contains("OpenXR-Toolkit", StringComparison.OrdinalIgnoreCase)
+            || manifestPath.Contains("XR_APILAYER_NOVENDOR_toolkit", StringComparison.OrdinalIgnoreCase)
+            || manifestPath.Contains("QuadViews", StringComparison.OrdinalIgnoreCase)
+            || manifestPath.Contains("Quad-Views", StringComparison.OrdinalIgnoreCase)
+            || manifestPath.Contains("quad_views", StringComparison.OrdinalIgnoreCase)
+            || manifestPath.Contains("eye_trackers", StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// Locates the bundled PyrolinkVR SteamVR driver package directory, or null if absent.

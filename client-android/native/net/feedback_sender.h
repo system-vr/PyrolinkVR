@@ -54,11 +54,12 @@ public:
                               float pkt_gap_max_ms = 0.0f, uint16_t decode_repeat_delta = 0,
                               float gpu_decode_ms = 0.0f, float ping_min_rtt_ms = 0.0f);
 
-    // Sends a feedback datagram at 100 Hz / 10 Hz when due and sock >= 0.
+    // Sends a feedback datagram at 100 Hz / 10 Hz when due and sock >= 0 (or tcp != nullptr).
     void MaybeSend(double now_ms, int sock, const sockaddr_in& peer, const SessionKeys& keys,
                    float refresh_hz, uint32_t last_sent_pose_id,
                    uint64_t cur_superseded, uint64_t cur_dropped, uint64_t cur_fec_repairs,
-                   float gpu_decode_ms = 0.0f, float ping_min_rtt_ms = 0.0f);
+                   float gpu_decode_ms = 0.0f, float ping_min_rtt_ms = 0.0f,
+                   FramedTcpSocket* tcp = nullptr);
 
     double target_lead_ms() const { return target_lead_ms_; }
     double rf_burst_cushion_ms() const { return rf_burst_cushion_ms_; }

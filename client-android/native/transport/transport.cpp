@@ -5,6 +5,26 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 namespace pyrolinkvr {
 
@@ -605,6 +625,248 @@ bool FrameAssembler::TakeContiguous(std::vector<uint8_t>& out_slab, size_t& out_
     received_count_ = 0;
     received_bytes_ = 0;
     return true;
+}
+
+// ---- FramedTcpSocket ----
+
+void FramedTcpSocket::Close() {
+    std::lock_guard<std::mutex> lk(send_mu_);
+    if (fd_ >= 0) {
+#ifdef _WIN32
+        ::shutdown(static_cast<SOCKET>(fd_), SD_BOTH);
+        ::closesocket(static_cast<SOCKET>(fd_));
+#else
+        ::shutdown(fd_, SHUT_RDWR);
+        ::close(fd_);
+#endif
+        fd_ = -1;
+    }
+}
+
+bool FramedTcpSocket::Connect(const char* ip, uint16_t port, int timeout_ms) {
+    Close();
+    if (!ip || ip[0] == '\0' || port == 0) return false;
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (::inet_pton(AF_INET, ip, &addr.sin_addr) != 1) return false;
+
+#ifdef _WIN32
+    SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    int nodelay = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    int rcvbuf = 4 * 1024 * 1024;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvbuf), sizeof(rcvbuf));
+
+    u_long nb = 1;
+    ::ioctlsocket(s, FIONBIO, &nb);
+    int rc = ::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    if (rc == SOCKET_ERROR) {
+        int err = ::WSAGetLastError();
+        if (err != WSAEWOULDBLOCK) {
+            ::closesocket(s);
+            return false;
+        }
+        WSAPOLLFD pfd{};
+        pfd.fd = s;
+        pfd.events = POLLOUT;
+        int pr = ::WSAPoll(&pfd, 1, timeout_ms);
+        if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            ::closesocket(s);
+            return false;
+        }
+        int so_err = 0;
+        int so_len = sizeof(so_err);
+        if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len) != 0 || so_err != 0) {
+            ::closesocket(s);
+            return false;
+        }
+    }
+    nb = 0;
+    ::ioctlsocket(s, FIONBIO, &nb);
+    fd_ = static_cast<int>(s);
+    return true;
+#else
+    int s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return false;
+    int nodelay = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    int rcvbuf = 4 * 1024 * 1024;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    int sndbuf = 1 * 1024 * 1024;
+    ::setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+
+    int flags = ::fcntl(s, F_GETFL, 0);
+    if (flags >= 0) ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    int rc = ::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    if (rc < 0) {
+        if (errno != EINPROGRESS) {
+            ::close(s);
+            return false;
+        }
+        pollfd pfd{s, POLLOUT, 0};
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            ::close(s);
+            return false;
+        }
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+        if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+            ::close(s);
+            return false;
+        }
+    }
+    if (flags >= 0) ::fcntl(s, F_SETFL, flags);
+    fd_ = s;
+    return true;
+#endif
+}
+
+bool FramedTcpSocket::WriteAll(const uint8_t* src, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+#ifdef _WIN32
+        int n = ::send(static_cast<SOCKET>(fd_), reinterpret_cast<const char*>(src + off),
+                       static_cast<int>(len - off), 0);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+#else
+        ssize_t n = ::send(fd_, src + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+#endif
+    }
+    return true;
+}
+
+bool FramedTcpSocket::SendDatagram(const uint8_t* data, size_t len) {
+    if (!data || len == 0 || len > kMaxFrameSize) return false;
+    std::lock_guard<std::mutex> lk(send_mu_);
+    if (fd_ < 0) return false;
+
+    uint8_t hdr[2] = {
+        static_cast<uint8_t>(len & 0xFFu),
+        static_cast<uint8_t>((len >> 8) & 0xFFu),
+    };
+#ifndef _WIN32
+    // Send header + payload in one syscall to avoid extra TCP segments.
+    iovec iov[2];
+    iov[0].iov_base = hdr;
+    iov[0].iov_len = 2;
+    iov[1].iov_base = const_cast<uint8_t*>(data);
+    iov[1].iov_len = len;
+    msghdr msg{};
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 2;
+    const ssize_t n = ::sendmsg(fd_, &msg, MSG_NOSIGNAL);
+    if (n == static_cast<ssize_t>(2 + len)) return true;
+    if (n < 0) {
+        if (errno != EINTR) return false;
+        return WriteAll(hdr, 2) && WriteAll(data, len);
+    }
+    // Partial sendmsg: finish remaining bytes.
+    size_t sent = static_cast<size_t>(n);
+    if (sent < 2) {
+        return WriteAll(hdr + sent, 2 - sent) && WriteAll(data, len);
+    }
+    return WriteAll(data + (sent - 2), len - (sent - 2));
+#else
+    if (len <= 2048) {
+        uint8_t stack_buf[2050];
+        stack_buf[0] = hdr[0];
+        stack_buf[1] = hdr[1];
+        std::memcpy(stack_buf + 2, data, len);
+        return WriteAll(stack_buf, 2 + len);
+    }
+    return WriteAll(hdr, 2) && WriteAll(data, len);
+#endif
+}
+
+bool FramedTcpSocket::ReadExact(uint8_t* dst, size_t len, int timeout_ms) {
+    size_t off = 0;
+    while (off < len) {
+        if (fd_ < 0) return false;
+#ifdef _WIN32
+        WSAPOLLFD pfd{};
+        pfd.fd = static_cast<SOCKET>(fd_);
+        pfd.events = POLLIN;
+        int pr = ::WSAPoll(&pfd, 1, timeout_ms);
+        if (pr <= 0) return false;
+        int n = ::recv(static_cast<SOCKET>(fd_), reinterpret_cast<char*>(dst + off),
+                       static_cast<int>(len - off), 0);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+#else
+        pollfd pfd{fd_, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) return false;
+        ssize_t n = ::recv(fd_, dst + off, len - off, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+#endif
+    }
+    return true;
+}
+
+int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_ms) {
+    if (fd_ < 0 || !out_buf || max_len == 0) return -1;
+
+    // Poll for initial readability so timeout returns 0 (not error -1).
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = static_cast<SOCKET>(fd_);
+    pfd.events = POLLIN;
+    int pr = ::WSAPoll(&pfd, 1, timeout_ms);
+    if (pr == 0) return 0;
+    if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+        Close();
+        return -1;
+    }
+#else
+    pollfd pfd{fd_, POLLIN, 0};
+    int pr = ::poll(&pfd, 1, timeout_ms);
+    if (pr == 0) return 0;
+    if (pr < 0) {
+        if (errno == EINTR) return 0;
+        Close();
+        return -1;
+    }
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+        Close();
+        return -1;
+    }
+#endif
+
+    uint8_t hdr[2]{};
+    if (!ReadExact(hdr, 2, 2000)) {
+        Close();
+        return -1;
+    }
+    const size_t frame_len = static_cast<size_t>(hdr[0]) | (static_cast<size_t>(hdr[1]) << 8);
+    if (frame_len == 0 || frame_len > kMaxFrameSize || frame_len > max_len) {
+        Close();
+        return -1;
+    }
+    if (!ReadExact(out_buf, frame_len, 2000)) {
+        Close();
+        return -1;
+    }
+    return static_cast<int>(frame_len);
 }
 
 } // namespace pyrolinkvr

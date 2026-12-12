@@ -116,6 +116,22 @@ public interface IVrFaceEyePublisher : IDisposable
 }
 
 /// <summary>
+/// Publishes headset 26-joint hand &amp; finger tracking packets (<c>'PLHT'</c>) to
+/// <c>Local\PyrolinkVR.HandTracking</c> for the PC OpenXR layer and SteamVR driver.
+/// </summary>
+public interface IVrHandTrackingPublisher : IDisposable
+{
+    /// <summary>Packets published since construction.</summary>
+    long Published { get; }
+
+    /// <summary>Updates the host-requested hand tracking mode (0=Off, 1=ControllerFingers, 2=HandsAndControllers).</summary>
+    void SetMode(byte mode);
+
+    /// <summary>Publishes a complete 1,176-byte <c>'PLHT'</c> wire packet.</summary>
+    void PublishPacket(ReadOnlySpan<byte> plhtPacket);
+}
+
+/// <summary>
 /// Creates the tracking publishers, or null where the platform has no driver to publish to.
 /// </summary>
 /// <remarks>
@@ -131,4 +147,8 @@ public static class VrPublisherFactory
     /// <summary>Creates the face/eye publisher, or null when the platform has no OpenXR layer.</summary>
     public static IVrFaceEyePublisher? CreateFaceEye() =>
         (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) ? new VrFaceEyePublisher() : null;
+
+    /// <summary>Creates the hand-tracking publisher, or null when the platform has no VR bridge.</summary>
+    public static IVrHandTrackingPublisher? CreateHandTracking() =>
+        (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) ? new VrHandTrackingPublisher() : null;
 }

@@ -1,16 +1,25 @@
 #pragma once
 
+#include "hand_tracking_channel.h"
+#include "openvr_hand_skeleton_ref.h"
 #include "pose_channel.h"
 #include "pose_state.h"
 #include "vr_config.h"
 #include "vr_log.h"
 #include "vr_math.h"
+#include "vr_platform.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace pyrolinkvr::bridge {
@@ -143,22 +152,71 @@ public:
         boolean(right_ ? "/input/a/touch" : "/input/x/touch", primary_touch_);
         boolean(right_ ? "/input/b/click" : "/input/y/click", secondary_);
         boolean(right_ ? "/input/b/touch" : "/input/y/touch", secondary_touch_);
+        boolean("/input/thumbrest/touch", thumbrest_touch_);
         scalar("/input/trigger/value", trigger_);
         scalar("/input/grip/value", grip_);
         axis((std::string(stick) + "/x").c_str(), stick_x_);
         axis((std::string(stick) + "/y").c_str(), stick_y_);
         vr::VRDriverInput()->CreateHapticComponent(c, "/output/haptic", &haptic_);
 
+        // Only register a custom SteamVR skeletal component when Hand Tracking is explicitly enabled.
+        // When Off, leaving skeleton_ invalid lets SteamVR use its native calibrated oculus_touch
+        // skeleton with zero impact on games like Half-Life: Alyx.
+        skeleton_ = vr::k_ulInvalidInputComponentHandle;
+        if (is_hand_tracking_enabled_at_startup()) {
+            std::array<vr::VRBoneTransform_t, 31> grip_limit{};
+            build_curled_skeleton(grip_limit, right_, /*thumb_curl=*/0.55f, /*index_curl=*/0.85f, /*grip_curl=*/1.0f);
+            sanitize_skeleton_bones(grip_limit);
+
+            const vr::EVRInputError skel_err = vr::VRDriverInput()->CreateSkeletonComponent(
+                c,
+                right_ ? "/input/skeleton/right" : "/input/skeleton/left",
+                right_ ? "/skeleton/hand/right" : "/skeleton/hand/left",
+                "/pose/raw",
+                vr::VRSkeletalTracking_Partial,
+                grip_limit.data(),
+                static_cast<uint32_t>(grip_limit.size()),
+                &skeleton_);
+            if (skel_err == vr::VRInputError_None && skeleton_ != vr::k_ulInvalidInputComponentHandle) {
+                // Stage initial distinct WithController / WithoutController poses for the first
+                // Driver::RunFrame() tick rather than calling UpdateSkeletonComponent inside Activate().
+                std::array<vr::VRBoneTransform_t, 31> init_with{};
+                std::array<vr::VRBoneTransform_t, 31> init_without{};
+                build_curled_skeleton(init_with,    right_, 0.15f, 0.12f, 0.25f);
+                build_curled_skeleton(init_without, right_, 0.00f, 0.00f, 0.00f);
+                sanitize_skeleton_bones(init_with);
+                sanitize_skeleton_bones(init_without);
+                {
+                    std::lock_guard<std::mutex> lock(skeleton_mu_);
+                    pending_skeleton_with_ctrl_ = init_with;
+                    pending_skeleton_without_ctrl_ = init_without;
+                }
+                skeleton_dirty_.store(true, std::memory_order_release);
+            } else {
+                std::ostringstream err_text;
+                err_text << "controller " << side << " CreateSkeletonComponent failed: err="
+                         << static_cast<int>(skel_err);
+                log(err_text.str());
+                skeleton_ = vr::k_ulInvalidInputComponentHandle;
+            }
+        }
+
         std::ostringstream text;
         text << "controller " << side << " activated, render_model=" << model
              << ", profile=" << specs_.controller_type
              << ", model_number='" << model_num << "'"
-             << ", haptic=" << (haptic_ != vr::k_ulInvalidInputComponentHandle ? "created" : "FAILED");
+             << ", haptic=" << (haptic_ != vr::k_ulInvalidInputComponentHandle ? "created" : "FAILED")
+             << ", skeleton=" << (skeleton_ != vr::k_ulInvalidInputComponentHandle ? "created" : "disabled(native)");
         log(text.str());
         return vr::VRInitError_None;
     }
 
-    void Deactivate() override { object_id_ = vr::k_unTrackedDeviceIndexInvalid; }
+    void Deactivate() override {
+        object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+        skeleton_ = vr::k_ulInvalidInputComponentHandle;
+        skeleton_dirty_.store(false, std::memory_order_relaxed);
+        logged_first_skeleton_flush_ = false;
+    }
     void EnterStandby() override {}
     void DebugRequest(const char*, char* response, uint32_t size) override {
         if (size > 0) response[0] = 0;
@@ -181,19 +239,92 @@ public:
         vr::DriverPose_t p = {};
         const ControllerState& s = right_ ? pose_->right : pose_->left;
         p.deviceIsConnected = true;
-        const bool tracked = s.active || hold_last_pose();
-        p.poseIsValid = tracked;
-        p.result = tracked ? vr::TrackingResult_Running_OK : vr::TrackingResult_Uninitialized;
         p.qWorldFromDriverRotation.w = 1;
         p.qDriverFromHeadRotation.w = 1;
+
+        if (s.active || hold_last_pose()) {
+            p.poseIsValid = true;
+            p.result = vr::TrackingResult_Running_OK;
+            double device_pos[3];
+            vr::HmdQuaternion_t device_rot{};
+            grip_to_device(s, grip_transform_, device_pos, device_rot);
+            p.qRotation = device_rot;
+            for (int i = 0; i < 3; ++i) {
+                p.vecPosition[i] = device_pos[i];
+                p.vecVelocity[i] = s.linear_velocity[i];
+                p.vecAngularVelocity[i] = s.angular_velocity[i];
+            }
+            last_dev_q_ = {
+                static_cast<float>(device_rot.w),
+                static_cast<float>(device_rot.x),
+                static_cast<float>(device_rot.y),
+                static_cast<float>(device_rot.z),
+            };
+            last_dev_p_ = {
+                static_cast<float>(device_pos[0]),
+                static_cast<float>(device_pos[1]),
+                static_cast<float>(device_pos[2]),
+            };
+            has_last_dev_pose_ = true;
+            return p;
+        }
+
+        // Auto bare-hand takeover: only when custom skeleton is active at startup, controller is
+        // put down (!s.active), and HandsAndControllers mode has a fresh active palm joint.
+        if (skeleton_ != vr::k_ulInvalidInputComponentHandle) {
+            pyrolinkvr::HandTrackingPacket hand_pkt{};
+            uint32_t hand_enabled = 0;
+            uint32_t hand_mode = 0;
+            if (read_hand_shm(hand_pkt, hand_enabled, hand_mode) &&
+                hand_enabled != 0 &&
+                hand_mode == static_cast<uint32_t>(pyrolinkvr::HandTrackingMode::HandsAndControllers)) {
+                const pyrolinkvr::PackedHandState& hs = right_ ? hand_pkt.right : hand_pkt.left;
+                const auto& palm = hs.joints[0]; // XR_HAND_JOINT_PALM_EXT
+                if ((hs.flags & pyrolinkvr::kHandFlagActive) != 0 &&
+                    (palm.flags & pyrolinkvr::kJointPositionValid) != 0 &&
+                    (palm.flags & pyrolinkvr::kJointOrientationValid) != 0) {
+                    const Quat palm_q = unpack_joint_q(palm);
+                    const Vec3 palm_p = {palm.px, palm.py, palm.pz};
+                    constexpr float kQuarterPi = 0.78539816339f;
+                    constexpr float kHalfPi    = 1.57079632679f;
+                    const float sign = right_ ? 1.0f : -1.0f;
+
+                    const Quat device_in_palm_q = q_mul(
+                        q_axis_angle(0.0f, 1.0f, 0.0f, -sign * kQuarterPi),
+                        q_axis_angle(0.0f, 0.0f, 1.0f, -sign * kHalfPi));
+                    const Vec3 device_in_palm_p = {sign * 0.04f, -0.02f, -0.13f};
+
+                    const Quat dev_q = q_mul(palm_q, device_in_palm_q);
+                    const Vec3 offset_world = q_rot(palm_q, device_in_palm_p);
+                    const Vec3 dev_p = {
+                        palm_p.x + offset_world.x,
+                        palm_p.y + offset_world.y,
+                        palm_p.z + offset_world.z,
+                    };
+
+                    last_dev_q_ = dev_q;
+                    last_dev_p_ = dev_p;
+                    has_last_dev_pose_ = true;
+
+                    p.poseIsValid = true;
+                    p.result = vr::TrackingResult_Running_OK;
+                    p.qRotation = {dev_q.w, dev_q.x, dev_q.y, dev_q.z};
+                    p.vecPosition[0] = static_cast<double>(dev_p.x);
+                    p.vecPosition[1] = static_cast<double>(dev_p.y);
+                    p.vecPosition[2] = static_cast<double>(dev_p.z);
+                    return p;
+                }
+            }
+        }
+
+        p.poseIsValid = false;
+        p.result = vr::TrackingResult_Uninitialized;
         double device_pos[3];
         vr::HmdQuaternion_t device_rot{};
         grip_to_device(s, grip_transform_, device_pos, device_rot);
         p.qRotation = device_rot;
         for (int i = 0; i < 3; ++i) {
             p.vecPosition[i] = device_pos[i];
-            p.vecVelocity[i] = s.linear_velocity[i];
-            p.vecAngularVelocity[i] = s.angular_velocity[i];
         }
         return p;
     }
@@ -201,13 +332,29 @@ public:
     void UpdateInput() {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         const ControllerState& s = right_ ? pose_->right : pose_->left;
-        if (!s.active) return;
         auto set_bool = [&](vr::VRInputComponentHandle_t h, bool v) {
             if (h != vr::k_ulInvalidInputComponentHandle) vr::VRDriverInput()->UpdateBooleanComponent(h, v, 0.0);
         };
         auto set_scalar = [&](vr::VRInputComponentHandle_t h, float v) {
             if (h != vr::k_ulInvalidInputComponentHandle) vr::VRDriverInput()->UpdateScalarComponent(h, v, 0.0);
         };
+
+        // Only update skeletal input when a custom skeleton component was registered at Activate().
+        float bare_hand_pinch = -1.0f;
+        if (skeleton_ != vr::k_ulInvalidInputComponentHandle) {
+            update_skeleton(now_us(), s, bare_hand_pinch);
+        }
+
+        if (!s.active) {
+            // When bare hands are active in Auto mode, map thumb-index pinch to trigger so
+            // users can interact with SteamVR Dashboard / menus without picking up controllers.
+            if (bare_hand_pinch >= 0.0f) {
+                set_scalar(trigger_, bare_hand_pinch);
+                set_bool(trigger_touch_, bare_hand_pinch > 0.15f);
+                set_bool(trigger_click_, bare_hand_pinch > 0.85f);
+            }
+            return;
+        }
         const bool menu = (s.buttons & pyrolinkvr::kBtnMenuClick) != 0;
         const bool system = (s.buttons & pyrolinkvr::kBtnSystemClick) != 0;
         const bool secondary = (s.buttons & pyrolinkvr::kBtnSecondaryClick) != 0;
@@ -216,7 +363,7 @@ public:
         set_bool(system_touch_, system_press);
         set_bool(menu_, menu);
         set_bool(grip_click_, s.grip > 0.5f);
-        set_bool(grip_touch_, s.grip > 0.05f);
+        set_bool(grip_touch_, (s.buttons & pyrolinkvr::kBtnGripTouch) != 0 || s.grip > 0.05f);
         set_bool(trigger_click_, (s.buttons & pyrolinkvr::kBtnTriggerClick) != 0 || s.trigger > 0.9f);
         set_bool(trigger_touch_, (s.buttons & pyrolinkvr::kBtnTriggerTouch) != 0 || s.trigger > 0.05f);
         set_bool(stick_click_, (s.buttons & pyrolinkvr::kBtnThumbstickClick) != 0);
@@ -225,9 +372,10 @@ public:
         const bool pri = (s.buttons & pyrolinkvr::kBtnPrimaryClick) != 0;
         const bool sec = (s.buttons & pyrolinkvr::kBtnSecondaryClick) != 0;
         set_bool(primary_, pri);
-        set_bool(primary_touch_, pri);
+        set_bool(primary_touch_, pri || (s.buttons & pyrolinkvr::kBtnPrimaryTouch) != 0);
         set_bool(secondary_, sec);
-        set_bool(secondary_touch_, sec);
+        set_bool(secondary_touch_, sec || (s.buttons & pyrolinkvr::kBtnSecondaryTouch) != 0);
+        set_bool(thumbrest_touch_, (s.buttons & pyrolinkvr::kBtnThumbrestTouch) != 0);
         set_scalar(trigger_, s.trigger);
         set_scalar(grip_, s.grip);
         set_scalar(stick_x_, s.thumbstick_x);
@@ -299,6 +447,38 @@ public:
     vr::VRInputComponentHandle_t haptic_handle() const { return haptic_; }
     bool is_right() const { return right_; }
 
+    // Must only be called on SteamVR's RunFrame() main thread.
+    void FlushPendingSkeleton() {
+        if (skeleton_ == vr::k_ulInvalidInputComponentHandle) return;
+        if (!skeleton_dirty_.exchange(false, std::memory_order_acq_rel)) return;
+
+        std::array<vr::VRBoneTransform_t, 31> local_with{};
+        std::array<vr::VRBoneTransform_t, 31> local_without{};
+        {
+            std::lock_guard<std::mutex> lock(skeleton_mu_);
+            local_with = pending_skeleton_with_ctrl_;
+            local_without = pending_skeleton_without_ctrl_;
+        }
+
+        sanitize_skeleton_bones(local_with);
+        sanitize_skeleton_bones(local_without);
+
+        const vr::EVRInputError err_with = vr::VRDriverInput()->UpdateSkeletonComponent(
+            skeleton_, vr::VRSkeletalMotionRange_WithController,
+            local_with.data(), static_cast<uint32_t>(local_with.size()));
+        const vr::EVRInputError err_without = vr::VRDriverInput()->UpdateSkeletonComponent(
+            skeleton_, vr::VRSkeletalMotionRange_WithoutController,
+            local_without.data(), static_cast<uint32_t>(local_without.size()));
+        if (!logged_first_skeleton_flush_) {
+            logged_first_skeleton_flush_ = true;
+            std::ostringstream text;
+            text << "controller " << (right_ ? "right" : "left")
+                 << " first skeleton flush: with_ctrl_err=" << static_cast<int>(err_with)
+                 << " without_ctrl_err=" << static_cast<int>(err_without);
+            log(text.str());
+        }
+    }
+
 private:
     bool right_;
     PoseState* pose_;
@@ -317,11 +497,17 @@ private:
     vr::VRInputComponentHandle_t primary_touch_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t secondary_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t secondary_touch_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t thumbrest_touch_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t trigger_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t grip_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t stick_x_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t stick_y_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t haptic_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
+    std::array<vr::VRBoneTransform_t, 31> skeleton_bones_{};
+    SharedMemoryRegion hand_shm_;
+    const pyrolinkvr::HandTrackingSharedMemory* hand_view_ = nullptr;
+    uint64_t last_hand_open_ms_ = 0;
     uint32_t last_logged_signature_ = 0xFFFFFFFFu;
     GripTransform grip_transform_;
     std::chrono::steady_clock::time_point last_active_{};
@@ -329,6 +515,436 @@ private:
     bool battery_enabled_ = false;
     uint8_t last_battery_pct_ = 255;
     bool last_battery_charging_ = false;
+
+    struct Quat { float w, x, y, z; };
+    struct Vec3 { float x, y, z; };
+
+    uint64_t last_skeleton_update_us_ = 0;
+    uint32_t last_hand_packet_seq_ = 0;
+    uint32_t last_skel_input_sig_ = 0xFFFFFFFFu;
+    float curl_thumb_ = 0.0f;
+    float curl_index_ = 0.0f;
+    float curl_grip_ = 0.0f;
+    Quat last_dev_q_{1.0f, 0.0f, 0.0f, 0.0f};
+    Vec3 last_dev_p_{0.0f, 0.0f, 0.0f};
+    bool has_last_dev_pose_ = false;
+    std::mutex skeleton_mu_;
+    std::array<vr::VRBoneTransform_t, 31> pending_skeleton_with_ctrl_{};
+    std::array<vr::VRBoneTransform_t, 31> pending_skeleton_without_ctrl_{};
+    std::atomic<bool> skeleton_dirty_{false};
+    bool logged_first_skeleton_flush_ = false;
+
+    static constexpr int kSteamVrParentBone[31] = {
+        -1, 0,
+        1, 2, 3, 4,       // thumb (2..5)
+        1, 6, 7, 8, 9,    // index (6..10)
+        1, 11, 12, 13, 14,// middle (11..15)
+        1, 16, 17, 18, 19,// ring (16..20)
+        1, 21, 22, 23, 24,// pinky (21..25)
+        0, 0, 0, 0, 0,    // aux tips (26..30) are root-relative
+    };
+
+    static Quat q_mul(Quat a, Quat b) {
+        return {
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+            a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        };
+    }
+
+    static Quat q_conj(Quat q) { return {q.w, -q.x, -q.y, -q.z}; }
+
+    static Vec3 q_rot(Quat q, Vec3 v) {
+        const Quat p{0.0f, v.x, v.y, v.z};
+        const Quat r = q_mul(q_mul(q, p), q_conj(q));
+        return {r.x, r.y, r.z};
+    }
+
+    static Quat q_axis_angle(float ax, float ay, float az, float radians) {
+        const float h = radians * 0.5f;
+        const float s = std::sin(h);
+        return {std::cos(h), ax * s, ay * s, az * s};
+    }
+
+    static bool is_finite_f(float v) { return std::isfinite(v); }
+
+    static void sanitize_skeleton_bones(std::array<vr::VRBoneTransform_t, 31>& bones) {
+        for (auto& b : bones) {
+            for (int k = 0; k < 3; ++k) {
+                if (!is_finite_f(b.position.v[k])) {
+                    b.position.v[k] = 0.0f;
+                }
+            }
+            b.position.v[3] = 1.0f;
+
+            const float w = b.orientation.w;
+            const float x = b.orientation.x;
+            const float y = b.orientation.y;
+            const float z = b.orientation.z;
+            if (!is_finite_f(w) || !is_finite_f(x) || !is_finite_f(y) || !is_finite_f(z)) {
+                b.orientation = {1.0f, 0.0f, 0.0f, 0.0f};
+                continue;
+            }
+            const float len2 = w * w + x * x + y * y + z * z;
+            if (len2 < 1e-10f) {
+                b.orientation = {1.0f, 0.0f, 0.0f, 0.0f};
+            } else {
+                const float inv = 1.0f / std::sqrt(len2);
+                b.orientation = {w * inv, x * inv, y * inv, z * inv};
+            }
+        }
+    }
+
+    static Quat unpack_joint_q(const pyrolinkvr::PackedHandJoint& pj) {
+        float x = static_cast<float>(pj.qx) / 32767.0f;
+        float y = static_cast<float>(pj.qy) / 32767.0f;
+        float z = static_cast<float>(pj.qz) / 32767.0f;
+        float w = static_cast<float>(pj.qw) / 32767.0f;
+        const float n = std::sqrt(x * x + y * y + z * z + w * w);
+        if (n > 1e-5f) { x /= n; y /= n; z /= n; w /= n; }
+        else { x = 0.0f; y = 0.0f; z = 0.0f; w = 1.0f; }
+        return {w, x, y, z};
+    }
+
+    static vr::VRBoneTransform_t to_openvr_finger_bone(Quat q_rel, Vec3 p_rel, bool is_right) {
+        vr::VRBoneTransform_t b{};
+        if (is_right) {
+            b.orientation = {q_rel.w, q_rel.z, q_rel.y, -q_rel.x};
+            b.position    = {p_rel.z, p_rel.y, -p_rel.x, 1.0f};
+        } else {
+            b.orientation = {q_rel.w, -q_rel.z, -q_rel.y, -q_rel.x};
+            b.position    = {-p_rel.z, -p_rel.y, -p_rel.x, 1.0f};
+        }
+        return b;
+    }
+
+    // Exact inverse of the per-hand OpenXR -> OpenVR finger basis transform used in
+    // to_openvr_finger_bone():
+    //   Right: M_R maps (x,y,z) -> (+z,+y,-x) => q_M_R = +90 deg Y => conj(q_M_R) = -90 deg Y
+    //   Left : M_L maps (x,y,z) -> (-z,-y,-x) => q_M_L = (0, -s, 0, +s) => conj(q_M_L) = (0, +s, 0, -s)
+    // Multiplying wrist orientation on the right by openvr_wrist_fix(is_right) guarantees
+    // bones[1] * bones[2..25] reconstructs the exact OpenXR world joint positions.
+    static Quat openvr_wrist_fix(bool is_right) {
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        if (is_right) {
+            return {kInvSqrt2, 0.0f, -kInvSqrt2, 0.0f};
+        }
+        return {0.0f, kInvSqrt2, 0.0f, -kInvSqrt2};
+    }
+
+    bool is_hand_tracking_enabled_at_startup() {
+        // Disabled for release stability: always use SteamVR's native oculus_touch skeleton.
+        return false;
+    }
+
+    // Official Valve 31-bone OpenVR hand rest skeleton (from vr_glove_{left,right}_skeleton.glb),
+    // oriented forward along -Z in /pose/raw controller space (180 deg Y on wrist).
+    static void init_valve_rest_skeleton(std::array<vr::VRBoneTransform_t, 31>& bones, bool is_right) {
+        bones = is_right ? kValveHandRestRight : kValveHandRestLeft;
+        bones[0].position = {0.0f, 0.0f, 0.0f, 1.0f};
+        bones[0].orientation = {1.0f, 0.0f, 0.0f, 0.0f};
+        // In Valve's GLB, fingers extend along +Z with thumb on +Y and palms facing inward
+        // (-X on left, +X on right). Rotating wrist by 180 deg around Y aligns fingers to -Z
+        // (forward in /pose/raw) while keeping thumb on +Y and palms facing inward.
+        bones[1].position = {0.0f, -0.02f, 0.08f, 1.0f};
+        bones[1].orientation = {0.0f, 0.0f, 1.0f, 0.0f};
+        populate_aux_tip_bones(bones);
+        sanitize_skeleton_bones(bones);
+    }
+
+    // Composes parent-relative bone transforms from eBone_Root (0) -> eBone_Wrist (1) -> distal phalanx
+    // so aux bones 26..30 hold valid root-relative distal transforms matching OpenVR's skeletal spec.
+    static void populate_aux_tip_bones(std::array<vr::VRBoneTransform_t, 31>& bones) {
+        static constexpr int kDistalBone[5] = {4, 9, 14, 19, 24};
+        Quat world_q[26]{};
+        Vec3 world_p[26]{};
+        world_q[0] = {1.0f, 0.0f, 0.0f, 0.0f};
+        world_p[0] = {0.0f, 0.0f, 0.0f};
+
+        for (int i = 1; i < 26; ++i) {
+            const int p = kSteamVrParentBone[i];
+            const Quat lq = {
+                bones[i].orientation.w,
+                bones[i].orientation.x,
+                bones[i].orientation.y,
+                bones[i].orientation.z,
+            };
+            const Vec3 lp = {
+                bones[i].position.v[0],
+                bones[i].position.v[1],
+                bones[i].position.v[2],
+            };
+            const Vec3 rp = q_rot(world_q[p], lp);
+            world_p[i] = {world_p[p].x + rp.x, world_p[p].y + rp.y, world_p[p].z + rp.z};
+            world_q[i] = q_mul(world_q[p], lq);
+        }
+
+        for (int f = 0; f < 5; ++f) {
+            const int d = kDistalBone[f];
+            bones[26 + f].orientation = {world_q[d].w, world_q[d].x, world_q[d].y, world_q[d].z};
+            bones[26 + f].position    = {world_p[d].x, world_p[d].y, world_p[d].z, 1.0f};
+        }
+    }
+
+    static void build_curled_skeleton(
+        std::array<vr::VRBoneTransform_t, 31>& bones,
+        bool is_right,
+        float thumb_curl,
+        float index_curl,
+        float grip_curl) {
+        init_valve_rest_skeleton(bones, is_right);
+
+        // In Valve's official OpenVR skeleton (both left and right), positive +Z rotation
+        // curls every finger inward toward the palm.
+        auto mul_into = [](vr::VRBoneTransform_t& b, Quat dq) {
+            const Quat cur{b.orientation.w, b.orientation.x, b.orientation.y, b.orientation.z};
+            const Quat res = q_mul(cur, dq);
+            b.orientation = {res.w, res.x, res.y, res.z};
+        };
+        auto apply_finger_curl = [&](int proximal_idx, float curl) {
+            const float c = std::clamp(curl, 0.0f, 1.0f);
+            mul_into(bones[proximal_idx + 0], q_axis_angle(0.0f, 0.0f, 1.0f, c * 0.85f));
+            mul_into(bones[proximal_idx + 1], q_axis_angle(0.0f, 0.0f, 1.0f, c * 1.10f));
+            mul_into(bones[proximal_idx + 2], q_axis_angle(0.0f, 0.0f, 1.0f, c * 0.65f));
+        };
+
+        const float tc = std::clamp(thumb_curl, 0.0f, 1.0f);
+        mul_into(bones[3], q_axis_angle(0.0f, 0.0f, 1.0f, tc * 0.60f));
+        mul_into(bones[4], q_axis_angle(0.0f, 0.0f, 1.0f, tc * 0.80f));
+
+        apply_finger_curl(7,  index_curl);
+        apply_finger_curl(12, grip_curl);
+        apply_finger_curl(17, grip_curl * 1.05f);
+        apply_finger_curl(22, grip_curl * 1.10f);
+
+        populate_aux_tip_bones(bones);
+        sanitize_skeleton_bones(bones);
+    }
+
+    bool read_hand_shm(pyrolinkvr::HandTrackingPacket& out_pkt, uint32_t& out_enabled, uint32_t& out_mode) {
+        out_enabled = 0;
+        out_mode = 0;
+        if (!hand_view_) {
+            const uint64_t now_ms = now_us() / 1000ULL;
+            if (now_ms - last_hand_open_ms_ < 500) return false;
+            last_hand_open_ms_ = now_ms;
+            if (!hand_shm_.open_read_only(pyrolinkvr::kHandTrackingChannelName, pyrolinkvr::kHandTrackingShmSize))
+                return false;
+            hand_view_ = reinterpret_cast<const pyrolinkvr::HandTrackingSharedMemory*>(hand_shm_.data());
+            if (!hand_view_) { hand_shm_.close(); return false; }
+        }
+
+#ifdef _WIN32
+        LARGE_INTEGER freq{}, now_qpc{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&now_qpc);
+#else
+        struct timespec mono_ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &mono_ts);
+        const int64_t now_mono_ns =
+            static_cast<int64_t>(mono_ts.tv_sec) * 1000000000LL + static_cast<int64_t>(mono_ts.tv_nsec);
+#endif
+
+        for (int tries = 0; tries < 4; ++tries) {
+            const uint64_t s1 = hand_view_->sequence;
+            memory_barrier();
+            if (s1 == 0 || (s1 & 1u) != 0) {
+                std::this_thread::yield();
+                continue;
+            }
+            const int64_t ts = hand_view_->timestamp_qpc;
+            const uint32_t en = hand_view_->enabled;
+            const uint32_t mode = hand_view_->host_mode;
+            pyrolinkvr::HandTrackingPacket pkt = hand_view_->packet;
+            memory_barrier();
+            const uint64_t s2 = hand_view_->sequence;
+            if (s1 != s2) {
+                std::this_thread::yield();
+                continue;
+            }
+
+            out_enabled = en;
+            out_mode = mode;
+            if (en == 0 || ts == 0 || pkt.magic != pyrolinkvr::kHandTrackingMagic ||
+                pkt.version != pyrolinkvr::kHandTrackingVersion) {
+                return false;
+            }
+#ifdef _WIN32
+            if (freq.QuadPart > 0 && now_qpc.QuadPart > ts &&
+                double(now_qpc.QuadPart - ts) / double(freq.QuadPart) > 0.25) {
+                return false;
+            }
+#else
+            if (now_mono_ns > ts && double(now_mono_ns - ts) / 1000000000.0 > 0.25) {
+                return false;
+            }
+#endif
+            out_pkt = pkt;
+            return true;
+        }
+        return false;
+    }
+
+    void update_skeleton(uint64_t now, const ControllerState& s, float& out_bare_hand_pinch) {
+        out_bare_hand_pinch = -1.0f;
+        if (skeleton_ == vr::k_ulInvalidInputComponentHandle) return;
+
+        // Throttle skeletal IPC to ~80 Hz (12 ms) to avoid flooding SteamVR Input on the 400 Hz
+        // pose loop (which can deadlock Source 2 titles like Half-Life: Alyx).
+        constexpr uint64_t kMinSkeletonIntervalUs = 12'000;
+        const uint32_t input_sig =
+            (s.buttons & 0x0FFFu)
+            | (static_cast<uint32_t>(std::clamp(s.trigger, 0.0f, 1.0f) * 63.0f) << 12)
+            | (static_cast<uint32_t>(std::clamp(s.grip, 0.0f, 1.0f) * 63.0f) << 18)
+            | (s.active ? 0x40000000u : 0u);
+        const bool ctrl_changed = (input_sig != last_skel_input_sig_);
+        if (!ctrl_changed && (now - last_skeleton_update_us_) < kMinSkeletonIntervalUs) {
+            return;
+        }
+
+        pyrolinkvr::HandTrackingPacket pkt{};
+        uint32_t enabled = 0;
+        uint32_t host_mode = 0;
+        const bool have_fresh_pkt = read_hand_shm(pkt, enabled, host_mode);
+        if (enabled == 0) return;
+
+        const pyrolinkvr::PackedHandState& hand_state = right_ ? pkt.right : pkt.left;
+        const bool have_active_xr_hand = have_fresh_pkt && ((hand_state.flags & pyrolinkvr::kHandFlagActive) != 0);
+
+        std::array<vr::VRBoneTransform_t, 31> bones_with_ctrl{};
+        std::array<vr::VRBoneTransform_t, 31> bones_without_ctrl{};
+
+        if (have_active_xr_hand) {
+            if (pkt.sequence == last_hand_packet_seq_ && (now - last_skeleton_update_us_) < kMinSkeletonIntervalUs) {
+                return;
+            }
+            last_hand_packet_seq_ = pkt.sequence;
+            last_skeleton_update_us_ = now;
+            last_skel_input_sig_ = input_sig;
+
+            init_valve_rest_skeleton(skeleton_bones_, right_);
+
+            Quat xr_q[pyrolinkvr::kHandJointCount]{};
+            Vec3 xr_p[pyrolinkvr::kHandJointCount]{};
+            for (uint32_t j = 0; j < pyrolinkvr::kHandJointCount; ++j) {
+                xr_q[j] = unpack_joint_q(hand_state.joints[j]);
+                xr_p[j] = {hand_state.joints[j].px, hand_state.joints[j].py, hand_state.joints[j].pz};
+            }
+
+            // Bone 1 (Wrist): express OpenXR wrist directly in /pose/raw controller space, then
+            // apply conj(q_M) so child bones converted by to_openvr_finger_bone() reconstruct the
+            // exact OpenXR world joint positions.
+            const Quat wrist_fix = openvr_wrist_fix(right_);
+            const Quat dev_q = has_last_dev_pose_ ? last_dev_q_ : xr_q[1];
+            const Vec3 dev_p = has_last_dev_pose_ ? last_dev_p_ : xr_p[1];
+            const Quat dev_inv = q_conj(dev_q);
+
+            if ((hand_state.joints[1].flags & pyrolinkvr::kJointOrientationValid) != 0 &&
+                (hand_state.joints[1].flags & pyrolinkvr::kJointPositionValid) != 0) {
+                const Vec3 rel_pos = q_rot(dev_inv, {xr_p[1].x - dev_p.x, xr_p[1].y - dev_p.y, xr_p[1].z - dev_p.z});
+                const Quat rel_q = q_mul(dev_inv, xr_q[1]);
+                const Quat ovr_wrist_q = q_mul(rel_q, wrist_fix);
+                skeleton_bones_[1].orientation = {ovr_wrist_q.w, ovr_wrist_q.x, ovr_wrist_q.y, ovr_wrist_q.z};
+                skeleton_bones_[1].position = {rel_pos.x, rel_pos.y, rel_pos.z, 1.0f};
+            }
+
+            // Bones 2..25: parent-relative OpenXR joints converted into OpenVR bone basis.
+            static constexpr int kXrForSteamVr[26] = {
+                -1, 1,
+                2, 3, 4, 5,
+                6, 7, 8, 9, 10,
+                11, 12, 13, 14, 15,
+                16, 17, 18, 19, 20,
+                21, 22, 23, 24, 25,
+            };
+            for (int b = 2; b < 26; ++b) {
+                const int xr_j = kXrForSteamVr[b];
+                const int xr_p_idx = kXrForSteamVr[kSteamVrParentBone[b]];
+                if (xr_j < 0 || xr_p_idx < 0) continue;
+                if ((hand_state.joints[xr_j].flags & pyrolinkvr::kJointOrientationValid) == 0 ||
+                    (hand_state.joints[xr_p_idx].flags & pyrolinkvr::kJointOrientationValid) == 0) {
+                    continue;
+                }
+                const Quat q_p_inv = q_conj(xr_q[xr_p_idx]);
+                const Quat q_rel = q_mul(q_p_inv, xr_q[xr_j]);
+                const Vec3 p_rel = q_rot(q_p_inv, {
+                    xr_p[xr_j].x - xr_p[xr_p_idx].x,
+                    xr_p[xr_j].y - xr_p[xr_p_idx].y,
+                    xr_p[xr_j].z - xr_p[xr_p_idx].z,
+                });
+                skeleton_bones_[b] = to_openvr_finger_bone(q_rel, p_rel, right_);
+            }
+
+            // Bones 26..30 (Aux distal): compose exact root-relative transforms from bones 0..25.
+            populate_aux_tip_bones(skeleton_bones_);
+            sanitize_skeleton_bones(skeleton_bones_);
+            bones_with_ctrl = skeleton_bones_;
+            bones_without_ctrl = skeleton_bones_;
+
+            // Thumb-tip (5) to index-tip (10) pinch strength when bare hands drive input.
+            if (!s.active &&
+                (hand_state.joints[5].flags & pyrolinkvr::kJointPositionValid) != 0 &&
+                (hand_state.joints[10].flags & pyrolinkvr::kJointPositionValid) != 0) {
+                const float dx = xr_p[5].x - xr_p[10].x;
+                const float dy = xr_p[5].y - xr_p[10].y;
+                const float dz = xr_p[5].z - xr_p[10].z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                out_bare_hand_pinch = std::clamp((0.055f - dist) / 0.035f, 0.0f, 1.0f);
+            }
+        } else if (s.active &&
+                   (host_mode == static_cast<uint32_t>(pyrolinkvr::HandTrackingMode::ControllerFingers) ||
+                    host_mode == static_cast<uint32_t>(pyrolinkvr::HandTrackingMode::HandsAndControllers))) {
+            const bool thumb_click = (s.buttons & (pyrolinkvr::kBtnPrimaryClick | pyrolinkvr::kBtnSecondaryClick |
+                                                   pyrolinkvr::kBtnThumbstickClick)) != 0;
+            const bool thumb_touch = (s.buttons & (pyrolinkvr::kBtnPrimaryTouch | pyrolinkvr::kBtnSecondaryTouch |
+                                                   pyrolinkvr::kBtnThumbstickTouch | pyrolinkvr::kBtnThumbrestTouch)) != 0;
+            const float target_thumb = thumb_click ? 0.55f : (thumb_touch ? 0.25f : 0.0f);
+            const float target_index = std::clamp(
+                s.trigger > 0.0f ? s.trigger : ((s.buttons & pyrolinkvr::kBtnTriggerTouch) ? 0.15f : 0.0f),
+                0.0f, 1.0f);
+            const float target_grip = std::clamp(
+                s.grip > 0.0f ? s.grip : ((s.buttons & pyrolinkvr::kBtnGripTouch) ? 0.15f : 0.0f),
+                0.0f, 1.0f);
+
+            const bool still_lerping =
+                std::fabs(curl_thumb_ - target_thumb) > 0.005f ||
+                std::fabs(curl_index_ - target_index) > 0.005f ||
+                std::fabs(curl_grip_ - target_grip) > 0.005f;
+            if (!ctrl_changed && !still_lerping) {
+                return;
+            }
+            if ((now - last_skeleton_update_us_) < kMinSkeletonIntervalUs) {
+                return;
+            }
+
+            last_skeleton_update_us_ = now;
+            last_skel_input_sig_ = input_sig;
+
+            curl_thumb_ += (target_thumb - curl_thumb_) * 0.35f;
+            curl_index_ += (target_index - curl_index_) * 0.35f;
+            curl_grip_  += (target_grip  - curl_grip_)  * 0.35f;
+
+            build_curled_skeleton(
+                bones_with_ctrl, right_,
+                std::max(curl_thumb_, 0.15f),
+                std::max(curl_index_, 0.12f),
+                std::max(curl_grip_,  0.25f));
+            build_curled_skeleton(bones_without_ctrl, right_, curl_thumb_, curl_index_, curl_grip_);
+            skeleton_bones_ = bones_without_ctrl;
+        } else {
+            return;
+        }
+
+        // Stage for main-thread flush in Driver::RunFrame() (never call UpdateSkeletonComponent
+        // directly from the background pacer thread).
+        {
+            std::lock_guard<std::mutex> lock(skeleton_mu_);
+            pending_skeleton_with_ctrl_ = bones_with_ctrl;
+            pending_skeleton_without_ctrl_ = bones_without_ctrl;
+        }
+        skeleton_dirty_.store(true, std::memory_order_release);
+    }
 };
 
 } // namespace pyrolinkvr::bridge

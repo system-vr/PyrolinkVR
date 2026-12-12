@@ -201,6 +201,25 @@ int main(int argc, char** argv) {
         pyrolinkvr::SaveLinuxSettings(config_dir, settings);
         engine.SetTurnOffAnimation(off);
     };
+    cb.on_change_refresh_hz = [&](int hz) {
+        settings.req_refresh_hz = hz;
+        pyrolinkvr::SaveLinuxSettings(config_dir, settings);
+    };
+    cb.on_change_floor_cm = [&](int cm) {
+        settings.floor_cm = cm;
+        pyrolinkvr::SaveLinuxSettings(config_dir, settings);
+        engine.SetFloorTargetCm(cm);
+    };
+    cb.on_start_speed_test = [&](const std::string& host_ip) {
+        active_host = host_ip;
+        engine.StartSpeedTest(host_ip, 40221);
+    };
+    cb.on_stop_speed_test = [&]() {
+        engine.StopSpeedTest(true);
+    };
+    cb.on_cancel_pairing = [&]() {
+        engine.CancelPendingConnect();
+    };
     cb.on_recenter = [&]() {
         engine.RecenterLobby();
     };
@@ -256,9 +275,11 @@ int main(int argc, char** argv) {
     const std::string app_version =
         std::to_string(PYROLINKVR_VER_MAJOR) + "." + std::to_string(PYROLINKVR_VER_MINOR);
 #else
-    const std::string app_version = "0.103";
+#error "PYROLINKVR_VER_MAJOR and PYROLINKVR_VER_MINOR must be defined by CMake"
 #endif
     pyrolinkvr::LinuxLobbyUi lobby_ui(app_version, initial_host, settings.disable_vortex_animation, std::move(cb));
+    lobby_ui.SetRefreshHz(settings.req_refresh_hz);
+    lobby_ui.SetFloorCm(settings.floor_cm);
     ui_ptr = &lobby_ui;
 
     engine.StartLobby(initial_host, 40221, nullptr, nullptr,
@@ -288,6 +309,10 @@ int main(int argc, char** argv) {
                 }
             }
             lobby_ui.SetHosts(discovery.Snapshot());
+            const auto st_stats = engine.GetSpeedTestStats();
+            if (st_stats.ui_active) {
+                lobby_ui.SetSpeedTestStats(st_stats, active_host);
+            }
             lobby_ui.UpdateHover(input.hover_u, input.hover_v);
             if (input.click_seq != last_click_seq) {
                 last_click_seq = input.click_seq;
@@ -304,12 +329,15 @@ int main(int argc, char** argv) {
                 if (stats.state != last_displayed_state) {
                     last_displayed_state = stats.state;
                     if (stats.state.find("pairing") != std::string::npos) {
-                        lobby_ui.SetStatus("APPROVE HEADSET PAIRING ON PC (" + stats.state + ")", false);
+                        lobby_ui.SetPairingHost(active_host);
                         if (lobby_ui.RenderIfDirty()) {
                             engine.UpdateLobbyPixels(lobby_ui.pixels(), lobby_ui.byte_size());
                         }
-                    } else if (!stats.last_error.empty()) {
-                        lobby_ui.SetStatus("ERROR: " + stats.last_error, true);
+                    } else {
+                        lobby_ui.SetPairingHost("");
+                        if (!stats.last_error.empty()) {
+                            lobby_ui.SetStatus("ERROR: " + stats.last_error, true);
+                        }
                         if (lobby_ui.RenderIfDirty()) {
                             engine.UpdateLobbyPixels(lobby_ui.pixels(), lobby_ui.byte_size());
                         }
@@ -320,8 +348,16 @@ int main(int argc, char** argv) {
 
         if ((tick++ % 60) == 0) {
             const auto bat = pyrolinkvr::linux_platform::ReadBattery();
-            if (bat.valid) {
-                engine.SetBatteryStats(bat.percent, bat.charging, -1, false, -1, false);
+            const auto cbat = pyrolinkvr::linux_platform::ReadControllerBatteries();
+            if (bat.valid || cbat.left.valid || cbat.right.valid) {
+                engine.SetBatteryStats(
+                    bat.valid ? bat.percent : -1, bat.charging,
+                    cbat.left.valid ? cbat.left.percent : -1, cbat.left.charging,
+                    cbat.right.valid ? cbat.right.percent : -1, cbat.right.charging);
+            }
+            const auto wifi = pyrolinkvr::linux_platform::ReadWifiStats();
+            if (wifi.valid) {
+                engine.SetWifiStatsV2(wifi.freq_mhz, wifi.link_mbps, wifi.rssi_dbm, wifi.rx_mbps, wifi.tx_mbps);
             }
             const auto stats = engine.GetStats();
             if (!engine.IsRunning() && tick > 120) {

@@ -16,20 +16,25 @@ public sealed class CodecDecoder : IDisposable
     private nint _handle;
     private bool _disposed;
 
-    private CodecDecoder(nint handle, int width, int height)
+    private CodecDecoder(nint handle, int width, int height, PyrowaveChromaSubsampling chroma)
     {
         _handle = handle;
         Width = width;
         Height = height;
+        Chroma = chroma;
     }
 
     public int Width { get; }
 
     public int Height { get; }
 
+    public PyrowaveChromaSubsampling Chroma { get; }
+
     public int LumaPlaneSize => Width * Height;
 
-    public int ChromaPlaneSize => Width * Height / 4;
+    public int ChromaPlaneSize => Chroma == PyrowaveChromaSubsampling.Chroma444
+        ? Width * Height
+        : (Width / 2) * (Height / 2);
 
     /// <summary>
     /// Creates a decoder for frames of the given luma dimensions. Set
@@ -47,6 +52,8 @@ public sealed class CodecDecoder : IDisposable
         ArgumentNullException.ThrowIfNull(device);
         ArgumentOutOfRangeException.ThrowIfLessThan(width, 2);
         ArgumentOutOfRangeException.ThrowIfLessThan(height, 2);
+        if (chroma == PyrowaveChromaSubsampling.Chroma420 && ((width & 1) != 0 || (height & 1) != 0))
+            throw new ArgumentException("4:2:0 requires even dimensions", nameof(width));
 
         var info = new NativeDecoderCreateInfo
         {
@@ -59,16 +66,16 @@ public sealed class CodecDecoder : IDisposable
         };
 
         NativeCheck.ThrowIfFailed(NativeMethods.DecoderCreate(in info, out var handle), "pyrowave_decoder_create");
-        return new CodecDecoder(handle, width, height);
+        return new CodecDecoder(handle, width, height, chroma);
     }
 
     /// <summary>
-    /// Selects CDF 5/3 Decoder V2 mode (0 = off, 1 = scalar R8 planes, 2 = R8 luma + dual RG8 chroma for 4:2:0).
+    /// Selects the CDF 5/3 wavelet profile mode (0 = off, 1 = scalar R8 planes, 2 = R8 luma + dual RG8 chroma for 4:2:0).
     /// </summary>
-    public void SetCdf53V2(int mode)
+    public void SetWaveletProfile(int mode)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        NativeCheck.ThrowIfFailed(NativeMethods.DecoderSetCdf53V2(_handle, mode), "pyrowave_decoder_set_cdf53v2");
+        NativeCheck.ThrowIfFailed(NativeMethods.DecoderSetWaveletProfile(_handle, mode), "pyrowave_decoder_set_wavelet_profile");
     }
 
     /// <summary>Pushes one packet of the current frame.</summary>
@@ -120,20 +127,24 @@ public sealed class CodecDecoder : IDisposable
         fixed (byte* cbPtr = cb)
         fixed (byte* crPtr = cr)
         {
+            var is444 = Chroma == PyrowaveChromaSubsampling.Chroma444;
+            var chromaStride = is444 ? Width : Width / 2;
+            var format = is444 ? PyrowaveCpuBufferFormat.Yuv444p : PyrowaveCpuBufferFormat.Yuv420p;
+
             var buffer = new NativeCpuBuffer
             {
                 Data0 = (nint)lumaPtr,
                 Data1 = (nint)cbPtr,
                 Data2 = (nint)crPtr,
                 RowStride0 = (nuint)Width,
-                RowStride1 = (nuint)(Width / 2),
-                RowStride2 = (nuint)(Width / 2),
+                RowStride1 = (nuint)chromaStride,
+                RowStride2 = (nuint)chromaStride,
                 PlaneSize0 = (nuint)LumaPlaneSize,
                 PlaneSize1 = (nuint)ChromaPlaneSize,
                 PlaneSize2 = (nuint)ChromaPlaneSize,
                 Width = Width,
                 Height = Height,
-                Format = PyrowaveCpuBufferFormat.Yuv420p,
+                Format = format,
             };
 
             NativeCheck.ThrowIfFailed(

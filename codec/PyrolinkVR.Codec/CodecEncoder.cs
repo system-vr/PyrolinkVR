@@ -201,80 +201,82 @@ public sealed class CodecEncoder : IDisposable
     public int ChromaPlaneSize => Width * Height / 2;
 
     /// <summary>
-        /// Encodes a sub-window of a larger frame without copying it out first.
-        /// </summary>
-        /// <remarks>
-        /// <para>
-        /// This is the "encode a rectangular view" capability foveated streaming
-        /// needs, achieved without a codec fork: the encoder is created at the view's
-        /// extent and the source planes are described with the <em>canvas</em> stride
-        /// rather than the view's width. The native CPU path honours
-        /// <c>row_stride_in_bytes</c>, so a view is a windowed pointer plus a stride.
-        /// </para>
-        /// <para>
-        /// Offsets must be even for 4:2:0 and the window must match this encoder's extent.
-        /// </para>
-        /// </remarks>
-        public unsafe EncodedFrame EncodeWindow(
-            ReadOnlySpan<byte> canvasLuma,
-            ReadOnlySpan<byte> canvasCbCr,
-            int sourceStride,
-            int offsetX,
-            int offsetY,
-            int maximumBitstreamBytes,
-            int packetBoundary)
+    /// Encodes a sub-window of a larger frame without copying it out first.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is the "encode a rectangular view" capability foveated streaming
+    /// needs, achieved without a codec fork: the encoder is created at the view's
+    /// extent and the source planes are described with the <em>canvas</em> stride
+    /// rather than the view's width. The native CPU path honours
+    /// <c>row_stride_in_bytes</c>, so a view is a windowed pointer plus a stride.
+    /// </para>
+    /// <para>
+    /// Offsets must be even for 4:2:0 and the window must match this encoder's extent.
+    /// </para>
+    /// </remarks>
+    public unsafe EncodedFrame EncodeWindow(
+        ReadOnlySpan<byte> canvasLuma,
+        ReadOnlySpan<byte> canvasCbCr,
+        int sourceStride,
+        int offsetX,
+        int offsetY,
+        int maximumBitstreamBytes,
+        int packetBoundary)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(packetBoundary);
+        if ((offsetX & 1) != 0 || (offsetY & 1) != 0)
+            throw new ArgumentException("4:2:0 requires even window offsets", nameof(offsetX));
+        if (offsetX < 0 || offsetY < 0)
+            throw new ArgumentOutOfRangeException(nameof(offsetX));
+        if (offsetX + Width > sourceStride)
+            throw new ArgumentOutOfRangeException(nameof(offsetX), "window falls outside the canvas");
+
+        var lumaStart = (long)offsetY * sourceStride + offsetX;
+        var lumaRequired = (long)(Height - 1) * sourceStride + Width;
+        var chromaStart = (long)(offsetY / 2) * sourceStride + offsetX;
+        var chromaRequired = (long)(Height / 2 - 1) * sourceStride + Width;
+        if (lumaStart + lumaRequired > canvasLuma.Length)
+            throw new ArgumentException("luma window exceeds the canvas", nameof(canvasLuma));
+        if (chromaStart + chromaRequired > canvasCbCr.Length)
+            throw new ArgumentException("chroma window exceeds the canvas", nameof(canvasCbCr));
+
+        fixed (byte* lumaPtr = canvasLuma[(int)lumaStart..])
+        fixed (byte* chromaPtr = canvasCbCr[(int)chromaStart..])
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
-            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(packetBoundary);
-            if ((offsetX & 1) != 0 || (offsetY & 1) != 0)
-                throw new ArgumentException("4:2:0 requires even window offsets", nameof(offsetX));
-            if (offsetX < 0 || offsetY < 0)
-                throw new ArgumentOutOfRangeException(nameof(offsetX));
-            if (offsetX + Width > sourceStride)
-                throw new ArgumentOutOfRangeException(nameof(offsetX), "window falls outside the canvas");
-
-            var lumaStart = offsetY * sourceStride + offsetX;
-            var chromaStart = (offsetY / 2) * sourceStride + offsetX;
-            if (lumaStart + LumaPlaneSize > canvasLuma.Length)
-                throw new ArgumentException("luma window exceeds the canvas", nameof(canvasLuma));
-            if (chromaStart + Width / 2 > canvasCbCr.Length)
-                throw new ArgumentException("chroma window exceeds the canvas", nameof(canvasCbCr));
-
-            fixed (byte* lumaPtr = canvasLuma[lumaStart..])
-            fixed (byte* chromaPtr = canvasCbCr[chromaStart..])
+            var buffer = new NativeCpuBuffer
             {
-                var buffer = new NativeCpuBuffer
-                {
-                    Data0 = (nint)lumaPtr,
-                    Data1 = (nint)chromaPtr,
-                    // The canvas stride, not the view width: that is the whole trick. The
-                    // C ABI validates `stride * height <= plane_size`, because it uploads the
-                    // plane as one image of that stride — so the declared plane size has to be
-                    // the honest remaining span of the canvas, not the view's own size.
-                    RowStride0 = (nuint)sourceStride,
-                    RowStride1 = (nuint)sourceStride,
-                    PlaneSize0 = (nuint)(canvasLuma.Length - lumaStart),
-                    PlaneSize1 = (nuint)(canvasCbCr.Length - chromaStart),
-                    Width = Width,
-                    Height = Height,
-                    Format = PyrowaveCpuBufferFormat.Nv12,
-                };
+                Data0 = (nint)lumaPtr,
+                Data1 = (nint)chromaPtr,
+                // The canvas stride, not the view width: that is the whole trick. The
+                // C ABI validates `stride * height <= plane_size`, because it uploads the
+                // plane as one image of that stride — so the declared plane size has to be
+                // the honest remaining span of the canvas, not the view's own size.
+                RowStride0 = (nuint)sourceStride,
+                RowStride1 = (nuint)sourceStride,
+                PlaneSize0 = (nuint)(canvasLuma.Length - (int)lumaStart),
+                PlaneSize1 = (nuint)(canvasCbCr.Length - (int)chromaStart),
+                Width = Width,
+                Height = Height,
+                Format = PyrowaveCpuBufferFormat.Nv12,
+            };
 
-                var rateControl = new NativeRateControl { MaximumBitstreamSize = (nuint)maximumBitstreamBytes };
+            var rateControl = new NativeRateControl { MaximumBitstreamSize = (nuint)maximumBitstreamBytes };
 
-                NativeCheck.ThrowIfFailed(
-                    NativeMethods.EncoderEncodeCpuSynchronous(_handle, in buffer, in rateControl),
-                    "pyrowave_encoder_encode_cpu_synchronous");
+            NativeCheck.ThrowIfFailed(
+                NativeMethods.EncoderEncodeCpuSynchronous(_handle, in buffer, in rateControl),
+                "pyrowave_encoder_encode_cpu_synchronous");
 
-                return Packetize(packetBoundary, maximumBitstreamBytes);
-            }
+            return Packetize(packetBoundary, maximumBitstreamBytes);
         }
+    }
 
-        /// <summary>
-        /// Encodes one NV12 frame under a hard bitstream cap and returns it already split
-        /// into the codec's packets.
-        /// </summary>
+    /// <summary>
+    /// Encodes one NV12 frame under a hard bitstream cap and returns it already split
+    /// into the codec's packets.
+    /// </summary>
     /// <param name="luma">Luma plane, <see cref="LumaPlaneSize"/> bytes.</param>
     /// <param name="interleavedCbCr">Interleaved CbCr, <see cref="ChromaPlaneSize"/> bytes.</param>
     /// <param name="maximumBitstreamBytes">
@@ -323,65 +325,65 @@ public sealed class CodecEncoder : IDisposable
     }
 
     /// <summary>
-            /// Encodes a device-resident NV12 canvas with no per-frame host traffic.
-            /// </summary>
-            /// <remarks>
-            /// <para>
-            /// This is the measured production path: on a high-end desktop GPU it costs 0.500 ms for a
-            /// 4K canvas, against ~19.5 ms for the same frame through <see cref="Encode"/>,
-            /// because the CPU wrapper re-uploads every plane every frame.
-            /// </para>
-            /// <para>
-            /// Planes are described exactly as the codec header prescribes for NV12 without a
-            /// scaler: luma is one <c>R8_UNORM</c> image, and the two chroma planes are views
-            /// of a single <c>R8G8_UNORM</c> image with R and G swizzles.
-            /// </para>
-            /// <para>
-            /// <b>The returned frame's cost includes packetisation.</b> That is what a caller
-            /// wants — one call, a frame ready to send — but it means this method times
-            /// roughly 3 ms above the encode alone at 4K, because <see cref="Packetize"/>
-            /// allocates and fills a cap-sized buffer (694 kB at 4K/500 Mbps) every frame.
-            /// Timings must say which of the two they measure; <c>codec/gpu-encode-bench</c>
-            /// packetises once and outside its timing.
-            /// </para>
-            /// </remarks>
-            /// <param name="canvas">Device-resident NV12 canvas on this encoder's device.</param>
-            /// <param name="maximumBitstreamBytes">Hard cap for this frame.</param>
-            /// <param name="packetBoundary">Maximum packet payload the transport can carry.</param>
-            public unsafe EncodedFrame EncodeGpu(
-                GpuCanvas canvas,
-                int maximumBitstreamBytes,
-                int packetBoundary)
-            {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                ArgumentNullException.ThrowIfNull(canvas);
-                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
-                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(packetBoundary);
+    /// Encodes a device-resident NV12 canvas with no per-frame host traffic.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This is the measured production path: on a high-end desktop GPU it costs 0.500 ms for a
+    /// 4K canvas, against ~19.5 ms for the same frame through <see cref="Encode"/>,
+    /// because the CPU wrapper re-uploads every plane every frame.
+    /// </para>
+    /// <para>
+    /// Planes are described exactly as the codec header prescribes for NV12 without a
+    /// scaler: luma is one <c>R8_UNORM</c> image, and the two chroma planes are views
+    /// of a single <c>R8G8_UNORM</c> image with R and G swizzles.
+    /// </para>
+    /// <para>
+    /// <b>The returned frame's cost includes packetisation.</b> That is what a caller
+    /// wants — one call, a frame ready to send — but it means this method times
+    /// roughly 3 ms above the encode alone at 4K, because <see cref="Packetize"/>
+    /// allocates and fills a cap-sized buffer (694 kB at 4K/500 Mbps) every frame.
+    /// Timings must say which of the two they measure; <c>codec/gpu-encode-bench</c>
+    /// packetises once and outside its timing.
+    /// </para>
+    /// </remarks>
+    /// <param name="canvas">Device-resident NV12 canvas on this encoder's device.</param>
+    /// <param name="maximumBitstreamBytes">Hard cap for this frame.</param>
+    /// <param name="packetBoundary">Maximum packet payload the transport can carry.</param>
+    public unsafe EncodedFrame EncodeGpu(
+        GpuCanvas canvas,
+        int maximumBitstreamBytes,
+        int packetBoundary)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(canvas);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(packetBoundary);
 
-                if (canvas.Width != Width || canvas.Height != Height)
-                    throw new ArgumentException(
-                        $"canvas is {canvas.Width}×{canvas.Height} but this encoder was created for {Width}×{Height}", nameof(canvas));
-                            if (canvas.IsRgb)
-                    throw new ArgumentException(
-                        "EncodeGpu needs an NV12 canvas (GpuCanvas.Upload); for an RGB surface use EncodeGpuView.", nameof(canvas));
+        if (canvas.Width != Width || canvas.Height != Height)
+            throw new ArgumentException(
+                $"canvas is {canvas.Width}×{canvas.Height} but this encoder was created for {Width}×{Height}", nameof(canvas));
+        if (canvas.IsRgb)
+            throw new ArgumentException(
+                "EncodeGpu needs an NV12 canvas (GpuCanvas.Upload); for an RGB surface use EncodeGpuView.", nameof(canvas));
 
-                var buffers = new NativeGpuBuffers
-                {
-                    Plane0 = canvas.LumaView,
-                    Plane1 = canvas.ChromaView(swizzleR: true),
-                    Plane2 = canvas.ChromaView(swizzleR: false),
-                };
+        var buffers = new NativeGpuBuffers
+        {
+            Plane0 = canvas.LumaView,
+            Plane1 = canvas.ChromaView(swizzleR: true),
+            Plane2 = canvas.ChromaView(swizzleR: false),
+        };
 
-                var rateControl = new NativeRateControl { MaximumBitstreamSize = (nuint)maximumBitstreamBytes };
+        var rateControl = new NativeRateControl { MaximumBitstreamSize = (nuint)maximumBitstreamBytes };
 
-                NativeCheck.ThrowIfFailed(
-                    NativeMethods.EncoderEncodeGpuSynchronous(_handle, 0, 0, in buffers, in rateControl),
-                    "pyrowave_encoder_encode_gpu_synchronous");
+        NativeCheck.ThrowIfFailed(
+            NativeMethods.EncoderEncodeGpuSynchronous(_handle, 0, 0, in buffers, in rateControl),
+            "pyrowave_encoder_encode_gpu_synchronous");
 
-                return Packetize(packetBoundary, maximumBitstreamBytes);
-            }
+        return Packetize(packetBoundary, maximumBitstreamBytes);
+    }
 
-            /// <summary>
+    /// <summary>
     /// Encodes one rectangle of an RGB canvas, with crop and colour conversion done by
     /// the codec in a single dispatch.
     /// </summary>
@@ -419,9 +421,12 @@ public sealed class CodecEncoder : IDisposable
         int sourceWidth = 0,
         int sourceHeight = 0,
         GpuExternalFence? acquireFence = null,
-        ulong acquireFenceValue = 0)
+        ulong acquireFenceValue = 0,
+        bool forceLinearFiltering = false)
     {
-        EncodeGpuViewNative(canvas, offsetX, offsetY, maximumBitstreamBytes, sourceWidth, sourceHeight, acquireFence, acquireFenceValue);
+        EncodeGpuViewNative(
+            canvas, offsetX, offsetY, maximumBitstreamBytes, sourceWidth, sourceHeight,
+            acquireFence, acquireFenceValue, forceLinearFiltering);
         return Packetize(packetBoundary, maximumBitstreamBytes);
     }
 
@@ -438,8 +443,11 @@ public sealed class CodecEncoder : IDisposable
         int sourceWidth = 0,
         int sourceHeight = 0,
         GpuExternalFence? acquireFence = null,
-        ulong acquireFenceValue = 0)
-        => EncodeGpuViewNative(canvas, offsetX, offsetY, maximumBitstreamBytes, sourceWidth, sourceHeight, acquireFence, acquireFenceValue);
+        ulong acquireFenceValue = 0,
+        bool forceLinearFiltering = false)
+        => EncodeGpuViewNative(
+            canvas, offsetX, offsetY, maximumBitstreamBytes, sourceWidth, sourceHeight,
+            acquireFence, acquireFenceValue, forceLinearFiltering);
 
     /// <summary>Description of one view in a batched multi-view GPU encode submission.</summary>
     public readonly record struct GpuViewBatchItem(
@@ -477,41 +485,11 @@ public sealed class CodecEncoder : IDisposable
             var item = items[i];
             ArgumentNullException.ThrowIfNull(item.Encoder);
             ObjectDisposedException.ThrowIf(item.Encoder._disposed, item.Encoder);
-            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(item.MaximumBitstreamBytes);
-            if ((item.OffsetX & 1) != 0 || (item.OffsetY & 1) != 0)
-                throw new ArgumentException("4:2:0 requires even view offsets", nameof(items));
-
-            var sampleW = item.SourceWidth > 0 ? item.SourceWidth : item.Encoder.Width;
-            var sampleH = item.SourceHeight > 0 ? item.SourceHeight : item.Encoder.Height;
-            if ((sampleW & 1) != 0 || (sampleH & 1) != 0)
-                throw new ArgumentException("4:2:0 requires an even source extent", nameof(items));
-            if (item.OffsetX < 0 || item.OffsetY < 0 ||
-                item.OffsetX + sampleW > canvas.Width || item.OffsetY + sampleH > canvas.Height)
-                throw new ArgumentOutOfRangeException(nameof(items), "view falls outside the canvas");
-
             encHandles[i] = item.Encoder._handle;
-            crops[i] = new NativeRect2D
-            {
-                OffsetX = item.OffsetX,
-                OffsetY = item.OffsetY,
-                Width = (uint)sampleW,
-                Height = (uint)sampleH,
-            };
-            scalingInfos[i] = new NativeScaledEncodeInfo
-            {
-                View = canvas.RgbView,
-                InputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
-                OutputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
-                IntermediatePlaneFormat = Vulkan.VK_FORMAT_R8_UNORM,
-                YcbcrChromaMidpoint = 0.5f,
-                // Default to Granite's 8-tap Hann-windowed sinc scaler (with staged >2x downscale in patch 0019)
-                // so downscaled VR peripheral views don't alias/shimmer before encoding; callers can set
-                // ForceLinearFiltering under PC GPU saturation as an instant zero-reallocation fast path.
-                ForceLinearFiltering = item.ForceLinearFiltering ? (byte)1 : (byte)0,
-                SkipDither = 0,
-                CropRect = (nint)(&crops[i]),
-            };
-            rateControls[i] = new NativeRateControl { MaximumBitstreamSize = (nuint)item.MaximumBitstreamBytes };
+            BuildScaledEncodeInfo(
+                item.Encoder, canvas, item.OffsetX, item.OffsetY,
+                item.SourceWidth, item.SourceHeight, item.MaximumBitstreamBytes,
+                item.ForceLinearFiltering, &crops[i], out scalingInfos[i], out rateControls[i]);
         }
 
         var fenceSem = acquireFence?.Semaphore ?? 0;
@@ -593,33 +571,17 @@ public sealed class CodecEncoder : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(destination);
         ArgumentOutOfRangeException.ThrowIfNegative(destinationOffset);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(numPackets);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(packetBoundary);
         if (destination.Length - destinationOffset < maximumBitstreamBytes)
             throw new ArgumentException($"destination span needs {maximumBitstreamBytes} bytes from offset {destinationOffset}", nameof(destination));
+        if (_packetScratch.Length < numPackets)
+            throw new InvalidOperationException(
+                $"Packet scratch holds {_packetScratch.Length} entries but {numPackets} were requested. Call WaitAndPreparePacketize first.");
 
-        var packets = _packetScratch;
-        fixed (NativePacket* packetPtr = packets)
-        fixed (byte* dstBase = destination)
-        {
-            NativeCheck.ThrowIfFailed(
-                NativeMethods.EncoderPacketize(
-                    _handle, packetPtr, (nuint)packetBoundary, out var outPackets,
-                    dstBase + destinationOffset, (nuint)(destination.Length - destinationOffset)),
-                "pyrowave_encoder_packetize");
-
-            if ((int)outPackets > numPackets)
-                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, "pyrowave_encoder_packetize returned more packets than reserved");
-
-            long total = 0;
-            for (var i = 0; i < (int)outPackets; i++)
-                total += (int)packets[i].Size;
-
-            if (total > maximumBitstreamBytes)
-                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, "encoded frame exceeded the requested bitstream cap");
-
-            return (int)total;
-        }
+        var (_, total) = PacketizePreparedCore(numPackets, packetBoundary, maximumBitstreamBytes, destination, destinationOffset);
+        return total;
     }
 
     /// <summary>
@@ -632,6 +594,7 @@ public sealed class CodecEncoder : IDisposable
         byte[] destination,
         int destinationOffset)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(destination);
         ArgumentOutOfRangeException.ThrowIfNegative(destinationOffset);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
@@ -659,9 +622,12 @@ public sealed class CodecEncoder : IDisposable
         int sourceWidth = 0,
         int sourceHeight = 0,
         GpuExternalFence? acquireFence = null,
-        ulong acquireFenceValue = 0)
+        ulong acquireFenceValue = 0,
+        bool forceLinearFiltering = false)
     {
-        StartEncodeGpuView(canvas, offsetX, offsetY, maximumBitstreamBytes, sourceWidth, sourceHeight, acquireFence, acquireFenceValue);
+        StartEncodeGpuView(
+            canvas, offsetX, offsetY, maximumBitstreamBytes, sourceWidth, sourceHeight,
+            acquireFence, acquireFenceValue, forceLinearFiltering);
         return FinishPacketizeInto(maximumBitstreamBytes, packetBoundary, destination, destinationOffset);
     }
 
@@ -673,52 +639,20 @@ public sealed class CodecEncoder : IDisposable
         int sourceWidth,
         int sourceHeight,
         GpuExternalFence? acquireFence = null,
-        ulong acquireFenceValue = 0)
+        ulong acquireFenceValue = 0,
+        bool forceLinearFiltering = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(canvas);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
 
         if (!canvas.IsRgb)
             throw new ArgumentException(
                 "EncodeGpuView needs an RGB canvas (GpuCanvas.UploadRgb); for NV12 planes use EncodeGpu.", nameof(canvas));
-        if ((offsetX & 1) != 0 || (offsetY & 1) != 0)
-            throw new ArgumentException("4:2:0 requires even view offsets", nameof(offsetX));
 
-        var sampleWidth = sourceWidth > 0 ? sourceWidth : Width;
-        var sampleHeight = sourceHeight > 0 ? sourceHeight : Height;
-        if ((sampleWidth & 1) != 0 || (sampleHeight & 1) != 0)
-            throw new ArgumentException("4:2:0 requires an even source extent", nameof(sourceWidth));
-        if (offsetX < 0 || offsetY < 0 ||
-            offsetX + sampleWidth > canvas.Width || offsetY + sampleHeight > canvas.Height)
-            throw new ArgumentOutOfRangeException(nameof(offsetX), "view falls outside the canvas");
-
-        // The crop is the SOURCE rectangle; the encoder's own extent is the output. When
-        // they differ the codec resamples, which is how a downscale costs no extra pass.
-        var crop = new NativeRect2D
-        {
-            OffsetX = offsetX,
-            OffsetY = offsetY,
-            Width = (uint)sampleWidth,
-            Height = (uint)sampleHeight,
-        };
-
-        var scalingInfo = new NativeScaledEncodeInfo
-        {
-            View = canvas.RgbView,
-            InputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
-            OutputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
-            IntermediatePlaneFormat = Vulkan.VK_FORMAT_R8_UNORM,
-            // 0.5 is the bit-depth-agnostic midpoint the header defaults to.
-            YcbcrChromaMidpoint = 0.5f,
-            // Use Hann-windowed sinc downscaling (desktop 1:1 identity takes the skip path automatically;
-            // VR peripheral views at 0.25-0.70x need proper anti-aliased pre-filtering).
-            ForceLinearFiltering = 0,
-            SkipDither = 0,
-            CropRect = (nint)(&crop),
-        };
-
-        var rateControl = new NativeRateControl { MaximumBitstreamSize = (nuint)maximumBitstreamBytes };
+        NativeRect2D crop;
+        BuildScaledEncodeInfo(
+            this, canvas, offsetX, offsetY, sourceWidth, sourceHeight,
+            maximumBitstreamBytes, forceLinearFiltering, &crop, out var scalingInfo, out var rateControl);
         var fenceSem = acquireFence?.Semaphore ?? 0;
         int rc;
         if (fenceSem != 0 && acquireFenceValue != 0)
@@ -743,22 +677,72 @@ public sealed class CodecEncoder : IDisposable
         NativeCheck.ThrowIfFailed(rc, "pyrowave_encoder_encode_gpu_scaled_synchronous");
     }
 
+    private static unsafe void BuildScaledEncodeInfo(
+        CodecEncoder encoder,
+        GpuCanvas canvas,
+        int offsetX,
+        int offsetY,
+        int sourceWidth,
+        int sourceHeight,
+        int maximumBitstreamBytes,
+        bool forceLinearFiltering,
+        NativeRect2D* cropSlot,
+        out NativeScaledEncodeInfo scalingInfo,
+        out NativeRateControl rateControl)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBitstreamBytes);
+        if ((offsetX & 1) != 0 || (offsetY & 1) != 0)
+            throw new ArgumentException("4:2:0 requires even view offsets", nameof(offsetX));
+
+        var sampleWidth = sourceWidth > 0 ? sourceWidth : encoder.Width;
+        var sampleHeight = sourceHeight > 0 ? sourceHeight : encoder.Height;
+        if ((sampleWidth & 1) != 0 || (sampleHeight & 1) != 0)
+            throw new ArgumentException("4:2:0 requires an even source extent", nameof(sourceWidth));
+        if (offsetX < 0 || offsetY < 0 ||
+            offsetX + sampleWidth > canvas.Width || offsetY + sampleHeight > canvas.Height)
+            throw new ArgumentOutOfRangeException(nameof(offsetX), "view falls outside the canvas");
+
+        *cropSlot = new NativeRect2D
+        {
+            OffsetX = offsetX,
+            OffsetY = offsetY,
+            Width = (uint)sampleWidth,
+            Height = (uint)sampleHeight,
+        };
+        scalingInfo = new NativeScaledEncodeInfo
+        {
+            View = canvas.RgbView,
+            InputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
+            OutputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
+            IntermediatePlaneFormat = Vulkan.VK_FORMAT_R8_UNORM,
+            YcbcrChromaMidpoint = 0.5f,
+            // Default to Granite's 8-tap Hann-windowed sinc scaler (with staged >2x downscale
+            // in codec/patches/encoder/batch-and-ring-pipeline.patch) so downscaled peripheral
+            // views do not alias; callers may set forceLinearFiltering under GPU saturation.
+            ForceLinearFiltering = forceLinearFiltering ? (byte)1 : (byte)0,
+            SkipDither = 0,
+            CropRect = (nint)cropSlot,
+        };
+        rateControl = new NativeRateControl { MaximumBitstreamSize = (nuint)maximumBitstreamBytes };
+    }
+
     private unsafe (int OutPackets, int TotalBytes) PacketizeIntoScratch(
         int packetBoundary,
         int maximumBitstreamBytes,
         byte[] destination,
         int destinationOffset)
     {
-        NativeCheck.ThrowIfFailed(
-            NativeMethods.EncoderComputeNumPackets(_handle, (nuint)packetBoundary, out var numPackets),
-            "pyrowave_encoder_compute_num_packets");
+        var numPackets = WaitAndPreparePacketize(packetBoundary);
+        return PacketizePreparedCore(numPackets, packetBoundary, maximumBitstreamBytes, destination, destinationOffset);
+    }
 
-        if (numPackets == 0)
-            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, "encoder computed zero packets for an encoded frame");
-
-        if ((nuint)_packetScratch.Length < numPackets)
-            _packetScratch = new NativePacket[(int)numPackets];
-
+    private unsafe (int OutPackets, int TotalBytes) PacketizePreparedCore(
+        int numPackets,
+        int packetBoundary,
+        int maximumBitstreamBytes,
+        byte[] destination,
+        int destinationOffset)
+    {
         var packets = _packetScratch;
         fixed (NativePacket* packetPtr = packets)
         fixed (byte* dstBase = destination)
@@ -769,7 +753,7 @@ public sealed class CodecEncoder : IDisposable
                     dstBase + destinationOffset, (nuint)(destination.Length - destinationOffset)),
                 "pyrowave_encoder_packetize");
 
-            if (outPackets > numPackets)
+            if ((int)outPackets > numPackets)
                 throw new PyrowaveException(PyrowaveResult.ErrorGeneric, "pyrowave_encoder_packetize returned more packets than reserved");
 
             long total = 0;

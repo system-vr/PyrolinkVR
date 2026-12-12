@@ -420,4 +420,39 @@ inline double ComputeFeedbackIntervalMs(uint64_t repeat_count, uint16_t max_burs
     return 100.0;
 }
 
+// Returns true when a newer complete frame in ready_queue_ can start decoding now and still
+// finish before display_deadline_ms, avoiding a full-frame latency penalty during buf=1 recovery.
+inline bool ShouldPreferNewestReadyFrame(double now_ms, double deadline_ms, double projected_decode_ms) {
+    if (deadline_ms <= 0.0 || !std::isfinite(now_ms) || !std::isfinite(deadline_ms)) {
+        return false;
+    }
+    const double cost_ms = (projected_decode_ms > 0.0 && std::isfinite(projected_decode_ms))
+        ? std::clamp(projected_decode_ms, 1.0, 10.0)
+        : 3.5;
+    return (now_ms + cost_ms) <= deadline_ms;
+}
+
+// Validates and normalizes an OpenXR eye-gaze quaternion in view space (forward = -Z).
+// Rejects NaN/Inf, degenerate/corrupt norms, and rays pointing sideways or behind the viewer
+// (rotated -Z component >= -0.1, i.e. > ~84 deg off-axis).
+inline bool SanitizeGazeQuaternion(float& x, float& y, float& z, float& w) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w)) {
+        return false;
+    }
+    const float norm2 = x * x + y * y + z * z + w * w;
+    if (!std::isfinite(norm2) || norm2 < 1e-6f || norm2 > 16.0f) {
+        return false;
+    }
+    const float inv_norm = 1.0f / std::sqrt(norm2);
+    x *= inv_norm;
+    y *= inv_norm;
+    z *= inv_norm;
+    w *= inv_norm;
+
+    // Rotating local forward (0, 0, -1) by unit quaternion (x, y, z, w) yields:
+    //   fz = -(1 - 2*(x*x + y*y)) = 2*(x*x + y*y) - 1.
+    const float fz = 2.0f * (x * x + y * y) - 1.0f;
+    return fz < -0.1f;
+}
+
 } // namespace pyrolinkvr

@@ -18,18 +18,25 @@ namespace PyrolinkVR.Codec;
 /// </remarks>
 internal sealed unsafe class GpuContext : IDisposable
 {
+    private readonly object _submitLock = new();
+    private readonly Vulkan.VkPhysicalDeviceMemoryProperties _memoryProperties;
     private nint _device;
     private nint _physicalDevice;
     private nint _queue;
     private ulong _commandPool;
+    private nint _commandBuffer;
     private bool _disposed;
 
-    private GpuContext(nint device, nint physicalDevice, nint queue, ulong commandPool, string? deviceName)
+    private GpuContext(
+        nint device, nint physicalDevice, nint queue, ulong commandPool, nint commandBuffer,
+        in Vulkan.VkPhysicalDeviceMemoryProperties memoryProperties, string? deviceName)
     {
         _device = device;
         _physicalDevice = physicalDevice;
         _queue = queue;
         _commandPool = commandPool;
+        _commandBuffer = commandBuffer;
+        _memoryProperties = memoryProperties;
         DeviceName = deviceName;
     }
 
@@ -93,7 +100,25 @@ internal sealed unsafe class GpuContext : IDisposable
         if (result != Vulkan.VK_SUCCESS)
             throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkCreateCommandPool failed (VkResult {result})");
 
-        return new GpuContext(device, physicalDevice, queue, pool, deviceName);
+        var allocInfo = new Vulkan.VkCommandBufferAllocateInfo
+        {
+            SType = Vulkan.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            CommandPool = (nint)pool,
+            Level = Vulkan.VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            CommandBufferCount = 1,
+        };
+        nint commandBuffer = 0;
+        result = Vulkan.vkAllocateCommandBuffers(device, &allocInfo, &commandBuffer);
+        if (result != Vulkan.VK_SUCCESS)
+        {
+            Vulkan.vkDestroyCommandPool(device, pool, 0);
+            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkAllocateCommandBuffers failed (VkResult {result})");
+        }
+
+        Vulkan.VkPhysicalDeviceMemoryProperties memProps;
+        Vulkan.vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
+
+        return new GpuContext(device, physicalDevice, queue, pool, commandBuffer, in memProps, deviceName);
     }
 
     /// <summary>
@@ -107,12 +132,9 @@ internal sealed unsafe class GpuContext : IDisposable
     /// </remarks>
     internal uint FindMemoryType(uint typeBits, uint requiredFlags)
     {
-        Vulkan.VkPhysicalDeviceMemoryProperties properties;
-        Vulkan.vkGetPhysicalDeviceMemoryProperties(_physicalDevice, &properties);
-
-        for (var i = 0; i < properties.MemoryTypeCount && i < 32; i++)
+        for (var i = 0; i < _memoryProperties.MemoryTypeCount && i < 32; i++)
         {
-            var type = properties.GetMemoryType(i);
+            var type = _memoryProperties.GetMemoryType(i);
             if ((typeBits & (1u << i)) != 0 && (type.PropertyFlags & requiredFlags) == requiredFlags)
                 return (uint)i;
         }
@@ -120,6 +142,62 @@ internal sealed unsafe class GpuContext : IDisposable
         throw new PyrowaveException(
             PyrowaveResult.ErrorOutOfDeviceMemory,
             $"no Vulkan memory type satisfies flags 0x{requiredFlags:X} (available bit mask 0x{typeBits:X})");
+    }
+
+    /// <summary>
+    /// Allocates a <c>HOST_VISIBLE | HOST_COHERENT</c> buffer and binds its backing memory.
+    /// Cleans up on any failure so callers never leak partial Vulkan objects.
+    /// </summary>
+    internal void CreateHostBuffer(ulong byteCount, uint usage, string label, out ulong buffer, out ulong memory)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        var bufferInfo = new Vulkan.VkBufferCreateInfo
+        {
+            SType = Vulkan.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            Size = byteCount,
+            Usage = usage,
+            SharingMode = Vulkan.VK_SHARING_MODE_EXCLUSIVE,
+        };
+
+        ulong buf = 0;
+        ulong mem = 0;
+        var result = Vulkan.vkCreateBuffer(_device, &bufferInfo, 0, &buf);
+        if (result != Vulkan.VK_SUCCESS)
+            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkCreateBuffer ({label}) failed (VkResult {result})");
+
+        try
+        {
+            Vulkan.VkMemoryRequirements requirements;
+            Vulkan.vkGetBufferMemoryRequirements(_device, buf, &requirements);
+
+            var hostVisible = FindMemoryType(
+                requirements.MemoryTypeBits,
+                Vulkan.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | Vulkan.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+            var allocateInfo = new Vulkan.VkMemoryAllocateInfo
+            {
+                SType = Vulkan.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                AllocationSize = requirements.Size,
+                MemoryTypeIndex = hostVisible,
+            };
+            result = Vulkan.vkAllocateMemory(_device, &allocateInfo, 0, &mem);
+            if (result != Vulkan.VK_SUCCESS)
+                throw new PyrowaveException(PyrowaveResult.ErrorOutOfDeviceMemory, $"vkAllocateMemory ({label}) failed (VkResult {result})");
+
+            result = Vulkan.vkBindBufferMemory(_device, buf, mem, 0);
+            if (result != Vulkan.VK_SUCCESS)
+                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkBindBufferMemory ({label}) failed (VkResult {result})");
+
+            buffer = buf;
+            memory = mem;
+        }
+        catch
+        {
+            if (mem != 0) Vulkan.vkFreeMemory(_device, mem, 0);
+            if (buf != 0) Vulkan.vkDestroyBuffer(_device, buf, 0);
+            throw;
+        }
     }
 
     /// <summary>
@@ -137,32 +215,21 @@ internal sealed unsafe class GpuContext : IDisposable
         ulong waitSemaphore = 0,
         ulong waitValue = 0)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
-        var allocateInfo = new Vulkan.VkCommandBufferAllocateInfo
+        lock (_submitLock)
         {
-            SType = Vulkan.VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                CommandPool = (nint)_commandPool,
-            Level = Vulkan.VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            CommandBufferCount = 1,
-        };
-        nint commandBuffer = 0;
-        var result = Vulkan.vkAllocateCommandBuffers(_device, &allocateInfo, &commandBuffer);
-        if (result != Vulkan.VK_SUCCESS)
-            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkAllocateCommandBuffers failed (VkResult {result})");
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var commandBuffer = _commandBuffer;
 
-        try
-        {
             var beginInfo = new Vulkan.VkCommandBufferBeginInfo
             {
                 SType = Vulkan.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                 Flags = Vulkan.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
             };
-            result = Vulkan.vkBeginCommandBuffer(commandBuffer, &beginInfo);
+            var result = Vulkan.vkBeginCommandBuffer(commandBuffer, &beginInfo);
             if (result != Vulkan.VK_SUCCESS)
                 throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkBeginCommandBuffer failed (VkResult {result})");
 
-                record(commandBuffer, state);
+            record(commandBuffer, state);
 
             result = Vulkan.vkEndCommandBuffer(commandBuffer);
             if (result != Vulkan.VK_SUCCESS)
@@ -180,17 +247,13 @@ internal sealed unsafe class GpuContext : IDisposable
             var submitInfo = new Vulkan.VkSubmitInfo
             {
                 SType = Vulkan.VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                PNext = waitSem != 0 && waitVal != 0 ? (nint)(&timelineInfo) : 0,
+                PNext = waitSem != 0 ? (nint)(&timelineInfo) : 0,
                 WaitSemaphoreCount = waitSem != 0 ? 1u : 0u,
                 PWaitSemaphores = waitSem != 0 ? (nint)(&waitSem) : 0,
                 PWaitDstStageMask = waitSem != 0 ? (nint)(&waitStage) : 0,
                 CommandBufferCount = 1,
-                            // pCommandBuffers is an array of handles, so it needs the ADDRESS of the
-                            // handle. Passing the handle value itself makes Vulkan read the first
-                            // pointer out of the command buffer object's memory and submit garbage -
-                            // which fails silently (no error, no work done, image stays zeros).
-                            PCommandBuffers = (nint)(&commandBuffer),
-                        };
+                PCommandBuffers = (nint)(&commandBuffer),
+            };
             result = Vulkan.vkQueueSubmit(_queue, 1, &submitInfo, 0);
             if (result != Vulkan.VK_SUCCESS)
                 throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkQueueSubmit failed (VkResult {result})");
@@ -198,10 +261,6 @@ internal sealed unsafe class GpuContext : IDisposable
             result = Vulkan.vkQueueWaitIdle(_queue);
             if (result != Vulkan.VK_SUCCESS)
                 throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkQueueWaitIdle failed (VkResult {result})");
-        }
-        finally
-        {
-            Vulkan.vkFreeCommandBuffers(_device, _commandPool, 1, &commandBuffer);
         }
     }
 
@@ -215,75 +274,38 @@ internal sealed unsafe class GpuContext : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        var bufferInfo = new Vulkan.VkBufferCreateInfo
-        {
-            SType = Vulkan.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            Size = (ulong)source.Length,
-            Usage = Vulkan.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            SharingMode = Vulkan.VK_SHARING_MODE_EXCLUSIVE,
-        };
-
-        ulong buffer = 0;
-        var result = Vulkan.vkCreateBuffer(_device, &bufferInfo, 0, &buffer);
-        if (result != Vulkan.VK_SUCCESS)
-            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkCreateBuffer failed (VkResult {result})");
-
-        ulong memory = 0;
+        CreateHostBuffer((ulong)source.Length, Vulkan.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, "round-trip", out var buffer, out var memory);
         try
         {
-            Vulkan.VkMemoryRequirements requirements;
-            Vulkan.vkGetBufferMemoryRequirements(_device, buffer, &requirements);
-
-            var hostVisible = FindMemoryType(
-                requirements.MemoryTypeBits,
-                Vulkan.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | Vulkan.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-            var allocateInfo = new Vulkan.VkMemoryAllocateInfo
-            {
-                SType = Vulkan.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                AllocationSize = requirements.Size,
-                MemoryTypeIndex = hostVisible,
-            };
-            result = Vulkan.vkAllocateMemory(_device, &allocateInfo, 0, &memory);
+            void* mapped = null;
+            var result = Vulkan.vkMapMemory(_device, memory, 0, (ulong)source.Length, 0, &mapped);
             if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorOutOfDeviceMemory, $"vkAllocateMemory failed (VkResult {result})");
+                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkMapMemory failed (VkResult {result})");
 
-            result = Vulkan.vkBindBufferMemory(_device, buffer, memory, 0);
-            if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkBindBufferMemory failed (VkResult {result})");
-
-            unsafe
+            byte[] readBack;
+            try
             {
-                void* mapped = null;
-                result = Vulkan.vkMapMemory(_device, memory, 0, (ulong)source.Length, 0, &mapped);
-                if (result != Vulkan.VK_SUCCESS)
-                    throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkMapMemory failed (VkResult {result})");
+                fixed (byte* from = source)
+                    Buffer.MemoryCopy(from, mapped, source.Length, source.Length);
+                readBack = new byte[source.Length];
+                fixed (byte* to = readBack)
+                    Buffer.MemoryCopy(mapped, to, source.Length, source.Length);
+            }
+            finally
+            {
+                Vulkan.vkUnmapMemory(_device, memory);
+            }
 
-                                byte[] readBack;
-                                try
-                                {
-                    fixed (byte* from = source)
-                        Buffer.MemoryCopy(from, mapped, source.Length, source.Length);
-                                    readBack = new byte[source.Length];
-                                    fixed (byte* to = readBack)
-                                        Buffer.MemoryCopy(mapped, to, source.Length, source.Length);
-                                }
-                                finally
-                                {
-                                    Vulkan.vkUnmapMemory(_device, memory);
-                                }
-
-                                if (!readBack.AsSpan().SequenceEqual(source))
-                                {
-                                    var firstDifference = 0;
-                                    while (firstDifference < source.Length && readBack[firstDifference] == source[firstDifference])
-                                        firstDifference++;
-                                    throw new PyrowaveException(
-                                        PyrowaveResult.ErrorGeneric,
-                                        $"host mapping did not round-trip: first difference at byte {firstDifference} " +
-                                        $"(wrote {source[firstDifference]}, read {readBack[firstDifference]})");
-                                }
-                            }
+            if (!readBack.AsSpan().SequenceEqual(source))
+            {
+                var firstDifference = 0;
+                while (firstDifference < source.Length && readBack[firstDifference] == source[firstDifference])
+                    firstDifference++;
+                throw new PyrowaveException(
+                    PyrowaveResult.ErrorGeneric,
+                    $"host mapping did not round-trip: first difference at byte {firstDifference} " +
+                    $"(wrote {source[firstDifference]}, read {readBack[firstDifference]})");
+            }
         }
         finally
         {
@@ -292,13 +314,19 @@ internal sealed unsafe class GpuContext : IDisposable
         }
     }
 
-    internal void DestroyImage(ulong image)
-        {
-            if (image != 0 && !_disposed)
-                Vulkan.vkDestroyImage(_device, image, 0);
-        }
+    internal void UnmapMemory(ulong memory)
+    {
+        if (memory != 0 && !_disposed)
+            Vulkan.vkUnmapMemory(_device, memory);
+    }
 
-        internal void FreeMemory(ulong memory)
+    internal void DestroyImage(ulong image)
+    {
+        if (image != 0 && !_disposed)
+            Vulkan.vkDestroyImage(_device, image, 0);
+    }
+
+    internal void FreeMemory(ulong memory)
     {
         if (memory != 0 && !_disposed)
             Vulkan.vkFreeMemory(_device, memory, 0);
@@ -474,19 +502,28 @@ internal sealed unsafe class GpuContext : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
+        lock (_submitLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
 
-        // The codec destroys the device and assumes the GPU is idle; wait so its own
-        // teardown does not race a queued submission.
-        if (_device != 0)
-            Vulkan.vkDeviceWaitIdle(_device);
-        if (_commandPool != 0)
-            Vulkan.vkDestroyCommandPool(_device, _commandPool, 0);
+            // The codec destroys the device and assumes the GPU is idle; wait so its own
+            // teardown does not race a queued submission.
+            if (_device != 0)
+                Vulkan.vkDeviceWaitIdle(_device);
+            if (_commandBuffer != 0 && _commandPool != 0)
+            {
+                var cmd = _commandBuffer;
+                Vulkan.vkFreeCommandBuffers(_device, _commandPool, 1, &cmd);
+                _commandBuffer = 0;
+            }
+            if (_commandPool != 0)
+                Vulkan.vkDestroyCommandPool(_device, _commandPool, 0);
 
-        _commandPool = 0;
-        _queue = 0;
-        _physicalDevice = 0;
-        _device = 0;
-        _disposed = true;
+            _commandPool = 0;
+            _queue = 0;
+            _physicalDevice = 0;
+            _device = 0;
+        }
     }
 }

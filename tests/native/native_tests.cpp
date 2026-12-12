@@ -1,9 +1,12 @@
 #define NOMINMAX
 #include "device_traits.h"
+#include "linux_settings.h"
 #include "log.h"
 #include "phase_math.h"
+#include "tracking/tracking_uplink.h"
 #include "wifi_telemetry.h"
 #include "transport.h"
+#include "openvr_hand_skeleton_ref.h"
 #include "vr_config.h"
 #include "vr_math.h"
 
@@ -11,9 +14,23 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace pyrolinkvr;
 using namespace pyrolinkvr::bridge;
@@ -601,6 +618,17 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK_NEAR(ComputeFeedbackIntervalMs(0, 0, 3.5, kPeriodMs), 33.0, 1e-6);
     CHECK_NEAR(ComputeFeedbackIntervalMs(1, 0, 0.2, kPeriodMs), 33.0, 1e-6);
     CHECK_NEAR(ComputeFeedbackIntervalMs(0, 2, 0.2, kPeriodMs), 33.0, 1e-6);
+
+    // 8. Deadline-aware frame selection: pick newest when now + clamped_cost <= deadline;
+    // fall back to oldest FIFO when tight or deadline is invalid/stale.
+    CHECK(ShouldPreferNewestReadyFrame(100.0, 110.0, 3.5));      // ample slack (103.5 <= 110.0)
+    CHECK(ShouldPreferNewestReadyFrame(100.0, 103.5, 3.5));      // exact boundary
+    CHECK(!ShouldPreferNewestReadyFrame(100.0, 103.0, 3.5));     // too tight (103.5 > 103.0)
+    CHECK(!ShouldPreferNewestReadyFrame(100.0, 0.0, 3.5));       // invalid deadline
+    CHECK(!ShouldPreferNewestReadyFrame(100.0, 99.0, 3.5));      // stale deadline in past
+    CHECK(ShouldPreferNewestReadyFrame(100.0, 104.0, 0.0));      // fallback 3.5 ms cost (103.5 <= 104.0)
+    CHECK(!ShouldPreferNewestReadyFrame(100.0, 103.0, 0.0));     // fallback 3.5 ms cost (103.5 > 103.0)
+    CHECK(ShouldPreferNewestReadyFrame(100.0, 110.0, 25.0));     // clamped to 10.0 ms max (110.0 <= 110.0)
     g_passed++;
 }
 
@@ -898,6 +926,234 @@ static void test_idn1_keypair_and_trailer() {
     ++g_passed;
 }
 
+static void test_framed_tcp_socket_loopback() {
+#ifdef _WIN32
+    WSADATA wsa{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET listen_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(listen_fd != INVALID_SOCKET);
+    auto close_raw = [](SOCKET s) { ::closesocket(s); };
+#else
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(listen_fd >= 0);
+    auto close_raw = [](int s) { ::close(s); };
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(::listen(listen_fd, 1) == 0);
+
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int bound_len = sizeof(bound);
+#else
+    socklen_t bound_len = sizeof(bound);
+#endif
+    CHECK(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+    const int port = ntohs(bound.sin_port);
+    CHECK(port > 0);
+
+    // Server thread: accept, echo 3 framed datagrams back, then close cleanly.
+    std::thread srv([&]() {
+        auto acc = ::accept(listen_fd, nullptr, nullptr);
+#ifdef _WIN32
+        if (acc == INVALID_SOCKET) return;
+#else
+        if (acc < 0) return;
+#endif
+        auto read_exact = [&](uint8_t* dst, size_t n) -> bool {
+            size_t off = 0;
+            while (off < n) {
+                auto r = ::recv(acc, reinterpret_cast<char*>(dst + off), static_cast<int>(n - off), 0);
+                if (r <= 0) return false;
+                off += static_cast<size_t>(r);
+            }
+            return true;
+        };
+        auto write_all = [&](const uint8_t* src, size_t n) -> bool {
+            size_t off = 0;
+            while (off < n) {
+                auto r = ::send(acc, reinterpret_cast<const char*>(src + off), static_cast<int>(n - off), 0);
+                if (r <= 0) return false;
+                off += static_cast<size_t>(r);
+            }
+            return true;
+        };
+        std::vector<uint8_t> buf(2048);
+        for (int i = 0; i < 3; ++i) {
+            uint8_t hdr[2]{};
+            if (!read_exact(hdr, 2)) break;
+            size_t len = static_cast<size_t>(hdr[0]) | (static_cast<size_t>(hdr[1]) << 8);
+            if (!read_exact(buf.data(), len)) break;
+            if (!write_all(hdr, 2) || !write_all(buf.data(), len)) break;
+        }
+        close_raw(acc);
+    });
+
+    pyrolinkvr::FramedTcpSocket client;
+    CHECK(client.Connect("127.0.0.1", static_cast<uint16_t>(port), 2000));
+    CHECK(client.IsOpen());
+
+    const size_t sizes[3] = {12, 512, 1436};
+    std::vector<uint8_t> rx(2048);
+    for (int i = 0; i < 3; ++i) {
+        std::vector<uint8_t> tx(sizes[i]);
+        for (size_t j = 0; j < tx.size(); ++j) tx[j] = static_cast<uint8_t>((i * 37 + j) & 0xFF);
+        CHECK(client.SendDatagram(tx.data(), tx.size()));
+        const int n = client.RecvDatagram(rx.data(), rx.size(), 2000);
+        CHECK(n == static_cast<int>(tx.size()));
+        CHECK(std::memcmp(tx.data(), rx.data(), tx.size()) == 0);
+    }
+
+    // Peer closes after 3 echoed datagrams -> RecvDatagram must return -1.
+    const int eof_r = client.RecvDatagram(rx.data(), rx.size(), 2000);
+    CHECK(eof_r == -1);
+    CHECK(!client.IsOpen());
+
+    srv.join();
+    close_raw(listen_fd);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    ++g_passed;
+}
+
+static void test_gaze_sanitization_and_steam_frame_traits() {
+    // 1. Identity quaternion (looking straight ahead along -Z) -> valid and unit.
+    float x = 0.0f, y = 0.0f, z = 0.0f, w = 1.0f;
+    CHECK(SanitizeGazeQuaternion(x, y, z, w));
+    CHECK_NEAR(x, 0.0f, 1e-6f);
+    CHECK_NEAR(w, 1.0f, 1e-6f);
+
+    // 2. Unnormalized valid small gaze yaw (~20 deg) -> normalized and accepted.
+    x = 0.0f; y = 0.347296f; z = 0.0f; w = 1.969616f; // 2x scaled unit quat
+    CHECK(SanitizeGazeQuaternion(x, y, z, w));
+    CHECK_NEAR(x * x + y * y + z * z + w * w, 1.0f, 1e-5f);
+
+    // 3. Zero / degenerate quaternion -> rejected.
+    x = 0.0f; y = 0.0f; z = 0.0f; w = 0.0f;
+    CHECK(!SanitizeGazeQuaternion(x, y, z, w));
+
+    // 4. NaN quaternion -> rejected.
+    x = std::numeric_limits<float>::quiet_NaN(); y = 0.0f; z = 0.0f; w = 1.0f;
+    CHECK(!SanitizeGazeQuaternion(x, y, z, w));
+
+    // 5. 90-deg sideways quaternion (fz == 0 >= -0.1) -> rejected.
+    x = 0.0f; y = 0.70710678f; z = 0.0f; w = 0.70710678f;
+    CHECK(!SanitizeGazeQuaternion(x, y, z, w));
+
+    // 6. 180-deg flipped quaternion (looking backward along +Z) -> rejected.
+    x = 0.0f; y = 1.0f; z = 0.0f; w = 0.0f;
+    CHECK(!SanitizeGazeQuaternion(x, y, z, w));
+
+    // 7. DeviceTraits: SteamFrame disables dual-projection focus layer; Quest 3 and PFDM MR keep it enabled.
+    const DeviceTraits sf = DetectDeviceTraits("Valve", "Steam Frame", "lepton", "", "SteamVR", "Steam Frame");
+    CHECK(sf.controller_family == "SteamFrame");
+    CHECK(!sf.allow_focus_layer);
+    CHECK(sf.prefer_ext_eye_gaze);
+
+    const DeviceTraits q3 = DetectDeviceTraits("Meta", "Quest 3", "eureka", "", "Meta", "Meta Quest 3");
+    CHECK(q3.allow_focus_layer);
+
+    const DeviceTraits pfdm = DetectDeviceTraits("Play For Dream", "PFDM MR", "yvr_d3", "", "YVR XR Runtime", "YVR YVR3");
+    CHECK(pfdm.allow_focus_layer);
+
+    // 8. SteamVR/OpenXR : cv system name matches SteamFrame even without manufacturer/model strings.
+    const DeviceTraits sf_cv = DetectDeviceTraits("", "", "", "", "SteamVR/OpenXR", "SteamVR/OpenXR : cv");
+    CHECK(sf_cv.controller_family == "SteamFrame");
+    CHECK(!sf_cv.allow_focus_layer);
+    CHECK(sf_cv.prefer_ext_eye_gaze);
+    CHECK(sf_cv.prefer_valve_frame_controller);
+    CHECK(sf_cv.swapchain_floor_w == 2160 && sf_cv.swapchain_floor_h == 2160);
+
+    // 9. Capacitive touch bits are distinct from click bits.
+    CHECK((kPrimaryTouch & kPrimaryClick) == 0);
+    CHECK((kSecondaryTouch & kSecondaryClick) == 0);
+    CHECK(kPrimaryTouch != kSecondaryTouch);
+
+    ++g_passed;
+}
+
+static void test_linux_settings_atomic_roundtrip() {
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "pyrolinkvr_test_linux_settings";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    CHECK(!ec);
+
+    LinuxSettings s1{};
+    s1.last_host_ip = "192.168.1.42";
+    s1.disable_vortex_animation = true;
+    s1.req_height = 2160;
+    s1.req_refresh_hz = 120;
+    s1.floor_cm = 175;
+    CHECK(SaveLinuxSettings(tmp_dir.string(), s1));
+    CHECK(std::filesystem::exists(tmp_dir / "settings.ini"));
+    CHECK(!std::filesystem::exists(tmp_dir / "settings.ini.tmp"));
+
+    const LinuxSettings loaded1 = LoadLinuxSettings(tmp_dir.string());
+    CHECK(loaded1.last_host_ip == "192.168.1.42");
+    CHECK(loaded1.disable_vortex_animation == true);
+    CHECK(loaded1.req_height == 2160);
+    CHECK(loaded1.req_refresh_hz == 120);
+    CHECK(loaded1.floor_cm == 175);
+
+    // Atomic overwrite with new values
+    LinuxSettings s2 = s1;
+    s2.last_host_ip = "10.0.0.5";
+    s2.req_refresh_hz = 144;
+    s2.floor_cm = 0;
+    CHECK(SaveLinuxSettings(tmp_dir.string(), s2));
+    CHECK(!std::filesystem::exists(tmp_dir / "settings.ini.tmp"));
+
+    const LinuxSettings loaded2 = LoadLinuxSettings(tmp_dir.string());
+    CHECK(loaded2.last_host_ip == "10.0.0.5");
+    CHECK(loaded2.req_refresh_hz == 144);
+    CHECK(loaded2.floor_cm == 0);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    ++g_passed;
+}
+
+void test_valve_hand_skeleton_reference() {
+    auto verify_hand = [](const std::array<vr::VRBoneTransform_t, 31>& ref, bool is_right) {
+        for (int i = 0; i < 31; ++i) {
+            const auto& b = ref[i];
+            for (int k = 0; k < 4; ++k) CHECK(std::isfinite(b.position.v[k]));
+            CHECK_NEAR(b.position.v[3], 1.0f, 1e-6f);
+            CHECK(std::isfinite(b.orientation.w) && std::isfinite(b.orientation.x) &&
+                  std::isfinite(b.orientation.y) && std::isfinite(b.orientation.z));
+            const float norm2 = b.orientation.w * b.orientation.w + b.orientation.x * b.orientation.x +
+                                b.orientation.y * b.orientation.y + b.orientation.z * b.orientation.z;
+            CHECK_NEAR(norm2, 1.0f, 1e-4f);
+        }
+        // Valve OpenVR convention: Left hand phalanges extend along +X, Right hand along -X,
+        // and both hands curl inward with positive +Z flexion.
+        const float expected_sign = is_right ? -1.0f : 1.0f;
+        for (int idx : {3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25}) {
+            CHECK(ref[idx].position.v[0] * expected_sign > 0.01f);
+        }
+        for (int idx : {3, 4, 7, 8, 9, 12, 13, 14, 17, 18, 19, 22, 23, 24}) {
+            CHECK(ref[idx].orientation.z > 0.0f && ref[idx].orientation.w > 0.0f);
+        }
+        // Aux bones 26..30 must sit at finite positive Z distal reach (~8..16 cm) with symmetric X.
+        for (int f = 0; f < 5; ++f) {
+            CHECK(ref[26 + f].position.v[2] > 0.05f && ref[26 + f].position.v[2] < 0.25f);
+        }
+    };
+    verify_hand(kValveHandRestLeft, false);
+    verify_hand(kValveHandRestRight, true);
+    // Left and right aux positions must mirror across X.
+    for (int f = 0; f < 5; ++f) {
+        CHECK_NEAR(kValveHandRestLeft[26 + f].position.v[0], -kValveHandRestRight[26 + f].position.v[0], 1e-4f);
+        CHECK_NEAR(kValveHandRestLeft[26 + f].position.v[1],  kValveHandRestRight[26 + f].position.v[1], 1e-4f);
+        CHECK_NEAR(kValveHandRestLeft[26 + f].position.v[2],  kValveHandRestRight[26 + f].position.v[2], 1e-4f);
+    }
+    ++g_passed;
+}
+
 int main() {
     test_device_traits();
     test_controller_selection_isolates_headsets();
@@ -912,6 +1168,10 @@ int main() {
     test_wifi_telemetry_ring_and_events();
     test_replay_window();
     test_idn1_keypair_and_trailer();
+    test_framed_tcp_socket_loopback();
+    test_gaze_sanitization_and_steam_frame_traits();
+    test_linux_settings_atomic_roundtrip();
+    test_valve_hand_skeleton_reference();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

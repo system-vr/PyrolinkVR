@@ -35,10 +35,10 @@ if (-not $SkipAndroid) {
             if (Test-Path $apk) { & adb install -r $apk | Out-Null }
 
             foreach ($run in @(
-                @{ Label = 'Band CDF53v2 mode 1 @ 2488x2304 (FP16)'; Marker = 'ADB BAND PROBE DONE'; Extras = @('--ei','band_mode','11','--ei','band_w','2488','--ei','band_h','2304','--ei','band_mbps','600') },
-                @{ Label = 'Band CDF53v2 mode 2 @ 2488x2304 (dual RG8 FP16)'; Marker = 'ADB BAND PROBE DONE'; Extras = @('--ei','band_mode','12','--ei','band_w','2488','--ei','band_h','2304','--ei','band_mbps','600') },
+                @{ Label = 'Band Wavelet profile mode 1 @ 2488x2304 (FP16)'; Marker = 'ADB BAND PROBE DONE'; Extras = @('--ei','band_mode','11','--ei','band_w','2488','--ei','band_h','2304','--ei','band_mbps','600') },
+                @{ Label = 'Band Wavelet profile mode 2 @ 2488x2304 (dual RG8 FP16)'; Marker = 'ADB BAND PROBE DONE'; Extras = @('--ei','band_mode','12','--ei','band_w','2488','--ei','band_h','2304','--ei','band_mbps','600') },
                 @{ Label = 'Foveated Streaming 4-stream decode (1728x1600+1036x960 @ 750 Mbps FP16)'; Marker = 'ADB QUAD DONE'; Extras = @('--ei','decode_quad','1','--ei','decode_frames','60','--ei','decode_mbps','750','--ei','borrowed','2','--ei','focus_w','1728','--ei','focus_h','1600','--ei','prec','0') },
-                @{ Label = 'Decode CDF53v2 mode 1 @ 2488x2304 (63 Mbps)'; Marker = 'ADB DECODE DONE'; Extras = @('--ei','decode_w','2488','--ei','decode_h','2304','--ei','decode_frames','100','--ei','decode_mbps','63','--ei','decode_mode','1') }
+                @{ Label = 'Decode Wavelet profile mode 1 @ 2488x2304 (63 Mbps)'; Marker = 'ADB DECODE DONE'; Extras = @('--ei','decode_w','2488','--ei','decode_h','2304','--ei','decode_frames','100','--ei','decode_mbps','63','--ei','decode_mode','1') }
             )) {
                 & adb shell am force-stop com.pyrolinkvr.probe
                 & adb shell "rm -f /sdcard/Android/data/com.pyrolinkvr.probe/files/probe.log"

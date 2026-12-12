@@ -49,6 +49,8 @@ private:
     XrAction select_action_ = XR_NULL_HANDLE;
     XrAction primary_action_ = XR_NULL_HANDLE;
     XrAction secondary_action_ = XR_NULL_HANDLE;
+    XrAction primary_touch_action_ = XR_NULL_HANDLE;
+    XrAction secondary_touch_action_ = XR_NULL_HANDLE;
     XrAction menu_action_ = XR_NULL_HANDLE;
     XrAction system_action_ = XR_NULL_HANDLE;
     XrAction thumbstick_click_action_ = XR_NULL_HANDLE;
@@ -61,12 +63,18 @@ private:
     // Steam Frame asymmetric controller extras (optional, only bound when runtime exposes extension).
     XrAction frame_right_x_action_ = XR_NULL_HANDLE;
     XrAction frame_right_y_action_ = XR_NULL_HANDLE;
+    XrAction frame_right_x_touch_action_ = XR_NULL_HANDLE;
+    XrAction frame_right_y_touch_action_ = XR_NULL_HANDLE;
     XrAction frame_right_menu_action_ = XR_NULL_HANDLE;
     XrAction frame_bumper_action_ = XR_NULL_HANDLE;
     XrAction frame_dpad_up_action_ = XR_NULL_HANDLE;
     XrAction frame_dpad_down_action_ = XR_NULL_HANDLE;
     XrAction frame_dpad_left_action_ = XR_NULL_HANDLE;
     XrAction frame_dpad_right_action_ = XR_NULL_HANDLE;
+    XrAction frame_dpad_up_touch_action_ = XR_NULL_HANDLE;
+    XrAction frame_dpad_down_touch_action_ = XR_NULL_HANDLE;
+    XrAction frame_dpad_left_touch_action_ = XR_NULL_HANDLE;
+    XrAction frame_dpad_right_touch_action_ = XR_NULL_HANDLE;
     XrAction gaze_action_ = XR_NULL_HANDLE;
     XrSpace gaze_space_ = XR_NULL_HANDLE;
     XrSpace grip_spaces_[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
@@ -77,6 +85,16 @@ private:
     bool logged_sync_ = false;
     bool logged_hands_ = false;
     bool logged_gaze_ = false;
+    bool enable_gaze_blink_hold_ = false;
+    bool has_last_valid_gaze_ = false;
+    XrPosef last_valid_gaze_pose_{};
+    XrTime last_valid_gaze_time_ = 0;
+    uint64_t gaze_ok_count_ = 0;
+    uint64_t gaze_hold_count_ = 0;
+    uint64_t gaze_reject_count_ = 0;
+    uint64_t gaze_miss_count_ = 0;
+    XrSpaceLocationFlags gaze_last_flags_ = 0;
+    XrTime gaze_diag_last_log_time_ = 0;
 };
 
 } // namespace pyrolinkvr

@@ -68,7 +68,9 @@ public readonly record struct StreamerOptions(
     bool DynamicPeripheralScale = true,
     bool SmoothJitterBuffer = true,
     MotionReprojectionMode MotionReprojectionMode = MotionReprojectionMode.Auto,
-    ReprojectionBackend ReprojectionBackend = ReprojectionBackend.Auto)
+    ReprojectionBackend ReprojectionBackend = ReprojectionBackend.Auto,
+    int HapticsStrengthPercent = 100,
+    HandTrackingMode HandTrackingMode = HandTrackingMode.Off)
 {
     public ViewSplitSettings EffectiveViewSplit => (ViewSplit ?? ViewSplitSettings.Default).Clamped();
     /// <summary>
@@ -131,12 +133,16 @@ public sealed class BringUpStreamer : IDisposable
     private readonly FocusStabilizer _focusStabilizer = new();
     // Not readonly: the GPU path builds it on the first frame and rebuilds it if the
     // desktop changes size, because the encoder's view must stay inside the surface.
+    private const int MaxConsecutiveEncodeFaults = 5;
     private GpuCanvas? _canvas;
     private GpuCanvas? _externalFdCanvas;
     private GpuCanvas?[]? _zeroCopyCanvases;
+    private string?[]? _zeroCopyHandleNames;
     private GpuExternalFence? _zeroCopyFence;
     private bool _zeroCopyFenceTried;
     private bool _linuxDmaBufDisabled;
+    private int _consecutiveEncodeFaults;
+    private int _zeroCopyImportFailures;
     private SecureSession _session;
     private DatagramCodec _wire;
     private readonly UdpClient _socket;
@@ -154,7 +160,17 @@ public sealed class BringUpStreamer : IDisposable
     private int[] _periphScratchLensL = Array.Empty<int>();
     private int[] _periphScratchLensR = Array.Empty<int>();
     private readonly (byte ViewIndex, byte[] Payload, int Length)[] _foveatedPayloadsScratch = new (byte, byte[], int)[4];
+    private readonly FramedTcpDatagramChannel? _tcpChannel;
     private readonly PacedUdpSender _pacedSender;
+    public bool IsUsbTcp => _tcpChannel is not null;
+
+    private void SendControlDatagram(ReadOnlySpan<byte> data)
+    {
+        if (_tcpChannel is not null)
+            _tcpChannel.EnqueueSend(data, isVideo: false);
+        else
+            _socket.Send(data);
+    }
     private readonly byte[] _datagram = new byte[DatagramHeader.MaxPayloadSize + DatagramHeader.Size + SessionCrypto.TagSize];
     private readonly TrackingReceiver _tracking;
     private readonly byte[] _trackingBuffer = new byte[DatagramHeader.MaxPayloadSize + DatagramHeader.Size + SessionCrypto.TagSize];
@@ -210,6 +226,10 @@ public sealed class BringUpStreamer : IDisposable
     private double _smoothedBudgetBytes;
     private readonly byte[] _reprojControlPayload = new byte[6];
     private readonly byte[] _reprojControlDatagram = new byte[128];
+    private readonly byte[] _handControlPayload = new byte[6];
+    private readonly byte[] _handControlDatagram = new byte[128];
+    private int _handTrackingModeInt = (int)HandTrackingMode.Off;
+    private bool _loggedHandTracking;
     private double _lastFocusEncMs;
     private double _lastTotalEncMs;
     private long _lastPerfStatsTick;
@@ -269,6 +289,7 @@ public sealed class BringUpStreamer : IDisposable
     private readonly byte[] _hapticDatagram = new byte[128 + DatagramHeader.Size + SessionCrypto.TagSize];
     private readonly uint[] _hapticSeq = new uint[2];
     private uint _hapticControlFrameIndex;
+    private int _hapticsStrengthPercent = 100;
     private bool _hudOverlayEnabled;
     private byte _hudCommandSeq;
     private readonly byte[] _hudControlPayload = new byte[6];
@@ -318,6 +339,7 @@ public sealed class BringUpStreamer : IDisposable
     private int _diagRxSpanCount;
     private double _diagPktGapMaxMs;
     private readonly IVrFaceEyePublisher? _faceEyePublisher;
+    private readonly IVrHandTrackingPublisher? _handTrackingPublisher;
     private readonly OscFaceEyeSender? _oscSender;
     private ulong _lastPublishedFaceEyePoseId;
     private ulong _lastPublishedGazeOnlyPoseId;
@@ -520,7 +542,7 @@ public sealed class BringUpStreamer : IDisposable
             if (_disposed) return;
             wireLen = _wire.SingleFragmented(payload, PyrolinkVR.Protocol.Channel.Control, _hudControlFrameIndex++, datagram);
         }
-        try { _socket.Send(datagram.AsSpan(0, wireLen)); }
+        try { SendControlDatagram(datagram.AsSpan(0, wireLen)); }
         catch { }
     }
 
@@ -569,6 +591,17 @@ public sealed class BringUpStreamer : IDisposable
             _reprojControlPayload[4] = active ? (byte)1 : (byte)0;
             _reprojControlPayload[5] = (byte)backend;
             SendSmallControlPacket(_reprojControlPayload, _reprojControlDatagram);
+        }
+    }
+
+    private void SendHandTrackingControl(HandTrackingMode mode)
+    {
+        lock (_settingsLock)
+        {
+            "HNDP"u8.CopyTo(_handControlPayload);
+            _handControlPayload[4] = (byte)HeadsetProfileSettings.SanitizeHandTrackingMode(mode);
+            _handControlPayload[5] = 0;
+            SendSmallControlPacket(_handControlPayload, _handControlDatagram);
         }
     }
 
@@ -852,6 +885,29 @@ public sealed class BringUpStreamer : IDisposable
                 }
                 summary = $"live        focus chroma -> {(c444On ? "4:4:4" : "4:2:0")}";
                 return true;
+            case "haptics" when int.TryParse(parts[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var hapticsPct):
+                var clampedHaptics = Math.Clamp(hapticsPct, 0, 200);
+                Volatile.Write(ref _hapticsStrengthPercent, clampedHaptics);
+                summary = clampedHaptics == 0
+                    ? "live        haptics -> off (0%)"
+                    : $"live        haptics -> {clampedHaptics}%";
+                return true;
+            case "handtracking":
+                HandTrackingMode parsedHandMode;
+                if (parts[1].Equals("off", StringComparison.OrdinalIgnoreCase) || parts[1] == "0")
+                    parsedHandMode = HandTrackingMode.Off;
+                else if (parts[1].Equals("fingers", StringComparison.OrdinalIgnoreCase) || parts[1] == "1")
+                    parsedHandMode = HandTrackingMode.ControllerFingers;
+                else if (parts[1].Equals("hands", StringComparison.OrdinalIgnoreCase) || parts[1] == "2")
+                    parsedHandMode = HandTrackingMode.HandsAndControllers;
+                else
+                    return false;
+                Volatile.Write(ref _handTrackingModeInt, (int)parsedHandMode);
+                _loggedHandTracking = false;
+                _handTrackingPublisher?.SetMode((byte)parsedHandMode);
+                SendHandTrackingControl(parsedHandMode);
+                summary = $"live        hand tracking -> {parsedHandMode}";
+                return true;
             default:
                 return false;
         }
@@ -1009,7 +1065,9 @@ public sealed class BringUpStreamer : IDisposable
     public long TrackingDatagramsRejected { get; private set; }
 
     /// <summary>The endpoint video is sent to, and where tracking is expected from.</summary>
-    public string ClientEndPoint => (_activeClient ?? _socket.Client.RemoteEndPoint)?.ToString() ?? "(none)";
+    public string ClientEndPoint => _tcpChannel is not null
+        ? $"USB ({_tcpChannel.RemoteEndPoint})"
+        : (_activeClient ?? _socket.Client.RemoteEndPoint)?.ToString() ?? "(none)";
     public string LocalVideoEndPoint => _socket.Client.LocalEndPoint?.ToString() ?? "(unbound)";
 
     /// <summary>
@@ -1044,29 +1102,41 @@ public sealed class BringUpStreamer : IDisposable
 
     private void DrainAndPublishTrackingLocked()
     {
-        var socket = _socket.Client;
-        for (var i = 0; i < 256; i++)
+        if (_tcpChannel is not null)
         {
-            if (socket.Available == 0) break;
+            for (var i = 0; i < 256; i++)
+            {
+                int received = _tcpChannel.TryReceiveDatagram(_trackingBuffer, timeoutMs: 0);
+                if (received <= 0) break;
+                ProcessTrackingDatagramLocked(received);
+            }
+        }
+        else
+        {
+            var socket = _socket.Client;
+            for (var i = 0; i < 256; i++)
+            {
+                if (socket.Available == 0) break;
 
-            int received;
-            try
-            {
-                received = socket.Receive(_trackingBuffer, SocketFlags.None);
-            }
-            catch (SocketException)
-            {
-                // A connected UDP socket surfaces ICMP port-unreachable as WSAECONNRESET
-                // when the client has gone away. That is not fatal to the stream.
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            if (received <= 0) break;
+                int received;
+                try
+                {
+                    received = socket.Receive(_trackingBuffer, SocketFlags.None);
+                }
+                catch (SocketException)
+                {
+                    // A connected UDP socket surfaces ICMP port-unreachable as WSAECONNRESET
+                    // when the client has gone away. That is not fatal to the stream.
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                if (received <= 0) break;
 
-            ProcessTrackingDatagramLocked(received);
+                ProcessTrackingDatagramLocked(received);
+            }
         }
 
         if (_tracking.TryTakeFeedback(
@@ -1318,16 +1388,32 @@ public sealed class BringUpStreamer : IDisposable
         PublishFaceEye(s.PoseId);
     }
 
+    public static bool TryScaleHapticAmplitude(float rawAmplitude, int strengthPercent, out float scaledAmplitude)
+    {
+        var clampedPercent = Math.Clamp(strengthPercent, 0, 200);
+        if (clampedPercent == 0 || !float.IsFinite(rawAmplitude) || rawAmplitude <= 0f)
+        {
+            scaledAmplitude = 0f;
+            return false;
+        }
+
+        scaledAmplitude = Math.Clamp(rawAmplitude * (clampedPercent / 100f), 0f, 1f);
+        return scaledAmplitude > 0f;
+    }
+
     private void PumpHaptics()
     {
         if (_posePublisher is null || _disposed) return;
+        var strengthPercent = Volatile.Read(ref _hapticsStrengthPercent);
         for (int hand = 0; hand < 2; hand++)
         {
             if (!_posePublisher.TryPollHapticPulse(hand, ref _hapticSeq[hand], out float dur, out float freq, out float amp))
                 continue;
+            if (!TryScaleHapticAmplitude(amp, strengthPercent, out float scaledAmp))
+                continue;
             var fbb = new Google.FlatBuffers.FlatBufferBuilder(128);
             var src = hand == 0 ? TrackingSource.LeftController : TrackingSource.RightController;
-            var hp = HapticPulse.CreateHapticPulse(fbb, src, dur, freq, amp);
+            var hp = HapticPulse.CreateHapticPulse(fbb, src, dur, freq, scaledAmp);
             var msg = ControlMessage.CreateControlMessage(fbb, ControlPayload.HapticPulse, hp.Value);
             fbb.Finish(msg.Value);
             var fbBytes = fbb.SizedByteArray();
@@ -1342,7 +1428,7 @@ public sealed class BringUpStreamer : IDisposable
             }
             try
             {
-                _socket.Send(_hapticDatagram.AsSpan(0, wireLen));
+                SendControlDatagram(_hapticDatagram.AsSpan(0, wireLen));
             }
             catch
             {
@@ -1465,7 +1551,11 @@ public sealed class BringUpStreamer : IDisposable
         {
             try
             {
-                var received = _socket.Client.Receive(_trackingLoopBuffer, SocketFlags.None);
+                var received = _tcpChannel is not null
+                    ? _tcpChannel.TryReceiveDatagram(_trackingLoopBuffer, timeoutMs: 25)
+                    : _socket.Client.Receive(_trackingLoopBuffer, SocketFlags.None);
+                if (_tcpChannel is not null && received < 0)
+                    break;
                 if (received > 0)
                 {
                     lock (_trackingPumpLock)
@@ -1626,10 +1716,12 @@ public sealed class BringUpStreamer : IDisposable
                 int canvasHeight,
                 int targetFps,
                 CodecEncoder[]? foveatedEncoders = null,
-                bool clientSupportsSkipFrames = false)
+                bool clientSupportsSkipFrames = false,
+                FramedTcpDatagramChannel? usbTcpChannel = null)
     {
                 _targetFps = targetFps;
         _clientSupportsSkipFrames = clientSupportsSkipFrames;
+        _tcpChannel = usbTcpChannel;
         _options = options;
         _capture = capture;
         _device = device;
@@ -1657,16 +1749,29 @@ public sealed class BringUpStreamer : IDisposable
         _compositorFilter = options.CompositorFilter;
         _clientLumaSharpen = options.ClientLumaSharpen;
         _smoothJitterBuffer = options.SmoothJitterBuffer;
+        Volatile.Write(ref _hapticsStrengthPercent, Math.Clamp(options.HapticsStrengthPercent, 0, 200));
+        // Hand Tracking is currently disabled for release stability.
+        var initialHandMode = HandTrackingMode.Off;
+        Volatile.Write(ref _handTrackingModeInt, (int)initialHandMode);
         _motionBitrateEnabled = options.MotionBitrateScaling;
         _dynamicPeriphEnabled = options.DynamicPeripheralScale;
         _dynamicPeriphScale = _liveViewSplit.PeripheralScale;
         _sharpCommandSeq = 1;
         _bgraBuffer = Array.Empty<byte>();
-        _pacedSender = new PacedUdpSender(
-            (buffer, offset, length) => _socket.Client.Send(buffer, offset, length, SocketFlags.None),
-            (buffer, offsets, lengths, startIndex, count) =>
-                BatchDatagramSocket.SendConnectedBatch(_socket.Client, buffer, offsets, lengths, startIndex, count),
-            OnPacerMessageSizeError);
+        _pacedSender = _tcpChannel is not null
+            ? new PacedUdpSender(
+                (buffer, offset, length) =>
+                {
+                    _tcpChannel.EnqueueSend(buffer.AsSpan(offset, length), isVideo: true);
+                    return length;
+                },
+                null,
+                OnPacerMessageSizeError)
+            : new PacedUdpSender(
+                (buffer, offset, length) => _socket.Client.Send(buffer, offset, length, SocketFlags.None),
+                (buffer, offsets, lengths, startIndex, count) =>
+                    BatchDatagramSocket.SendConnectedBatch(_socket.Client, buffer, offsets, lengths, startIndex, count),
+                OnPacerMessageSizeError);
         _tracking = new TrackingReceiver(wire);
         if (options.Source == FrameSource.Vr)
         {
@@ -1686,6 +1791,21 @@ public sealed class BringUpStreamer : IDisposable
         if (options.Source == FrameSource.Vr)
         {
             _faceEyePublisher = VrPublisherFactory.CreateFaceEye();
+            _handTrackingPublisher = VrPublisherFactory.CreateHandTracking();
+            _handTrackingPublisher?.SetMode((byte)initialHandMode);
+            _tracking.SetHandTrackingHandler(packet =>
+            {
+                if (Volatile.Read(ref _handTrackingModeInt) == (int)HandTrackingMode.Off)
+                    return;
+                _handTrackingPublisher?.PublishPacket(packet);
+                if (!_loggedHandTracking)
+                {
+                    _loggedHandTracking = true;
+                    Console.WriteLine($"  hand track  first 'PLHT' packet published (mode={(HandTrackingMode)packet[6]}, L=0x{packet[24]:X2}, R=0x{packet[600]:X2})");
+                }
+            });
+            if (initialHandMode != HandTrackingMode.Off)
+                SendHandTrackingControl(initialHandMode);
             _oscSender = new OscFaceEyeSender();
             _trackingThread = new Thread(TrackingLoop)
             {
@@ -1729,7 +1849,7 @@ public sealed class BringUpStreamer : IDisposable
         }
         try
         {
-            _socket.Send(_audioDatagram.AsSpan(0, wireLen));
+            SendControlDatagram(_audioDatagram.AsSpan(0, wireLen));
         }
         catch
         {
@@ -1764,7 +1884,8 @@ public sealed class BringUpStreamer : IDisposable
             out string? note,
             ScreenCaptureSelection? preOpenedSelection = null,
             int videoPayloadSize = DatagramHeader.SafePayloadSize,
-            bool clientSupportsSkipFrames = false)
+            bool clientSupportsSkipFrames = false,
+            FramedTcpDatagramChannel? usbTcpChannel = null)
         {
         ArgumentNullException.ThrowIfNull(client);
                                 if (options.BitrateMbps <= 0) throw new ArgumentOutOfRangeException(nameof(options), "bitrate must be positive");
@@ -1901,7 +2022,7 @@ public sealed class BringUpStreamer : IDisposable
             var streamer = new BringUpStreamer(
                 options, capture, device, encoder, canvas, session,
                             new DatagramCodec(session, effectivePayloadSize), socket, canvasWidth, canvasHeight, targetFps, foveatedEncoders,
-                            clientSupportsSkipFrames);
+                            clientSupportsSkipFrames, usbTcpChannel);
 
             device = null!;
             encoder = null;
@@ -2095,7 +2216,7 @@ public sealed class BringUpStreamer : IDisposable
                 split = _liveViewSplit;
             }
             int frameFecGroupSize;
-            lock (_settingsLock) frameFecGroupSize = _fecGroupSize;
+            lock (_settingsLock) frameFecGroupSize = _tcpChannel is not null ? 0 : _fecGroupSize;
             // Reserve honest wire headroom for 64 B headers + active view-aware FEC parity (0% / ~12.5% / ~20%).
             var fecHeadroom = _foveatedEncoders is not null
                 ? StreamerScheduling.ComputeFecWireHeadroom(frameFecGroupSize)
@@ -2149,14 +2270,62 @@ public sealed class BringUpStreamer : IDisposable
             {
                 var importStart = Stopwatch.GetTimestamp();
                 _zeroCopyCanvases ??= new GpuCanvas?[VrZeroCopy.TargetHandleNames.Length];
+                _zeroCopyHandleNames ??= new string?[VrZeroCopy.TargetHandleNames.Length];
+                var handleName = VrZeroCopy.TargetHandleNames[zeroCopySlot];
                 var existing = _zeroCopyCanvases[zeroCopySlot];
-                if (existing is null || existing.Width != sourceWidth || existing.Height != sourceHeight)
+                if (existing is null
+                    || !string.Equals(_zeroCopyHandleNames[zeroCopySlot], handleName, StringComparison.Ordinal)
+                    || existing.Width != sourceWidth
+                    || existing.Height != sourceHeight)
                 {
+                    // Drain any in-flight GPU finish worker before disposing a cached slot canvas.
+                    if (existing is not null && _viewFinishPending)
+                    {
+                        try { double ignored = 0.0; DrainViewFinish(ref ignored); } catch { }
+                    }
                     existing?.Dispose();
-                    existing = GpuCanvas.ImportD3D11Texture(
-                        _device, sourceWidth, sourceHeight, VrZeroCopy.TargetHandleNames[zeroCopySlot],
-                        sourceIsSrgb: false);
-                    _zeroCopyCanvases[zeroCopySlot] = existing;
+                    _zeroCopyCanvases[zeroCopySlot] = null;
+                    _zeroCopyHandleNames[zeroCopySlot] = null;
+                    existing = null;
+                    try
+                    {
+                        existing = GpuCanvas.ImportD3D11Texture(
+                            _device, sourceWidth, sourceHeight, handleName,
+                            sourceIsSrgb: false);
+                        _zeroCopyCanvases[zeroCopySlot] = existing;
+                        _zeroCopyHandleNames[zeroCopySlot] = handleName;
+                        if (_zeroCopyImportFailures > 0)
+                        {
+                            Console.WriteLine($"  zero-copy   D3D11 import recovered on slot {zeroCopySlot} ({sourceWidth}x{sourceHeight}) after {_zeroCopyImportFailures} failure(s)");
+                            _zeroCopyImportFailures = 0;
+                        }
+                    }
+                    catch (Exception ex) when (ex is PyrowaveException or PlatformNotSupportedException or ArgumentException)
+                    {
+                        // MSFS 2024 or an OpenXR API layer can transiently recreate/resize D3D11 swapchain
+                        // textures or spike VRAM during VR entry. Evict the slot and fall back to CPU upload
+                        // (or drop the frame within a bounded fault threshold) instead of crashing the stream.
+                        _zeroCopyCanvases[zeroCopySlot]?.Dispose();
+                        _zeroCopyCanvases[zeroCopySlot] = null;
+                        _zeroCopyHandleNames[zeroCopySlot] = null;
+                        existing = null;
+                        _zeroCopyImportFailures++;
+                        if (_zeroCopyImportFailures <= 3 || (_zeroCopyImportFailures % 60) == 0)
+                        {
+                            Console.WriteLine(
+                                $"  zero-copy   D3D11 import failed on slot {zeroCopySlot} ({sourceWidth}x{sourceHeight}, " +
+                                $"count={_zeroCopyImportFailures}): {ex.Message}; " +
+                                (frame.Codec is not null ? "falling back to CPU upload" : "dropping GPU-only frame"));
+                        }
+                        if (frame.Codec is null)
+                        {
+                            _consecutiveEncodeFaults++;
+                            if (ShouldFaultAfterConsecutiveErrors(_consecutiveEncodeFaults))
+                                throw;
+                            Thread.Sleep(15);
+                            return null;
+                        }
+                    }
                 }
                 convertMs = Elapsed(importStart);
                 activeGpuCanvas = existing;
@@ -2311,6 +2480,8 @@ public sealed class BringUpStreamer : IDisposable
 
             double encFocusMs = 0;
             int focusDatagrams = 0, periphDatagrams = 0;
+            try
+            {
             if (_foveatedEncoders is not null && activeGpuCanvas is not null)
             {
                 var encodeStart = Stopwatch.GetTimestamp();
@@ -2807,13 +2978,14 @@ public sealed class BringUpStreamer : IDisposable
                 var wirePayload = _wire.PayloadSize;
                 var periphTotalBytesBudget = Math.Max(1, periphCap * 2);
                 var periphEstData = Math.Max(1, (periphTotalBytesBudget + wirePayload - 1) / wirePayload);
-                var periphFecGroupCopy = StreamerScheduling.ComputeViewFecGroupSize(frameFecGroupSize, isFocusView: false);
+                var effectiveFecGroupSize = _tcpChannel is not null ? 0 : frameFecGroupSize;
+                var periphFecGroupCopy = StreamerScheduling.ComputeViewFecGroupSize(effectiveFecGroupSize, isFocusView: false);
                 var periphEstTotal = periphFecGroupCopy >= 2
                     ? periphEstData + (periphEstData + periphFecGroupCopy - 1) / periphFecGroupCopy
                     : periphEstData;
                 var focusTotalBytesBudget = Math.Max(1, focusCap * 2);
                 var focusEstData = Math.Max(1, (focusTotalBytesBudget + wirePayload - 1) / wirePayload);
-                var focusFecGroupCopy = StreamerScheduling.ComputeViewFecGroupSize(frameFecGroupSize, isFocusView: true);
+                var focusFecGroupCopy = StreamerScheduling.ComputeViewFecGroupSize(effectiveFecGroupSize, isFocusView: true);
                 var focusEstTotal = focusFecGroupCopy >= 2
                     ? focusEstData + (focusEstData + focusFecGroupCopy - 1) / focusFecGroupCopy
                     : focusEstData;
@@ -2868,6 +3040,33 @@ public sealed class BringUpStreamer : IDisposable
                 var sendStart = Stopwatch.GetTimestamp();
                 streamedFoveatedDatagrams = Send(_singleViewPayloadBuffer.AsSpan(0, encBytes));
                 sendMs = Elapsed(sendStart);
+            }
+            if (_consecutiveEncodeFaults > 0)
+            {
+                Console.WriteLine($"  encode      recovered after {_consecutiveEncodeFaults} transient GPU frame fault(s)");
+                _consecutiveEncodeFaults = 0;
+            }
+            }
+            catch (PyrowaveException ex) when (IsRecoverableEncodeFault(ex))
+            {
+                _consecutiveEncodeFaults++;
+                Console.WriteLine(
+                    $"  encode      transient GPU fault ({_consecutiveEncodeFaults}/{MaxConsecutiveEncodeFaults}): " +
+                    $"{ex.Result} — {ex.Message}; flushing zero-copy cache and dropping frame");
+
+                if (_viewFinishPending)
+                {
+                    try { double ignored = 0.0; DrainViewFinish(ref ignored); } catch { }
+                }
+                DisposeZeroCopyCanvases();
+
+                if (ShouldFaultAfterConsecutiveErrors(_consecutiveEncodeFaults))
+                {
+                    throw;
+                }
+
+                Thread.Sleep(15);
+                return null;
             }
 
             int datagrams;
@@ -2946,7 +3145,7 @@ public sealed class BringUpStreamer : IDisposable
         double paceScale;
         lock (_settingsLock) paceScale = _paceScale;
         var paceTicks = StreamerScheduling.ComputeAdaptivePaceTicks(written, _targetFps, paceScale);
-        _pacedSender.Submit(slot, written, paceTicks);
+        _pacedSender.Submit(slot, written, _tcpChannel is not null ? 0L : paceTicks);
         _fragmentsSent = _pacedSender.SentCount;
         _fragmentsRejected = _pacedSender.RejectedCount;
         return written;
@@ -3254,7 +3453,7 @@ public sealed class BringUpStreamer : IDisposable
         remainingFramePaceTicks = Math.Max(0L, remainingFramePaceTicks - paceTicks);
         remainingFrameDatagrams = Math.Max(0, remainingFrameDatagrams - writtenCount);
 
-        _pacedSender.Submit(slot, writtenCount, paceTicks, unpacedPrefix);
+        _pacedSender.Submit(slot, writtenCount, _tcpChannel is not null ? 0L : paceTicks, unpacedPrefix);
         _fragmentsSent = _pacedSender.SentCount;
         _fragmentsRejected = _pacedSender.RejectedCount;
         return writtenCount;
@@ -3450,7 +3649,7 @@ public sealed class BringUpStreamer : IDisposable
         }
         try
         {
-            _socket.Send(_pongDatagram.AsSpan(0, wireLen));
+            SendControlDatagram(_pongDatagram.AsSpan(0, wireLen));
         }
         catch
         {
@@ -3551,7 +3750,7 @@ public sealed class BringUpStreamer : IDisposable
         }
         try
         {
-            _socket.Send(_statDatagram.AsSpan(0, wireLen));
+            SendControlDatagram(_statDatagram.AsSpan(0, wireLen));
         }
         catch
         {
@@ -3588,7 +3787,7 @@ public sealed class BringUpStreamer : IDisposable
             }
             for (var i = 0; i < 3; i++)
             {
-                _socket.Send(packet);
+                SendControlDatagram(packet);
                 if (i < 2) Thread.Sleep(5);
             }
         }
@@ -3872,6 +4071,7 @@ public sealed class BringUpStreamer : IDisposable
         }
         _stopTracking = true;
         _pacedSender.Dispose();
+        _tcpChannel?.Dispose();
         _socketQos?.Dispose();
         _socketQos = null;
         _socket.Dispose();
@@ -3887,15 +4087,37 @@ public sealed class BringUpStreamer : IDisposable
         }
         _canvas?.Dispose();
         _externalFdCanvas?.Dispose();
-        if (_zeroCopyCanvases is not null)
-        {
-            foreach (var c in _zeroCopyCanvases) c?.Dispose();
-        }
+        DisposeZeroCopyCanvases();
         _zeroCopyFence?.Dispose();
         _device.Dispose();
         _capture.Dispose();
         _oscSender?.Dispose();
         _faceEyePublisher?.Dispose();
+        _handTrackingPublisher?.Dispose();
         _posePublisher?.Dispose();
+    }
+
+    public static bool IsRecoverableEncodeFault(PyrowaveException ex) =>
+        ex.Result is PyrowaveResult.ErrorOutOfDeviceMemory
+                  or PyrowaveResult.ErrorGeneric
+                  or PyrowaveResult.ErrorFailedExternalHandle;
+
+    public static bool ShouldFaultAfterConsecutiveErrors(int consecutiveFaults, int maxAllowed = MaxConsecutiveEncodeFaults) =>
+        consecutiveFaults >= maxAllowed;
+
+    private void DisposeZeroCopyCanvases()
+    {
+        if (_zeroCopyCanvases is not null)
+        {
+            for (var i = 0; i < _zeroCopyCanvases.Length; i++)
+            {
+                _zeroCopyCanvases[i]?.Dispose();
+                _zeroCopyCanvases[i] = null;
+            }
+        }
+        if (_zeroCopyHandleNames is not null)
+        {
+            Array.Clear(_zeroCopyHandleNames);
+        }
     }
 }

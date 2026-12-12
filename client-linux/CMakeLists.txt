@@ -12,6 +12,7 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
 
 find_package(Vulkan REQUIRED)
 find_package(PkgConfig REQUIRED)
+pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse)
 pkg_check_modules(PULSE_SIMPLE REQUIRED IMPORTED_TARGET libpulse-simple)
 
 set(SODIUM_ROOT "" CACHE PATH "Optional prefix containing include/sodium.h and lib/libsodium.a")
@@ -50,15 +51,16 @@ set(PYROWAVE_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/../codec/build/stage/pyrowave" CAC
 set(REPO_ROOT "${CMAKE_SOURCE_DIR}/..")
 set(NATIVE_ROOT "${REPO_ROOT}/client-android/native")
 
-set(PYROLINKVR_VER_MAJOR 0)
-set(PYROLINKVR_VER_MINOR 0)
-if(EXISTS "${REPO_ROOT}/VERSION")
-    file(STRINGS "${REPO_ROOT}/VERSION" _ver_line LIMIT_COUNT 1)
-    string(STRIP "${_ver_line}" _ver_line)
-    if(_ver_line MATCHES "^([0-9]+)\\.([0-9]+)$")
-        set(PYROLINKVR_VER_MAJOR "${CMAKE_MATCH_1}")
-        set(PYROLINKVR_VER_MINOR "${CMAKE_MATCH_2}")
-    endif()
+if(NOT EXISTS "${REPO_ROOT}/VERSION")
+    message(FATAL_ERROR "Missing ${REPO_ROOT}/VERSION")
+endif()
+file(STRINGS "${REPO_ROOT}/VERSION" _ver_line LIMIT_COUNT 1)
+string(STRIP "${_ver_line}" _ver_line)
+if(_ver_line MATCHES "^([0-9]+)\\.([0-9]+)$")
+    set(PYROLINKVR_VER_MAJOR "${CMAKE_MATCH_1}")
+    set(PYROLINKVR_VER_MINOR "${CMAKE_MATCH_2}")
+else()
+    message(FATAL_ERROR "Unparseable VERSION file: '${_ver_line}' (expected MAJOR.MINOR)")
 endif()
 
 # Core cross-platform C++ sources shared with Android (excluding client_jni.cpp and AAudio backends)
@@ -129,6 +131,7 @@ target_compile_definitions(pyrolinkvr-frame PRIVATE
 target_link_libraries(pyrolinkvr-frame PRIVATE
     ${OPENXR_TARGET}
     Vulkan::Vulkan
+    PkgConfig::PULSE
     PkgConfig::PULSE_SIMPLE
     ${SODIUM_TARGET}
     "${PYROWAVE_LIB_DIR}/libpyrowave-shared-0.so"

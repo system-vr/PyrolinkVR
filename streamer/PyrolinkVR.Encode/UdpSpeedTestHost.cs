@@ -43,6 +43,33 @@ public sealed class UdpSpeedTestHost : IDisposable
     private Action<string>? _log;
     private bool _disposed;
 
+    public const byte ReasonPairingRequired = 1;
+    public const byte ReasonBusy = 2;
+    public const byte ReasonCooldown = 3;
+
+    private static void SendErrorReply(IPEndPoint remoteEndPoint, byte reason)
+    {
+        Span<byte> pkt = stackalloc byte[5];
+        pkt[0] = (byte)'S';
+        pkt[1] = (byte)'P';
+        pkt[2] = (byte)'D';
+        pkt[3] = (byte)'E';
+        pkt[4] = reason;
+        try
+        {
+            using var udp = new Socket(remoteEndPoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            udp.SendTo(pkt, SocketFlags.None, remoteEndPoint);
+        }
+        catch
+        {
+            // Best-effort diagnostic reply; never throw on UDP send failure.
+        }
+    }
+
+    public static bool IsStartPacket(ReadOnlySpan<byte> datagram) =>
+        datagram.Length >= StartPacketSize &&
+        BinaryPrimitives.ReadUInt32LittleEndian(datagram) == StartMagic;
+
     public UdpSpeedTestHost(Func<IPAddress, bool>? isAuthorizedPeer = null, TimeSpan? perIpCooldown = null)
     {
         _isAuthorizedPeer = isAuthorizedPeer ?? IPAddress.IsLoopback;
@@ -83,21 +110,40 @@ public sealed class UdpSpeedTestHost : IDisposable
                 ? remote.Address.MapToIPv4()
                 : remote.Address;
             if (!_isAuthorizedPeer(remoteIp))
+            {
+                Action<string>? log;
+                lock (_gate) log = _log;
+                log?.Invoke($"  speed-test  rejected SPD1 from {remoteIp} (pairing required — connect to VR once to approve this headset)");
+                SendErrorReply(remote, ReasonPairingRequired);
                 return true;
+            }
+
+            uint nonce = BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(4));
+
+            // Silently ignore duplicate SPD1 retries for an already-running test with the same nonce
+            // (client resends SPD1 every ~280 ms until the first SPD2 packet arrives).
+            lock (_gate)
+            {
+                if (_activeCts is not null && _activeNonce == nonce)
+                    return true;
+            }
 
             long now = Stopwatch.GetTimestamp();
             if (_perIpCooldown > TimeSpan.Zero &&
                 _lastRunTimestamps.TryGetValue(remoteIp, out long lastTicks) &&
                 Stopwatch.GetElapsedTime(lastTicks, now) < _perIpCooldown)
             {
+                SendErrorReply(remote, ReasonCooldown);
                 return true;
             }
 
             if (Interlocked.CompareExchange(ref _activeTests, 1, 0) != 0)
+            {
+                SendErrorReply(remote, ReasonBusy);
                 return true;
+            }
 
             _lastRunTimestamps[remoteIp] = now;
-            uint nonce = BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(4));
             int durationMs = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(8)), 1000, 15_000);
             int maxMbps = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(10)), 25, 2500);
             int payloadBytes = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(datagram.Slice(12)), 64, 1472);
@@ -133,6 +179,154 @@ public sealed class UdpSpeedTestHost : IDisposable
 
         try { ctsToCancel.Cancel(); } catch (ObjectDisposedException) { }
         log?.Invoke("  speed-test  stopped by client");
+    }
+
+    /// <summary>
+    /// Handles a Direct USB (<c>adb reverse</c>) speed test over a length-prefixed framed TCP
+    /// connection. Floods stepped <c>[u16_le len][SPD2...]</c> frames for the requested duration,
+    /// sends the <c>SPDE</c> completion marker, and closes the connection cleanly when finished.
+    /// </summary>
+    public async Task HandleTcpSpeedTestAsync(
+        TcpClient client,
+        ReadOnlyMemory<byte> firstDatagram,
+        CancellationToken ct)
+    {
+        using (client)
+        {
+            client.NoDelay = true;
+            client.SendBufferSize = 4 * 1024 * 1024;
+            await using NetworkStream stream = client.GetStream();
+
+            if (!IsStartPacket(firstDatagram.Span))
+                return;
+
+            var span = firstDatagram.Span;
+            uint nonce = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(4, 4));
+            int durationMs = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(8, 2)), 500, 15_000);
+            int maxMbps = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(10, 2)), 10, 2500);
+            int payloadBytes = Math.Clamp((int)BinaryPrimitives.ReadUInt16LittleEndian(span.Slice(12, 2)), 64, 1472);
+
+            if (Interlocked.CompareExchange(ref _activeTests, 1, 0) != 0)
+            {
+                await SendTcpErrorAsync(stream, ReasonBusy, ct);
+                return;
+            }
+
+            CancellationTokenSource linkedCts;
+            Action<string>? log;
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    Interlocked.Exchange(ref _activeTests, 0);
+                    return;
+                }
+                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                _activeCts = linkedCts;
+                _activeNonce = nonce;
+                log = _log;
+            }
+
+            var tiers = BuildTiers(maxMbps);
+            double stepMs = durationMs / (double)tiers.Length;
+            uint peakOfferedX10 = (uint)(tiers[^1] * 10);
+            uint sequence = 0;
+
+            try
+            {
+                log?.Invoke($"  speed-test  starting stepped USB TCP download flood ({durationMs} ms, up to {maxMbps} Mbps)");
+
+                byte[] frame = new byte[2 + payloadBytes];
+                BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(0, 2), (ushort)payloadBytes);
+                BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(2, 4), DataMagic);
+                BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(6, 4), nonce);
+                // Deterministic non-zero body so USB/TCP drivers cannot compress zeros.
+                for (int i = 2 + DataHeaderSize; i < frame.Length; i++)
+                    frame[i] = (byte)(i * 31 + 7);
+
+                var token = linkedCts.Token;
+                var clock = Stopwatch.StartNew();
+                for (int tierIdx = 0; tierIdx < tiers.Length && !token.IsCancellationRequested; tierIdx++)
+                {
+                    int tierMbps = tiers[tierIdx];
+                    uint offeredX10 = (uint)(tierMbps * 10);
+                    BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(14, 4), offeredX10);
+
+                    double bytesPerSec = tierMbps * 1e6 / 8.0;
+                    double tierEndMs = (tierIdx + 1) * stepMs;
+                    double tierStartMs = clock.Elapsed.TotalMilliseconds;
+                    long tierBytesSent = 0;
+
+                    while (!token.IsCancellationRequested)
+                    {
+                        double nowMs = clock.Elapsed.TotalMilliseconds;
+                        if (nowMs >= tierEndMs) break;
+
+                        BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(10, 4), sequence++);
+                        await stream.WriteAsync(frame, token);
+                        tierBytesSent += payloadBytes;
+
+                        double elapsedSec = (clock.Elapsed.TotalMilliseconds - tierStartMs) / 1000.0;
+                        double targetSec = tierBytesSent / bytesPerSec;
+                        if (targetSec > elapsedSec + 0.002)
+                        {
+                            int sleepMs = (int)((targetSec - elapsedSec) * 1000.0);
+                            if (sleepMs > 0)
+                                await Task.Delay(sleepMs, token);
+                        }
+                    }
+                }
+
+                if (!token.IsCancellationRequested)
+                {
+                    byte[] endFrame = new byte[2 + DataHeaderSize];
+                    BinaryPrimitives.WriteUInt16LittleEndian(endFrame.AsSpan(0, 2), (ushort)DataHeaderSize);
+                    BinaryPrimitives.WriteUInt32LittleEndian(endFrame.AsSpan(2, 4), EndMagic);
+                    BinaryPrimitives.WriteUInt32LittleEndian(endFrame.AsSpan(6, 4), nonce);
+                    BinaryPrimitives.WriteUInt32LittleEndian(endFrame.AsSpan(10, 4), sequence);
+                    BinaryPrimitives.WriteUInt32LittleEndian(endFrame.AsSpan(14, 4), peakOfferedX10);
+                    await stream.WriteAsync(endFrame, token);
+                    await stream.FlushAsync(token);
+
+                    double elapsedSec = Math.Max(0.001, clock.Elapsed.TotalSeconds);
+                    double avgMbps = sequence * (double)payloadBytes * 8.0 / elapsedSec / 1e6;
+                    log?.Invoke($"  speed-test  finished USB TCP {sequence} pkts in {elapsedSec:F1} s (avg {avgMbps:F0} Mbps)");
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (SocketException) { }
+            finally
+            {
+                Interlocked.Exchange(ref _activeTests, 0);
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_activeCts, linkedCts))
+                    {
+                        _activeCts = null;
+                        _activeNonce = 0;
+                    }
+                }
+                linkedCts.Dispose();
+            }
+        }
+    }
+
+    private static async Task SendTcpErrorAsync(NetworkStream stream, byte reason, CancellationToken ct)
+    {
+        byte[] err = new byte[2 + 5];
+        BinaryPrimitives.WriteUInt16LittleEndian(err.AsSpan(0, 2), 5);
+        err[2] = (byte)'S';
+        err[3] = (byte)'P';
+        err[4] = (byte)'D';
+        err[5] = (byte)'E';
+        err[6] = reason;
+        try
+        {
+            await stream.WriteAsync(err, ct);
+            await stream.FlushAsync(ct);
+        }
+        catch { }
     }
 
     private void StartRun(IPEndPoint target, uint nonce, int durationMs, int maxMbps, int payloadBytes)

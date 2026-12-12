@@ -114,6 +114,14 @@ inline DeviceProfileHint load_device_profile_hint() {
     return parse_device_profile_hint(text);
 }
 
+inline bool load_hand_tracking_enabled_config() {
+    std::ifstream f(appdata_pyro_path("hand_tracking.cfg"));
+    if (!f) return false;
+    int mode = 0;
+    f >> mode;
+    return mode == 1 || mode == 2;
+}
+
 inline DeviceSpecs select_device_specs(const DeviceProfileHint& hint, bool has_pfd_driver) {
     DeviceSpecs s;
     const std::string& mf = hint.manufacturer;

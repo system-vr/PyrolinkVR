@@ -237,6 +237,12 @@ public sealed class TrackingReceiver
     public bool Receive(ReadOnlySpan<byte> datagram, long pcRecvTimeUs)
         => Receive(datagram, pcRecvTimeUs, onPing: null, onAudio: null, onClientLog: null);
 
+    private Action<ReadOnlySpan<byte>>? _handTrackingHandler;
+
+    /// <summary>Registers a zero-allocation handler for incoming 1,176-byte <c>'PLHT'</c> packets.</summary>
+    public void SetHandTrackingHandler(Action<ReadOnlySpan<byte>>? handler) =>
+        Volatile.Write(ref _handTrackingHandler, handler);
+
     /// <summary>
     /// Authenticates and applies one received datagram. Non-tracking channels and anything
     /// that fails authentication are ignored; this never throws on network input.
@@ -417,6 +423,15 @@ public sealed class TrackingReceiver
         {
             // Standalone 360-byte Face & Eye packet ('PLFE') from legacy/fallback clients.
             return TryApplyFaceEye(_payload.AsSpan(0, 360), pcRecvTimeUs, countReceived: true);
+        }
+        else if (payloadLength >= 1176 &&
+                 System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(0, 4)) == 0x54484C50u)
+        {
+            // Standalone 1,176-byte Hand & Finger tracking packet ('PLHT').
+            var handler = Volatile.Read(ref _handTrackingHandler);
+            handler?.Invoke(_payload.AsSpan(0, 1176));
+            lock (SyncRoot) _received++;
+            return true;
         }
         else
         {

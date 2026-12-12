@@ -77,6 +77,7 @@ public sealed class SessionLogCollector
 {
     public const string ClientLogFileName = "pyrolinkvr-client.log.txt";
     public const string StreamerLogFileName = "streamer.log";
+    public const string StreamerPreviousLogFileName = "streamer.previous.log";
     public const string VrServerLogFileName = "vrserver.txt";
     public const string VrServerPreviousLogFileName = "vrserver.previous.txt";
     public const string SessionJsonFileName = "session.json";
@@ -94,6 +95,8 @@ public sealed class SessionLogCollector
     private string? _activeSessionId;
     private DateTime _activeStartedUtc;
     private DateTime _activeStartedLocal;
+    private string? _previousSessionId;
+    private string? _previousStreamerLogText;
 
     public SessionLogCollector(
         SessionLogCollectorOptions? options = null,
@@ -146,12 +149,18 @@ public sealed class SessionLogCollector
             ? local.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)
             : sessionId.Trim();
 
+        string? rotatedFromId = null;
         lock (_lock)
         {
+            if (_activeSessionId is not null && !string.Equals(_activeSessionId, id, StringComparison.Ordinal))
+                rotatedFromId = _activeSessionId;
             _activeSessionId = id;
             _activeStartedUtc = utc;
             _activeStartedLocal = local;
         }
+
+        if (rotatedFromId is not null)
+            CapturePreviousStreamerLog(rotatedFromId);
 
         ConsoleLog.MarkSessionStart(id);
         return id;
@@ -181,7 +190,9 @@ public sealed class SessionLogCollector
 
         ConsoleLog.MarkSessionEnd(id);
         var endedUtc = DateTime.UtcNow;
-        return WriteBundle(id, id, startedUtc, startedLocal, endedUtc, isSnapshot: false, clientLogText, clientLogNote);
+        var bundle = WriteBundle(id, id, startedUtc, startedLocal, endedUtc, isSnapshot: false, clientLogText, clientLogNote);
+        CapturePreviousStreamerLog(id);
+        return bundle;
     }
 
     /// <summary>
@@ -202,6 +213,7 @@ public sealed class SessionLogCollector
             _activeSessionId = null;
         }
         ConsoleLog.MarkSessionEnd(id);
+        CapturePreviousStreamerLog(id);
     }
 
     /// <summary>
@@ -344,6 +356,23 @@ public sealed class SessionLogCollector
         if (streamerText is not null)
             files.Add(WriteText(dir, StreamerLogFileName, streamerText, notes));
 
+        // streamer.previous.log: the immediately preceding session's streamer log slice,
+        // preserved so a post-crash snapshot taken from standby still includes the real fault.
+        string? prevId;
+        string? prevText;
+        lock (_lock)
+        {
+            prevId = _previousSessionId;
+            prevText = _previousStreamerLogText;
+        }
+        if (prevId is not null && !string.Equals(prevId, sessionId, StringComparison.Ordinal))
+        {
+            if (string.IsNullOrEmpty(prevText))
+                prevText = SliceStreamerLog(prevId, new List<string>());
+            if (!string.IsNullOrEmpty(prevText))
+                files.Add(WriteText(dir, StreamerPreviousLogFileName, prevText, notes));
+        }
+
         // vrserver.txt and its rotation: sliced by timestamp range.
         var vrServerText = SliceVrServerLog(
             _vrServerLogPaths(), startedLocal, endedUtc.ToLocalTime(),
@@ -381,6 +410,16 @@ public sealed class SessionLogCollector
         if (_options.AutoZip) ZipBundle(bundle);
         Prune();
         return bundle;
+    }
+
+    private void CapturePreviousStreamerLog(string sessionId)
+    {
+        var sliced = SliceStreamerLog(sessionId, new List<string>());
+        lock (_lock)
+        {
+            _previousSessionId = sessionId;
+            _previousStreamerLogText = sliced;
+        }
     }
 
     private string? SliceStreamerLog(string sessionId, List<string> notes)
@@ -515,6 +554,7 @@ public sealed class SessionLogCollector
         IReadOnlyList<string> files,
         IReadOnlyList<string> notes)
     {
+        var oxrLayers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
         var payload = new SessionJson
         {
             SessionId = bundleId,
@@ -525,6 +565,9 @@ public sealed class SessionLogCollector
             Redacted = _options.Redact,
             Files = files.Select(Path.GetFileName).Where(n => n is not null).Select(n => n!).ToList(),
             Notes = notes.ToList(),
+            OpenXrApiLayers = oxrLayers.Count > 0
+                ? oxrLayers.Select(l => $"[{l.Scope}] {Path.GetFileName(l.ManifestPath)}{(l.IsKnownConflict ? " (WARN)" : "")}").ToList()
+                : null,
         };
         return JsonSerializer.Serialize(payload, JsonOptions) + Environment.NewLine;
     }
@@ -685,6 +728,9 @@ public sealed class SessionLogCollector
         [JsonPropertyName("redacted")] public bool Redacted { get; set; }
         [JsonPropertyName("files")] public List<string>? Files { get; set; }
         [JsonPropertyName("notes")] public List<string>? Notes { get; set; }
+        [JsonPropertyName("openXrApiLayers")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<string>? OpenXrApiLayers { get; set; }
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new()

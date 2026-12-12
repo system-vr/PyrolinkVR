@@ -132,4 +132,93 @@ public sealed class LiveTuningTrackerTests
         Assert.Equal(2578, snap.FoveatedFocusWidth);
         Assert.Equal(2048, snap.FoveatedFocusHeight);
     }
+
+    [Fact]
+    public void Haptics_command_emits_only_on_change_and_clamps_bounds()
+    {
+        var tracker = new LiveTuningTracker();
+        tracker.Reset(new HeadsetProfileSettings { HapticsStrengthPercent = 100 });
+
+        Assert.False(tracker.TryCreateHapticsCommand(100, out _));
+
+        Assert.True(tracker.TryCreateHapticsCommand(150, out var cmd));
+        Assert.Equal("haptics 150", cmd);
+        Assert.False(tracker.TryCreateHapticsCommand(150, out _));
+
+        Assert.True(tracker.TryCreateHapticsCommand(0, out cmd));
+        Assert.Equal("haptics 0", cmd);
+
+        Assert.True(tracker.TryCreateHapticsCommand(250, out cmd));
+        Assert.Equal("haptics 200", cmd);
+
+        Assert.True(tracker.TryCreateHapticsCommand(-10, out cmd));
+        Assert.Equal("haptics 0", cmd);
+    }
+
+    [Fact]
+    public void TryScaleHapticAmplitude_ScalesClampsAndMutesSafely()
+    {
+        Assert.False(BringUpStreamer.TryScaleHapticAmplitude(0.5f, 0, out _));
+        Assert.False(BringUpStreamer.TryScaleHapticAmplitude(float.NaN, 100, out _));
+        Assert.False(BringUpStreamer.TryScaleHapticAmplitude(-0.2f, 100, out _));
+        Assert.False(BringUpStreamer.TryScaleHapticAmplitude(0f, 150, out _));
+
+        Assert.True(BringUpStreamer.TryScaleHapticAmplitude(0.5f, 100, out var a1));
+        Assert.Equal(0.5f, a1, precision: 5);
+
+        Assert.True(BringUpStreamer.TryScaleHapticAmplitude(0.5f, 50, out var a2));
+        Assert.Equal(0.25f, a2, precision: 5);
+
+        Assert.True(BringUpStreamer.TryScaleHapticAmplitude(0.8f, 200, out var a3));
+        Assert.Equal(1.0f, a3, precision: 5);
+    }
+
+    [Fact]
+    public void Resetting_bitrate_after_live_change_emits_default_command()
+    {
+        var tracker = new LiveTuningTracker();
+        tracker.Reset(new HeadsetProfileSettings
+        {
+            BitrateMbps = 400,
+            PeripheralMultiplier = 0.45,
+            FocusMultiplier = 1.0,
+            HorizontalFocusSection = 0.50,
+            VerticalFocusSection = 0.50,
+            AudioOutputDeviceId = string.Empty,
+            MicTargetDeviceId = string.Empty,
+            HapticsStrengthPercent = 100,
+        });
+
+        // User raises bitrate to 800 Mbps while streaming
+        Assert.True(tracker.TryCreateBitrateCommand(800, out var raisedCmd));
+        Assert.Equal("mbps 800", raisedCmd);
+
+        // User clicks "Reset Default" (back to 400 Mbps) — must emit a live command
+        Assert.True(tracker.TryCreateBitrateCommand(400, out var resetCmd));
+        Assert.Equal("mbps 400", resetCmd);
+
+        // Clicking "Reset Default" a second time is a no-op
+        Assert.False(tracker.TryCreateBitrateCommand(400, out _));
+    }
+
+    [Fact]
+    public void HandTracking_command_emits_only_on_change_and_sanitizes_unknown_values()
+    {
+        var tracker = new LiveTuningTracker();
+        tracker.Reset(new HeadsetProfileSettings { HandTrackingMode = HandTrackingMode.Off });
+
+        Assert.False(tracker.TryCreateHandTrackingCommand(HandTrackingMode.Off, out _));
+
+        Assert.True(tracker.TryCreateHandTrackingCommand(HandTrackingMode.ControllerFingers, out var cmd));
+        Assert.Equal("handtracking fingers", cmd);
+        Assert.False(tracker.TryCreateHandTrackingCommand(HandTrackingMode.ControllerFingers, out _));
+
+        Assert.True(tracker.TryCreateHandTrackingCommand(HandTrackingMode.HandsAndControllers, out cmd));
+        Assert.Equal("handtracking hands", cmd);
+        Assert.False(tracker.TryCreateHandTrackingCommand(HandTrackingMode.HandsAndControllers, out _));
+
+        Assert.True(tracker.TryCreateHandTrackingCommand((HandTrackingMode)99, out cmd));
+        Assert.Equal("handtracking off", cmd);
+        Assert.False(tracker.TryCreateHandTrackingCommand(HandTrackingMode.Off, out _));
+    }
 }

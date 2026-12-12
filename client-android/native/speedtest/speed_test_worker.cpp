@@ -1,6 +1,7 @@
 #include "speed_test_worker.h"
 #include "clock.h"
 #include "log.h"
+#include "transport.h"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -126,32 +127,52 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
         stats_.error = msg;
     };
 
+    const bool use_tcp = (host_ip == "127.0.0.1");
+    int fd = -1;
+    FramedTcpSocket tcp;
     sockaddr_storage remote_addr{};
     socklen_t remote_len = 0;
-    if (!ResolveNumericTarget(host_ip, port, remote_addr, remote_len)) {
-        fail("Invalid PC IP address: " + host_ip);
-        return;
-    }
 
-    int fd = socket(remote_addr.ss_family, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        fail("Failed to create UDP socket");
-        return;
-    }
+    auto close_transport = [&]() {
+        if (use_tcp) {
+            tcp.Close();
+        } else if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+    };
 
-    int rcvbuf = 16 << 20;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-
-    if (remote_addr.ss_family == AF_INET6) {
-        sockaddr_in6 bind6{};
-        bind6.sin6_family = AF_INET6;
-        bind6.sin6_addr = in6addr_any;
-        bind(fd, reinterpret_cast<const sockaddr*>(&bind6), sizeof(bind6));
+    if (use_tcp) {
+        if (!tcp.Connect(host_ip.c_str(), static_cast<uint16_t>(port), 1500)) {
+            fail("USB tunnel not connected");
+            return;
+        }
     } else {
-        sockaddr_in bind4{};
-        bind4.sin_family = AF_INET;
-        bind4.sin_addr.s_addr = INADDR_ANY;
-        bind(fd, reinterpret_cast<const sockaddr*>(&bind4), sizeof(bind4));
+        if (!ResolveNumericTarget(host_ip, port, remote_addr, remote_len)) {
+            fail("Invalid PC IP address: " + host_ip);
+            return;
+        }
+
+        fd = socket(remote_addr.ss_family, SOCK_DGRAM, 0);
+        if (fd < 0) {
+            fail("Failed to create UDP socket");
+            return;
+        }
+
+        int rcvbuf = 16 << 20;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+        if (remote_addr.ss_family == AF_INET6) {
+            sockaddr_in6 bind6{};
+            bind6.sin6_family = AF_INET6;
+            bind6.sin6_addr = in6addr_any;
+            bind(fd, reinterpret_cast<const sockaddr*>(&bind6), sizeof(bind6));
+        } else {
+            sockaddr_in bind4{};
+            bind4.sin_family = AF_INET;
+            bind4.sin_addr.s_addr = INADDR_ANY;
+            bind(fd, reinterpret_cast<const sockaddr*>(&bind4), sizeof(bind4));
+        }
     }
 
     uint32_t nonce = 0;
@@ -166,17 +187,26 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
     WriteU16Le(start_pkt + 10, uint16_t(max_mbps));
     WriteU16Le(start_pkt + 12, 1400u);
 
-    auto send_start = [&]() {
+    auto send_start = [&]() -> bool {
+        if (use_tcp) {
+            return tcp.SendDatagram(start_pkt, sizeof(start_pkt));
+        }
         sendto(fd, start_pkt, sizeof(start_pkt), 0, reinterpret_cast<const sockaddr*>(&remote_addr), remote_len);
+        return true;
     };
     auto send_stop = [&]() {
+        if (use_tcp) return;
         uint8_t stop_pkt[8]{};
         WriteU32Le(stop_pkt + 0, 0x30445053u); // 'SPD0'
         WriteU32Le(stop_pkt + 4, nonce);
         sendto(fd, stop_pkt, sizeof(stop_pkt), 0, reinterpret_cast<const sockaddr*>(&remote_addr), remote_len);
     };
 
-    send_start();
+    if (!send_start()) {
+        close_transport();
+        fail("USB speed test send failed");
+        return;
+    }
     const double start_wait_ms = SteadyNowMs();
     double first_rx_ms = 0.0;
     double win_start_ms = 0.0;
@@ -208,13 +238,15 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
            !engine_stop_requested.load(std::memory_order_acquire)) {
         const double now = SteadyNowMs();
         if (!have_first) {
-            if ((now - start_wait_ms) >= (start_retries + 1) * 280.0 && start_retries < 4) {
+            if (!use_tcp && (now - start_wait_ms) >= (start_retries + 1) * 280.0 && start_retries < 4) {
                 start_retries++;
                 send_start();
             }
             if ((now - start_wait_ms) >= 2400.0) {
-                close(fd);
-                fail("No response from PC streamer on UDP " + std::to_string(port));
+                close_transport();
+                fail(use_tcp
+                    ? "No response from PC streamer over USB"
+                    : ("No response from PC streamer on UDP " + std::to_string(port)));
                 return;
             }
         } else if ((now - first_rx_ms) >= double(duration_ms) + 2500.0) {
@@ -222,13 +254,48 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
         }
 
         pollfd pfd{};
-        pfd.fd = fd;
+        pfd.fd = use_tcp ? tcp.NativeFd() : fd;
         pfd.events = POLLIN;
         int pr = poll(&pfd, 1, 20);
-        if (pr > 0 && (pfd.revents & POLLIN)) {
+        if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+            int tcp_batch = 0;
             while (!worker_stop_.load(std::memory_order_acquire)) {
-                ssize_t n = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, nullptr, nullptr);
-                if (n < 0) break;
+                ssize_t n = 0;
+                if (use_tcp) {
+                    if (++tcp_batch > 256) break;
+                    const int r = tcp.RecvDatagram(buf, sizeof(buf), 0);
+                    if (r < 0) {
+                        if (have_first) {
+                            saw_end = true;
+                            break;
+                        }
+                        close_transport();
+                        fail("USB speed test connection closed");
+                        return;
+                    }
+                    if (r == 0) break;
+                    n = r;
+                } else {
+                    n = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, nullptr, nullptr);
+                    if (n < 0) break;
+                }
+                if (n == 5 && std::memcmp(buf, "SPDE", 4) == 0) {
+                    const uint8_t reason = buf[4];
+                    std::string msg;
+                    if (reason == 1) {
+                        // Keep <= 35 chars so VrSpeedTestUi.kt does not clip with "..."
+                        msg = "Pair first: connect to PC once";
+                    } else if (reason == 2) {
+                        msg = "PC busy: another test running";
+                    } else if (reason == 3) {
+                        msg = "Cooldown active: retry in 5s";
+                    } else {
+                        msg = "Speed test rejected (code " + std::to_string(reason) + ")";
+                    }
+                    close_transport();
+                    fail(msg);
+                    return;
+                }
                 if (n < 16) continue;
                 const uint32_t magic = ReadU32Le(buf);
                 const uint32_t pkt_nonce = ReadU32Le(buf + 4);
@@ -338,11 +405,11 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
     if (aborted) {
         send_stop();
         send_stop();
-        close(fd);
+        close_transport();
         return;
     }
 
-    close(fd);
+    close_transport();
     const double final_ms = have_first ? std::max(1.0, SteadyNowMs() - first_rx_ms) : 1.0;
     const uint64_t expected = have_first && (highest_seq >= first_seq)
         ? uint64_t(highest_seq - first_seq + 1)

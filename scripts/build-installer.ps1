@@ -11,6 +11,8 @@ param(
     [switch]$SkipPayload,
     [string]$Mode = 'tray',
     [string]$Channel = 'test',
+    [switch]$SkipAdb,
+    [switch]$RequireAdb,
     # Extra NuGet sources for the self-contained restore; see build-installer-payload.ps1.
     [string[]]$RestoreSource = @()
 )
@@ -43,6 +45,8 @@ if (-not $SkipPayload) {
         Mode    = $Mode
         Channel = $Channel
     }
+    if ($SkipAdb) { $payloadArgs.SkipAdb = $true }
+    if ($RequireAdb) { $payloadArgs.RequireAdb = $true }
     if ($RestoreSource.Count -gt 0) { $payloadArgs.RestoreSource = $RestoreSource }
     & (Join-Path $PSScriptRoot 'build-installer-payload.ps1') @payloadArgs
     if ($LASTEXITCODE -ne 0) { Fail 'build-installer-payload.ps1 failed' }

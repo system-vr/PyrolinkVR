@@ -12,8 +12,8 @@
 # observed before on the same GPU and fixed with PYROWAVE_FORCE_SSBO=1,
 # i.e. use_readonly_texel_buffer = false.
 #
-# This patch is deliberately separate from 0003-cdf53-v2 so the two concerns stay
-# distinguishable: 0003 adds Decoder V2, this one fixes the payload read path it depends on.
+# This patch is deliberately separate from the wavelet-profile patch so the two concerns stay
+# distinguishable: that one adds the wavelet profile support, this one fixes the payload read path it depends on.
 #
 # PYROWAVE_ALLOW_TEXEL_BUFFERS=1 restores the old behaviour for A/B testing.
 diff --git a/pyrowave_common.cpp b/pyrowave_common.cpp

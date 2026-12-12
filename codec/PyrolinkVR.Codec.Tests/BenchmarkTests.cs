@@ -25,13 +25,13 @@ public sealed class BenchmarkTests
 
     public BenchmarkTests(ITestOutputHelper output) => _output = output;
 
-    private sealed record BenchmarkMode(string Name, PyrowaveWavelet Wavelet, bool FragmentPath, int Cdf53V2Mode);
+    private sealed record BenchmarkMode(string Name, PyrowaveWavelet Wavelet, bool FragmentPath, int WaveletProfileMode);
 
     private static readonly BenchmarkMode[] WaveletModes =
     [
-        new("CDF97-frag",  PyrowaveWavelet.Cdf97, FragmentPath: true,  Cdf53V2Mode: 0),
-        new("CDF53-v1",    PyrowaveWavelet.Cdf53, FragmentPath: false, Cdf53V2Mode: 0),
-        new("CDF53-v2-m1", PyrowaveWavelet.Cdf53, FragmentPath: false, Cdf53V2Mode: 1),
+        new("CDF97-frag",  PyrowaveWavelet.Cdf97, FragmentPath: true,  WaveletProfileMode: 0),
+        new("CDF53-profile-m0", PyrowaveWavelet.Cdf53, FragmentPath: false, WaveletProfileMode: 0),
+        new("CDF53-profile-m1", PyrowaveWavelet.Cdf53, FragmentPath: false, WaveletProfileMode: 1),
     ];
 
     [Fact]
@@ -79,8 +79,8 @@ public sealed class BenchmarkTests
             {
                 using var encoder = CodecEncoder.Create(device, width, height, PyrowaveChromaSubsampling.Chroma420, mode.Wavelet);
                 using var decoder = CodecDecoder.Create(device, width, height, PyrowaveChromaSubsampling.Chroma420, mode.FragmentPath, mode.Wavelet);
-                if (mode.Cdf53V2Mode > 0)
-                    decoder.SetCdf53V2(mode.Cdf53V2Mode);
+                if (mode.WaveletProfileMode > 0)
+                    decoder.SetWaveletProfile(mode.WaveletProfileMode);
 
                 var encTimes = new double[iterations];
                 var decTimes = new double[iterations];

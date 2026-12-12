@@ -20,6 +20,8 @@ param(
     [switch]$SkipPublish,
     [string]$Mode = 'tray',
     [string]$Channel = 'test',
+    [switch]$SkipAdb,
+    [switch]$RequireAdb,
     # Extra NuGet sources for the self-contained restore. Needed on machines where dotnet's
     # HTTP stack cannot reach nuget.org: download the runtime packs as .nupkg files into a
     # folder and pass it here.
@@ -155,6 +157,17 @@ if (-not (Test-Path $overlayDll)) {
 if (Test-Path $overlayDll) {
     Copy-Item $overlayDll (Join-Path $payload 'pyrolinkvr_overlay.dll') -Force
     Write-Host '  pyrolinkvr_overlay.dll'
+}
+
+# ---------------------------------------------------------------------------------------
+Step 'staging bundled Android platform-tools (adb) for Direct USB'
+# ---------------------------------------------------------------------------------------
+if (-not $SkipAdb) {
+    $stageAdbScript = Join-Path $PSScriptRoot 'stage-adb.ps1'
+    & $stageAdbScript -DestinationToolsDir (Join-Path $payload 'tools') -RequireAdb:$RequireAdb
+    if ($LASTEXITCODE -ne 0) { Fail 'stage-adb.ps1 failed' }
+} else {
+    Write-Host '  skipped (-SkipAdb)'
 }
 
 # ---------------------------------------------------------------------------------------

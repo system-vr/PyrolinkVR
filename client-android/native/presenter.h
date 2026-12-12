@@ -222,6 +222,10 @@ public:
         if (!visible && prev) {
             hud_sparkline_head_ = 0;
             hud_sparkline_count_ = 0;
+            hud_sparkline_ceil_ms_ = 40.0f;
+            last_hud_upload_ms_ = 0.0;
+        } else if (visible && !prev) {
+            last_hud_upload_ms_ = 0.0;
         }
     }
     bool hud_visible() const { return hud_visible_.load(std::memory_order_relaxed); }
@@ -354,6 +358,8 @@ private:
     std::array<float, kHudSparklineSamples> hud_sparkline_{};
     size_t hud_sparkline_head_ = 0;
     size_t hud_sparkline_count_ = 0;
+    float hud_sparkline_ceil_ms_ = 40.0f;
+    double last_hud_upload_ms_ = 0.0;
     std::atomic<bool> hud_visible_{false};
     std::atomic<bool> luma_sharpen_{true};
     bool hud_upload_pending_ = false;

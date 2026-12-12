@@ -10,6 +10,7 @@
 // never queues or retransmits.
 #pragma once
 
+#include "hand_tracking_channel.h"
 #include "transport.h"
 
 // The serialiser is host-portable so the conformance harness can compile the real encoder
@@ -140,7 +141,8 @@ class TrackingUplink {
 public:
     // sock is the session socket; peer is the streamer's address. Neither is owned here.
     // keys must outlive this object (the engine owns them).
-    void Init(int sock, const sockaddr_in& peer, const SessionKeys& keys);
+    // When tcp is non-null, datagrams are sent over the framed USB TCP tunnel instead of UDP.
+    void Init(int sock, const sockaddr_in& peer, const SessionKeys& keys, FramedTcpSocket* tcp = nullptr);
 
     // Safely migrates the destination address after AEAD authentication succeeds.
     // MUST NOT reset sequence_ or session keys (prevents AES-GCM nonce reuse).
@@ -157,12 +159,16 @@ public:
     bool SendWithFaceEye(const HeadSample& sample, const ControllerSample* left,
                          const ControllerSample* right, const GazeSample* gaze,
                          const FaceEyeSample* face_eye);
+    bool SendHandTracking(const HandTrackingPacket& pkt);
 
     uint64_t sent() const { return sent_; }
     uint64_t failed() const { return failed_; }
 
 private:
+    bool SendWireDatagram(const uint8_t* datagram, size_t wire_len);
+
     int sock_ = -1;
+    FramedTcpSocket* tcp_ = nullptr;
     std::mutex peer_mutex_;
     sockaddr_in peer_{};
     const SessionKeys* keys_ = nullptr;

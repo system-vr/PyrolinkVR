@@ -115,7 +115,7 @@ public sealed class UdpSpeedTestHostTests
 
         bool handled = host.TryHandlePacket(startPkt, new IPEndPoint(IPAddress.Parse("192.168.1.99"), 12345));
         Assert.True(handled);
-        lock (logs) Assert.Empty(logs);
+        lock (logs) Assert.Contains(logs, l => l.Contains("pairing required", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -202,5 +202,240 @@ public sealed class UdpSpeedTestHostTests
         }
 
         Assert.Fail("Speed-test host never consumed the SPD1 start packet.");
+    }
+
+    [Fact]
+    public async Task UnauthorizedPeer_ReceivesSpdePairingRequired()
+    {
+        using var speedTestHost = new UdpSpeedTestHost(isAuthorizedPeer: _ => false);
+        using var client = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var clientEp = (IPEndPoint)client.Client.LocalEndPoint!;
+
+        var startPkt = new byte[UdpSpeedTestHost.StartPacketSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(0, 4), UdpSpeedTestHost.StartMagic);
+        BinaryPrimitives.WriteUInt32LittleEndian(startPkt.AsSpan(4, 4), 0xCAFEBABEu);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(8, 2), 1200);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(10, 2), 100);
+        BinaryPrimitives.WriteUInt16LittleEndian(startPkt.AsSpan(12, 2), 1024);
+
+        Assert.True(speedTestHost.TryHandlePacket(startPkt, clientEp));
+
+        Assert.True(client.Client.Poll(1_000_000, SelectMode.SelectRead), "Expected SPDE error reply");
+        var reply = await client.ReceiveAsync();
+        Assert.Equal(5, reply.Buffer.Length);
+        Assert.Equal("SPDE"u8.ToArray(), reply.Buffer[..4]);
+        Assert.Equal(UdpSpeedTestHost.ReasonPairingRequired, reply.Buffer[4]);
+    }
+
+    [Fact]
+    public async Task DuplicateNonceRetry_WhileActive_DoesNotSendSpdeError()
+    {
+        using var client = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var clientEp = (IPEndPoint)client.Client.LocalEndPoint!;
+
+        // Enable non-zero cooldown so a bug in retry ordering would immediately trigger ReasonCooldown.
+        using var host = new UdpSpeedTestHost(
+            isAuthorizedPeer: _ => true,
+            perIpCooldown: TimeSpan.FromSeconds(5));
+
+        const uint nonce = 0x12345678u;
+        var spd1 = new byte[UdpSpeedTestHost.StartPacketSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(spd1.AsSpan(0, 4), UdpSpeedTestHost.StartMagic);
+        BinaryPrimitives.WriteUInt32LittleEndian(spd1.AsSpan(4, 4), nonce);
+        BinaryPrimitives.WriteUInt16LittleEndian(spd1.AsSpan(8, 2), 1000);
+        BinaryPrimitives.WriteUInt16LittleEndian(spd1.AsSpan(10, 2), 50);
+        BinaryPrimitives.WriteUInt16LittleEndian(spd1.AsSpan(12, 2), 1024);
+
+        // 1. Start the speed test.
+        Assert.True(host.TryHandlePacket(spd1, clientEp));
+
+        // 2. Immediately resend SPD1 with the exact same nonce (simulating the 280 ms client retry).
+        Assert.True(host.TryHandlePacket(spd1, clientEp));
+
+        // 3. Drain packets briefly and verify we receive SPD2 data and ZERO SPDE error replies.
+        int spd2Count = 0;
+        var deadline = Environment.TickCount64 + 350;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (!client.Client.Poll(50_000, SelectMode.SelectRead))
+                continue;
+            var result = await client.ReceiveAsync();
+            var buf = result.Buffer;
+            if (buf.Length == 5 && buf[0] == (byte)'S' && buf[1] == (byte)'P' && buf[2] == (byte)'D' && buf[3] == (byte)'E')
+            {
+                Assert.Fail($"Unexpected SPDE error reply (reason={buf[4]}) on duplicate-nonce retry.");
+            }
+            if (buf.Length >= 4 && buf[0] == (byte)'S' && buf[1] == (byte)'P' && buf[2] == (byte)'D' && buf[3] == (byte)'2')
+            {
+                spd2Count++;
+            }
+        }
+
+        Assert.True(spd2Count > 0, "Expected SPD2 flood packets after duplicate-nonce retry.");
+        host.StopActive(nonce);
+    }
+
+    [Fact]
+    public void PrivateLanHelper_MatchesRfc1918AndLinkLocalOnly()
+    {
+        Assert.True(BringUpHandshakeHost.IsPrivateOrLinkLocalLan(IPAddress.Parse("192.168.7.169")));
+        Assert.True(BringUpHandshakeHost.IsPrivateOrLinkLocalLan(IPAddress.Parse("10.0.0.5")));
+        Assert.True(BringUpHandshakeHost.IsPrivateOrLinkLocalLan(IPAddress.Parse("172.16.1.2")));
+        Assert.True(BringUpHandshakeHost.IsPrivateOrLinkLocalLan(IPAddress.Parse("169.254.10.20")));
+        Assert.True(BringUpHandshakeHost.IsPrivateOrLinkLocalLan(IPAddress.Loopback));
+        Assert.False(BringUpHandshakeHost.IsPrivateOrLinkLocalLan(IPAddress.Parse("8.8.8.8")));
+        Assert.False(BringUpHandshakeHost.IsPrivateOrLinkLocalLan(IPAddress.Parse("172.32.0.1")));
+    }
+
+    [Fact]
+    public async Task TcpSpeedTest_FloodsFramedSpd2PacketsAndClosesCleanly()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        using var host = new UdpSpeedTestHost(isAuthorizedPeer: _ => true, perIpCooldown: TimeSpan.Zero);
+
+        using var client = new TcpClient();
+        Task<TcpClient> acceptTask = listener.AcceptTcpClientAsync();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        TcpClient serverClient = await acceptTask;
+
+        const uint nonce = 0xAABBCCDDu;
+        byte[] spd1 = BuildSpd1Request(nonce, durationMs: 500, maxMbps: 100, payloadBytes: 1024);
+        Task hostTask = host.HandleTcpSpeedTestAsync(serverClient, spd1, CancellationToken.None);
+
+        await using NetworkStream stream = client.GetStream();
+        byte[] lenBuf = new byte[2];
+        byte[] payloadBuf = new byte[2048];
+        int spd2Count = 0;
+        bool sawEnd = false;
+        uint? prevSeq = null;
+
+        while (true)
+        {
+            int read = await ReadExactOrEofAsync(stream, lenBuf);
+            if (read == 0) break;
+            Assert.Equal(2, read);
+            ushort len = BinaryPrimitives.ReadUInt16LittleEndian(lenBuf);
+            Assert.InRange(len, UdpSpeedTestHost.DataHeaderSize, payloadBuf.Length);
+            Assert.Equal(len, await ReadExactOrEofAsync(stream, payloadBuf.AsMemory(0, len)));
+
+            uint magic = BinaryPrimitives.ReadUInt32LittleEndian(payloadBuf.AsSpan(0, 4));
+            uint pktNonce = BinaryPrimitives.ReadUInt32LittleEndian(payloadBuf.AsSpan(4, 4));
+            Assert.Equal(nonce, pktNonce);
+
+            if (magic == UdpSpeedTestHost.DataMagic)
+            {
+                Assert.Equal(1024, len);
+                uint seq = BinaryPrimitives.ReadUInt32LittleEndian(payloadBuf.AsSpan(8, 4));
+                uint offeredX10 = BinaryPrimitives.ReadUInt32LittleEndian(payloadBuf.AsSpan(12, 4));
+                if (prevSeq.HasValue) Assert.True(seq > prevSeq.Value);
+                Assert.True(offeredX10 > 0);
+                prevSeq = seq;
+                spd2Count++;
+            }
+            else if (magic == UdpSpeedTestHost.EndMagic)
+            {
+                Assert.Equal(UdpSpeedTestHost.DataHeaderSize, len);
+                sawEnd = true;
+            }
+        }
+
+        await hostTask;
+        Assert.True(spd2Count > 10, $"Expected > 10 framed SPD2 packets, got {spd2Count}.");
+        Assert.True(sawEnd, "Expected framed SPDE completion marker before TCP EOF.");
+    }
+
+    [Fact]
+    public async Task BringUpHandshakeHost_DispatchesTcpSpeedTestWithoutBlockingStandby()
+    {
+        // Pick a port where both UDP and TCP bind cleanly outside Windows/WSL excluded port ranges.
+        BringUpHandshakeHost? host = null;
+        for (int attempt = 0; attempt < 20 && host is null; attempt++)
+        {
+            int candidate;
+            using (var probe = new TcpListener(IPAddress.Loopback, 0))
+            {
+                probe.Start();
+                candidate = ((IPEndPoint)probe.LocalEndpoint).Port;
+            }
+            try
+            {
+                host = BringUpHandshakeHost.Create(IPAddress.Loopback, port: candidate);
+            }
+            catch (SocketException)
+            {
+                // Port was in a UDP-excluded range; retry with another ephemeral port.
+            }
+        }
+        Assert.NotNull(host);
+        using var activeHost = host!;
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, activeHost.Port);
+        await using NetworkStream stream = client.GetStream();
+
+        const uint nonce = 0x55AA1234u;
+        byte[] spd1 = BuildSpd1Request(nonce, durationMs: 500, maxMbps: 100, payloadBytes: 1024);
+        byte[] framedReq = new byte[2 + spd1.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(framedReq.AsSpan(0, 2), (ushort)spd1.Length);
+        spd1.CopyTo(framedReq, 2);
+        await stream.WriteAsync(framedReq);
+        await stream.FlushAsync();
+
+        // Pump standby handshake polling; SPD1 must be consumed by the TCP speed test host
+        // and TryPollClientHello must never treat it as a VR client hello.
+        var pumpTask = Task.Run(() =>
+        {
+            var end = Environment.TickCount64 + 1500;
+            while (Environment.TickCount64 < end)
+            {
+                Assert.False(activeHost.TryPollClientHello(out _, out _, out _, out _, out _, out _));
+                Thread.Sleep(5);
+            }
+        });
+
+        byte[] lenBuf = new byte[2];
+        byte[] payloadBuf = new byte[2048];
+        int spd2Count = 0;
+        bool sawEnd = false;
+        while (true)
+        {
+            int read = await ReadExactOrEofAsync(stream, lenBuf);
+            if (read == 0) break;
+            Assert.Equal(2, read);
+            ushort len = BinaryPrimitives.ReadUInt16LittleEndian(lenBuf);
+            Assert.Equal(len, await ReadExactOrEofAsync(stream, payloadBuf.AsMemory(0, len)));
+            uint magic = BinaryPrimitives.ReadUInt32LittleEndian(payloadBuf.AsSpan(0, 4));
+            if (magic == UdpSpeedTestHost.DataMagic) spd2Count++;
+            else if (magic == UdpSpeedTestHost.EndMagic) sawEnd = true;
+        }
+
+        await pumpTask;
+        Assert.True(spd2Count > 10, $"Expected > 10 framed SPD2 packets, got {spd2Count}.");
+        Assert.True(sawEnd, "Expected framed SPDE completion marker.");
+    }
+
+    private static byte[] BuildSpd1Request(uint nonce, ushort durationMs, ushort maxMbps, ushort payloadBytes = 1400)
+    {
+        var pkt = new byte[UdpSpeedTestHost.StartPacketSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(pkt.AsSpan(0, 4), UdpSpeedTestHost.StartMagic);
+        BinaryPrimitives.WriteUInt32LittleEndian(pkt.AsSpan(4, 4), nonce);
+        BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(8, 2), durationMs);
+        BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(10, 2), maxMbps);
+        BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(12, 2), payloadBytes);
+        return pkt;
+    }
+
+    private static async Task<int> ReadExactOrEofAsync(NetworkStream stream, Memory<byte> dst)
+    {
+        int offset = 0;
+        while (offset < dst.Length)
+        {
+            int n = await stream.ReadAsync(dst[offset..]);
+            if (n == 0) return offset;
+            offset += n;
+        }
+        return offset;
     }
 }

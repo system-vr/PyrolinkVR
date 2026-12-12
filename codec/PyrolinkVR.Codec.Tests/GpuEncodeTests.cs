@@ -21,6 +21,7 @@ namespace PyrolinkVR.Codec.Tests;
 /// is pinned by <see cref="Sequential_encodes_of_identical_pixels_differ_in_bytes"/>.
 /// </para>
 /// </remarks>
+[Collection(BenchmarkCollection.Name)]
 public class GpuEncodeTests
 {
     private readonly ITestOutputHelper _output;
@@ -622,7 +623,7 @@ public class GpuEncodeTests
     }
 
     [Fact]
-    public void Foveated_streaming_cdf53_v2_no_grey_bars()
+    public void Foveated_streaming_wavelet_profile_no_grey_bars()
     {
         using var device = CreateGpuDeviceOrLog();
         if (device is null) return;
@@ -661,7 +662,7 @@ public class GpuEncodeTests
         _output.WriteLine($"Encoded {W}x{H} from {CanvasW}x{CanvasH}: {frame.TotalBytes} bytes in {frame.Packets.Length} packets");
 
         using var decoder = CodecDecoder.Create(device, W, H, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
-        decoder.SetCdf53V2(1);
+        decoder.SetWaveletProfile(1);
         PushAll(decoder, frame);
         Assert.True(decoder.IsFrameReady());
 
@@ -704,7 +705,7 @@ public class GpuEncodeTests
         using var canvas = GpuCanvas.UploadBgra(device, w, h, bgra);
         using var encoder = CodecEncoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, PyrowaveWavelet.Cdf53);
         using var decoder = CodecDecoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
-        decoder.SetCdf53V2(1);
+        decoder.SetWaveletProfile(1);
 
         var buffer = new byte[headerBytes + cap];
         int written = encoder.EncodeGpuViewInto(canvas, 0, 0, cap, 1368, buffer, headerBytes);
@@ -750,7 +751,7 @@ public class GpuEncodeTests
         Assert.InRange(len1, 16, cap);
 
         using var decoder = CodecDecoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
-        decoder.SetCdf53V2(3);
+        decoder.SetWaveletProfile(3);
         foreach (var (buf, len) in new[] { (dst0, len0), (dst1, len1) })
         {
             decoder.PushPacket(buf.AsSpan(0, len));
@@ -802,7 +803,7 @@ public class GpuEncodeTests
         Assert.InRange(lenR, 16, cap);
 
         using var decoder = CodecDecoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
-        decoder.SetCdf53V2(3);
+        decoder.SetWaveletProfile(3);
 
         var outY = new byte[w * h];
         var outCb = new byte[w * h / 4];
@@ -815,7 +816,7 @@ public class GpuEncodeTests
         Assert.InRange(outY.Average(b => (double)b), expectedYL - 4.0, expectedYL + 4.0);
 
         using var decoderR = CodecDecoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
-        decoderR.SetCdf53V2(3);
+        decoderR.SetWaveletProfile(3);
         decoderR.PushPacket(dstR.AsSpan(0, lenR));
         Assert.True(decoderR.IsFrameReady());
         decoderR.Decode(outY, outCb, outCr);
@@ -863,7 +864,7 @@ public class GpuEncodeTests
             $"Expected efficiency tuning to reduce bytes on smooth/dithered scene (base={baseFrame.TotalBytes}, tuned={tunedFrame.TotalBytes})");
 
         using var decoder = CodecDecoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
-        decoder.SetCdf53V2(3);
+        decoder.SetWaveletProfile(3);
         PushAll(decoder, tunedFrame);
         Assert.True(decoder.IsFrameReady());
         var outY = new byte[w * h];
@@ -919,7 +920,7 @@ public class GpuEncodeTests
         byte[] DecodeBytes(byte[] data, int len)
         {
             using var dec = CodecDecoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
-            dec.SetCdf53V2(3);
+            dec.SetWaveletProfile(3);
             dec.PushPacket(data.AsSpan(0, len));
             Assert.True(dec.IsFrameReady());
             var yOut = new byte[w * h];
@@ -950,6 +951,49 @@ public class GpuEncodeTests
                 Assert.True(refYR.AsSpan().SequenceEqual(DecodeBytes(parR, lenR)), $"Right decoded pixels mismatch on iter {iter}");
             }
         }
+    }
+
+    [Fact]
+    public void PacketizePreparedInto_WithoutPrepare_ThrowsInvalidOperationException()
+    {
+        using var device = CreateGpuDeviceOrLog();
+        if (device is null) return;
+
+        using var encoder = CodecEncoder.Create(device, 64, 64);
+        var dst = new byte[16_384];
+        Assert.Throws<InvalidOperationException>(() =>
+            encoder.PacketizePreparedInto(numPackets: 4, maximumBitstreamBytes: 16_384, packetBoundary: 1400, destination: dst, destinationOffset: 0));
+    }
+
+    [Fact]
+    public void GpuCanvas_DisposeAfterDevice_DoesNotCrash()
+    {
+        var device = CreateGpuDeviceOrLog();
+        if (device is null) return;
+
+        var pixels = new byte[64 * 64 * 4];
+        var canvas = GpuCanvas.UploadRgb(device, 64, 64, pixels, bgra: true);
+        // Trigger lazy persistent staging buffer creation so _mapped is non-null.
+        canvas.UpdateRgb(pixels, bgra: true);
+
+        // Dispose device FIRST, then canvas — must not crash in vkUnmapMemory.
+        device.Dispose();
+        canvas.Dispose();
+    }
+
+    [Fact]
+    public void GpuCanvas_ViewAfterDispose_ThrowsObjectDisposedException()
+    {
+        using var device = CreateGpuDeviceOrLog();
+        if (device is null) return;
+
+        using var encoder = CodecEncoder.Create(device, 64, 64);
+        var pixels = new byte[64 * 64 * 4];
+        var canvas = GpuCanvas.UploadRgb(device, 64, 64, pixels, bgra: true);
+        canvas.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() =>
+            encoder.EncodeGpuView(canvas, 0, 0, maximumBitstreamBytes: 16_384, packetBoundary: 1400));
     }
 
     private static void PushAll(CodecDecoder decoder, EncodedFrame frame)

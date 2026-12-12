@@ -28,22 +28,26 @@ internal sealed unsafe class GpuPlane : IDisposable
     private readonly ulong _image;
     private readonly ulong _memory;
     private readonly bool _hasMutableSrgbView;
-        // Persistent upload staging for the in-place update path (UpdateInPlace). Created lazily
-        // on the first update and kept mapped for the plane's lifetime, so refreshing a surface
-        // every frame allocates nothing. Zero for one-shot planes (NV12 luma/chroma) that never
-        // update. This is what separates the streaming path from the ~39x-slower per-frame
-        // re-upload the CPU wrapper does.
-        private ulong _stagingBuffer;
-        private ulong _stagingMemory;
-        private void* _mapped;
+    private readonly bool _isExternal;
+    // Persistent upload staging for the in-place update path (UpdateInPlace). Created lazily
+    // on the first update and kept mapped for the plane's lifetime, so refreshing a surface
+    // every frame allocates nothing. Zero for one-shot planes (NV12 luma/chroma) that never
+    // update. This is what separates the streaming path from the ~39x-slower per-frame
+    // re-upload the CPU wrapper does.
+    private ulong _stagingBuffer;
+    private ulong _stagingMemory;
+    private void* _mapped;
     private bool _disposed;
 
-    private GpuPlane(GpuContext context, ulong image, ulong memory, int width, int height, int format, ulong textureCapableImage, bool hasMutableSrgbView = false)
+    private GpuPlane(
+        GpuContext context, ulong image, ulong memory, int width, int height, int format,
+        ulong textureCapableImage, bool hasMutableSrgbView = false, bool isExternal = false)
     {
         _context = context;
         _image = image;
         _memory = memory;
         _hasMutableSrgbView = hasMutableSrgbView;
+        _isExternal = isExternal;
         Width = width;
         Height = height;
         Format = format;
@@ -70,7 +74,9 @@ internal sealed unsafe class GpuPlane : IDisposable
     internal ulong TextureCapableImage { get; }
 
     /// <summary>Bytes per texel, derived from the format.</summary>
-    internal int TexelSize => Format switch
+    internal int TexelSize => GetTexelSize(Format);
+
+    private static int GetTexelSize(int format) => format switch
     {
         Vulkan.VK_FORMAT_R8G8_UNORM => 2,
         Vulkan.VK_FORMAT_R8G8B8A8_UNORM or Vulkan.VK_FORMAT_R8G8B8A8_SRGB
@@ -108,18 +114,12 @@ internal sealed unsafe class GpuPlane : IDisposable
         if (!IsSupportedFormat(format))
             throw new ArgumentOutOfRangeException(nameof(format), "unsupported plane format");
 
-        var texelSize = format switch
-        {
-            Vulkan.VK_FORMAT_R8G8_UNORM => 2,
-            Vulkan.VK_FORMAT_R8G8B8A8_UNORM or Vulkan.VK_FORMAT_R8G8B8A8_SRGB
-                or Vulkan.VK_FORMAT_B8G8R8A8_UNORM or Vulkan.VK_FORMAT_B8G8R8A8_SRGB => 4,
-            _ => 1,
-        };
+        var texelSize = GetTexelSize(format);
         var expected = width * height * texelSize;
         if (source.Length < expected)
             throw new ArgumentException($"plane needs {expected} bytes, got {source.Length}", nameof(source));
 
-        var usage = Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | Vulkan.VK_IMAGE_USAGE_TRANSFER_DST_BIT | 0x00000001u;
+        var usage = Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | Vulkan.VK_IMAGE_USAGE_TRANSFER_DST_BIT | Vulkan.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         // Storage usage is only legal for single-component formats, or for YCbCr. The
         // scaled path's input is RGB, so asking for storage there would be rejected.
         var canCarryStorage = format is Vulkan.VK_FORMAT_R8_UNORM or Vulkan.VK_FORMAT_R8G8_UNORM;
@@ -127,8 +127,8 @@ internal sealed unsafe class GpuPlane : IDisposable
             usage |= Vulkan.VK_IMAGE_USAGE_STORAGE_BIT;
 
         ulong image = 0;
-                var createInfo = CreateInfo(width, height, format, usage);
-                var result = Vulkan.vkCreateImage(context.Device, &createInfo, 0, &image);
+        var createInfo = CreateInfo(width, height, format, usage);
+        var result = Vulkan.vkCreateImage(context.Device, &createInfo, 0, &image);
         if (result != Vulkan.VK_SUCCESS)
             throw new PyrowaveException(PyrowaveResult.ErrorOutOfDeviceMemory, $"vkCreateImage failed (VkResult {result})");
 
@@ -157,8 +157,8 @@ internal sealed unsafe class GpuPlane : IDisposable
             if (textureCapable && !canCarryStorage)
             {
                 var textureUsage = Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | Vulkan.VK_IMAGE_USAGE_STORAGE_BIT;
-                                var textureCreateInfo = CreateInfo(width, height, format, textureUsage);
-                                result = Vulkan.vkCreateImage(context.Device, &textureCreateInfo, 0, &textureImage);
+                var textureCreateInfo = CreateInfo(width, height, format, textureUsage);
+                result = Vulkan.vkCreateImage(context.Device, &textureCreateInfo, 0, &textureImage);
                 if (result != Vulkan.VK_SUCCESS)
                     throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkCreateImage (sampled+storage) failed (VkResult {result})");
 
@@ -216,7 +216,7 @@ internal sealed unsafe class GpuPlane : IDisposable
             SType = Vulkan.VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
             HandleTypes = Vulkan.VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
         };
-        var createInfo = CreateInfo(width, height, format, Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | 0x00000001u);
+        var createInfo = CreateInfo(width, height, format, Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | Vulkan.VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         createInfo.PNext = (nint)(&externalInfo);
         // Enable VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT on BGRA/RGBA UNORM textures so the scaler
         // can sample through an _SRGB view (hardware EOTF, skipping 65% of in-shader pow() ALU),
@@ -309,7 +309,7 @@ internal sealed unsafe class GpuPlane : IDisposable
             };
             context.SubmitAndWait(&RecordTransitionToShaderReadOnly, &barrier);
 
-            return new GpuPlane(context, image, imageMemory, width, height, format, image, hasMutableSrgbView);
+            return new GpuPlane(context, image, imageMemory, width, height, format, image, hasMutableSrgbView, isExternal: true);
         }
         catch
         {
@@ -345,8 +345,7 @@ internal sealed unsafe class GpuPlane : IDisposable
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("DMA-BUF / OPAQUE_FD import is Linux-only.");
 
-        const ulong InvalidDrmModifier = 0x00FFFFFFFFFFFFFFUL;
-        var useExplicitModifier = isDmaBuf && drmModifier != InvalidDrmModifier && rowPitch > 0;
+        var useExplicitModifier = isDmaBuf && drmModifier != Vulkan.DRM_FORMAT_MOD_INVALID && rowPitch > 0;
         var handleType = isDmaBuf
             ? Vulkan.VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
             : Vulkan.VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
@@ -373,8 +372,8 @@ internal sealed unsafe class GpuPlane : IDisposable
             HandleTypes = handleType,
         };
         var imageUsage = isDmaBuf
-            ? (Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | 0x00000001u)
-            : (Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | 0x00000001u | 0x00000010u);
+            ? (Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | Vulkan.VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+            : (Vulkan.VK_IMAGE_USAGE_SAMPLED_BIT | Vulkan.VK_IMAGE_USAGE_TRANSFER_SRC_BIT | Vulkan.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         var createInfo = CreateInfo(width, height, format, imageUsage);
         createInfo.PNext = (nint)(&externalInfo);
         if (useExplicitModifier)
@@ -464,7 +463,7 @@ internal sealed unsafe class GpuPlane : IDisposable
                 waitSemaphore: acquireFence?.Semaphore ?? 0,
                 waitValue: acquireFenceValue);
 
-            return new GpuPlane(context, image, imageMemory, width, height, format, image);
+            return new GpuPlane(context, image, imageMemory, width, height, format, image, isExternal: true);
         }
         catch
         {
@@ -507,58 +506,23 @@ internal sealed unsafe class GpuPlane : IDisposable
     /// </summary>
     private static void Upload(GpuContext context, ulong image, ulong textureImage, int width, int height, int byteCount, ReadOnlySpan<byte> source)
     {
-        var bufferInfo = new Vulkan.VkBufferCreateInfo
-        {
-            SType = Vulkan.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            Size = (ulong)byteCount,
-            Usage = Vulkan.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            SharingMode = Vulkan.VK_SHARING_MODE_EXCLUSIVE,
-        };
-
-        ulong staging = 0;
-        var result = Vulkan.vkCreateBuffer(context.Device, &bufferInfo, 0, &staging);
-        if (result != Vulkan.VK_SUCCESS)
-            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkCreateBuffer failed (VkResult {result})");
-
-        ulong stagingMemory = 0;
+        context.CreateHostBuffer((ulong)byteCount, Vulkan.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, "staging", out var staging, out var stagingMemory);
         try
         {
-            Vulkan.VkMemoryRequirements requirements;
-            Vulkan.vkGetBufferMemoryRequirements(context.Device, staging, &requirements);
-
-            // HOST_VISIBLE | HOST_COHERENT rather than HOST_VISIBLE | DEVICE_LOCAL: the
-            // spec guarantees a coherent host-visible type exists, whereas device-local
-            // host-visible memory is usually *not* coherent and then needs an explicit
-            // vkFlushMappedMemoryRanges. Omitting that flush is silent — the GPU reads
-            // zeros and the encode succeeds with a flat frame — so the upload path
-            // deliberately picks the type that cannot make that mistake. This is a
-            // one-time upload, so the bandwidth difference is irrelevant.
-            var hostVisible = context.FindMemoryType(
-                requirements.MemoryTypeBits,
-                Vulkan.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | Vulkan.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-            var allocateInfo = new Vulkan.VkMemoryAllocateInfo
-            {
-                SType = Vulkan.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                AllocationSize = requirements.Size,
-                MemoryTypeIndex = hostVisible,
-            };
-            result = Vulkan.vkAllocateMemory(context.Device, &allocateInfo, 0, &stagingMemory);
-            if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorOutOfDeviceMemory, $"vkAllocateMemory (staging) failed (VkResult {result})");
-
-            result = Vulkan.vkBindBufferMemory(context.Device, staging, stagingMemory, 0);
-            if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkBindBufferMemory failed (VkResult {result})");
-
             void* mapped = null;
-            result = Vulkan.vkMapMemory(context.Device, stagingMemory, 0, (ulong)byteCount, 0, &mapped);
+            var result = Vulkan.vkMapMemory(context.Device, stagingMemory, 0, (ulong)byteCount, 0, &mapped);
             if (result != Vulkan.VK_SUCCESS)
                 throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkMapMemory failed (VkResult {result})");
 
-            fixed (byte* sourcePtr = source)
-                Buffer.MemoryCopy(sourcePtr, mapped, byteCount, byteCount);
-            Vulkan.vkUnmapMemory(context.Device, stagingMemory);
+            try
+            {
+                fixed (byte* sourcePtr = source)
+                    Buffer.MemoryCopy(sourcePtr, mapped, byteCount, byteCount);
+            }
+            finally
+            {
+                Vulkan.vkUnmapMemory(context.Device, stagingMemory);
+            }
 
             var upload = new UploadState
             {
@@ -697,6 +661,9 @@ internal sealed unsafe class GpuPlane : IDisposable
     internal void UpdateInPlace(ReadOnlySpan<byte> source, bool reorderBgra = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_isExternal)
+            throw new InvalidOperationException(
+                "Cannot call UpdateRgb on an imported external GPU texture (D3D11 / Linux FD); external textures are updated by the capture producer.");
 
         var byteCount = Width * Height * TexelSize;
         if (source.Length < byteCount)
@@ -775,58 +742,19 @@ internal sealed unsafe class GpuPlane : IDisposable
     {
         if (_stagingBuffer != 0) return;
 
-        var bufferInfo = new Vulkan.VkBufferCreateInfo
-        {
-            SType = Vulkan.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            Size = (ulong)byteCount,
-            Usage = Vulkan.VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            SharingMode = Vulkan.VK_SHARING_MODE_EXCLUSIVE,
-        };
-        // Locals: a class field cannot have its address taken, and the out-params need one.
-        ulong staging = 0;
-        ulong stagingMemory = 0;
-        var result = Vulkan.vkCreateBuffer(_context.Device, &bufferInfo, 0, &staging);
+        _context.CreateHostBuffer((ulong)byteCount, Vulkan.VK_BUFFER_USAGE_TRANSFER_SRC_BIT, "persistent staging", out var staging, out var stagingMemory);
+        void* mapped = null;
+        var result = Vulkan.vkMapMemory(_context.Device, stagingMemory, 0, (ulong)byteCount, 0, &mapped);
         if (result != Vulkan.VK_SUCCESS)
-            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkCreateBuffer (persistent staging) failed (VkResult {result})");
+        {
+            _context.FreeMemory(stagingMemory);
+            _context.DestroyBuffer(staging);
+            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkMapMemory (persistent staging) failed (VkResult {result})");
+        }
+
         _stagingBuffer = staging;
-
-        try
-        {
-            Vulkan.VkMemoryRequirements requirements;
-            Vulkan.vkGetBufferMemoryRequirements(_context.Device, _stagingBuffer, &requirements);
-
-            var hostVisible = _context.FindMemoryType(
-                requirements.MemoryTypeBits,
-                Vulkan.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | Vulkan.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-            var allocateInfo = new Vulkan.VkMemoryAllocateInfo
-            {
-                SType = Vulkan.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                AllocationSize = requirements.Size,
-                MemoryTypeIndex = hostVisible,
-            };
-            result = Vulkan.vkAllocateMemory(_context.Device, &allocateInfo, 0, &stagingMemory);
-            if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorOutOfDeviceMemory, $"vkAllocateMemory (persistent staging) failed (VkResult {result})");
-            _stagingMemory = stagingMemory;
-
-            result = Vulkan.vkBindBufferMemory(_context.Device, _stagingBuffer, _stagingMemory, 0);
-            if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkBindBufferMemory (persistent staging) failed (VkResult {result})");
-
-            void* mapped = null;
-            result = Vulkan.vkMapMemory(_context.Device, _stagingMemory, 0, (ulong)byteCount, 0, &mapped);
-            if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkMapMemory (persistent staging) failed (VkResult {result})");
-            _mapped = mapped;
-        }
-        catch
-        {
-            if (_stagingMemory != 0) { Vulkan.vkFreeMemory(_context.Device, _stagingMemory, 0); _stagingMemory = 0; }
-            Vulkan.vkDestroyBuffer(_context.Device, _stagingBuffer, 0);
-            _stagingBuffer = 0;
-            throw;
-        }
+        _stagingMemory = stagingMemory;
+        _mapped = mapped;
     }
 
     internal ulong Image => _image;
@@ -897,43 +825,9 @@ internal sealed unsafe class GpuPlane : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         var byteCount = Width * Height * TexelSize;
 
-        var bufferInfo = new Vulkan.VkBufferCreateInfo
-        {
-            SType = Vulkan.VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            Size = (ulong)byteCount,
-            Usage = Vulkan.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            SharingMode = Vulkan.VK_SHARING_MODE_EXCLUSIVE,
-        };
-
-        ulong staging = 0;
-        var result = Vulkan.vkCreateBuffer(_context.Device, &bufferInfo, 0, &staging);
-        if (result != Vulkan.VK_SUCCESS)
-            throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkCreateBuffer (readback) failed (VkResult {result})");
-
-        ulong stagingMemory = 0;
+        _context.CreateHostBuffer((ulong)byteCount, Vulkan.VK_BUFFER_USAGE_TRANSFER_DST_BIT, "readback", out var staging, out var stagingMemory);
         try
         {
-            Vulkan.VkMemoryRequirements requirements;
-            Vulkan.vkGetBufferMemoryRequirements(_context.Device, staging, &requirements);
-
-            var hostVisible = _context.FindMemoryType(
-                requirements.MemoryTypeBits,
-                Vulkan.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | Vulkan.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-            var allocateInfo = new Vulkan.VkMemoryAllocateInfo
-            {
-                SType = Vulkan.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                AllocationSize = requirements.Size,
-                MemoryTypeIndex = hostVisible,
-            };
-            result = Vulkan.vkAllocateMemory(_context.Device, &allocateInfo, 0, &stagingMemory);
-            if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorOutOfDeviceMemory, $"vkAllocateMemory (readback) failed (VkResult {result})");
-
-            result = Vulkan.vkBindBufferMemory(_context.Device, staging, stagingMemory, 0);
-            if (result != Vulkan.VK_SUCCESS)
-                throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkBindBufferMemory (readback) failed (VkResult {result})");
-
             var state = new ReadbackState
             {
                 Barrier = new Vulkan.VkImageMemoryBarrier
@@ -969,15 +863,21 @@ internal sealed unsafe class GpuPlane : IDisposable
             _context.SubmitAndWait(&RecordReadback, &state);
 
             void* mapped = null;
-            result = Vulkan.vkMapMemory(_context.Device, stagingMemory, 0, (ulong)byteCount, 0, &mapped);
+            var result = Vulkan.vkMapMemory(_context.Device, stagingMemory, 0, (ulong)byteCount, 0, &mapped);
             if (result != Vulkan.VK_SUCCESS)
                 throw new PyrowaveException(PyrowaveResult.ErrorGeneric, $"vkMapMemory (readback) failed (VkResult {result})");
 
-            var bytes = new byte[byteCount];
-            fixed (byte* destination = bytes)
-                Buffer.MemoryCopy(mapped, destination, byteCount, byteCount);
-            Vulkan.vkUnmapMemory(_context.Device, stagingMemory);
-            return bytes;
+            try
+            {
+                var bytes = new byte[byteCount];
+                fixed (byte* destination = bytes)
+                    Buffer.MemoryCopy(mapped, destination, byteCount, byteCount);
+                return bytes;
+            }
+            finally
+            {
+                Vulkan.vkUnmapMemory(_context.Device, stagingMemory);
+            }
         }
         finally
         {
@@ -1032,7 +932,7 @@ internal sealed unsafe class GpuPlane : IDisposable
         _disposed = true;
         if (_mapped is not null)
         {
-            Vulkan.vkUnmapMemory(_context.Device, _stagingMemory);
+            _context.UnmapMemory(_stagingMemory);
             _mapped = null;
         }
         _context.DestroyBuffer(_stagingBuffer);

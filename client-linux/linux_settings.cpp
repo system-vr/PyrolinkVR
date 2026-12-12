@@ -1,5 +1,6 @@
 #include "linux_settings.h"
 
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -45,14 +46,26 @@ LinuxSettings LoadLinuxSettings(const std::string& config_dir) {
 }
 
 bool SaveLinuxSettings(const std::string& config_dir, const LinuxSettings& s) {
-    std::ofstream f(config_dir + "/settings.ini", std::ios::trunc);
+    const std::filesystem::path target = std::filesystem::path(config_dir) / "settings.ini";
+    const std::filesystem::path tmp = std::filesystem::path(config_dir) / "settings.ini.tmp";
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
     if (!f.is_open()) return false;
     f << "last_host_ip=" << s.last_host_ip << "\n";
     f << "disable_vortex_animation=" << (s.disable_vortex_animation ? "1" : "0") << "\n";
     f << "req_height=" << s.req_height << "\n";
     f << "req_refresh_hz=" << s.req_refresh_hz << "\n";
     f << "floor_cm=" << s.floor_cm << "\n";
-    return true;
+    f.flush();
+    if (!f.good()) {
+        f.close();
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    f.close();
+    std::error_code ec;
+    std::filesystem::rename(tmp, target, ec);
+    return !ec;
 }
 
 } // namespace pyrolinkvr

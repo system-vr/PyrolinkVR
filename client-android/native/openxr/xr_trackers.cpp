@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace pyrolinkvr {
 
@@ -34,9 +35,22 @@ void XrTrackerManager::LoadProcs(XrInstance instance, const XrTrackerCaps& caps)
         load("xrDestroyFacialTrackerHTC", (void**)&destroy_facial_tracker_htc_);
         load("xrGetFacialExpressionsHTC", (void**)&get_facial_expressions_htc_);
     }
+    if (caps.supports_hand_tracking) {
+        load("xrCreateHandTrackerEXT", (void**)&create_hand_tracker_ext_);
+        load("xrDestroyHandTrackerEXT", (void**)&destroy_hand_tracker_ext_);
+        load("xrLocateHandJointsEXT", (void**)&locate_hand_joints_ext_);
+    }
+#ifdef XR_META_simultaneous_hands_and_controllers
+    if (caps.supports_simultaneous_hands) {
+        load("xrResumeSimultaneousHandsAndControllersTrackingMETA", (void**)&resume_simultaneous_hands_meta_);
+        load("xrPauseSimultaneousHandsAndControllersTrackingMETA", (void**)&pause_simultaneous_hands_meta_);
+    }
+#endif
 }
 
 void XrTrackerManager::CreateTrackers(XrSession session, const XrTrackerCaps& caps) {
+    session_ = session;
+    caps_ = caps;
     if (caps.supports_fb_eye_social && create_eye_tracker_fb_) {
         XrEyeTrackerCreateInfoFB eci{XR_TYPE_EYE_TRACKER_CREATE_INFO_FB};
         if (create_eye_tracker_fb_(session, &eci, &eye_tracker_fb_) != XR_SUCCESS) {
@@ -83,6 +97,211 @@ void XrTrackerManager::CreateTrackers(XrSession session, const XrTrackerCaps& ca
             }
         }
     }
+    if (hand_mode_ != HandTrackingMode::Off) {
+        const HandTrackingMode desired = hand_mode_;
+        hand_mode_ = HandTrackingMode::Off;
+        SetHandTrackingMode(desired);
+    }
+}
+
+void XrTrackerManager::DestroyHandTrackers() {
+#ifdef XR_META_simultaneous_hands_and_controllers
+    if (simultaneous_hands_active_ && pause_simultaneous_hands_meta_ && session_ != XR_NULL_HANDLE) {
+        XrSimultaneousHandsAndControllersTrackingPauseInfoMETA pause_info{
+            XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_PAUSE_INFO_META};
+        pause_simultaneous_hands_meta_(session_, &pause_info);
+    }
+    simultaneous_hands_active_ = false;
+#endif
+    if (left_hand_tracker_ != XR_NULL_HANDLE && destroy_hand_tracker_ext_) {
+        destroy_hand_tracker_ext_(left_hand_tracker_);
+        left_hand_tracker_ = XR_NULL_HANDLE;
+    }
+    if (right_hand_tracker_ != XR_NULL_HANDLE && destroy_hand_tracker_ext_) {
+        destroy_hand_tracker_ext_(right_hand_tracker_);
+        right_hand_tracker_ = XR_NULL_HANDLE;
+    }
+    logged_hand_tracking_ = false;
+}
+
+void XrTrackerManager::SetHandTrackingMode(HandTrackingMode mode) {
+    const bool needs_trackers =
+        (mode == HandTrackingMode::HandsAndControllers) ||
+        (mode == HandTrackingMode::ControllerFingers && caps_.has_hand_data_source);
+    const bool has_trackers =
+        (left_hand_tracker_ != XR_NULL_HANDLE) || (right_hand_tracker_ != XR_NULL_HANDLE);
+
+    if (mode == hand_mode_ && (!needs_trackers || has_trackers)) {
+        return;
+    }
+
+    if (!needs_trackers && !has_trackers) {
+        hand_mode_ = mode;
+        CLOG("hand tracking: mode=%u (no XR trackers needed; using %s)",
+             (unsigned)mode,
+             mode == HandTrackingMode::Off ? "disabled" : "PC driver capacitive finger curl");
+        return;
+    }
+
+    DestroyHandTrackers();
+    hand_mode_ = mode;
+    if (mode == HandTrackingMode::Off) {
+        CLOG("hand tracking: mode=Off (trackers destroyed)");
+        return;
+    }
+    if (session_ == XR_NULL_HANDLE || !caps_.supports_hand_tracking ||
+        !create_hand_tracker_ext_ || !locate_hand_joints_ext_) {
+        CLOG("hand tracking: mode=%u requested, but XR_EXT_hand_tracking unavailable on runtime", (unsigned)mode);
+        return;
+    }
+
+    auto create_one = [&](XrHandEXT hand, XrHandTrackerEXT& out_tracker) {
+        XrHandTrackerCreateInfoEXT ci{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+        ci.hand = hand;
+        ci.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+#ifdef XR_EXT_hand_tracking_data_source
+        XrHandTrackingDataSourceEXT sources[2]{};
+        XrHandTrackingDataSourceInfoEXT ds_info{XR_TYPE_HAND_TRACKING_DATA_SOURCE_INFO_EXT};
+        if (caps_.has_hand_data_source) {
+            if (mode == HandTrackingMode::ControllerFingers) {
+                sources[0] = XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT;
+                ds_info.requestedDataSourceCount = 1;
+            } else {
+                sources[0] = XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;
+                sources[1] = XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT;
+                ds_info.requestedDataSourceCount = 2;
+            }
+            ds_info.requestedDataSources = sources;
+            ci.next = &ds_info;
+        }
+#endif
+        XrResult r = create_hand_tracker_ext_(session_, &ci, &out_tracker);
+        if (r != XR_SUCCESS && ci.next != nullptr) {
+            ci.next = nullptr;
+            r = create_hand_tracker_ext_(session_, &ci, &out_tracker);
+        }
+        if (r != XR_SUCCESS) {
+            out_tracker = XR_NULL_HANDLE;
+            CLOG("hand tracking: xrCreateHandTrackerEXT(%d) failed (%d)", (int)hand, (int)r);
+        }
+    };
+
+    create_one(XR_HAND_LEFT_EXT, left_hand_tracker_);
+    create_one(XR_HAND_RIGHT_EXT, right_hand_tracker_);
+
+#ifdef XR_META_simultaneous_hands_and_controllers
+    if (mode == HandTrackingMode::HandsAndControllers &&
+        caps_.supports_simultaneous_hands &&
+        resume_simultaneous_hands_meta_ &&
+        (left_hand_tracker_ != XR_NULL_HANDLE || right_hand_tracker_ != XR_NULL_HANDLE)) {
+        XrSimultaneousHandsAndControllersTrackingResumeInfoMETA resume_info{
+            XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_RESUME_INFO_META};
+        if (resume_simultaneous_hands_meta_(session_, &resume_info) == XR_SUCCESS) {
+            simultaneous_hands_active_ = true;
+        }
+    }
+#endif
+
+    CLOG("hand tracking: mode=%u active (L=%d R=%d data_source=%d simultaneous=%d)",
+         (unsigned)mode,
+         left_hand_tracker_ != XR_NULL_HANDLE ? 1 : 0,
+         right_hand_tracker_ != XR_NULL_HANDLE ? 1 : 0,
+         caps_.has_hand_data_source ? 1 : 0,
+         simultaneous_hands_active_ ? 1 : 0);
+}
+
+bool XrTrackerManager::SampleHands(XrSpace ref_space, XrTime display_time, float floor_height_offset,
+                                   HandTrackingPacket& out) {
+    if (hand_mode_ == HandTrackingMode::Off || !locate_hand_joints_ext_ || ref_space == XR_NULL_HANDLE) {
+        return false;
+    }
+    if (left_hand_tracker_ == XR_NULL_HANDLE && right_hand_tracker_ == XR_NULL_HANDLE) {
+        return false;
+    }
+
+    std::memset(&out, 0, sizeof(out));
+    out.magic = kHandTrackingMagic;
+    out.version = kHandTrackingVersion;
+    out.mode = static_cast<uint8_t>(hand_mode_);
+    out.timestamp_ns = display_time > 0 ? static_cast<uint64_t>(display_time) : 0ULL;
+    out.sequence = ++hand_seq_;
+
+    auto quantize_q = [](float v) -> int16_t {
+        if (!std::isfinite(v)) return 0;
+        const long q = std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f);
+        return static_cast<int16_t>(std::clamp(q, -32767L, 32767L));
+    };
+
+    auto sample_one = [&](XrHandTrackerEXT tracker, PackedHandState& dst) {
+        if (tracker == XR_NULL_HANDLE) return;
+        XrHandJointLocationEXT joint_locs[XR_HAND_JOINT_COUNT_EXT]{};
+        XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+        locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
+        locations.jointLocations = joint_locs;
+#ifdef XR_EXT_hand_tracking_data_source
+        XrHandTrackingDataSourceStateEXT ds_state{XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT};
+        if (caps_.has_hand_data_source) {
+            locations.next = &ds_state;
+        }
+#endif
+        XrHandJointsLocateInfoEXT locate_info{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+        locate_info.baseSpace = ref_space;
+        locate_info.time = display_time;
+        if (locate_hand_joints_ext_(tracker, &locate_info, &locations) != XR_SUCCESS ||
+            locations.isActive != XR_TRUE) {
+            return;
+        }
+
+        uint8_t hand_flags = kHandFlagActive;
+#ifdef XR_EXT_hand_tracking_data_source
+        if (caps_.has_hand_data_source && ds_state.isActive == XR_TRUE) {
+            if (ds_state.dataSource == XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT) {
+                hand_flags |= kHandFlagOptical;
+            } else if (ds_state.dataSource == XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT) {
+                hand_flags |= kHandFlagController;
+            }
+        }
+#endif
+        if ((hand_flags & (kHandFlagOptical | kHandFlagController)) == 0) {
+            hand_flags |= (hand_mode_ == HandTrackingMode::ControllerFingers)
+                ? kHandFlagController
+                : kHandFlagOptical;
+        }
+        dst.flags = hand_flags;
+
+        const uint32_t count = std::min<uint32_t>(kHandJointCount, XR_HAND_JOINT_COUNT_EXT);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& src = joint_locs[i];
+            auto& j = dst.joints[i];
+            j.px = src.pose.position.x;
+            j.py = src.pose.position.y + floor_height_offset;
+            j.pz = src.pose.position.z;
+            j.qx = quantize_q(src.pose.orientation.x);
+            j.qy = quantize_q(src.pose.orientation.y);
+            j.qz = quantize_q(src.pose.orientation.z);
+            j.qw = quantize_q(src.pose.orientation.w);
+            const long r_mm = std::isfinite(src.radius) ? std::lround(src.radius * 1000.0f) : 0L;
+            j.radius_mm = static_cast<uint8_t>(std::clamp(r_mm, 0L, 255L));
+            uint8_t jf = 0;
+            if (src.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) jf |= kJointOrientationValid;
+            if (src.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) jf |= kJointPositionValid;
+            if (src.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) jf |= kJointOrientationTracked;
+            if (src.locationFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT) jf |= kJointPositionTracked;
+            j.flags = jf;
+        }
+    };
+
+    sample_one(left_hand_tracker_, out.left);
+    sample_one(right_hand_tracker_, out.right);
+
+    const bool any_active = ((out.left.flags & kHandFlagActive) != 0) ||
+                            ((out.right.flags & kHandFlagActive) != 0);
+    if (any_active && !logged_hand_tracking_) {
+        logged_hand_tracking_ = true;
+        CLOG("hand tracking: first active frame (mode=%u L=0x%02x R=0x%02x)",
+             (unsigned)hand_mode_, out.left.flags, out.right.flags);
+    }
+    return any_active;
 }
 
 bool XrTrackerManager::SampleEyeGazeOnly(XrSpace view_space, XrTime display_time, XrPosef& gaze_pose_out) {
@@ -261,6 +480,9 @@ void XrTrackerManager::Sample(XrSpace view_space, XrTime display_time,
 }
 
 void XrTrackerManager::Shutdown() {
+    DestroyHandTrackers();
+    hand_mode_ = HandTrackingMode::Off;
+    session_ = XR_NULL_HANDLE;
     if (eye_tracker_fb_ != XR_NULL_HANDLE && destroy_eye_tracker_fb_) { destroy_eye_tracker_fb_(eye_tracker_fb_); eye_tracker_fb_ = XR_NULL_HANDLE; }
     if (face_tracker2_fb_ != XR_NULL_HANDLE && destroy_face_tracker2_fb_) { destroy_face_tracker2_fb_(face_tracker2_fb_); face_tracker2_fb_ = XR_NULL_HANDLE; }
     if (face_tracker1_fb_ != XR_NULL_HANDLE && destroy_face_tracker1_fb_) { destroy_face_tracker1_fb_(face_tracker1_fb_); face_tracker1_fb_ = XR_NULL_HANDLE; }

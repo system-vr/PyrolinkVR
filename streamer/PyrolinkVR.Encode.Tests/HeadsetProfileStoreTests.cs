@@ -397,4 +397,63 @@ public class HeadsetProfileStoreTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void HapticsStrengthPercent_DefaultsTo100ForLegacyJson_AndRoundTripsCustomValue()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+
+            // Legacy JSON without HapticsStrengthPercent must default to 100.
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var def = store.ResolveByKey("Quest3");
+            Assert.Equal(100, def.Settings.HapticsStrengthPercent);
+            Assert.Equal(100, def.Settings.ToStreamerOptions().HapticsStrengthPercent);
+
+            // Save custom 65% and reload from disk.
+            store.SaveCustomProfile("Quest3", def.Settings with { HapticsStrengthPercent = 65 });
+            var reloaded = new HeadsetProfileStore(defaultPath, customPath);
+            var custom = reloaded.ResolveByKey("Quest3");
+            Assert.Equal(65, custom.Settings.HapticsStrengthPercent);
+            Assert.Equal(65, custom.Settings.ToStreamerOptions().HapticsStrengthPercent);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HandTrackingMode_DefaultsToOffForLegacyJson_AndRoundTripsModes()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var def = store.ResolveByKey("Quest3");
+            Assert.Equal(HandTrackingMode.Off, def.Settings.HandTrackingMode);
+            Assert.Equal(HandTrackingMode.Off, def.Settings.ToStreamerOptions().HandTrackingMode);
+
+            foreach (var mode in new[] { HandTrackingMode.ControllerFingers, HandTrackingMode.HandsAndControllers })
+            {
+                store.SaveCustomProfile("Quest3", def.Settings with { HandTrackingMode = mode });
+                var reloaded = new HeadsetProfileStore(defaultPath, customPath);
+                var custom = reloaded.ResolveByKey("Quest3");
+                Assert.Equal(mode, custom.Settings.HandTrackingMode);
+                Assert.Equal(mode, custom.Settings.ToStreamerOptions().HandTrackingMode);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

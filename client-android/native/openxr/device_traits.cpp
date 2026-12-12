@@ -210,6 +210,12 @@ DeviceTraits DetectDeviceTraits(
         return t;
     }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+    const uint32_t drm_eye_width = ProbeSteamFrameDrmEyeWidth();
+#else
+    const uint32_t drm_eye_width = 0;
+#endif
+
     const bool is_steam_frame = ContainsCI(manufacturer, "Valve") ||
                                 ContainsCI(model, "Valve") ||
                                 ContainsCI(model, "Lepton") ||
@@ -223,7 +229,9 @@ DeviceTraits DetectDeviceTraits(
                                 ContainsCI(system_name, "lepton") ||
                                 ContainsCI(system_name, "steam frame") ||
                                 ContainsCI(system_name, "steamframe") ||
-                                ContainsCI(system_name, "deckard");
+                                ContainsCI(system_name, "deckard") ||
+                                ContainsCI(system_name, "SteamVR/OpenXR : cv") ||
+                                drm_eye_width > 0;
     if (is_steam_frame) {
         t.controller_family = "SteamFrame";
         if (t.manufacturer.empty()) t.manufacturer = "Valve";
@@ -231,17 +239,16 @@ DeviceTraits DetectDeviceTraits(
         t.allow_fdm_foveation = false;
         t.allow_space_warp = false; // Disable XR_FB_space_warp until verified on Steam Frame
         t.allow_meta_eye_tracked_foveation = false;
+        t.allow_focus_layer = false; // Composite focus inset into Layer 0; avoids SteamVR-Linux dual-projection flicker
         t.prefer_ext_eye_gaze = true;
         t.prefer_valve_frame_controller = true;
         t.swapchain_floor_w = 2160;
         t.swapchain_floor_h = 2160;
-#if defined(__linux__) && !defined(__ANDROID__)
-        t.native_panel_eye_width = ProbeSteamFrameDrmEyeWidth();
-        if (t.native_panel_eye_width > 0) {
-            t.swapchain_floor_w = t.native_panel_eye_width;
-            t.swapchain_floor_h = t.native_panel_eye_width;
+        if (drm_eye_width > 0) {
+            t.native_panel_eye_width = drm_eye_width;
+            t.swapchain_floor_w = drm_eye_width;
+            t.swapchain_floor_h = drm_eye_width;
         }
-#endif
         t.interaction_profiles = {
             "/interaction_profiles/oculus/touch_controller",
             "/interaction_profiles/khr/simple_controller",

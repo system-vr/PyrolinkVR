@@ -15,6 +15,8 @@ public sealed class LiveTuningTracker
     public double LastSentFocusY { get; private set; }
     public string? LastSentAudioOutputId { get; private set; }
     public string? LastSentMicTargetId { get; private set; }
+    public int LastSentHapticsPercent { get; private set; } = 100;
+    public HandTrackingMode LastSentHandTrackingMode { get; private set; } = HandTrackingMode.Off;
 
     public void Reset(HeadsetProfileSettings settings)
     {
@@ -25,6 +27,8 @@ public sealed class LiveTuningTracker
         LastSentFocusY = Math.Round(settings.VerticalFocusSection, 2);
         LastSentAudioOutputId = NormalizeId(settings.AudioOutputDeviceId);
         LastSentMicTargetId = NormalizeId(settings.MicTargetDeviceId);
+        LastSentHapticsPercent = Math.Clamp(settings.HapticsStrengthPercent, 0, 200);
+        LastSentHandTrackingMode = HeadsetProfileSettings.SanitizeHandTrackingMode(settings.HandTrackingMode);
     }
 
     public bool TryCreateBitrateCommand(double sliderValue, out string command)
@@ -115,6 +119,37 @@ public sealed class LiveTuningTracker
         }
         LastSentMicTargetId = normalized;
         command = $"mic-sink {normalized ?? "none"}";
+        return true;
+    }
+
+    public bool TryCreateHapticsCommand(double sliderValue, out string command)
+    {
+        var clamped = Math.Clamp((int)Math.Round(sliderValue), 0, 200);
+        if (clamped == LastSentHapticsPercent)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentHapticsPercent = clamped;
+        command = $"haptics {clamped}";
+        return true;
+    }
+
+    public bool TryCreateHandTrackingCommand(HandTrackingMode mode, out string command)
+    {
+        var sanitized = HeadsetProfileSettings.SanitizeHandTrackingMode(mode);
+        if (sanitized == LastSentHandTrackingMode)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentHandTrackingMode = sanitized;
+        command = sanitized switch
+        {
+            HandTrackingMode.ControllerFingers => "handtracking fingers",
+            HandTrackingMode.HandsAndControllers => "handtracking hands",
+            _ => "handtracking off",
+        };
         return true;
     }
 

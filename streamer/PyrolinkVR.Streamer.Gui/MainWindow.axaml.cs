@@ -419,6 +419,27 @@ public sealed partial class MainWindow : Window
             if (_liveTuning.TryCreateFocusYCommand(FocusYSlider.Value, out var cmd))
                 _session.ApplyLiveCommand(cmd, out _);
         }
+        else if (ReferenceEquals(sender, HapticsSlider) && HapticsRow.IsEnabled)
+        {
+            if (_liveTuning.TryCreateHapticsCommand(HapticsSlider.Value, out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
+    }
+
+    // Hand Tracking is currently disabled for release stability (native SteamVR controller skeleton only).
+    private HandTrackingMode SelectedHandTrackingMode() => HandTrackingMode.Off;
+
+    private void OnHandTrackingModeChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (HandTrackingCombo is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        WriteHandTrackingDriverConfig(SelectedHandTrackingMode());
+        if (_session.IsRunning && HandTrackingRow.IsEnabled)
+        {
+            if (_liveTuning.TryCreateHandTrackingCommand(SelectedHandTrackingMode(), out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
     }
 
     private StreamerLogLevel SelectedLogLevel =>
@@ -612,6 +633,9 @@ public sealed partial class MainWindow : Window
         };
     }
 
+    private static string FormatHapticsLabel(int percent) =>
+        percent <= 0 ? "Off" : $"{percent}%";
+
     private void UpdateLabels()
     {
         if (MbpsLabel is null) return;
@@ -622,6 +646,8 @@ public sealed partial class MainWindow : Window
         FocusMultLabel.Text = FocusMultSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
         FocusXLabel.Text = FocusXSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
         FocusYLabel.Text = FocusYSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
+        if (HapticsLabel is not null)
+            HapticsLabel.Text = FormatHapticsLabel((int)Math.Round(HapticsSlider.Value));
         UpdateFoveatedResolutionBadge();
     }
 
@@ -1234,6 +1260,8 @@ public sealed partial class MainWindow : Window
         FocusYRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         AudioOutputRow.IsEnabled = canLiveTune;
         MicTargetRow.IsEnabled = canLiveTune;
+        HapticsRow.IsEnabled = canLiveTune;
+        HandTrackingRow.IsEnabled = editableSettings;
         AutoApproveRow.IsEnabled = editableSettings;
         LogLevelRow.IsEnabled = true;
 
@@ -1241,7 +1269,7 @@ public sealed partial class MainWindow : Window
         ProfileCombo.IsEnabled = canSelectProfile;
         NewProfileToggleButton.IsEnabled = canSelectProfile;
         SaveProfileButton.IsEnabled = !autoWaiting && (editableSettings || _loadedProfile is not null);
-        if (!canSelectProfile || autoWaiting)
+        if (autoWaiting)
             ResetProfileButton.IsEnabled = false;
         else
             UpdateProfileBadge();
@@ -1321,7 +1349,7 @@ public sealed partial class MainWindow : Window
                 _detectedHeadsetKey = null;
         }
         var target = chosen == AutoProfileSelectionKey ? HeadsetProfileStore.DefaultKey : chosen;
-        ApplyProfileSettingsToUi(_profiles.ResolveByKey(target), keepSelection: true);
+        ApplyProfileSettingsToUi(_profiles.ResolveByKey(target), keepSelection: true, pushLiveUpdates: true);
         RefreshLatestSessionConfig();
     }
 
@@ -1383,7 +1411,7 @@ public sealed partial class MainWindow : Window
             var selectAfter = hadDefault ? _selectedProfileKey : AutoProfileSelectionKey;
             var loadAfter = hadDefault ? targetKey : HeadsetProfileStore.DefaultKey;
             RefreshProfileCombo(selectAfter);
-            ApplyProfileSettingsToUi(_profiles.ResolveByKey(loadAfter), keepSelection: true);
+            ApplyProfileSettingsToUi(_profiles.ResolveByKey(loadAfter), keepSelection: true, pushLiveUpdates: true);
             RefreshLatestSessionConfig();
             return;
         }
@@ -1391,13 +1419,17 @@ public sealed partial class MainWindow : Window
         if (_loadedProfile is not null)
         {
             LogLine($"  profile     reverted unsaved changes for '{targetKey}'");
-            ApplyProfileSettingsToUi(_loadedProfile, keepSelection: true);
+            ApplyProfileSettingsToUi(_loadedProfile, keepSelection: true, pushLiveUpdates: true);
             RefreshLatestSessionConfig();
         }
     }
 
-    private void ApplyProfileSettingsToUi(ResolvedHeadsetProfile profile, bool keepSelection)
+    private void ApplyProfileSettingsToUi(
+        ResolvedHeadsetProfile profile,
+        bool keepSelection,
+        bool pushLiveUpdates = false)
     {
+        var previous = pushLiveUpdates && _session.IsRunning ? CaptureUiSettings() : null;
         _applyingProfile = true;
         try
         {
@@ -1418,6 +1450,9 @@ public sealed partial class MainWindow : Window
             FocusMultSlider.Value = Math.Clamp(s.FocusMultiplier, FocusMultSlider.Minimum, FocusMultSlider.Maximum);
             FocusXSlider.Value = Math.Clamp(s.HorizontalFocusSection, FocusXSlider.Minimum, FocusXSlider.Maximum);
             FocusYSlider.Value = Math.Clamp(s.VerticalFocusSection, FocusYSlider.Minimum, FocusYSlider.Maximum);
+            HapticsSlider.Value = Math.Clamp(s.HapticsStrengthPercent, HapticsSlider.Minimum, HapticsSlider.Maximum);
+            HandTrackingCombo.SelectedIndex = 0;
+            WriteHandTrackingDriverConfig(HandTrackingMode.Off);
             AutoApproveToggle.IsChecked = s.AutoApprovePairing;
 
             if (AudioOutputCombo.ItemsSource is List<ComboChoice> outs)
@@ -1443,9 +1478,58 @@ public sealed partial class MainWindow : Window
             _applyingProfile = false;
         }
         RefreshLatestSessionConfig();
-        ResetLiveSentTracking(profile.Settings);
+        if (pushLiveUpdates && _session.IsRunning && previous is not null)
+        {
+            PushLiveProfileDeltas(previous, profile.Settings);
+        }
+        else
+        {
+            ResetLiveSentTracking(profile.Settings);
+        }
         UpdateProfileBadge();
         ApplyControlLockState();
+    }
+
+    private void PushLiveProfileDeltas(HeadsetProfileSettings previous, HeadsetProfileSettings next)
+    {
+        if (_liveTuning.TryCreateBitrateCommand(next.BitrateMbps, out _))
+            _session.SetBitrateMbps(next.BitrateMbps, out _);
+
+        if (PeriphRow.IsEnabled && _liveTuning.TryCreatePeripheralCommand(next.PeripheralMultiplier, out var periphCmd))
+            _session.ApplyLiveCommand(periphCmd, out _);
+        if (FocusMultRow.IsEnabled && _liveTuning.TryCreateFocusMultCommand(next.FocusMultiplier, out var focusMultCmd))
+            _session.ApplyLiveCommand(focusMultCmd, out _);
+        if (FocusXRow.IsEnabled && _liveTuning.TryCreateFocusXCommand(next.HorizontalFocusSection, out var focusXCmd))
+            _session.ApplyLiveCommand(focusXCmd, out _);
+        if (FocusYRow.IsEnabled && _liveTuning.TryCreateFocusYCommand(next.VerticalFocusSection, out var focusYCmd))
+            _session.ApplyLiveCommand(focusYCmd, out _);
+
+        if (_liveTuning.TryCreateAudioOutputCommand(next.AudioOutputDeviceId, out var audioOutCmd))
+            _session.ApplyLiveCommand(audioOutCmd, out _);
+        if (_liveTuning.TryCreateMicTargetCommand(next.MicTargetDeviceId, out var micCmd))
+            _session.ApplyLiveCommand(micCmd, out _);
+        if (_liveTuning.TryCreateHapticsCommand(next.HapticsStrengthPercent, out var hapticsCmd))
+            _session.ApplyLiveCommand(hapticsCmd, out _);
+        if (_liveTuning.TryCreateHandTrackingCommand(HandTrackingMode.Off, out var handCmd))
+            _session.ApplyLiveCommand(handCmd, out _);
+
+        if (previous.HudOverlay != next.HudOverlay)
+            _session.SetHudOverlay(next.HudOverlay, out _);
+        if (previous.CompositorFilter != next.CompositorFilter ||
+            previous.ClientLumaSharpen != next.ClientLumaSharpen)
+        {
+            var comp = next.CompositorFilter ? "on" : "off";
+            var luma = next.ClientLumaSharpen ? "on" : "off";
+            _session.ApplyLiveCommand($"sharpness {comp} {luma}", out _);
+        }
+        if (previous.SmoothJitterBuffer != next.SmoothJitterBuffer)
+            _session.ApplyLiveCommand(next.SmoothJitterBuffer ? "smooth on" : "smooth off", out _);
+        if (previous.MotionBitrateScaling != next.MotionBitrateScaling)
+            _session.ApplyLiveCommand(next.MotionBitrateScaling ? "motion on" : "motion off", out _);
+        if (previous.DynamicPeripheralScale != next.DynamicPeripheralScale)
+            _session.ApplyLiveCommand(next.DynamicPeripheralScale ? "dynperiph on" : "dynperiph off", out _);
+        if (previous.Chroma444 != next.Chroma444)
+            _session.ApplyLiveCommand(next.Chroma444 ? "chroma444 on" : "chroma444 off", out _);
     }
 
     private void UpdateProfileBadge()
@@ -1492,6 +1576,21 @@ public sealed partial class MainWindow : Window
         ResetProfileButton.IsEnabled = !isAutoWaiting && (hasCustom || dirty);
     }
 
+    private static void WriteHandTrackingDriverConfig(HandTrackingMode mode)
+    {
+        try
+        {
+            var dir = AppPaths.StateDirectory;
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(
+                Path.Combine(dir, "hand_tracking.cfg"),
+                ((int)HeadsetProfileSettings.SanitizeHandTrackingMode(mode)).ToString(CultureInfo.InvariantCulture));
+        }
+        catch
+        {
+        }
+    }
+
     private HeadsetProfileSettings CaptureUiSettings() => new()
     {
         VrMode = true,
@@ -1511,6 +1610,8 @@ public sealed partial class MainWindow : Window
         VerticalFocusSection = Math.Round(FocusYSlider.Value, 2),
         AudioOutputDeviceId = (AudioOutputCombo.SelectedItem as ComboChoice)?.Id,
         MicTargetDeviceId = (MicTargetCombo.SelectedItem as ComboChoice)?.Id,
+        HapticsStrengthPercent = (int)Math.Round(HapticsSlider.Value),
+        HandTrackingMode = SelectedHandTrackingMode(),
         AutoApprovePairing = AutoApproveToggle.IsChecked == true,
     };
 }

@@ -53,7 +53,7 @@ New-Item -ItemType Directory -Force -Path "$staging\lib\arm64-v8a" | Out-Null
 
 Write-Host "== 1/6 compile JNI probe (arm64)"
 # Include the PATCHED header, not codec\vendor. The CDF 5/3 wavelet API
-# (PyrowaveWavelet, pyrowave_decoder_set_cdf53v2) is added by codec\patches, so the
+# (PyrowaveWavelet, pyrowave_decoder_set_wavelet_profile) is added by codec\patches, so the
 # vendored header is missing it and the probe would not match the library it links.
 # The patched tree is the same one build-codec-android compiles the .so from.
 $patchedInclude = Join-Path $repo 'codec\build\stage-android\pyrowave'

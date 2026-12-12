@@ -1,17 +1,17 @@
 diff --git a/pyrowave-shared.def b/pyrowave-shared.def
-index 8ec02e1..11ac0f1 100644
+index 6acb211..6ae8c1b 100644
 --- a/pyrowave-shared.def
 +++ b/pyrowave-shared.def
 @@ -48,4 +48,7 @@ EXPORTS
  	pyrowave_decoder_decode_cpu_buffer_synchronous
  	pyrowave_decoder_destroy
- 	pyrowave_decoder_set_cdf53v2
+ 	pyrowave_decoder_set_wavelet_profile
 +	pyrowave_encoder_set_spatial_roi
 +	pyrowave_encoder_warmup
 +	pyrowave_encoder_set_efficiency_tuning
  
 diff --git a/pyrowave.h b/pyrowave.h
-index b815206..bf6011e 100644
+index dd2619b..7645949 100644
 --- a/pyrowave.h
 +++ b/pyrowave.h
 @@ -584,6 +584,46 @@ PYROWAVE_PUBLIC_API pyrowave_result
@@ -62,10 +62,10 @@ index b815206..bf6011e 100644
  PYROWAVE_PUBLIC_API void
  pyrowave_encoder_destroy(pyrowave_encoder encoder);
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
-index bd0cf2d..8d9a62f 100644
+index 667118c..08f54aa 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
-@@ -1696,6 +1696,141 @@ pyrowave_encoder_packetize(pyrowave_encoder encoder, pyrowave_packet *packets, s
+@@ -1755,6 +1755,141 @@ pyrowave_encoder_packetize(pyrowave_encoder encoder, pyrowave_packet *packets, s
  			encoder, packets, packet_boundary, 0, out_packets, bitstream, size);
  }
  
@@ -233,13 +233,13 @@ index 5b0e79d..7547acc 100644
  	});
  
 diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
-index ada9797..047d60d 100644
+index fcaeb32..a121c14 100644
 --- a/pyrowave_encoder.cpp
 +++ b/pyrowave_encoder.cpp
 @@ -36,6 +36,12 @@ struct QuantizerPushData
  	int32_t block_stride;
  	float rdo_distortion_scale;
- 	float rdo_discard_scale;
+ 	float rdo_skip_weight;
 +	int32_t roi_mode;
 +	float deadzone_bias;
 +	int32_t mask_flags;
@@ -249,7 +249,7 @@ index ada9797..047d60d 100644
  };
  
  struct BlockPackingPushData
-@@ -107,6 +113,11 @@ struct Encoder::Impl final : public WaveletBuffers
+@@ -108,6 +114,11 @@ struct Encoder::Impl final : public WaveletBuffers
  	void compute_block_active_words(int bands, uint32_t *words, size_t word_count, const void *mapped_meta) const;
  
  	uint32_t sequence_count = 0;
@@ -257,11 +257,11 @@ index ada9797..047d60d 100644
 +	Encoder::EfficiencyTuning efficiency_tuning = {};
 +	float quant_resolution_table[DecompositionLevels][NumComponents][4] = {};
 +	float rdo_distortion_scale_table[DecompositionLevels][NumComponents][4] = {};
-+	float rdo_discard_scale_table[DecompositionLevels][NumComponents][4] = {};
++	float rdo_skip_weight_table[DecompositionLevels][NumComponents][4] = {};
  };
  
  float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
-@@ -115,11 +126,14 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
+@@ -116,11 +127,14 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
  	float horiz_midpoint = (band & 1) ? 0.75f : 0.25f;
  	float vert_midpoint = (band & 2) ? 0.75f : 0.25f;
  
@@ -281,7 +281,7 @@ index ada9797..047d60d 100644
  
  	float cpd = std::sqrt(horiz_midpoint * horiz_midpoint + vert_midpoint * vert_midpoint) *
  	                  cpd_nyquist * std::exp2(-float(level));
-@@ -129,12 +143,16 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
+@@ -130,12 +144,16 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
  
  	float csf = 2.6f * (0.0192f + 0.114f * cpd) * std::exp(-std::pow(0.114f * cpd, 1.1f));
  
@@ -299,7 +299,7 @@ index ada9797..047d60d 100644
  	}
  
  	// Due to filtering, distortion in lower bands will result in more noise power.
-@@ -195,6 +213,21 @@ void Encoder::Impl::init_block_meta()
+@@ -202,6 +220,21 @@ void Encoder::Impl::init_block_meta()
  {
  	WaveletBuffers::init_block_meta();
  
@@ -313,7 +313,7 @@ index ada9797..047d60d 100644
 +				quant_resolution_table[level][component][band] = 1.0f / decode_quant(encode_quant(1.0f / qres));
 +				float scale = get_quant_rdo_distortion_scale(level, component, band) * (1.0f / 256.0f);
 +				rdo_distortion_scale_table[level][component][band] = scale;
-+				rdo_discard_scale_table[level][component][band] = height >= 480 ? scale : 1.0f;
++				rdo_skip_weight_table[level][component][band] = height >= 480 ? scale : 1.0f;
 +			}
 +		}
 +	}
@@ -321,7 +321,7 @@ index ada9797..047d60d 100644
  	BufferCreateInfo info;
  	info.domain = BufferDomain::Device;
  	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-@@ -338,10 +371,18 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+@@ -345,10 +378,18 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
  	{
  		uint32_t target_payload_size;
  		uint32_t num_blocks_per_subdivision;
@@ -340,7 +340,7 @@ index ada9797..047d60d 100644
  	cmd.push_constants(&push, 0, sizeof(push));
  	cmd.set_storage_buffer(0, 0, *bucket_buffer);
  	cmd.set_storage_buffer(0, 1, *quant_buffer);
-@@ -436,7 +477,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -443,7 +484,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  {
  	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
  	cmd.begin_region("DWT quantize");
@@ -349,7 +349,7 @@ index ada9797..047d60d 100644
  
  	cmd.set_specialization_constant_mask(0);
  	if (device->supports_subgroup_size_log2(true, 3, 7))
-@@ -466,8 +507,6 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -473,8 +514,6 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  
  			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
  			{
@@ -358,22 +358,22 @@ index ada9797..047d60d 100644
  				push.resolution.x = wavelet_img_high_res->get_width(level);
  				push.resolution.y = wavelet_img_high_res->get_height(level);
  				push.resolution_8x8_blocks.x = (push.resolution.x + 7) / 8;
-@@ -475,9 +514,11 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -482,9 +521,11 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  				push.inv_resolution.x = 1.0f / float(push.resolution.x);
  				push.inv_resolution.y = 1.0f / float(push.resolution.y);
  				push.input_layer = float(band);
 -				push.quant_resolution = 1.0f / decode_quant(encode_quant(1.0f / quant_res));
 -				push.rdo_distortion_scale = get_quant_rdo_distortion_scale(level, component, band) * (1.0f / 256.0f);
--				push.rdo_discard_scale = height >= 480 ? push.rdo_distortion_scale : 1.0f;
+-				push.rdo_skip_weight = height >= 480 ? push.rdo_distortion_scale : 1.0f;
 +				push.quant_resolution = quant_scale < 0.0f
 +					? quant_resolution_table[level][component][band]
 +					: 1.0f / decode_quant(encode_quant(1.0f / quant_scale));
 +				push.rdo_distortion_scale = rdo_distortion_scale_table[level][component][band];
-+				push.rdo_discard_scale = rdo_discard_scale_table[level][component][band];
++				push.rdo_skip_weight = rdo_skip_weight_table[level][component][band];
  
  				int blocks_x = (push.resolution.x + 31) / 32;
  				int blocks_y = (push.resolution.y + 31) / 32;
-@@ -485,6 +526,63 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -492,6 +533,63 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  				push.block_offset = block_meta[component][level][band].block_offset_8x8;
  				push.block_stride = block_meta[component][level][band].block_stride_8x8;
  
@@ -398,7 +398,7 @@ index ada9797..047d60d 100644
 +							push.deadzone_bias = 0.0f;
 +						float chroma_rdo = (spatial_roi.mode == 2) ? 0.82f : 0.90f;
 +						push.rdo_distortion_scale *= chroma_rdo;
-+						push.rdo_discard_scale *= chroma_rdo;
++						push.rdo_skip_weight *= chroma_rdo;
 +					}
 +					else if (level == 0)
 +					{
@@ -437,7 +437,7 @@ index ada9797..047d60d 100644
  				cmd.push_constants(&push, 0, sizeof(push));
  
  				cmd.set_texture(0, 0, *component_layer_views[component][level], *border_sampler);
-@@ -1332,6 +1430,21 @@ void Encoder::compute_block_active_words(int bands, uint32_t *words, size_t word
+@@ -1339,6 +1437,21 @@ void Encoder::compute_block_active_words(int bands, uint32_t *words, size_t word
  	impl->compute_block_active_words(bands, words, word_count, mapped_meta);
  }
  
@@ -534,7 +534,7 @@ index 0b8f8e2..9e86b65 100644
              atomicMax(quant_data.data[block_offset], op.quant);
  
 diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
-index 96e30cf..68faaf8 100644
+index 3d1f855..7bb489c 100644
 --- a/shaders/wavelet_quant.comp
 +++ b/shaders/wavelet_quant.comp
 @@ -12,6 +12,10 @@
@@ -551,7 +551,7 @@ index 96e30cf..68faaf8 100644
 @@ -68,8 +72,52 @@ layout(push_constant) uniform Registers
      int block_stride;
      float rdo_distortion_scale;
-     float rdo_discard_scale;
+     float rdo_skip_weight;
 +    int roi_mode;
 +    float deadzone_bias;
 +    int mask_flags;
@@ -725,11 +725,11 @@ index 96e30cf..68faaf8 100644
          if ((gl_SubgroupInvocationID & 7u) == 0)
          {
 @@ -254,7 +340,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
-     // Distortion for throwing away everything: rdo_discard_scale applies the
-     // band weight the kept-plane errors above carry (docs/ENCODER-CSF.md).
+     // Distortion of dropping the plane outright: rdo_skip_weight scales it by the same band weight
+     // the kept-plane errors above use (docs/ENCODER-CSF.md).
      float square_error = subgroupClusteredAdd((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, 8) *
--        registers.rdo_discard_scale;
-+        registers.rdo_discard_scale * roi_scale;
+-        registers.rdo_skip_weight;
++        registers.rdo_skip_weight * roi_scale;
      if ((gl_SubgroupInvocationID & 7u) == 0)
          block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
  

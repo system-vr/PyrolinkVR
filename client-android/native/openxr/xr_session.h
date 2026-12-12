@@ -158,6 +158,10 @@ public:
         bool EndFrame(bool rendered);
 
     bool IsRunning() const { return running_; }
+    void SetHandTrackingMode(HandTrackingMode mode) { trackers_.SetHandTrackingMode(mode); }
+    HandTrackingMode hand_tracking_mode() const { return trackers_.hand_tracking_mode(); }
+    bool has_hand_tracking_packet() const { return has_hand_tracking_packet_; }
+    const HandTrackingPacket& hand_tracking_packet() const { return hand_tracking_packet_; }
     bool session_lost() const { return logged_pump_fail_; }
     void RegisterWorkerThread(uint32_t tid);
     void SetQueueMutex(std::mutex* queue_mutex) { queue_mutex_ = queue_mutex; }
@@ -292,6 +296,8 @@ private:
     XrInputManager input_;
     XrTrackerManager trackers_;
     XrTrackerCaps tracker_caps_{};
+    HandTrackingPacket hand_tracking_packet_{};
+    bool has_hand_tracking_packet_ = false;
 
     XrInstance instance_ = XR_NULL_HANDLE;
     XrSystemId system_id_ = XR_NULL_SYSTEM_ID;

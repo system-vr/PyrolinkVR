@@ -9,6 +9,7 @@
 #include <openxr/openxr_loader_negotiation.h>
 
 #include "face_eye_channel.h"
+#include "hand_tracking_channel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -97,6 +98,84 @@ struct ShmReader {
     }
 };
 
+struct HandShmReader {
+    pyrolinkvr::bridge::SharedMemoryRegion mapping;
+    const HandTrackingSharedMemory* view = nullptr;
+    uint64_t last_open_attempt_ms = 0;
+
+    ~HandShmReader() { Close(); }
+
+    void Close() {
+        mapping.close();
+        view = nullptr;
+    }
+
+    bool EnsureOpen() {
+        if (view) return true;
+        const uint64_t now_ms = pyrolinkvr::bridge::now_us() / 1000ULL;
+        if (now_ms - last_open_attempt_ms < 250) return false;
+        last_open_attempt_ms = now_ms;
+        if (!mapping.open_read_only(kHandTrackingChannelName, kHandTrackingShmSize)) return false;
+        view = reinterpret_cast<const HandTrackingSharedMemory*>(mapping.data());
+        if (!view) { Close(); return false; }
+        return true;
+    }
+
+    bool IsEnabled() {
+        if (!EnsureOpen()) return false;
+        pyrolinkvr::bridge::memory_barrier();
+        return view->enabled != 0;
+    }
+
+    bool ReadFresh(HandTrackingPacket& out, uint32_t& out_enabled) {
+        out_enabled = 0;
+        if (!EnsureOpen()) return false;
+
+#ifdef _WIN32
+        LARGE_INTEGER freq{}, now_qpc{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&now_qpc);
+#else
+        struct timespec mono_ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &mono_ts);
+        const int64_t now_mono_ns =
+            static_cast<int64_t>(mono_ts.tv_sec) * 1000000000LL + static_cast<int64_t>(mono_ts.tv_nsec);
+#endif
+
+        for (int tries = 0; tries < 4; ++tries) {
+            const uint64_t s1 = view->sequence;
+            pyrolinkvr::bridge::memory_barrier();
+            if (s1 == 0 || (s1 & 1u) != 0) continue;
+
+            const int64_t ts = view->timestamp_qpc;
+            const uint32_t en = view->enabled;
+            HandTrackingPacket pkt = view->packet;
+            pyrolinkvr::bridge::memory_barrier();
+            const uint64_t s2 = view->sequence;
+            if (s1 != s2) continue;
+
+            out_enabled = en;
+            if (en == 0 || pkt.magic != kHandTrackingMagic || pkt.version != kHandTrackingVersion || ts == 0)
+                return false;
+
+            // Consider hand-tracking packet stale after 250 ms without updates.
+#ifdef _WIN32
+            if (freq.QuadPart > 0 && now_qpc.QuadPart > ts &&
+                double(now_qpc.QuadPart - ts) / double(freq.QuadPart) > 0.25) {
+                return false;
+            }
+#else
+            if (now_mono_ns > ts && double(now_mono_ns - ts) / 1000000000.0 > 0.25) {
+                return false;
+            }
+#endif
+            out = pkt;
+            return true;
+        }
+        return false;
+    }
+};
+
 struct LayerInstance {
     XrInstance handle = XR_NULL_HANDLE;
     PFN_xrGetInstanceProcAddr next_gipa = nullptr;
@@ -116,18 +195,23 @@ struct LayerInstance {
     PFN_xrEndFrame next_end_frame = nullptr;
     PFN_xrStringToPath next_string_to_path = nullptr;
     PFN_xrPathToString next_path_to_string = nullptr;
+    PFN_xrCreateHandTrackerEXT next_create_hand_tracker = nullptr;
+    PFN_xrDestroyHandTrackerEXT next_destroy_hand_tracker = nullptr;
+    PFN_xrLocateHandJointsEXT next_locate_hand_joints = nullptr;
 
     bool app_ext_eye_gaze = false;
     bool app_ext_fb_eye_social = false;
     bool app_ext_fb_face2 = false;
     bool app_ext_fb_face1 = false;
     bool app_ext_htc_facial = false;
+    bool app_ext_hand_tracking = false;
 
     bool rt_ext_eye_gaze = false;
     bool rt_ext_fb_eye_social = false;
     bool rt_ext_fb_face2 = false;
     bool rt_ext_fb_face1 = false;
     bool rt_ext_htc_facial = false;
+    bool rt_ext_hand_tracking = false;
 };
 
 struct LayerSession {
@@ -148,8 +232,14 @@ struct RefSpaceInfo {
     XrPosef pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
 };
 
+struct HandTrackerInfo {
+    LayerSession* session = nullptr;
+    XrHandEXT hand = XR_HAND_LEFT_EXT;
+};
+
 std::mutex g_lock;
 ShmReader g_shm;
+HandShmReader g_hand_shm;
 std::unordered_map<XrInstance, std::unique_ptr<LayerInstance>> g_instances;
 std::unordered_map<XrSession, std::unique_ptr<LayerSession>> g_sessions;
 std::unordered_set<XrAction> g_gaze_actions;
@@ -159,6 +249,7 @@ std::unordered_map<XrEyeTrackerFB, LayerSession*> g_eye_trackers;
 std::unordered_map<XrFaceTracker2FB, LayerSession*> g_face2_trackers;
 std::unordered_map<XrFaceTrackerFB, LayerSession*> g_face1_trackers;
 std::unordered_map<XrFacialTrackerHTC, std::pair<LayerSession*, XrFacialTrackingTypeHTC>> g_htc_trackers;
+std::unordered_map<XrHandTrackerEXT, HandTrackerInfo> g_hand_trackers;
 std::atomic<uint64_t> g_synth_handle_counter{0x504C0001ULL};
 
 template <typename H>
@@ -276,6 +367,13 @@ XrResult XRAPI_CALL Hook_xrGetSystemProperties(XrInstance instance, XrSystemId s
             auto* p = reinterpret_cast<XrSystemFacialTrackingPropertiesHTC*>(hdr);
             p->supportEyeFacialTracking = XR_TRUE;
             p->supportLipFacialTracking = XR_TRUE;
+        } else if (hdr->type == XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT && inst->app_ext_hand_tracking) {
+            auto* p = reinterpret_cast<XrSystemHandTrackingPropertiesEXT*>(hdr);
+            if (g_hand_shm.IsEnabled()) {
+                p->supportsHandTracking = XR_TRUE;
+            } else if (!inst->rt_ext_hand_tracking) {
+                p->supportsHandTracking = XR_FALSE;
+            }
         }
     }
     return res;
@@ -332,6 +430,10 @@ XrResult XRAPI_CALL Hook_xrDestroySession(XrSession session) {
             for (auto et = g_eye_trackers.begin(); et != g_eye_trackers.end();) {
                 if (et->second == it->second.get()) et = g_eye_trackers.erase(et);
                 else ++et;
+            }
+            for (auto ht = g_hand_trackers.begin(); ht != g_hand_trackers.end();) {
+                if (ht->second.session == it->second.get()) ht = g_hand_trackers.erase(ht);
+                else ++ht;
             }
             for (auto ft = g_face2_trackers.begin(); ft != g_face2_trackers.end();) {
                 if (ft->second == it->second.get()) ft = g_face2_trackers.erase(ft);
@@ -999,6 +1101,137 @@ XrResult XRAPI_CALL Hook_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
     return ls->inst->next_end_frame(session, frameEndInfo);
 }
 
+XrResult XRAPI_CALL Hook_xrCreateHandTrackerEXT(
+    XrSession session,
+    const XrHandTrackerCreateInfoEXT* createInfo,
+    XrHandTrackerEXT* handTracker) {
+    if (!createInfo || !handTracker) return XR_ERROR_VALIDATION_FAILURE;
+    LayerSession* ls = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto it = g_sessions.find(session);
+        if (it == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
+        ls = it->second.get();
+    }
+    if (!g_hand_shm.IsEnabled() && ls->inst && ls->inst->rt_ext_hand_tracking && ls->inst->next_create_hand_tracker) {
+        return ls->inst->next_create_hand_tracker(session, createInfo, handTracker);
+    }
+    if (createInfo->hand != XR_HAND_LEFT_EXT && createInfo->hand != XR_HAND_RIGHT_EXT) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+    const XrHandTrackerEXT handle = AllocSyntheticHandle<XrHandTrackerEXT>();
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        g_hand_trackers[handle] = HandTrackerInfo{ls, createInfo->hand};
+    }
+    *handTracker = handle;
+    return XR_SUCCESS;
+}
+
+XrResult XRAPI_CALL Hook_xrDestroyHandTrackerEXT(XrHandTrackerEXT handTracker) {
+    PFN_xrDestroyHandTrackerEXT next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto it = g_hand_trackers.find(handTracker);
+        if (it != g_hand_trackers.end()) {
+            g_hand_trackers.erase(it);
+            return XR_SUCCESS;
+        }
+        for (const auto& kv : g_instances) {
+            if (kv.second->next_destroy_hand_tracker) {
+                next_fn = kv.second->next_destroy_hand_tracker;
+                break;
+            }
+        }
+    }
+    return next_fn ? next_fn(handTracker) : XR_ERROR_HANDLE_INVALID;
+}
+
+XrResult XRAPI_CALL Hook_xrLocateHandJointsEXT(
+    XrHandTrackerEXT handTracker,
+    const XrHandJointsLocateInfoEXT* locateInfo,
+    XrHandJointLocationsEXT* locations) {
+    if (!locateInfo || !locations) return XR_ERROR_VALIDATION_FAILURE;
+    HandTrackerInfo info{};
+    bool is_synthetic = false;
+    PFN_xrLocateHandJointsEXT next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto it = g_hand_trackers.find(handTracker);
+        if (it != g_hand_trackers.end()) {
+            info = it->second;
+            is_synthetic = true;
+        } else {
+            for (const auto& kv : g_instances) {
+                if (kv.second->next_locate_hand_joints) {
+                    next_fn = kv.second->next_locate_hand_joints;
+                    break;
+                }
+            }
+        }
+    }
+    if (!is_synthetic) {
+        return next_fn ? next_fn(handTracker, locateInfo, locations) : XR_ERROR_HANDLE_INVALID;
+    }
+
+    locations->isActive = XR_FALSE;
+    HandTrackingPacket pkt{};
+    uint32_t enabled = 0;
+    if (!g_hand_shm.ReadFresh(pkt, enabled) || enabled == 0) {
+        return XR_SUCCESS;
+    }
+
+    const PackedHandState& src_hand = (info.hand == XR_HAND_RIGHT_EXT) ? pkt.right : pkt.left;
+    if ((src_hand.flags & kHandFlagActive) == 0) {
+        return XR_SUCCESS;
+    }
+
+    XrPosef inv_base{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    bool apply_inv_base = false;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto rit = g_ref_spaces.find(locateInfo->baseSpace);
+        if (rit != g_ref_spaces.end()) {
+            inv_base = InvPose(rit->second.pose);
+            apply_inv_base = true;
+        }
+    }
+
+    const uint32_t count = std::min<uint32_t>(locations->jointCount, kHandJointCount);
+    if (locations->jointLocations && count > 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const PackedHandJoint& pj = src_hand.joints[i];
+            float qx = static_cast<float>(pj.qx) / 32767.0f;
+            float qy = static_cast<float>(pj.qy) / 32767.0f;
+            float qz = static_cast<float>(pj.qz) / 32767.0f;
+            float qw = static_cast<float>(pj.qw) / 32767.0f;
+            const float n = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+            if (n > 1e-5f) {
+                qx /= n; qy /= n; qz /= n; qw /= n;
+            } else {
+                qx = 0.0f; qy = 0.0f; qz = 0.0f; qw = 1.0f;
+            }
+
+            XrPosef pose{{qx, qy, qz, qw}, {pj.px, pj.py, pj.pz}};
+            if (apply_inv_base) {
+                pose = MulPose(inv_base, pose);
+            }
+
+            XrSpaceLocationFlags loc_flags = 0;
+            if (pj.flags & kJointOrientationValid) loc_flags |= XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if (pj.flags & kJointPositionValid) loc_flags |= XR_SPACE_LOCATION_POSITION_VALID_BIT;
+            if (pj.flags & kJointOrientationTracked) loc_flags |= XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+            if (pj.flags & kJointPositionTracked) loc_flags |= XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+
+            locations->jointLocations[i].locationFlags = loc_flags;
+            locations->jointLocations[i].pose = pose;
+            locations->jointLocations[i].radius = static_cast<float>(pj.radius_mm) * 0.001f;
+        }
+    }
+    locations->isActive = XR_TRUE;
+    return XR_SUCCESS;
+}
+
 XrResult XRAPI_CALL PyrolinkXrGetInstanceProcAddr(
     XrInstance instance, const char* name, PFN_xrVoidFunction* function) {
     if (!name || !function) return XR_ERROR_VALIDATION_FAILURE;
@@ -1045,6 +1278,11 @@ XrResult XRAPI_CALL PyrolinkXrGetInstanceProcAddr(
         if (std::strcmp(name, "xrDestroyFacialTrackerHTC") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrDestroyFacialTrackerHTC); return XR_SUCCESS; }
         if (std::strcmp(name, "xrGetFacialExpressionsHTC") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrGetFacialExpressionsHTC); return XR_SUCCESS; }
     }
+    if (inst && inst->app_ext_hand_tracking) {
+        if (std::strcmp(name, "xrCreateHandTrackerEXT") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrCreateHandTrackerEXT); return XR_SUCCESS; }
+        if (std::strcmp(name, "xrDestroyHandTrackerEXT") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrDestroyHandTrackerEXT); return XR_SUCCESS; }
+        if (std::strcmp(name, "xrLocateHandJointsEXT") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrLocateHandJointsEXT); return XR_SUCCESS; }
+    }
 
     if (!inst || !inst->next_gipa) return XR_ERROR_HANDLE_INVALID;
     return inst->next_gipa(instance, name, function);
@@ -1061,7 +1299,7 @@ XrResult XRAPI_CALL PyrolinkXrCreateApiLayerInstance(
     const PFN_xrCreateApiLayerInstance next_create = next_info.nextCreateApiLayerInstance;
     if (!next_gipa || !next_create) return XR_ERROR_INITIALIZATION_FAILED;
 
-    bool rt_eye_gaze = false, rt_fb_eye = false, rt_fb_face2 = false, rt_fb_face1 = false, rt_htc = false;
+    bool rt_eye_gaze = false, rt_fb_eye = false, rt_fb_face2 = false, rt_fb_face1 = false, rt_htc = false, rt_hand = false;
     PFN_xrEnumerateInstanceExtensionProperties next_enum_ext = nullptr;
     if (next_gipa(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
                   reinterpret_cast<PFN_xrVoidFunction*>(&next_enum_ext)) == XR_SUCCESS && next_enum_ext) {
@@ -1075,6 +1313,7 @@ XrResult XRAPI_CALL PyrolinkXrCreateApiLayerInstance(
                     else if (std::strcmp(exts[i].extensionName, XR_FB_FACE_TRACKING2_EXTENSION_NAME) == 0) rt_fb_face2 = true;
                     else if (std::strcmp(exts[i].extensionName, XR_FB_FACE_TRACKING_EXTENSION_NAME) == 0) rt_fb_face1 = true;
                     else if (std::strcmp(exts[i].extensionName, XR_HTC_FACIAL_TRACKING_EXTENSION_NAME) == 0) rt_htc = true;
+                    else if (std::strcmp(exts[i].extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0) rt_hand = true;
                 }
             }
         }
@@ -1087,6 +1326,7 @@ XrResult XRAPI_CALL PyrolinkXrCreateApiLayerInstance(
     inst->rt_ext_fb_face2 = rt_fb_face2;
     inst->rt_ext_fb_face1 = rt_fb_face1;
     inst->rt_ext_htc_facial = rt_htc;
+    inst->rt_ext_hand_tracking = rt_hand;
 
     std::vector<const char*> forwarded_exts;
     forwarded_exts.reserve(info->enabledExtensionCount);
@@ -1108,6 +1348,9 @@ XrResult XRAPI_CALL PyrolinkXrCreateApiLayerInstance(
         } else if (std::strcmp(ext, XR_HTC_FACIAL_TRACKING_EXTENSION_NAME) == 0) {
             inst->app_ext_htc_facial = true;
             if (!rt_htc) continue;
+        } else if (std::strcmp(ext, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0) {
+            inst->app_ext_hand_tracking = true;
+            if (!rt_hand) continue;
         }
         forwarded_exts.push_back(ext);
     }
@@ -1142,6 +1385,11 @@ XrResult XRAPI_CALL PyrolinkXrCreateApiLayerInstance(
     load("xrEndFrame", (void**)&inst->next_end_frame);
     load("xrStringToPath", (void**)&inst->next_string_to_path);
     load("xrPathToString", (void**)&inst->next_path_to_string);
+    if (rt_hand) {
+        load("xrCreateHandTrackerEXT", (void**)&inst->next_create_hand_tracker);
+        load("xrDestroyHandTrackerEXT", (void**)&inst->next_destroy_hand_tracker);
+        load("xrLocateHandJointsEXT", (void**)&inst->next_locate_hand_joints);
+    }
 
     std::lock_guard<std::mutex> lk(g_lock);
     g_instances[*instance] = std::move(inst);

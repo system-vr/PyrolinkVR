@@ -148,6 +148,18 @@ public sealed class SteamVrDashboardOverlayService : IDisposable
         return File.Exists(devLogo) ? devLogo : string.Empty;
     }
 
+    private static HashSet<int> SnapshotVrServerPids()
+    {
+        var pids = new HashSet<int>();
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName("vrserver"))
+        {
+            try { pids.Add(p.Id); }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        return pids;
+    }
+
     private void RunLoop(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -219,10 +231,33 @@ public sealed class SteamVrDashboardOverlayService : IDisposable
 
                 if (quit)
                 {
+                    var exitingPids = SnapshotVrServerPids();
                     Native.pl_overlay_shutdown();
                     _attached = false;
-                    _log("  overlay     detached on SteamVR VREvent_Quit");
-                    ct.WaitHandle.WaitOne(1500);
+                    _log("  overlay     detached on SteamVR VREvent_Quit; waiting for vrserver shutdown");
+
+                    // 1. Wait up to 15 s for the exiting vrserver PID(s) to terminate so we never
+                    //    call VR_Init while the old vrserver is shutting down (which force-relaunches it).
+                    var deadline = Environment.TickCount64 + 15_000;
+                    while (!ct.IsCancellationRequested && Environment.TickCount64 < deadline)
+                    {
+                        var current = SnapshotVrServerPids();
+                        if (exitingPids.Count == 0 || !exitingPids.Overlaps(current))
+                            break;
+                        ct.WaitHandle.WaitOne(250);
+                    }
+
+                    // 2. Do NOT call VR_Init until a brand-new vrserver is already running.
+                    while (!ct.IsCancellationRequested)
+                    {
+                        var current = SnapshotVrServerPids();
+                        if (current.Count > 0 && !exitingPids.Overlaps(current))
+                        {
+                            ct.WaitHandle.WaitOne(2000); // Let new vrserver finish driver activation
+                            break;
+                        }
+                        ct.WaitHandle.WaitOne(1000);
+                    }
                     continue;
                 }
 

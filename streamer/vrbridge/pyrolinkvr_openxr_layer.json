@@ -11,7 +11,8 @@
       { "name": "XR_FB_eye_tracking_social", "extension_version": 1 },
       { "name": "XR_FB_face_tracking2", "extension_version": 1 },
       { "name": "XR_FB_face_tracking", "extension_version": 1 },
-      { "name": "XR_HTC_facial_tracking", "extension_version": 3 }
+      { "name": "XR_HTC_facial_tracking", "extension_version": 3 },
+      { "name": "XR_EXT_hand_tracking", "extension_version": 4 }
     ],
     "disable_environment": "DISABLE_PYROLINKVR_OPENXR_LAYER"
   }

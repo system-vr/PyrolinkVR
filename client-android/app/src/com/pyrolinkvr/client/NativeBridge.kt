@@ -233,12 +233,20 @@ object NativeBridge {
         }
     }
 
+    private const val MAX_CLIPBOARD_CHARS = 180_000 // Safely under Android's 1 MB Binder parcel limit
+
     /** Copies the log to Downloads and the clipboard; returns true if Downloads export succeeded. */
     fun exportLog(context: Context): Boolean {
         val text = readLog(context) ?: "(log file empty or unreadable)"
         try {
+            val clipText = if (text.length > MAX_CLIPBOARD_CHARS) {
+                "[...truncated to last $MAX_CLIPBOARD_CHARS chars...]\n" +
+                    text.takeLast(MAX_CLIPBOARD_CHARS)
+            } else {
+                text
+            }
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("PyrolinkVR client log", text))
+            cm.setPrimaryClip(ClipData.newPlainText("PyrolinkVR client log", clipText))
         } catch (t: Throwable) {
             log(context, "clipboard failed: $t")
         }

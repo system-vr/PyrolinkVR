@@ -225,9 +225,10 @@ void FeedbackSender::EncodePayload(uint8_t out[kPayloadSize], uint32_t sup_delta
 void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer, const SessionKeys& keys,
                                float refresh_hz, uint32_t last_sent_pose_id,
                                uint64_t cur_superseded, uint64_t cur_dropped, uint64_t cur_fec_repairs,
-                               float gpu_decode_ms, float ping_min_rtt_ms) {
+                               float gpu_decode_ms, float ping_min_rtt_ms,
+                               FramedTcpSocket* tcp) {
     if (last_feedback_ms_ <= 0.0) last_feedback_ms_ = now_ms;
-    if (sock < 0) return;
+    if (sock < 0 && tcp == nullptr) return;
     const double period_check_ms = refresh_hz > 0.0f ? (1000.0 / double(refresh_hz)) : last_period_ms_;
     const double latest_abs_err = has_window_min_lead_
         ? std::fabs(FoldPeriodSignedMs(window_min_lead_ms_ - target_lead_ms_, period_check_ms))
@@ -347,7 +348,11 @@ void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer,
     uint8_t fb_dgram[kDatagramHeaderSize + sizeof(fb_plain) + kTagSize];
     fh.WriteTo(fb_dgram);
     ProtectDatagram(keys, fh, fb_plain, sizeof(fb_plain), fb_dgram + kDatagramHeaderSize);
-    sendto(sock, fb_dgram, sizeof(fb_dgram), MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+    if (tcp != nullptr) {
+        tcp->SendDatagram(fb_dgram, sizeof(fb_dgram));
+    } else {
+        sendto(sock, fb_dgram, sizeof(fb_dgram), MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer));
+    }
 }
 
 } // namespace pyrolinkvr

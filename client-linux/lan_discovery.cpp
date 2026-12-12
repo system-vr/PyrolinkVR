@@ -84,10 +84,12 @@ void LanDiscovery::Stop() {
     running_.store(false, std::memory_order_release);
     if (sock_ >= 0) {
         ::shutdown(sock_, SHUT_RDWR);
+    }
+    if (thread_.joinable()) thread_.join();
+    if (sock_ >= 0) {
         ::close(sock_);
         sock_ = -1;
     }
-    if (thread_.joinable()) thread_.join();
 }
 
 void LanDiscovery::SetSavedHostIp(const std::string& ip) {

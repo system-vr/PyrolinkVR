@@ -80,6 +80,7 @@ public:
                     bool auto_connect = false);
     void ConnectFromLobby(const std::string& host_ip, int port,
                           int req_height, int req_refresh_hz, int floor_target_cm);
+    void CancelPendingConnect() { cancel_connect_requested_.store(true, std::memory_order_release); }
     void RecenterLobby();
     void UpdateLobbyPixels(const uint8_t* rgba, size_t byte_len);
 
@@ -119,7 +120,9 @@ private:
     void EngineMainLoop(const std::string& initial_host, int initial_port, bool auto_connect);
     bool RunConnectSession(const std::string& host_ip, int port, bool return_to_lobby,
                            bool& out_xr_lost, bool& out_was_streaming, bool suppress_disconnect_report = false);
-    bool OpenSessionSocket();
+    bool OpenSessionSocket(const std::string& host_ip, int port);
+    bool HasSessionTransport() const { return use_usb_tcp_ ? usb_tcp_.IsOpen() : (sock_ >= 0); }
+    bool SendSessionDatagram(const uint8_t* data, size_t len);
     bool ProbeAndHandshake(const std::string& host_ip, int port, bool& out_xr_lost);
     bool InitStreamingPipeline();
     void ResetStreamSessionState();
@@ -133,6 +136,7 @@ private:
     bool ResizeFoveatedPair(int start_view, uint32_t new_w, uint32_t new_h, std::string& error,
                             bool force_recreate = false);
     bool HasReadyFrame();
+    bool TrimReadyQueueLocked(size_t max_keep);
     bool PickReadyFrame(double wait_ms, int required_views, uint32_t skip_focus_frame_index,
                         uint32_t& out_frame_index, DecodeWorker::ReadyMeta& out_meta,
                         bool& out_had_skipped);
@@ -175,6 +179,8 @@ private:
 
     // transport
     int sock_ = -1;
+    bool use_usb_tcp_ = false;
+    FramedTcpSocket usb_tcp_;
     SessionKeys keys_{};
     KeyPair own_keys_{};
     int canvas_width_ = 0;
@@ -225,6 +231,8 @@ private:
     PendingRemoteSharpness pending_remote_sharpness_{};
     bool has_pending_reproj_config_ = false;
     PendingReprojectionConfig pending_reproj_config_{};
+    bool has_pending_hand_tracking_mode_ = false;
+    HandTrackingMode pending_hand_tracking_mode_ = HandTrackingMode::Off;
     bool reproj_active_ = false;
     ReprojectionBackend reproj_backend_ = ReprojectionBackend::Auto;
     uint32_t reproj_repeat_streak_ = 0;
@@ -504,7 +512,8 @@ private:
     double last_wake_ms_ = 0.0;
     double prev_wake_ms_ = 0.0;
     int64_t last_wake_ns_ = 0;
-    double display_deadline_ms_ = 0.0;
+    std::atomic<double> display_deadline_ms_{0.0};
+    std::atomic<double> decode_cost_ema_ms_{3.5};
     double natural_wake_slack_ms_ = 0.0;
     double last_decode_lead_ms_ = 0.0;
     double last_spare_raw_ms_ = 0.0;
@@ -614,6 +623,7 @@ private:
     std::atomic<bool> session_active_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> cancel_connect_requested_{false};
     std::atomic<bool> clean_bye_received_{false};
     std::atomic<bool> debug_log_{false};
     uint8_t last_log_seq_ = 0;

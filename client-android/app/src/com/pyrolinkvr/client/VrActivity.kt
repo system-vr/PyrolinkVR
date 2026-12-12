@@ -108,6 +108,8 @@ class VrActivity : Activity() {
     private var wifiLock: WifiManager.WifiLock? = null
 
     private var discoveryScanner: DiscoveryScanner? = null
+    @Volatile private var usbProbeRunning = false
+    private var usbProbeThread: Thread? = null
     private val lobbyInput = FloatArray(8)
     private var lastClickSeq = 0
     private var pollTick = 0
@@ -461,7 +463,9 @@ class VrActivity : Activity() {
             }
             return
         }
-        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_HOST, target).apply()
+        if (target != "127.0.0.1") {
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_HOST, target).apply()
+        }
         val stUi = speedTestUi ?: VrSpeedTestUi(
             hostIp = target,
             onRunAgain = { againHost -> startSpeedTestInVortex(againHost) },
@@ -512,11 +516,54 @@ class VrActivity : Activity() {
         )
         discoveryScanner = scanner
         scanner.start()
+        startUsbProbe()
     }
 
     private fun stopDiscovery() {
+        stopUsbProbe()
         discoveryScanner?.stop()
         discoveryScanner = null
+    }
+
+    private fun startUsbProbe() {
+        if (usbProbeRunning) return
+        usbProbeRunning = true
+        val t = Thread({
+            while (usbProbeRunning) {
+                val reachable = try {
+                    java.net.Socket().use { s ->
+                        s.connect(java.net.InetSocketAddress("127.0.0.1", 40221), 150)
+                    }
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+                runOnUiThread {
+                    if (lobbyUi?.setUsbAvailable(reachable) == true) {
+                        NativeBridge.log(
+                            this@VrActivity,
+                            if (reachable) "Direct USB tunnel detected on 127.0.0.1:40221"
+                            else "Direct USB tunnel no longer reachable"
+                        )
+                    }
+                }
+                try {
+                    Thread.sleep(2000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }, "PyrolinkVR-UsbProbe").apply {
+            isDaemon = true
+        }
+        usbProbeThread = t
+        t.start()
+    }
+
+    private fun stopUsbProbe() {
+        usbProbeRunning = false
+        usbProbeThread?.interrupt()
+        usbProbeThread = null
     }
 
     private fun acquireLowLatencyWifiLock() {

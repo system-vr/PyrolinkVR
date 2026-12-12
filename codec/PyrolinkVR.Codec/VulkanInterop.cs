@@ -20,14 +20,15 @@ namespace PyrolinkVR.Codec;
 /// existing module rather than loading a second copy.
 /// </para>
 /// <para>
-/// Deliberately internal: the public surface is <see cref="CodecGpuFrame"/>, not
+/// Deliberately internal: the public surface is <see cref="GpuCanvas"/>, not
 /// Vulkan. Nothing outside this assembly should be handling raw handles.
 /// </para>
 /// </remarks>
 internal static unsafe class Vulkan
 {
+    private static readonly object _loadLock = new();
     private static nint _library;
-    private static bool _loaded;
+    private static volatile bool _loaded;
 
     /// <summary>Whether a Vulkan loader was found and every entry point resolved.</summary>
     internal static bool IsAvailable => _loaded;
@@ -39,61 +40,66 @@ internal static unsafe class Vulkan
     {
         if (_loaded) return;
 
-        var names = OperatingSystem.IsWindows()
+        lock (_loadLock)
+        {
+            if (_loaded) return;
+
+            var names = OperatingSystem.IsWindows()
             ? new[] { "vulkan-1.dll" }
             : new[] { "libvulkan.so.1", "libvulkan.so.1.0", "libvulkan.so" };
 
-        foreach (var name in names)
-        {
-            if (!NativeLibrary.TryLoad(name, out _library)) continue;
-
-            try
+            foreach (var name in names)
             {
-                vkGetPhysicalDeviceQueueFamilyProperties = (delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void>)Export("vkGetPhysicalDeviceQueueFamilyProperties");
-                vkGetPhysicalDeviceMemoryProperties = (delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void>)Export("vkGetPhysicalDeviceMemoryProperties");
-                vkGetPhysicalDeviceProperties = (delegate* unmanaged<nint, byte*, void>)Export("vkGetPhysicalDeviceProperties");
-                vkGetDeviceQueue = (delegate* unmanaged<nint, uint, uint, nint*, void>)Export("vkGetDeviceQueue");
-                vkCreateCommandPool = (delegate* unmanaged<nint, VkCommandPoolCreateInfo*, nint, ulong*, int>)Export("vkCreateCommandPool");
-                vkDestroyCommandPool = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroyCommandPool");
-                vkAllocateCommandBuffers = (delegate* unmanaged<nint, VkCommandBufferAllocateInfo*, nint*, int>)Export("vkAllocateCommandBuffers");
-                vkFreeCommandBuffers = (delegate* unmanaged<nint, ulong, uint, nint*, void>)Export("vkFreeCommandBuffers");
-                vkBeginCommandBuffer = (delegate* unmanaged<nint, VkCommandBufferBeginInfo*, int>)Export("vkBeginCommandBuffer");
-                vkEndCommandBuffer = (delegate* unmanaged<nint, int>)Export("vkEndCommandBuffer");
-                vkCmdPipelineBarrier = (delegate* unmanaged<nint, uint, uint, uint, uint, nint, uint, nint, uint, VkImageMemoryBarrier*, void>)Export("vkCmdPipelineBarrier");
-                vkCmdCopyBufferToImage = (delegate* unmanaged<nint, ulong, ulong, int, uint, VkBufferImageCopy*, void>)Export("vkCmdCopyBufferToImage");
-                vkCmdCopyImageToBuffer = (delegate* unmanaged<nint, ulong, int, ulong, uint, VkBufferImageCopy*, void>)Export("vkCmdCopyImageToBuffer");
-                vkCreateImage = (delegate* unmanaged<nint, VkImageCreateInfo*, nint, ulong*, int>)Export("vkCreateImage");
-                vkDestroyImage = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroyImage");
-                vkGetImageMemoryRequirements = (delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void>)Export("vkGetImageMemoryRequirements");
-                vkAllocateMemory = (delegate* unmanaged<nint, VkMemoryAllocateInfo*, nint, ulong*, int>)Export("vkAllocateMemory");
-                vkFreeMemory = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkFreeMemory");
-                vkBindImageMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, int>)Export("vkBindImageMemory");
-                vkCreateBuffer = (delegate* unmanaged<nint, VkBufferCreateInfo*, nint, ulong*, int>)Export("vkCreateBuffer");
-                vkDestroyBuffer = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroyBuffer");
-                vkGetBufferMemoryRequirements = (delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void>)Export("vkGetBufferMemoryRequirements");
-                vkBindBufferMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, int>)Export("vkBindBufferMemory");
-                vkMapMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, uint, void**, int>)Export("vkMapMemory");
-                vkUnmapMemory = (delegate* unmanaged<nint, ulong, void>)Export("vkUnmapMemory");
-                vkQueueSubmit = (delegate* unmanaged<nint, uint, VkSubmitInfo*, ulong, int>)Export("vkQueueSubmit");
-                vkQueueWaitIdle = (delegate* unmanaged<nint, int>)Export("vkQueueWaitIdle");
-                vkDeviceWaitIdle = (delegate* unmanaged<nint, int>)Export("vkDeviceWaitIdle");
-                vkGetDeviceProcAddr = (delegate* unmanaged<nint, byte*, nint>)Export("vkGetDeviceProcAddr");
-                vkCreateSemaphore = (delegate* unmanaged<nint, VkSemaphoreCreateInfo*, nint, ulong*, int>)Export("vkCreateSemaphore");
-                vkDestroySemaphore = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroySemaphore");
+                if (!NativeLibrary.TryLoad(name, out _library)) continue;
 
-                _loaded = true;
-                UnavailableReason = null;
-                return;
+                try
+                {
+                    vkGetPhysicalDeviceQueueFamilyProperties = (delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void>)Export("vkGetPhysicalDeviceQueueFamilyProperties");
+                    vkGetPhysicalDeviceMemoryProperties = (delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void>)Export("vkGetPhysicalDeviceMemoryProperties");
+                    vkGetPhysicalDeviceProperties = (delegate* unmanaged<nint, byte*, void>)Export("vkGetPhysicalDeviceProperties");
+                    vkGetDeviceQueue = (delegate* unmanaged<nint, uint, uint, nint*, void>)Export("vkGetDeviceQueue");
+                    vkCreateCommandPool = (delegate* unmanaged<nint, VkCommandPoolCreateInfo*, nint, ulong*, int>)Export("vkCreateCommandPool");
+                    vkDestroyCommandPool = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroyCommandPool");
+                    vkAllocateCommandBuffers = (delegate* unmanaged<nint, VkCommandBufferAllocateInfo*, nint*, int>)Export("vkAllocateCommandBuffers");
+                    vkFreeCommandBuffers = (delegate* unmanaged<nint, ulong, uint, nint*, void>)Export("vkFreeCommandBuffers");
+                    vkBeginCommandBuffer = (delegate* unmanaged<nint, VkCommandBufferBeginInfo*, int>)Export("vkBeginCommandBuffer");
+                    vkEndCommandBuffer = (delegate* unmanaged<nint, int>)Export("vkEndCommandBuffer");
+                    vkCmdPipelineBarrier = (delegate* unmanaged<nint, uint, uint, uint, uint, nint, uint, nint, uint, VkImageMemoryBarrier*, void>)Export("vkCmdPipelineBarrier");
+                    vkCmdCopyBufferToImage = (delegate* unmanaged<nint, ulong, ulong, int, uint, VkBufferImageCopy*, void>)Export("vkCmdCopyBufferToImage");
+                    vkCmdCopyImageToBuffer = (delegate* unmanaged<nint, ulong, int, ulong, uint, VkBufferImageCopy*, void>)Export("vkCmdCopyImageToBuffer");
+                    vkCreateImage = (delegate* unmanaged<nint, VkImageCreateInfo*, nint, ulong*, int>)Export("vkCreateImage");
+                    vkDestroyImage = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroyImage");
+                    vkGetImageMemoryRequirements = (delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void>)Export("vkGetImageMemoryRequirements");
+                    vkAllocateMemory = (delegate* unmanaged<nint, VkMemoryAllocateInfo*, nint, ulong*, int>)Export("vkAllocateMemory");
+                    vkFreeMemory = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkFreeMemory");
+                    vkBindImageMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, int>)Export("vkBindImageMemory");
+                    vkCreateBuffer = (delegate* unmanaged<nint, VkBufferCreateInfo*, nint, ulong*, int>)Export("vkCreateBuffer");
+                    vkDestroyBuffer = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroyBuffer");
+                    vkGetBufferMemoryRequirements = (delegate* unmanaged<nint, ulong, VkMemoryRequirements*, void>)Export("vkGetBufferMemoryRequirements");
+                    vkBindBufferMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, int>)Export("vkBindBufferMemory");
+                    vkMapMemory = (delegate* unmanaged<nint, ulong, ulong, ulong, uint, void**, int>)Export("vkMapMemory");
+                    vkUnmapMemory = (delegate* unmanaged<nint, ulong, void>)Export("vkUnmapMemory");
+                    vkQueueSubmit = (delegate* unmanaged<nint, uint, VkSubmitInfo*, ulong, int>)Export("vkQueueSubmit");
+                    vkQueueWaitIdle = (delegate* unmanaged<nint, int>)Export("vkQueueWaitIdle");
+                    vkDeviceWaitIdle = (delegate* unmanaged<nint, int>)Export("vkDeviceWaitIdle");
+                    vkGetDeviceProcAddr = (delegate* unmanaged<nint, byte*, nint>)Export("vkGetDeviceProcAddr");
+                    vkCreateSemaphore = (delegate* unmanaged<nint, VkSemaphoreCreateInfo*, nint, ulong*, int>)Export("vkCreateSemaphore");
+                    vkDestroySemaphore = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroySemaphore");
+
+                    _loaded = true;
+                    UnavailableReason = null;
+                    return;
+                }
+                catch (EntryPointNotFoundException ex)
+                {
+                    NativeLibrary.Free(_library);
+                    _library = 0;
+                    UnavailableReason = $"vulkan loader '{name}' is present but incomplete: {ex.Message}";
+                }
             }
-            catch (EntryPointNotFoundException ex)
-            {
-                NativeLibrary.Free(_library);
-                _library = 0;
-                UnavailableReason = $"vulkan loader '{name}' is present but incomplete: {ex.Message}";
-            }
+
+            UnavailableReason ??= "no Vulkan loader found (tried " + string.Join(", ", names) + ")";
         }
-
-        UnavailableReason ??= "no Vulkan loader found (tried " + string.Join(", ", names) + ")";
     }
 
     private static nint Export(string name) => NativeLibrary.GetExport(_library, name);
@@ -167,33 +173,35 @@ internal static unsafe class Vulkan
 
     internal const int VK_FORMAT_R8_UNORM = 9;
     internal const int VK_FORMAT_R8G8_UNORM = 16;
-        internal const int VK_FORMAT_R8G8B8A8_UNORM = 37;
-        internal const int VK_FORMAT_R8G8B8A8_SRGB = 43;
-        // Native BGRA. A captured DXGI surface is BGRA, so sampling it in its own order
-        // removes a per-pixel channel shuffle from the upload.
-        internal const int VK_FORMAT_B8G8R8A8_UNORM = 44;
-        internal const int VK_FORMAT_B8G8R8A8_SRGB = 50;
-        internal const int VK_FORMAT_R16_UNORM = 70;
+    internal const int VK_FORMAT_R8G8B8A8_UNORM = 37;
+    internal const int VK_FORMAT_R8G8B8A8_SRGB = 43;
+    // Native BGRA. A captured DXGI surface is BGRA, so sampling it in its own order
+    // removes a per-pixel channel shuffle from the upload.
+    internal const int VK_FORMAT_B8G8R8A8_UNORM = 44;
+    internal const int VK_FORMAT_B8G8R8A8_SRGB = 50;
+    internal const int VK_FORMAT_R16_UNORM = 70;
 
-        internal const uint VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT = 0x00000008;
-        internal const uint VK_IMAGE_ASPECT_PLANE_0_BIT = 0x00000010;
-        internal const uint VK_IMAGE_ASPECT_PLANE_1_BIT = 0x00000020;
-        internal const uint VK_ACCESS_SHADER_WRITE_BIT = 0x00000040;
+    internal const uint VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT = 0x00000008;
+    internal const uint VK_IMAGE_ASPECT_PLANE_0_BIT = 0x00000010;
+    internal const uint VK_IMAGE_ASPECT_PLANE_1_BIT = 0x00000020;
+    internal const uint VK_ACCESS_SHADER_WRITE_BIT = 0x00000040;
 
-        internal const int VK_COMPONENT_SWIZZLE_IDENTITY = 0;
-        internal const int VK_COMPONENT_SWIZZLE_R = 3;
-        internal const int VK_COMPONENT_SWIZZLE_G = 4;
+    internal const int VK_COMPONENT_SWIZZLE_IDENTITY = 0;
+    internal const int VK_COMPONENT_SWIZZLE_R = 3;
+    internal const int VK_COMPONENT_SWIZZLE_G = 4;
 
-        internal const int VK_COLOR_SPACE_SRGB_NONLINEAR = 0;
+    internal const int VK_COLOR_SPACE_SRGB_NONLINEAR = 0;
 
     internal const int VK_IMAGE_LAYOUT_UNDEFINED = 0;
-        internal const int VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL = 7;
+    internal const int VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL = 7;
     internal const int VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL = 5;
 
     internal const uint VK_IMAGE_ASPECT_COLOR_BIT = 1;
+    internal const uint VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 0x00000001;
     internal const uint VK_IMAGE_USAGE_TRANSFER_DST_BIT = 2;
     internal const uint VK_IMAGE_USAGE_SAMPLED_BIT = 4;
-        internal const uint VK_IMAGE_USAGE_STORAGE_BIT = 0x00000008;
+    internal const uint VK_IMAGE_USAGE_STORAGE_BIT = 0x00000008;
+    internal const uint VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x00000010;
     internal const uint VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001;
     internal const uint VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002;
 
@@ -213,9 +221,15 @@ internal static unsafe class Vulkan
     internal const uint VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 1;
     internal const uint VK_QUEUE_FAMILY_IGNORED = 0xFFFFFFFF;
 
+    internal const int VK_QUEUE_GLOBAL_PRIORITY_LOW = 0x080;
+    internal const int VK_QUEUE_GLOBAL_PRIORITY_MEDIUM = 0x100;
+    internal const int VK_QUEUE_GLOBAL_PRIORITY_HIGH = 0x200;
+    internal const int VK_QUEUE_GLOBAL_PRIORITY_REALTIME = 0x400;
+    internal const ulong DRM_FORMAT_MOD_INVALID = 0x00FFFFFFFFFFFFFFUL;
+
     internal const uint VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001;
-        internal const uint VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002;
-        internal const uint VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004;
+    internal const uint VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002;
+    internal const uint VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004;
 
     // ---- structures ----------------------------------------------------------------
     // Field order and widths are the Vulkan ABI. Non-dispatchable handles
@@ -245,12 +259,12 @@ internal static unsafe class Vulkan
     }
 
     /// <summary>Mirrors <c>VkPhysicalDeviceMemoryProperties</c> (array sizes are spec maxima).</summary>
-        /// <remarks>
-        /// The heap array is not read; <see cref="MemoryHeapsRaw"/> is a same-size placeholder
-        /// so the struct layout (and therefore <c>MemoryTypeCount</c>/<c>MemoryTypes</c>) lines
-        /// up with the native struct without 16 unused fields.
-        /// </remarks>
-        [StructLayout(LayoutKind.Sequential)]
+    /// <remarks>
+    /// The heap array is not read; <see cref="MemoryHeapsRaw"/> is a same-size placeholder
+    /// so the struct layout (and therefore <c>MemoryTypeCount</c>/<c>MemoryTypes</c>) lines
+    /// up with the native struct without 16 unused fields.
+    /// </remarks>
+    [StructLayout(LayoutKind.Sequential)]
     internal struct VkPhysicalDeviceMemoryProperties
     {
         public uint MemoryTypeCount;
@@ -294,14 +308,38 @@ internal static unsafe class Vulkan
         /// <summary>Reads one memory type by index without exposing the array fields.</summary>
         internal VkMemoryType GetMemoryType(int index) => index switch
         {
-            0 => MemoryTypes0, 1 => MemoryTypes1, 2 => MemoryTypes2, 3 => MemoryTypes3,
-            4 => MemoryTypes4, 5 => MemoryTypes5, 6 => MemoryTypes6, 7 => MemoryTypes7,
-            8 => MemoryTypes8, 9 => MemoryTypes9, 10 => MemoryTypes10, 11 => MemoryTypes11,
-            12 => MemoryTypes12, 13 => MemoryTypes13, 14 => MemoryTypes14, 15 => MemoryTypes15,
-            16 => MemoryTypes16, 17 => MemoryTypes17, 18 => MemoryTypes18, 19 => MemoryTypes19,
-            20 => MemoryTypes20, 21 => MemoryTypes21, 22 => MemoryTypes22, 23 => MemoryTypes23,
-            24 => MemoryTypes24, 25 => MemoryTypes25, 26 => MemoryTypes26, 27 => MemoryTypes27,
-            28 => MemoryTypes28, 29 => MemoryTypes29, 30 => MemoryTypes30, 31 => MemoryTypes31,
+            0 => MemoryTypes0,
+            1 => MemoryTypes1,
+            2 => MemoryTypes2,
+            3 => MemoryTypes3,
+            4 => MemoryTypes4,
+            5 => MemoryTypes5,
+            6 => MemoryTypes6,
+            7 => MemoryTypes7,
+            8 => MemoryTypes8,
+            9 => MemoryTypes9,
+            10 => MemoryTypes10,
+            11 => MemoryTypes11,
+            12 => MemoryTypes12,
+            13 => MemoryTypes13,
+            14 => MemoryTypes14,
+            15 => MemoryTypes15,
+            16 => MemoryTypes16,
+            17 => MemoryTypes17,
+            18 => MemoryTypes18,
+            19 => MemoryTypes19,
+            20 => MemoryTypes20,
+            21 => MemoryTypes21,
+            22 => MemoryTypes22,
+            23 => MemoryTypes23,
+            24 => MemoryTypes24,
+            25 => MemoryTypes25,
+            26 => MemoryTypes26,
+            27 => MemoryTypes27,
+            28 => MemoryTypes28,
+            29 => MemoryTypes29,
+            30 => MemoryTypes30,
+            31 => MemoryTypes31,
             _ => throw new ArgumentOutOfRangeException(nameof(index)),
         };
     }

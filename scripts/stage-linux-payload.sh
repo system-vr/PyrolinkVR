@@ -81,3 +81,39 @@ fi
 
 cp "$repo/LICENSE" "$repo/THIRD-PARTY-NOTICES.md" "$appdir/"
 chmod 755 "$appdir/PyrolinkVR" "$appdir/pyrolinkvr-stream" "$appdir/install-driver.sh"
+
+if [ "${PYROLINKVR_SKIP_ADB:-0}" != "1" ]; then
+    echo "== staging bundled Android platform-tools (adb) for Direct USB"
+    adb_cache_dir="$repo/.cache/platform-tools-linux"
+    adb_bin_cached="$adb_cache_dir/platform-tools/adb"
+    adb_notice_cached="$adb_cache_dir/platform-tools/NOTICE.txt"
+
+    if [ ! -x "$adb_bin_cached" ]; then
+        mkdir -p "$adb_cache_dir"
+        adb_zip="$adb_cache_dir/platform-tools-latest-linux.zip"
+        echo "   downloading Android platform-tools (Linux)..."
+        if curl -fsSL --retry 3 "https://dl.google.com/android/repository/platform-tools-latest-linux.zip" -o "$adb_zip" \
+           && unzip -qo "$adb_zip" -d "$adb_cache_dir"; then
+            rm -f "$adb_zip"
+        else
+            rm -f "$adb_zip"
+            if [ "${PYROLINKVR_REQUIRE_ADB:-0}" = "1" ]; then
+                echo "error: failed to download Android platform-tools (Linux)" >&2
+                exit 1
+            fi
+            echo "warning: could not download Android platform-tools; skipping tools/adb" >&2
+        fi
+    fi
+
+    if [ -x "$adb_bin_cached" ]; then
+        mkdir -p "$appdir/tools"
+        install -m 0755 "$adb_bin_cached" "$appdir/tools/adb"
+        if [ -f "$adb_notice_cached" ]; then
+            install -m 0644 "$adb_notice_cached" "$appdir/tools/NOTICE.txt"
+        fi
+        echo "   staged tools/adb"
+    elif [ "${PYROLINKVR_REQUIRE_ADB:-0}" = "1" ]; then
+        echo "error: tools/adb missing after platform-tools extraction" >&2
+        exit 1
+    fi
+fi

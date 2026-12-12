@@ -1,7 +1,9 @@
 #include "xr_input.h"
 #include "log.h"
+#include "net/phase_math.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -11,6 +13,7 @@ bool XrInputManager::Init(XrInstance instance, XrSession session, const DeviceTr
                           bool supports_eye_gaze, bool enable_valve_frame_controller, std::string& error) {
     instance_ = instance;
     session_ = session;
+    enable_gaze_blink_hold_ = traits.prefer_ext_eye_gaze;
 
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
     strncpy(asci.actionSetName, "streaming", XR_MAX_ACTION_SET_NAME_SIZE);
@@ -40,6 +43,8 @@ bool XrInputManager::Init(XrInstance instance, XrSession session, const DeviceTr
     if (!make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "select", select_action_)) return false;
     if (!make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "primary", primary_action_)) return false;
     if (!make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "secondary", secondary_action_)) return false;
+    if (!make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "primary_touch", primary_touch_action_)) return false;
+    if (!make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "secondary_touch", secondary_touch_action_)) return false;
     if (!make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "menu", menu_action_)) return false;
     if (!make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "system", system_action_)) return false;
     if (!make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "thumbstick_click", thumbstick_click_action_)) return false;
@@ -53,12 +58,18 @@ bool XrInputManager::Init(XrInstance instance, XrSession session, const DeviceTr
     if (enable_valve_frame_controller) {
         make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_right_x", frame_right_x_action_);
         make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_right_y", frame_right_y_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_right_x_touch", frame_right_x_touch_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_right_y_touch", frame_right_y_touch_action_);
         make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_right_menu", frame_right_menu_action_);
         make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_bumper", frame_bumper_action_);
         make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_up", frame_dpad_up_action_);
         make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_down", frame_dpad_down_action_);
         make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_left", frame_dpad_left_action_);
         make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_right", frame_dpad_right_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_up_touch", frame_dpad_up_touch_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_down_touch", frame_dpad_down_touch_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_left_touch", frame_dpad_left_touch_action_);
+        make_action(XR_ACTION_TYPE_BOOLEAN_INPUT, "frame_dpad_right_touch", frame_dpad_right_touch_action_);
     }
 
     for (int hand = 0; hand < 2; hand++) {
@@ -126,7 +137,11 @@ bool XrInputManager::Init(XrInstance instance, XrSession session, const DeviceTr
                     add({trigger_action_, "input/trigger/value"}, hand);
                     add({select_action_, "input/trigger/click"}, hand);
                 }
-                if (rung <= 1) for (const auto& b : touch_optional) add(b, hand);
+                if (rung <= 1) {
+                    for (const auto& b : touch_optional) add(b, hand);
+                    add({primary_touch_action_, left ? "input/x/touch" : "input/a/touch"}, hand);
+                    add({secondary_touch_action_, left ? "input/y/touch" : "input/b/touch"}, hand);
+                }
                 if (rung <= 2) {
                     add({primary_action_, left ? "input/x/click" : "input/a/click"}, hand);
                     add({secondary_action_, left ? "input/y/click" : "input/b/click"}, hand);
@@ -180,20 +195,28 @@ bool XrInputManager::Init(XrInstance instance, XrSession session, const DeviceTr
             bind(thumbstick_click_action_, "/user/hand/right/input/thumbstick/click");
             bind(thumbstick_touch_action_, "/user/hand/left/input/thumbstick/touch");
             bind(thumbstick_touch_action_, "/user/hand/right/input/thumbstick/touch");
-            // Right hand: A, B, X, Y, Menu, Bumper
-            bind(primary_action_,          "/user/hand/right/input/a/click");
-            bind(secondary_action_,        "/user/hand/right/input/b/click");
-            bind(frame_right_x_action_,    "/user/hand/right/input/x/click");
-            bind(frame_right_y_action_,    "/user/hand/right/input/y/click");
-            bind(frame_right_menu_action_, "/user/hand/right/input/menu/click");
-            bind(frame_bumper_action_,     "/user/hand/right/input/bumper/click");
-            // Left hand: View (mapped to Menu), Bumper, D-Pad
-            bind(menu_action_,             "/user/hand/left/input/view/click");
-            bind(frame_bumper_action_,     "/user/hand/left/input/bumper/click");
-            bind(frame_dpad_up_action_,    "/user/hand/left/input/dpad_up/click");
-            bind(frame_dpad_down_action_,  "/user/hand/left/input/dpad_down/click");
-            bind(frame_dpad_left_action_,  "/user/hand/left/input/dpad_left/click");
-            bind(frame_dpad_right_action_, "/user/hand/left/input/dpad_right/click");
+            // Right hand: A, B, X, Y, Menu, Bumper (click + capacitive touch)
+            bind(primary_action_,             "/user/hand/right/input/a/click");
+            bind(secondary_action_,           "/user/hand/right/input/b/click");
+            bind(primary_touch_action_,       "/user/hand/right/input/a/touch");
+            bind(secondary_touch_action_,     "/user/hand/right/input/b/touch");
+            bind(frame_right_x_action_,       "/user/hand/right/input/x/click");
+            bind(frame_right_y_action_,       "/user/hand/right/input/y/click");
+            bind(frame_right_x_touch_action_, "/user/hand/right/input/x/touch");
+            bind(frame_right_y_touch_action_, "/user/hand/right/input/y/touch");
+            bind(frame_right_menu_action_,    "/user/hand/right/input/menu/click");
+            bind(frame_bumper_action_,        "/user/hand/right/input/bumper/click");
+            // Left hand: View (mapped to Menu), Bumper, D-Pad (click + capacitive touch)
+            bind(menu_action_,                "/user/hand/left/input/view/click");
+            bind(frame_bumper_action_,        "/user/hand/left/input/bumper/click");
+            bind(frame_dpad_up_action_,       "/user/hand/left/input/dpad_up/click");
+            bind(frame_dpad_down_action_,     "/user/hand/left/input/dpad_down/click");
+            bind(frame_dpad_left_action_,     "/user/hand/left/input/dpad_left/click");
+            bind(frame_dpad_right_action_,    "/user/hand/left/input/dpad_right/click");
+            bind(frame_dpad_up_touch_action_,    "/user/hand/left/input/dpad_up/touch");
+            bind(frame_dpad_down_touch_action_,  "/user/hand/left/input/dpad_down/touch");
+            bind(frame_dpad_left_touch_action_,  "/user/hand/left/input/dpad_left/touch");
+            bind(frame_dpad_right_touch_action_, "/user/hand/left/input/dpad_right/touch");
 
             XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
             suggested.interactionProfile = frame_profile;
@@ -351,6 +374,8 @@ void XrInputManager::Read(XrSpace reference_space, XrSpace view_space, XrTime di
         read_bool(thumbstick_click_action_, kThumbstickClick);
         read_bool(thumbstick_touch_action_, kThumbstickTouch);
         read_bool(trigger_touch_action_, kTriggerTouch);
+        read_bool(primary_touch_action_, kPrimaryTouch);
+        read_bool(secondary_touch_action_, kSecondaryTouch);
         read_float(trigger_action_, hand.trigger);
         read_float(squeeze_action_, hand.squeeze);
 
@@ -367,11 +392,23 @@ void XrInputManager::Read(XrSpace reference_space, XrSpace view_space, XrTime di
             hand.squeeze = 1.0f;
         }
         if (h == 0) {
-            if (read_bool_flag(frame_dpad_left_action_) || read_bool_flag(frame_dpad_down_action_)) {
+            // Match Valve's Oculus Touch compatibility mapping:
+            // bottom D-pad -> X (Primary), upper three (left/up/right) -> Y (Secondary).
+            if (read_bool_flag(frame_dpad_down_action_)) {
                 hand.buttons |= kPrimaryClick;
             }
-            if (read_bool_flag(frame_dpad_up_action_) || read_bool_flag(frame_dpad_right_action_)) {
+            if (read_bool_flag(frame_dpad_left_action_) ||
+                read_bool_flag(frame_dpad_up_action_) ||
+                read_bool_flag(frame_dpad_right_action_)) {
                 hand.buttons |= kSecondaryClick;
+            }
+            if (read_bool_flag(frame_dpad_down_touch_action_)) {
+                hand.buttons |= kPrimaryTouch;
+            }
+            if (read_bool_flag(frame_dpad_left_touch_action_) ||
+                read_bool_flag(frame_dpad_up_touch_action_) ||
+                read_bool_flag(frame_dpad_right_touch_action_)) {
+                hand.buttons |= kSecondaryTouch;
             }
         } else {
             if (read_bool_flag(frame_right_menu_action_)) {
@@ -382,6 +419,12 @@ void XrInputManager::Read(XrSpace reference_space, XrSpace view_space, XrTime di
             }
             if (read_bool_flag(frame_right_y_action_)) {
                 hands_[0].buttons |= kSecondaryClick;
+            }
+            if (read_bool_flag(frame_right_x_touch_action_)) {
+                hands_[0].buttons |= kPrimaryTouch;
+            }
+            if (read_bool_flag(frame_right_y_touch_action_)) {
+                hands_[0].buttons |= kSecondaryTouch;
             }
         }
 
@@ -417,20 +460,63 @@ void XrInputManager::Read(XrSpace reference_space, XrSpace view_space, XrTime di
 bool XrInputManager::ReadGaze(XrSpace view_space, XrTime display_time, bool& have_gaze_out, XrPosef& gaze_pose_out) {
     have_gaze_out = false;
     if (!actions_attached_ || gaze_space_ == XR_NULL_HANDLE || view_space == XR_NULL_HANDLE) return false;
+
     XrSpaceLocation gloc{XR_TYPE_SPACE_LOCATION};
     constexpr XrSpaceLocationFlags kValidTracked =
         XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
-    if (xrLocateSpace(gaze_space_, view_space, display_time, &gloc) == XR_SUCCESS &&
-        (gloc.locationFlags & kValidTracked) == kValidTracked) {
-        gaze_pose_out = gloc.pose;
-        have_gaze_out = true;
-        if (!logged_gaze_) {
-            logged_gaze_ = true;
-            CLOG("eye tracking: first gaze sample rot(%.3f,%.3f,%.3f,%.3f)",
-                 gaze_pose_out.orientation.x, gaze_pose_out.orientation.y,
-                 gaze_pose_out.orientation.z, gaze_pose_out.orientation.w);
+    constexpr XrTime kBlinkHoldNs = 200'000'000LL; // 200 ms
+    constexpr XrTime kDiagIntervalNs = 10'000'000'000LL; // 10 s
+
+    const XrResult lr = xrLocateSpace(gaze_space_, view_space, display_time, &gloc);
+    gaze_last_flags_ = (lr == XR_SUCCESS) ? gloc.locationFlags : 0;
+    if (lr == XR_SUCCESS && (gloc.locationFlags & kValidTracked) == kValidTracked) {
+        XrPosef candidate = gloc.pose;
+        if (!std::isfinite(candidate.position.x)) candidate.position.x = 0.0f;
+        if (!std::isfinite(candidate.position.y)) candidate.position.y = 0.0f;
+        if (!std::isfinite(candidate.position.z)) candidate.position.z = 0.0f;
+        if (SanitizeGazeQuaternion(candidate.orientation.x, candidate.orientation.y,
+                                   candidate.orientation.z, candidate.orientation.w)) {
+            gaze_pose_out = candidate;
+            have_gaze_out = true;
+            last_valid_gaze_pose_ = candidate;
+            last_valid_gaze_time_ = display_time;
+            has_last_valid_gaze_ = true;
+            gaze_ok_count_++;
+            if (!logged_gaze_) {
+                logged_gaze_ = true;
+                CLOG("eye tracking: first gaze sample rot(%.3f,%.3f,%.3f,%.3f)",
+                     gaze_pose_out.orientation.x, gaze_pose_out.orientation.y,
+                     gaze_pose_out.orientation.z, gaze_pose_out.orientation.w);
+            }
+        } else {
+            gaze_reject_count_++;
         }
     }
+
+    if (!have_gaze_out && enable_gaze_blink_hold_ && has_last_valid_gaze_ &&
+        display_time >= last_valid_gaze_time_ &&
+        (display_time - last_valid_gaze_time_) <= kBlinkHoldNs) {
+        gaze_pose_out = last_valid_gaze_pose_;
+        have_gaze_out = true;
+        gaze_hold_count_++;
+    } else if (!have_gaze_out) {
+        gaze_miss_count_++;
+    }
+
+    if (enable_gaze_blink_hold_ && display_time > 0) {
+        if (gaze_diag_last_log_time_ == 0) {
+            gaze_diag_last_log_time_ = display_time;
+        } else if (display_time - gaze_diag_last_log_time_ >= kDiagIntervalNs) {
+            gaze_diag_last_log_time_ = display_time;
+            CLOG("eye tracking (ext): ok=%llu hold=%llu reject=%llu miss=%llu last_flags=0x%llx",
+                 (unsigned long long)gaze_ok_count_,
+                 (unsigned long long)gaze_hold_count_,
+                 (unsigned long long)gaze_reject_count_,
+                 (unsigned long long)gaze_miss_count_,
+                 (unsigned long long)gaze_last_flags_);
+        }
+    }
+
     return have_gaze_out;
 }
 
@@ -475,16 +561,30 @@ void XrInputManager::Shutdown() {
     }
     if (action_set_ != XR_NULL_HANDLE) { xrDestroyActionSet(action_set_); action_set_ = XR_NULL_HANDLE; }
     pose_action_ = aim_action_ = select_action_ = primary_action_ = secondary_action_ =
+        primary_touch_action_ = secondary_touch_action_ =
         menu_action_ = system_action_ = thumbstick_click_action_ = thumbstick_touch_action_ =
         trigger_touch_action_ = trigger_action_ = squeeze_action_ = thumbstick_action_ =
         haptic_action_ = frame_right_x_action_ = frame_right_y_action_ =
+        frame_right_x_touch_action_ = frame_right_y_touch_action_ =
         frame_right_menu_action_ = frame_bumper_action_ = frame_dpad_up_action_ =
         frame_dpad_down_action_ = frame_dpad_left_action_ = frame_dpad_right_action_ =
+        frame_dpad_up_touch_action_ = frame_dpad_down_touch_action_ =
+        frame_dpad_left_touch_action_ = frame_dpad_right_touch_action_ =
         XR_NULL_HANDLE;
     actions_attached_ = false;
     logged_sync_ = false;
     logged_hands_ = false;
     logged_gaze_ = false;
+    enable_gaze_blink_hold_ = false;
+    has_last_valid_gaze_ = false;
+    last_valid_gaze_pose_ = {};
+    last_valid_gaze_time_ = 0;
+    gaze_ok_count_ = 0;
+    gaze_hold_count_ = 0;
+    gaze_reject_count_ = 0;
+    gaze_miss_count_ = 0;
+    gaze_last_flags_ = 0;
+    gaze_diag_last_log_time_ = 0;
     instance_ = XR_NULL_HANDLE;
     session_ = XR_NULL_HANDLE;
 }

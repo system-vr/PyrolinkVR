@@ -123,10 +123,13 @@ jobs:
         run: |
           # The installer defaults to the 'test' channel; a public release must
           # not ship that self-identification.
-          ./scripts/build-installer.ps1 -Channel release
+          ./scripts/build-installer.ps1 -Channel release -RequireAdb
+          if (-not (Test-Path 'dist/installer-payload/tools/adb.exe')) {
+            throw 'Expected bundled tools/adb.exe in Windows installer payload.'
+          }
           # Rebuild the payload so the portable zip stages its own window-mode
           # / portable-channel settings instead of reusing the installer's.
-          ./scripts/build-portable.ps1
+          ./scripts/build-portable.ps1 -RequireAdb
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -144,7 +147,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install native codec & Linux packaging dependencies
-        run: bash scripts/ci-apt-install.sh cmake ninja-build g++ libx11-dev libxext-dev libpipewire-0.3-dev dpkg-dev
+        run: bash scripts/ci-apt-install.sh cmake ninja-build g++ libx11-dev libxext-dev libpipewire-0.3-dev dpkg-dev curl unzip
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
@@ -165,6 +168,8 @@ jobs:
         # recorded as mode 100644 and cannot be executed directly (exit 126). The
         # scripts locate themselves via BASH_SOURCE, so the working directory is
         # irrelevant.
+        env:
+          PYROLINKVR_REQUIRE_ADB: "1"
         run: |
           bash scripts/build-deb.sh --skip-driver
           bash scripts/build-linux-installer.sh --skip-codec --skip-driver

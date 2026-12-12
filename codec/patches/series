@@ -6,7 +6,7 @@
 build/linux-soname.patch
 
 # 2. Bitstream wire format (isolated for bitstream-version auditing)
-bitstream/cdf53-v2.patch
+bitstream/wavelet-profile.patch
 
 # 3. C-API lifecycle & diagnostics
 c-api/contexts-and-diagnostics.patch

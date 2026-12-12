@@ -123,14 +123,29 @@ size_t EncodePoseFrame(const HeadSample& sample, const ControllerSample* left,
 // The sender is POSIX-only: it runs on the headset. The serialiser above is compiled on the
 // host too, so the conformance harness tests the exact bytes the device produces.
 #ifndef _WIN32
-void TrackingUplink::Init(int sock, const sockaddr_in& peer, const SessionKeys& keys) {
+void TrackingUplink::Init(int sock, const sockaddr_in& peer, const SessionKeys& keys, FramedTcpSocket* tcp) {
     std::lock_guard<std::mutex> lock(peer_mutex_);
     sock_ = sock;
+    tcp_ = tcp;
     peer_ = peer;
     keys_ = &keys;
     sequence_ = 0;
     sent_ = 0;
     failed_ = 0;
+}
+
+bool TrackingUplink::SendWireDatagram(const uint8_t* datagram, size_t wire_len) {
+    if (tcp_ != nullptr) {
+        return tcp_->SendDatagram(datagram, wire_len);
+    }
+    sockaddr_in peer_copy{};
+    {
+        std::lock_guard<std::mutex> lock(peer_mutex_);
+        peer_copy = peer_;
+    }
+    const ssize_t n = sendto(sock_, datagram, wire_len, MSG_DONTWAIT,
+                             (const sockaddr*)&peer_copy, sizeof(peer_copy));
+    return n == (ssize_t)wire_len;
 }
 
 void TrackingUplink::UpdatePeerAddress(const sockaddr_in& peer) {
@@ -141,7 +156,7 @@ void TrackingUplink::UpdatePeerAddress(const sockaddr_in& peer) {
 
 bool TrackingUplink::Send(const HeadSample& sample, const ControllerSample* left,
                           const ControllerSample* right, const GazeSample* gaze) {
-    if (sock_ < 0 || keys_ == nullptr || !sample.valid) return false;
+    if ((sock_ < 0 && tcp_ == nullptr) || keys_ == nullptr || !sample.valid) return false;
 
     // Head + two controllers must still fit one datagram: the uplink is unfragmented and
     // latest-wins, so a sample that needs splitting would be dropped rather than delivered.
@@ -179,18 +194,11 @@ bool TrackingUplink::Send(const HeadSample& sample, const ControllerSample* left
         // that poses are not reaching the PC, and without errno the cause is invisible. A
         // ENOBUFS/EAGAIN burst means this socket is starved of send buffer, which is a different
         // fault from the PC rejecting them.
-    sockaddr_in peer_copy{};
-    {
-        std::lock_guard<std::mutex> lock(peer_mutex_);
-        peer_copy = peer_;
-    }
-    const ssize_t n = sendto(sock_, datagram, wire_len, MSG_DONTWAIT,
-                             (const sockaddr*)&peer_copy, sizeof(peer_copy));
-    if (n != (ssize_t)wire_len) {
+    if (!SendWireDatagram(datagram, wire_len)) {
             last_errno_ = errno;
             if (failed_ < 3 || (failed_ % 500) == 0) {
-                CLOG("tracking: sendto failed (%zd of %zu bytes): %s (errno %d); %llu failed so far",
-                     n, wire_len, std::strerror(errno), errno, (unsigned long long)failed_);
+                CLOG("tracking: send failed (%zu bytes): %s (errno %d); %llu failed so far",
+                     wire_len, std::strerror(errno), errno, (unsigned long long)failed_);
             }
         failed_++;
         return false;
@@ -200,7 +208,7 @@ bool TrackingUplink::Send(const HeadSample& sample, const ControllerSample* left
 }
 
 bool TrackingUplink::SendFaceEye(const FaceEyeSample& sample) {
-    if (sock_ < 0 || keys_ == nullptr || !sample.AnyValid()) return false;
+    if ((sock_ < 0 && tcp_ == nullptr) || keys_ == nullptr || !sample.AnyValid()) return false;
     uint8_t payload[kFaceEyeWireSize];
     const size_t payload_len = EncodeFaceEyePacket(sample, payload, sizeof(payload));
     if (payload_len == 0) return false;
@@ -220,14 +228,7 @@ bool TrackingUplink::SendFaceEye(const FaceEyeSample& sample) {
     ProtectDatagram(*keys_, header, payload, payload_len, datagram + kDatagramHeaderSize);
     const size_t wire_len = kDatagramHeaderSize + payload_len + kTagSize;
 
-    sockaddr_in peer_copy{};
-    {
-        std::lock_guard<std::mutex> lock(peer_mutex_);
-        peer_copy = peer_;
-    }
-    const ssize_t n = sendto(sock_, datagram, wire_len, MSG_DONTWAIT,
-                             (const sockaddr*)&peer_copy, sizeof(peer_copy));
-    if (n != (ssize_t)wire_len) {
+    if (!SendWireDatagram(datagram, wire_len)) {
         failed_++;
         return false;
     }
@@ -241,7 +242,7 @@ bool TrackingUplink::SendWithFaceEye(const HeadSample& sample, const ControllerS
     if (!face_eye || !face_eye->AnyValid()) {
         return Send(sample, left, right, gaze);
     }
-    if (sock_ < 0 || keys_ == nullptr || !sample.valid) return false;
+    if ((sock_ < 0 && tcp_ == nullptr) || keys_ == nullptr || !sample.valid) return false;
 
     uint8_t pose_buf[900];
     const size_t pose_len = EncodePoseFrame(sample, left, right, pose_buf, sizeof(pose_buf), gaze);
@@ -283,14 +284,35 @@ bool TrackingUplink::SendWithFaceEye(const HeadSample& sample, const ControllerS
     ProtectDatagram(*keys_, header, payload, total_len, datagram + kDatagramHeaderSize);
     const size_t wire_len = kDatagramHeaderSize + total_len + kTagSize;
 
-    sockaddr_in peer_copy{};
-    {
-        std::lock_guard<std::mutex> lock(peer_mutex_);
-        peer_copy = peer_;
+    if (!SendWireDatagram(datagram, wire_len)) {
+        failed_++;
+        return false;
     }
-    const ssize_t n = sendto(sock_, datagram, wire_len, MSG_DONTWAIT,
-                             (const sockaddr*)&peer_copy, sizeof(peer_copy));
-    if (n != (ssize_t)wire_len) {
+    sent_++;
+    return true;
+}
+
+bool TrackingUplink::SendHandTracking(const HandTrackingPacket& pkt) {
+    if ((sock_ < 0 && tcp_ == nullptr) || keys_ == nullptr) return false;
+    static_assert(sizeof(HandTrackingPacket) <= kSafePayloadSize, "HandTrackingPacket must fit kSafePayloadSize");
+
+    DatagramHeader header;
+    header.version = kProtocolVersion;
+    header.channel = Channel::Tracking;
+    header.session_id = kSessionId;
+    header.sequence = sequence_++;
+    header.frame_index = pkt.sequence;
+    header.fragment_index = 0;
+    header.fragment_count = 1;
+    header.view_index = 0;
+
+    uint8_t datagram[kDatagramHeaderSize + kHandTrackingWireSize + kTagSize];
+    header.WriteTo(datagram);
+    ProtectDatagram(*keys_, header, reinterpret_cast<const uint8_t*>(&pkt), kHandTrackingWireSize,
+                    datagram + kDatagramHeaderSize);
+    const size_t wire_len = kDatagramHeaderSize + kHandTrackingWireSize + kTagSize;
+
+    if (!SendWireDatagram(datagram, wire_len)) {
         failed_++;
         return false;
     }

@@ -7,6 +7,16 @@ using PyrolinkVR.Video;
 namespace PyrolinkVR.Encode;
 
 /// <summary>
+/// Controls headset-to-PCVR hand and finger tracking passthrough.
+/// </summary>
+public enum HandTrackingMode
+{
+    Off = 0,
+    ControllerFingers = 1,
+    HandsAndControllers = 2,
+}
+
+/// <summary>
 /// Serializable headset UI and encoding configuration stored in distributed default and
 /// user-overridable custom JSON profile files.
 /// </summary>
@@ -29,6 +39,21 @@ public sealed record HeadsetProfileSettings
     public double VerticalFocusSection { get; init; } = 0.35;
     public string? AudioOutputDeviceId { get; init; }
     public string? MicTargetDeviceId { get; init; }
+
+    /// <summary>
+    /// Controller haptics strength multiplier in percent (0 = Off, 100 = 1.0x default, 200 = 2.0x boost).
+    /// </summary>
+    public int HapticsStrengthPercent { get; init; } = 100;
+
+    /// <summary>
+    /// Opt-in headset hand &amp; finger tracking passthrough mode (default: Off).
+    /// </summary>
+    public HandTrackingMode HandTrackingMode { get; init; } = HandTrackingMode.Off;
+
+    public static HandTrackingMode SanitizeHandTrackingMode(HandTrackingMode mode) =>
+        mode is HandTrackingMode.Off or HandTrackingMode.ControllerFingers or HandTrackingMode.HandsAndControllers
+            ? mode
+            : HandTrackingMode.Off;
 
     /// <summary>
     /// Whether a headset that asks to pair is accepted without asking the user.
@@ -74,7 +99,9 @@ public sealed record HeadsetProfileSettings
             ClientLumaSharpen: ClientLumaSharpen,
             MotionBitrateScaling: MotionBitrateScaling,
             DynamicPeripheralScale: DynamicPeripheralScale,
-            SmoothJitterBuffer: SmoothJitterBuffer);
+            SmoothJitterBuffer: SmoothJitterBuffer,
+            HapticsStrengthPercent: Math.Clamp(HapticsStrengthPercent, 0, 200),
+            HandTrackingMode: SanitizeHandTrackingMode(HandTrackingMode));
     }
 
     public bool ValueEquals(HeadsetProfileSettings other) =>
@@ -95,6 +122,8 @@ public sealed record HeadsetProfileSettings
         Math.Abs(VerticalFocusSection - other.VerticalFocusSection) < 1e-4 &&
         string.Equals(AudioOutputDeviceId, other.AudioOutputDeviceId, StringComparison.Ordinal) &&
         string.Equals(MicTargetDeviceId, other.MicTargetDeviceId, StringComparison.Ordinal) &&
+        Math.Clamp(HapticsStrengthPercent, 0, 200) == Math.Clamp(other.HapticsStrengthPercent, 0, 200) &&
+        SanitizeHandTrackingMode(HandTrackingMode) == SanitizeHandTrackingMode(other.HandTrackingMode) &&
         AutoApprovePairing == other.AutoApprovePairing;
 }
 

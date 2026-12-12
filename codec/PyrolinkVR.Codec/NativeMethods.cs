@@ -10,8 +10,8 @@ namespace PyrolinkVR.Codec;
 /// finds <c>libpyrowave-shared-0.dll</c> next to a host executable. Building the
 /// codec is <c>scripts\build-codec.ps1</c>.
 ///
-/// Only the CPU staging path is bound here; that is enough to prove the ABI, the rate
-/// control and the colour conversion end to end without a live Vulkan host surface.
+/// Both the CPU staging path and the GPU-resident, scaled, and batched multi-view encode
+/// paths are bound here.
 ///
 /// Every entry point returns <see cref="PyrowaveResult"/> as a bare <c>int</c>;
 /// negative values are errors.
@@ -24,36 +24,36 @@ internal static unsafe partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int CreateDefaultDevice(out nint device);
 
-        /// <summary>
-        /// Creates a codec device with a caller-specified compute-queue priority.
-        /// </summary>
-        /// <remarks>
-        /// The GPU path needs this rather than <c>create_default_device</c>: it is the only
-        /// entry point that lets us ask for a compute queue we can also submit our own
-        /// upload work to, and the harness proved a hand-rolled Vulkan device makes
-        /// <c>pyrowave_encoder_create</c> fail even on the CPU path. The codec must build
-        /// the device; we only borrow its handles.
-        /// </remarks>
-        [LibraryImport(LibraryName, EntryPoint = "pyrowave_create_device_by_compat2")]
-        [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-        internal static partial int CreateDeviceByCompat2(
-            uint vendorId, uint deviceId, nint deviceUuid, nint driverUuid, nint deviceLuid, int globalPriority, out nint device);
+    /// <summary>
+    /// Creates a codec device with a caller-specified compute-queue priority.
+    /// </summary>
+    /// <remarks>
+    /// The GPU path needs this rather than <c>create_default_device</c>: it is the only
+    /// entry point that lets us ask for a compute queue we can also submit our own
+    /// upload work to, and the harness proved a hand-rolled Vulkan device makes
+    /// <c>pyrowave_encoder_create</c> fail even on the CPU path. The codec must build
+    /// the device; we only borrow its handles.
+    /// </remarks>
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_create_device_by_compat2")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int CreateDeviceByCompat2(
+        uint vendorId, uint deviceId, nint deviceUuid, nint driverUuid, nint deviceLuid, int globalPriority, out nint device);
 
-        /// <summary>
-        /// Retrieves the VkInstance/VkPhysicalDevice/VkDevice the codec created, so we can
-        /// allocate images on the same device it encodes with.
-        /// </summary>
-        [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_get_vk_device_handles")]
-        [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-        internal static partial void DeviceGetVkDeviceHandles(nint device, out nint vkInstance, out nint vkPhysicalDevice, out nint vkDevice);
+    /// <summary>
+    /// Retrieves the VkInstance/VkPhysicalDevice/VkDevice the codec created, so we can
+    /// allocate images on the same device it encodes with.
+    /// </summary>
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_get_vk_device_handles")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void DeviceGetVkDeviceHandles(nint device, out nint vkInstance, out nint vkPhysicalDevice, out nint vkDevice);
 
-        [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_set_queue_type")]
-        [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-        internal static partial int DeviceSetQueueType(nint device, uint queueFlags);
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_set_queue_type")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int DeviceSetQueueType(nint device, uint queueFlags);
 
-        [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_get_global_priority")]
-        [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-        internal static partial int DeviceGetGlobalPriority(nint device);
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_get_global_priority")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial int DeviceGetGlobalPriority(nint device);
 
     [LibraryImport(LibraryName, EntryPoint = "pyrowave_device_destroy")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
@@ -151,9 +151,9 @@ internal static unsafe partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int DecoderDecodeCpuBufferSynchronous(nint decoder, in NativeCpuBuffer buffers);
 
-    [LibraryImport(LibraryName, EntryPoint = "pyrowave_decoder_set_cdf53v2")]
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_decoder_set_wavelet_profile")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
-    internal static partial int DecoderSetCdf53V2(nint decoder, int mode);
+    internal static partial int DecoderSetWaveletProfile(nint decoder, int mode);
 
     [UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)]
     internal delegate void MessageCallback(nint userdata, nint message);

@@ -254,12 +254,47 @@ begin
   end;
 end;
 
+{ Stops the bundled adb.exe background daemon if present under the install tools directory
+  so Inno Setup can overwrite or delete adb.exe, AdbWinApi.dll, and AdbWinUsbApi.dll during
+  upgrades and uninstalls without hitting DeleteFile error 5 (Access is denied). }
+procedure StopBundledAdb;
+var
+  AdbPath: String;
+  SafePath: String;
+  ResultCode: Integer;
+  PsCmd: String;
+begin
+  AdbPath := ExpandConstant('{app}\tools\adb.exe');
+  if not FileExists(AdbPath) then
+    Exit;
+
+  { Graceful shutdown of the adb daemon first. }
+  Exec(AdbPath, 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+
+  { Force-stop only any remaining adb.exe process launched from this install directory
+    (leaves any separate Android SDK / developer adb.exe untouched). }
+  SafePath := AdbPath;
+  StringChangeEx(SafePath, '''', '''''', True);
+  PsCmd := '-NoProfile -ExecutionPolicy Bypass -Command "' +
+    '$p = ''' + SafePath + '''; ' +
+    'Get-Process adb -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Path -and [string]::Equals($_.Path, $p, [System.StringComparison]::OrdinalIgnoreCase) } | ' +
+    'Stop-Process -Force -ErrorAction SilentlyContinue"';
+  Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if not StopRunningStreamer then
+  begin
     Result := 'PyrolinkVR is still running and could not be closed. Quit it from the tray ' +
               'and run this installer again.';
+    Exit;
+  end;
+  StopBundledAdb;
 end;
 
 { ---------------------------------------------------------------------------------------
@@ -341,6 +376,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     StopRunningStreamer;
+    StopBundledAdb;
     RemoveAutostartEntry;
   end;
 

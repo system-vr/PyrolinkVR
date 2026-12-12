@@ -268,13 +268,21 @@ public sealed class GpuCanvas : IDisposable
         _plane.UpdateInPlace(pixels, reorderBgra: bgra);
     }
 
-    internal NativeImageView LumaView => _plane.View(swizzle: Vulkan.VK_COMPONENT_SWIZZLE_IDENTITY);
+    internal NativeImageView LumaView
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return _plane.View(swizzle: Vulkan.VK_COMPONENT_SWIZZLE_IDENTITY);
+        }
+    }
 
     /// <summary>The RGB surface view the scaled encode path samples.</summary>
     internal NativeImageView RgbView
     {
         get
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (!IsRgb)
                 throw new InvalidOperationException("This canvas carries NV12 planes, not an RGB surface. Use UploadRgb.");
             return _plane.TextureView();
@@ -289,6 +297,7 @@ public sealed class GpuCanvas : IDisposable
 
     internal NativeImageView ChromaView(bool swizzleR)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (_chroma is null)
             throw new InvalidOperationException("This canvas carries an RGB surface, not NV12 chroma planes.");
         return _chroma.View(swizzle: swizzleR ? Vulkan.VK_COMPONENT_SWIZZLE_R : Vulkan.VK_COMPONENT_SWIZZLE_G);

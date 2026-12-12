@@ -360,7 +360,7 @@ int run_decode_probe(int width, int height, int frames, int mbps, int skip, int 
     const bool use_cdf53 = (decode_mode == 1 || decode_mode == 2);
     const pyrowave_wavelet wavelet = use_cdf53 ? PYROWAVE_WAVELET_CDF53 : PYROWAVE_WAVELET_CDF97;
     const bool fragment = use_cdf53 ? false : pyrowave_decoder_device_prefers_fragment_path(device.codec);
-    emit("wavelet %s, fragment path: %s, cdf53v2: %d",
+    emit("wavelet %s, fragment path: %s, wavelet profile mode: %d",
          use_cdf53 ? "cdf53" : "cdf97", fragment ? "yes" : "no", decode_mode == 1 ? 1 : 0);
 
     pyrowave_encoder_create_info enc_info = {};
@@ -477,8 +477,8 @@ int run_decode_probe(int width, int height, int frames, int mbps, int skip, int 
     pyrowave_decoder decoder = nullptr;
     if (pyrowave_decoder_create(&dec_info, &decoder) != PYROWAVE_SUCCESS)
     { emit("decoder create FAILED"); return 1; }
-    if (decode_mode == 1 && pyrowave_decoder_set_cdf53v2(decoder, 1) != PYROWAVE_SUCCESS)
-    { emit("pyrowave_decoder_set_cdf53v2(1) FAILED"); return 1; }
+    if (decode_mode == 1 && pyrowave_decoder_set_wavelet_profile(decoder, 1) != PYROWAVE_SUCCESS)
+    { emit("pyrowave_decoder_set_wavelet_profile(1) FAILED"); return 1; }
 
     // YUV420p is three single-channel planes. Storage is for the compute path; attachment
     // for the fragment path, which writes colour rather than shader storage.
@@ -771,8 +771,8 @@ int run_quad_decode_probe(int frames, int total_mbps, int borrowed_cmd, int focu
         di.fragment_path = false;
         di.wavelet = PYROWAVE_WAVELET_CDF53;
         if (pyrowave_decoder_create(&di, &decoders[v]) != PYROWAVE_SUCCESS) { emit("dec %d fail", v); return 1; }
-        if (cdf_mode > 0 && pyrowave_decoder_set_cdf53v2(decoders[v], cdf_mode) != PYROWAVE_SUCCESS) {
-            emit("set_cdf53v2(%d) fail", cdf_mode); return 1;
+        if (cdf_mode > 0 && pyrowave_decoder_set_wavelet_profile(decoders[v], cdf_mode) != PYROWAVE_SUCCESS) {
+            emit("set_wavelet_profile(%d) fail", cdf_mode); return 1;
         }
 
         budgets[v] = (uint32_t)((double)total_mbps * shares[v] * 1e6 / 8.0 / 80.0);
@@ -979,12 +979,12 @@ int run_quad_decode_probe(int frames, int total_mbps, int borrowed_cmd, int focu
 // neutral mid-grey (Y ~= 128) while detail edges in those bands survive: the Level-4 LL
 // contribution is lost, so only the high-frequency bands remain. It shows up only on the
 // compute path with payloads read through texel buffers, which is why
-// Foveated_streaming_cdf53_v2_no_grey_bars passes on a desktop GPU and proves nothing about the
+// Foveated_streaming_wavelet_profile_no_grey_bars passes on a desktop GPU and proves nothing about the
 // device. This probe runs the whole codec locally on the headset: encode a frame whose luma
-// is a different flat level in each 512-row band, decode it with CDF 5/3 Decoder V2, and
+// is a different flat level in each 512-row band, decode it with the CDF 5/3 wavelet-profile path, and
 // compare every band. A dropped LL shows as a band far from its wanted level.
 //
-// packed_mode: 0 = plain CDF 5/3, 1 = Decoder V2 planar R8, 2 = Decoder V2 R8 luma + dual RG8 chroma.
+// packed_mode: 0 = plain CDF 5/3, 1 = wavelet-profile planar R8, 2 = wavelet-profile R8 luma + dual RG8 chroma.
 int run_band_probe(int width, int height, uint32_t mbps, int packed_mode)
 {
     width &= ~1;
@@ -1000,7 +1000,7 @@ int run_band_probe(int width, int height, uint32_t mbps, int packed_mode)
     }
 
     emit("=== banded decode on device (grey-bar regression) ===");
-    emit("canvas %dx%d, 512-row bands, cdf53v2 mode %d, %u Mbps", width, height, packed_mode, mbps);
+    emit("canvas %dx%d, 512-row bands, wavelet profile mode %d, %u Mbps", width, height, packed_mode, mbps);
 
     Device device = open_device();
     if (!device.ok) return 3;
@@ -1075,9 +1075,9 @@ int run_band_probe(int width, int height, uint32_t mbps, int packed_mode)
     if (pyrowave_decoder_create(&dec_info, &decoder) != PYROWAVE_SUCCESS)
     { emit("decoder create FAILED"); return 1; }
     if (!cdf97_frag && packed_mode > 0 &&
-        pyrowave_decoder_set_cdf53v2(decoder, packed_mode) != PYROWAVE_SUCCESS)
-    { emit("set_cdf53v2(%d) FAILED (compute path required)", packed_mode); return 1; }
-    emit("wavelet %s, cdf53v2 mode %d", cdf97_frag ? "cdf97-fragment" : "cdf53-compute", packed_mode);
+        pyrowave_decoder_set_wavelet_profile(decoder, packed_mode) != PYROWAVE_SUCCESS)
+    { emit("set_wavelet_profile(%d) FAILED (compute path required)", packed_mode); return 1; }
+    emit("wavelet %s, wavelet profile mode %d", cdf97_frag ? "cdf97-fragment" : "cdf53-compute", packed_mode);
 
     pyrowave_decoder_clear(decoder);
     for (size_t i = 0; i < out_packets; i++)

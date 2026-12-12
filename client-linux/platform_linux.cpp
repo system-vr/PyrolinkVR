@@ -1,9 +1,18 @@
 #include "platform_linux.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <dirent.h>
 #include <fstream>
+#include <linux/wireless.h>
+#include <sstream>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace pyrolinkvr {
 namespace linux_platform {
@@ -110,6 +119,117 @@ std::string ReadDeviceModel() {
     if (!model.empty()) return model;
     model = ReadFirstLine("/sys/devices/virtual/dmi/id/product_name");
     return model.empty() ? std::string("Linux VR Headset") : model;
+}
+
+namespace {
+
+bool ContainsCI(const std::string& hay, const char* needle) {
+    const size_t nlen = std::strlen(needle);
+    if (nlen == 0 || hay.size() < nlen) return false;
+    auto it = std::search(hay.begin(), hay.end(), needle, needle + nlen,
+                          [](unsigned char a, unsigned char b) {
+                              return std::tolower(a) == std::tolower(b);
+                          });
+    return it != hay.end();
+}
+
+} // namespace
+
+ControllerBatteries ReadControllerBatteries() {
+    ControllerBatteries out;
+    DIR* dir = ::opendir("/sys/class/power_supply");
+    if (!dir) return out;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        const std::string name(ent->d_name);
+        const std::string base = "/sys/class/power_supply/" + name;
+        if (ReadFirstLine(base + "/type") != "Battery") continue;
+        // Skip the main headset battery (scope == System or empty)
+        const std::string scope = ReadFirstLine(base + "/scope");
+        if (scope != "Device" && !ContainsCI(name, "hid") && !ContainsCI(name, "controller") &&
+            !ContainsCI(name, "left") && !ContainsCI(name, "right")) {
+            continue;
+        }
+        const std::string cap = ReadFirstLine(base + "/capacity");
+        if (cap.empty()) continue;
+        BatteryInfo bi;
+        try {
+            bi.percent = std::stoi(cap);
+            bi.valid = (bi.percent >= 0 && bi.percent <= 100);
+            const std::string st = ReadFirstLine(base + "/status");
+            bi.charging = (st == "Charging" || st == "Full");
+        } catch (...) {
+            continue;
+        }
+        if (!bi.valid) continue;
+
+        const std::string model = ReadFirstLine(base + "/model_name");
+        const std::string id = name + " " + model;
+        if (ContainsCI(id, "left") || (!out.left.valid && !ContainsCI(id, "right"))) {
+            out.left = bi;
+        } else if (ContainsCI(id, "right") || !out.right.valid) {
+            out.right = bi;
+        }
+    }
+    ::closedir(dir);
+    return out;
+}
+
+WifiStats ReadWifiStats() {
+    WifiStats out;
+    std::ifstream f("/proc/net/wireless");
+    if (!f.is_open()) return out;
+
+    std::string line;
+    // Skip two header lines
+    std::getline(f, line);
+    std::getline(f, line);
+
+    std::string iface;
+    int rssi = 0;
+    while (std::getline(f, line)) {
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string cand = line.substr(0, colon);
+        while (!cand.empty() && std::isspace(static_cast<unsigned char>(cand.front()))) cand.erase(cand.begin());
+        while (!cand.empty() && std::isspace(static_cast<unsigned char>(cand.back()))) cand.pop_back();
+        if (cand.empty()) continue;
+
+        std::istringstream iss(line.substr(colon + 1));
+        int status = 0;
+        double link_q = 0.0, level = 0.0;
+        if (!(iss >> status >> link_q >> level)) continue;
+        iface = cand;
+        // Drivers report dBm directly (negative) or 0..255 offset by -256
+        rssi = (level <= 0.0) ? static_cast<int>(std::lround(level))
+                              : (level > 100.0 ? static_cast<int>(std::lround(level)) - 256 : 0);
+        break;
+    }
+    if (iface.empty()) return out;
+
+    out.valid = true;
+    out.rssi_dbm = rssi;
+
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd >= 0) {
+        struct iwreq req{};
+        std::strncpy(req.ifr_name, iface.c_str(), IFNAMSIZ - 1);
+        if (::ioctl(fd, SIOCGIWRATE, &req) == 0 && req.u.bitrate.value > 0) {
+            out.link_mbps = req.u.bitrate.value / 1000000;
+            out.rx_mbps = out.link_mbps;
+            out.tx_mbps = out.link_mbps;
+        }
+        std::memset(&req, 0, sizeof(req));
+        std::strncpy(req.ifr_name, iface.c_str(), IFNAMSIZ - 1);
+        if (::ioctl(fd, SIOCGIWFREQ, &req) == 0) {
+            const double hz = static_cast<double>(req.u.freq.m) * std::pow(10.0, req.u.freq.e);
+            if (hz > 1e8) {
+                out.freq_mhz = static_cast<int>(std::lround(hz / 1e6));
+            }
+        }
+        ::close(fd);
+    }
+    return out;
 }
 
 } // namespace linux_platform

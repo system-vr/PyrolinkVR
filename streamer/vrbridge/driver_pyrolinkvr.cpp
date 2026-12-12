@@ -177,6 +177,11 @@ public:
                 }
             }
         }
+        for (int hand = 0; hand < 2; ++hand) {
+            if (controllers_[hand] != nullptr) {
+                controllers_[hand]->FlushPendingSkeleton();
+            }
+        }
         VREvent_t ev{};
         while (VRServerDriverHost()->PollNextEvent(&ev, sizeof(ev))) {
             if (ev.eventType != VREvent_Input_HapticVibration) continue;

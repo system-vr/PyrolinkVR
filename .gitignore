@@ -73,3 +73,4 @@ client-android/native/shaders/*.spv
 # Local Steam Frame / CMake build staging & release archives
 /build/
 overlay/build/
+.cache/

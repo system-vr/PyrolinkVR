@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <array>
+#include <mutex>
 #include <vector>
 #include <string>
 
@@ -292,6 +293,34 @@ private:
     bool initialized_ = false;
     uint64_t max_seq_ = 0;
     uint64_t bitmap_ = 0;
+};
+
+// ---- Length-prefixed TCP datagram framing (direct USB 3 via adb reverse) ----
+
+class FramedTcpSocket {
+public:
+    static constexpr size_t kMaxFrameSize = 65507;
+
+    ~FramedTcpSocket() { Close(); }
+
+    bool Connect(const char* ip, uint16_t port, int timeout_ms = 2000);
+    void Close();
+    bool IsOpen() const { return fd_ >= 0; }
+    int NativeFd() const { return fd_; }
+
+    // Sends [uint16_le len][data] in a single syscall where supported. Thread-safe via send_mu_.
+    bool SendDatagram(const uint8_t* data, size_t len);
+
+    // Waits up to timeout_ms for one complete framed datagram.
+    // Returns > 0 (bytes read), 0 (timeout), or -1 (closed/error).
+    int RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_ms);
+
+private:
+    bool ReadExact(uint8_t* dst, size_t len, int timeout_ms);
+    bool WriteAll(const uint8_t* src, size_t len);
+
+    int fd_ = -1;
+    std::mutex send_mu_;
 };
 
 } // namespace pyrolinkvr

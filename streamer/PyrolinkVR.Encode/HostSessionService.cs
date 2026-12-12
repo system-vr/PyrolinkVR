@@ -571,6 +571,7 @@ public sealed class HostSessionService : IDisposable
         long LastPromptTicks);
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, PendingIdn1Request> _pendingIdn1Requests = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<IPAddress, DateTimeOffset> _authorizedSpeedTestPeers = new();
     private static readonly TimeSpan Idn1PromptCooldown = TimeSpan.FromSeconds(10);
     private PairingStore? _activePairingStore;
 
@@ -609,6 +610,7 @@ public sealed class HostSessionService : IDisposable
         {
             var pairingStore = new PairingStore(Path.Combine(stateDir, "approved_devices.json"));
             _activePairingStore = pairingStore;
+            using var adbReverse = new AdbReverseManager(config.HandshakePort, EmitLog);
             using var discovery = DiscoveryResponder.TryStart(
                 pairingStore: pairingStore,
                 autoApproveNewDevices: config.AutoApprovePairing);
@@ -639,6 +641,27 @@ public sealed class HostSessionService : IDisposable
 
                 using var handshake = BringUpHandshakeHost.Create(config.BindAddress, config.HandshakePort);
                 handshake.SetSpeedTestLogger(EmitLog);
+                handshake.SetSpeedTestAuthorization(
+                    ip =>
+                    {
+                        var normalized = ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+                        if (_authorizedSpeedTestPeers.TryGetValue(normalized, out var expiresAt)
+                            && expiresAt > DateTimeOffset.UtcNow)
+                        {
+                            return true;
+                        }
+                        if (BringUpHandshakeHost.IsPrivateOrLinkLocalLan(normalized)
+                            && (config.AutoApprovePairing || pairingStore.ListApproved().Count > 0))
+                        {
+                            return true;
+                        }
+                        return false;
+                    },
+                    ip =>
+                    {
+                        var normalized = ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+                        _authorizedSpeedTestPeers[normalized] = DateTimeOffset.UtcNow.AddHours(24);
+                    });
                 EmitLog($"  handshake   UDP {handshake.Port}");
                 foreach (var address in LocalAddresses())
                     EmitLog($"  connect     UDP {address}:{handshake.Port}");
@@ -730,6 +753,19 @@ public sealed class HostSessionService : IDisposable
                     var regResult = SteamVrEnvironment.EnsureDriverRegistered();
                     if (!string.IsNullOrWhiteSpace(regResult.Note))
                         EmitLog($"  {regResult.Note}");
+
+                    var oxrLayers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
+                    if (oxrLayers.Count > 0)
+                    {
+                        EmitLog($"  openxr      {oxrLayers.Count} enabled implicit API layer(s):");
+                        foreach (var layer in oxrLayers)
+                        {
+                            var flag = layer.IsKnownConflict
+                                ? " [WARN: may conflict with DX12/foveated VR titles]"
+                                : "";
+                            EmitLog($"  openxr        [{layer.Scope}] {Path.GetFileName(layer.ManifestPath)}{flag}");
+                        }
+                    }
 
                     var vrProbe = ScreenCaptureFactory.TryCreateVr(out var vrProbeReason);
                     // Ask to restart SteamVR whenever headset optics, device profile, or render resolution/Hz changed.
@@ -875,11 +911,14 @@ public sealed class HostSessionService : IDisposable
                     var videoPayloadSize = handshake.LastClientSupportsMaxPayload
                         ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
+                    var usbTcp = handshake.TakeUsbTcpChannel();
                     var clientSupportsSkipFrames = clientDevice?.SupportsSkipFrames == true;
-                    EmitLog($"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}");
+                    EmitLog(usbTcp is not null
+                        ? $"  transport   Direct USB 3 (framed TCP, FEC off, skip-frame {(clientSupportsSkipFrames ? "on" : "off")})"
+                        : $"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}");
                     streamer = BringUpStreamer.Create(
                         options, client, clientKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
-                        out var note, handedDesktop, videoPayloadSize, clientSupportsSkipFrames);
+                        out var note, handedDesktop, videoPayloadSize, clientSupportsSkipFrames, usbTcp);
                     if (note is not null) EmitLog($"  note        {note}");
                 }
                 catch
@@ -1134,15 +1173,20 @@ public sealed class HostSessionService : IDisposable
         Task? vrMonitorTask = null;
         if (options.Source == FrameSource.Vr)
         {
+            var initialVrPids = SnapshotVrServerPids();
             vrMonitorTask = Task.Run(async () =>
             {
                 try
                 {
                     while (!vrMonitorCts.Token.IsCancellationRequested)
                     {
-                        await Task.Delay(1000, vrMonitorCts.Token).ConfigureAwait(false);
-                        if (Process.GetProcessesByName("vrserver").Length == 0)
+                        await Task.Delay(250, vrMonitorCts.Token).ConfigureAwait(false);
+                        var currentPids = SnapshotVrServerPids();
+                        if (HasVrServerExitedOrRestarted(initialVrPids, currentPids))
                         {
+                            EmitLog(
+                                $"  vrserver    detected exit/restart (initial=[{string.Join(",", initialVrPids)}], " +
+                                $"current=[{string.Join(",", currentPids)}]); recycling streamer session");
                             Interlocked.Exchange(ref vrServerExited, 1);
                             break;
                         }
@@ -1221,6 +1265,11 @@ public sealed class HostSessionService : IDisposable
             }
 
             var startedFrame = Stopwatch.GetTimestamp();
+            if (options.Source == FrameSource.Vr && Volatile.Read(ref vrServerExited) != 0)
+            {
+                EmitLog("  SteamVR exited or restarted; stopping stream immediately to release shared handles.");
+                break;
+            }
             var stats = streamer.SendOneFrame();
             if (stats is not null)
             {
@@ -1328,9 +1377,19 @@ public sealed class HostSessionService : IDisposable
                     EmitLog("  SteamVR exited; stopping stream.");
                     break;
                 }
-                if (continuous && (now - lastClientActivityTick) / (double)Stopwatch.Frequency >= 10.0)
+                var silenceSeconds = (now - lastClientActivityTick) / (double)Stopwatch.Frequency;
+                if (continuous && silenceSeconds >= 10.0)
                 {
-                    EmitLog("  headset silent for 10 s; returning to standby (SteamVR stays running).");
+                    var lastVrFrameAgeSec = lastDeliveredTick != 0
+                        ? (now - lastDeliveredTick) / (double)Stopwatch.Frequency
+                        : (now - started) / (double)Stopwatch.Frequency;
+                    var captureStalled = (noFrame - lastNoFrame) > 0 && frames == lastFrames;
+                    EmitLog(string.Create(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        $"  watchdog    headset silent for {silenceSeconds:0.1} s " +
+                        $"(lastVrFrameAge={lastVrFrameAgeSec:0.1} s, maxFrameGapMs={maxFrameGapMs:0.0}, " +
+                        $"framesSent={frames}, captureStalled={captureStalled}); " +
+                        $"returning to standby (SteamVR stays running)."));
                     break;
                 }
                 var fps = (frames - lastFrames) / sinceReport;
@@ -1490,6 +1549,32 @@ public sealed class HostSessionService : IDisposable
             // pulled, and it runs on every exit path including faults and cancellation.
             EndSessionLogs();
         }
+    }
+
+    private static HashSet<int> SnapshotVrServerPids()
+    {
+        var pids = new HashSet<int>();
+        foreach (var p in Process.GetProcessesByName("vrserver"))
+        {
+            try { pids.Add(p.Id); }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        return pids;
+    }
+
+    public static bool HasVrServerExitedOrRestarted(
+        IReadOnlyCollection<int> initialPids,
+        IReadOnlyCollection<int> currentPids)
+    {
+        if (currentPids.Count == 0) return true;
+        if (initialPids.Count == 0) return false;
+        foreach (var pid in initialPids)
+        {
+            if (currentPids.Contains(pid))
+                return false;
+        }
+        return true;
     }
 
     private static IEnumerable<IPAddress> LocalAddresses()

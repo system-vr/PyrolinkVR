@@ -16,6 +16,7 @@ namespace PyrolinkVR.Codec.Tests;
 /// The synthetic input mirrors upstream's own C test so the numbers here can be
 /// compared against <c>pyrowave_c_test.cpp</c> if something looks wrong.
 /// </remarks>
+[Collection(BenchmarkCollection.Name)]
 public class CodecInteropTests
 {
     private readonly ITestOutputHelper _output;
@@ -211,7 +212,7 @@ public class CodecInteropTests
             }
 
     [Fact]
-    public void Cdf53_v2_mode1_and_mode2_round_trip()
+    public void WaveletProfile_mode1_and_mode2_round_trip()
     {
         if (!RequireCodec()) return;
         using var device = CreateDeviceOrLog();
@@ -228,7 +229,7 @@ public class CodecInteropTests
             var frame = encoder.Encode(luma, chroma, maximumBitstreamBytes: 2_000_000, packetBoundary: 8 * 1024);
 
             using var decoder = CodecDecoder.Create(device, testW, testH, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, PyrowaveWavelet.Cdf53);
-            decoder.SetCdf53V2(1);
+            decoder.SetWaveletProfile(1);
             foreach (var packet in frame.Packets)
                 decoder.PushPacket(frame.Bytes.AsSpan(packet.Offset, packet.Size));
             Assert.True(decoder.IsFrameReady());
@@ -241,8 +242,8 @@ public class CodecInteropTests
             var meanError = luma.Zip(outLuma, (a, b) => Math.Abs(a - b)).Average();
             _output.WriteLine($"CDF 5/3 {testW}x{testH} mode 1: mean luma |Δ| = {meanError:F2}");
             Assert.True(meanError < 8.0, $"CDF 5/3 {testW}x{testH} mode 1 mean luma error was {meanError:F2}, expected < 8.0");
-            decoder.SetCdf53V2(2);
-            decoder.SetCdf53V2(3);
+            decoder.SetWaveletProfile(2);
+            decoder.SetWaveletProfile(3);
             var outLuma3 = new byte[decoder.LumaPlaneSize];
             var outCb3 = new byte[decoder.ChromaPlaneSize];
             var outCr3 = new byte[decoder.ChromaPlaneSize];
@@ -251,20 +252,20 @@ public class CodecInteropTests
             _output.WriteLine($"CDF 5/3 {testW}x{testH} mode 3 vs mode 1: max luma |Δ| = {maxDiff3}");
             Assert.True(maxDiff3 <= 2, $"CDF 5/3 {testW}x{testH} mode 3 max diff vs mode 1 was {maxDiff3}, expected <= 2");
 
-            decoder.SetCdf53V2(4);
-            decoder.SetCdf53V2(1);
-            Assert.Throws<PyrowaveException>(() => decoder.SetCdf53V2(5));
+            decoder.SetWaveletProfile(4);
+            decoder.SetWaveletProfile(1);
+            Assert.Throws<PyrowaveException>(() => decoder.SetWaveletProfile(5));
         }
 
         using var decoder444 = CodecDecoder.Create(device, Width, Height, PyrowaveChromaSubsampling.Chroma444, fragmentPath: false, PyrowaveWavelet.Cdf53);
-        decoder444.SetCdf53V2(1);
-        decoder444.SetCdf53V2(3);
-        Assert.Throws<PyrowaveException>(() => decoder444.SetCdf53V2(2));
-        Assert.Throws<PyrowaveException>(() => decoder444.SetCdf53V2(4));
+        decoder444.SetWaveletProfile(1);
+        decoder444.SetWaveletProfile(3);
+        Assert.Throws<PyrowaveException>(() => decoder444.SetWaveletProfile(2));
+        Assert.Throws<PyrowaveException>(() => decoder444.SetWaveletProfile(4));
     }
 
     [Fact]
-    public void Benchmark_cdf97_vs_cdf53_v2_gpu_timings()
+    public void Benchmark_cdf97_vs_wavelet_profile_gpu_timings()
     {
         if (!RequireCodec()) return;
         const int benchW = 2488;
@@ -274,18 +275,18 @@ public class CodecInteropTests
         for (int i = 0; i < luma.Length; i++) luma[i] = (byte)((i * 3 + (i / benchW) * 5) & 0xFF);
         for (int i = 0; i < chroma.Length; i++) chroma[i] = (byte)(128 + ((i * 7) & 31) - 16);
 
-        foreach (var (label, wavelet, v2Mode) in new[]
+        foreach (var (label, wavelet, profileMode) in new[]
         {
             ("CDF 9/7 (stock idwt)", PyrowaveWavelet.Cdf97, 0),
-            ("CDF 5/3 V1 (stock idwt)", PyrowaveWavelet.Cdf53, 0),
-            ("CDF 5/3 V2 mode 1 (scalar bands)", PyrowaveWavelet.Cdf53, 1),
+            ("CDF 5/3 profile mode 0 (stock idwt)", PyrowaveWavelet.Cdf53, 0),
+            ("CDF 5/3 profile mode 1 (scalar bands)", PyrowaveWavelet.Cdf53, 1),
         })
         {
             using var device = CreateDeviceOrLog();
             if (device is null) return;
             using var encoder = CodecEncoder.Create(device, benchW, benchH, PyrowaveChromaSubsampling.Chroma420, wavelet);
             using var decoder = CodecDecoder.Create(device, benchW, benchH, PyrowaveChromaSubsampling.Chroma420, fragmentPath: false, wavelet);
-            if (v2Mode > 0) decoder.SetCdf53V2(v2Mode);
+            if (profileMode > 0) decoder.SetWaveletProfile(profileMode);
 
             var frame = encoder.Encode(luma, chroma, maximumBitstreamBytes: 120_000, packetBoundary: 1400);
             var outY = new byte[decoder.LumaPlaneSize];
@@ -456,6 +457,48 @@ public class CodecInteropTests
         _output.WriteLine($"Donut ROI: borderMse={borderMse:F2}, coreMse={coreMse:F2}, coreMeanOrig={origMean:F2}, coreMeanDec={decMean:F2}");
         Assert.True(borderMse < coreMse, $"Expected borderMse ({borderMse:F2}) < suppressed coreMse ({coreMse:F2})");
         Assert.True(Math.Abs(origMean - decMean) < 4.0, $"Expected core DC mean preserved within 4.0, got diff {Math.Abs(origMean - decMean):F2}");
+    }
+
+    [Fact]
+    public void EncodeWindow_RejectsTruncatedStridedLumaAndChroma()
+    {
+        if (!RequireCodec()) return;
+        using var device = CreateDeviceOrLog();
+        if (device is null) return;
+
+        const int w = 64;
+        const int h = 64;
+        const int stride = 128;
+        using var encoder = CodecEncoder.Create(device, w, h);
+
+        // Truncated luma: 64*64 bytes passes the old buggy check (lumaStart + LumaPlaneSize),
+        // but is too short for (h - 1) * stride + w = 63 * 128 + 64 = 8128 bytes.
+        var shortLuma = new byte[w * h];
+        var validChroma = new byte[(h / 2) * stride];
+        Assert.Throws<ArgumentException>(() =>
+            encoder.EncodeWindow(shortLuma, validChroma, stride, 0, 0, 16_384, 1400));
+
+        // Valid strided luma, but truncated chroma (only w bytes — passes old chromaStart + w/2 check,
+        // fails (h / 2 - 1) * stride + w = 31 * 128 + 64 = 4032 bytes).
+        var validLuma = new byte[h * stride];
+        var shortChroma = new byte[w];
+        Assert.Throws<ArgumentException>(() =>
+            encoder.EncodeWindow(validLuma, shortChroma, stride, 0, 0, 16_384, 1400));
+    }
+
+    [Fact]
+    public void CodecDecoder_Chroma444_ReportsFullChromaPlaneSize()
+    {
+        if (!RequireCodec()) return;
+        using var device = CreateDeviceOrLog();
+        if (device is null) return;
+
+        const int w = 64;
+        const int h = 64;
+        using var decoder = CodecDecoder.Create(device, w, h, PyrowaveChromaSubsampling.Chroma444);
+        Assert.Equal(PyrowaveChromaSubsampling.Chroma444, decoder.Chroma);
+        Assert.Equal(w * h, decoder.LumaPlaneSize);
+        Assert.Equal(w * h, decoder.ChromaPlaneSize);
     }
 
     private CodecDevice? CreateDeviceOrLog()

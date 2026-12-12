@@ -4,6 +4,24 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.106
+
+Direct USB 3 (`adb reverse`) transport, MSFS 2024 / OpenXR API layer hardening, haptics strength control, and Steam Frame UX/performance improvements.
+
+- **Direct USB 3 (`adb reverse`) Transport & Bundled ADB:**
+  - Added length-prefixed framed TCP transport over `127.0.0.1:40221` (`FramedTcpDatagramChannel`, `AdbReverseManager`) and Direct USB Speed Test (`SPD1`/`SPD2`/`SPDE` over framed TCP).
+  - Bundled Android `platform-tools` (`adb.exe` + DLLs) in the Windows installer with `StopBundledAdb` to prevent `DeleteFile` error 5 during upgrades/uninstalls.
+- **Haptics Strength Slider & Profile Reset/Switch Live-Tuning Fix:**
+  - Added host-side `Haptics Strength` (`0%–200%`) slider under **Audio & System** (`BringUpStreamer.TryScaleHapticAmplitude`, `haptics <0..200>`).
+  - Fixed profile switching and **Reset Default** to push live deltas to the headset while streaming.
+- **MSFS 2024 & OpenXR API Layer Defensive Hardening:**
+  - Guarded Windows D3D11 zero-copy import with CPU-upload fallback, bounded transient GPU encode fault recovery (5 consecutive frames), and mid-session swapchain churn eviction.
+  - Preserved faulted `streamer.log` as `streamer.previous.log` in snapshots, enriched the 10-second silence watchdog, and added read-only Windows OpenXR implicit API layer diagnostics (`EnumerateEnabledOpenXrApiLayers`).
+- **Steam Frame, Performance HUD & Codec Refactoring:**
+  - Added Steam Frame `SteamVR/OpenXR : cv` detection, capacitive touch bindings, Linux controller battery & Wi-Fi telemetry, async `libpulse` audio, and expanded `LinuxLobbyUi` (Manual IP, Hz, Floor, Speed Test, Pairing modal).
+  - Upgraded the in-VR Performance HUD (`presenter.cpp`) with smoothed auto-scaling latency sparkline, `P95`/`MAX`, `WAIT` stage, multi-Hz FPS thresholds, and 10 Hz redraw throttle.
+  - Refactored `codec/PyrolinkVR.Codec` into modular files (`VulkanInterop.cs`, `GpuContext.cs`, `GpuPlane.cs`, `GpuCanvas.cs`, `CodecEncoder.cs`, `CodecDecoder.cs`, `CodecDevice.cs`).
+
 ## 0.105
 
 Steam Frame launcher hardening, Vulkan 1.2 instance clamping, rotated log exports, and categorized codec patch management.
