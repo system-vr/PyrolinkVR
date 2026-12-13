@@ -87,6 +87,7 @@ $defines = @('-DXR_USE_GRAPHICS_API_VULKAN', '-DXR_USE_PLATFORM_ANDROID', '-DVK_
 $versionFile = Join-Path $repo 'VERSION'
 if (Test-Path $versionFile) {
     $appVersion = (Get-Content $versionFile -Raw).Trim()
+    $defines += "-DPYROLINKVR_VERSION=\`"$appVersion\`""
     if ($appVersion -match '^(\d+)\.(\d+)$') {
         $defines += "-DPYROLINKVR_VER_MAJOR=$($Matches[1])"
         $defines += "-DPYROLINKVR_VER_MINOR=$($Matches[2])"

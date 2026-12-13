@@ -250,6 +250,87 @@ public static class StreamerScheduling
         return (long)(baseTicks * scale);
     }
 
+    /// <summary>
+    /// Updates the closed-loop EMA of effective wire drain rate (bytes/ms) from measured
+    /// per-frame wire bytes and client-observed receive span (<c>rxSpanMs</c>).
+    /// </summary>
+    public static double UpdateEmaDrainBytesPerMs(double currentEma, double meanWireBytes, double rxSpanMs)
+    {
+        if (!double.IsFinite(meanWireBytes) || !double.IsFinite(rxSpanMs) ||
+            meanWireBytes <= 1024.0 || rxSpanMs <= 0.5)
+        {
+            return currentEma;
+        }
+        var sample = Math.Clamp(meanWireBytes / rxSpanMs, 10_000.0, 500_000.0);
+        return currentEma <= 0.0 ? sample : (currentEma * 0.85 + sample * 0.15);
+    }
+
+    /// <summary>
+    /// Computes a single frame-wide pacing budget (Focus tail + Peripheral combined)
+    /// driven by excess network spread (<c>rxSpanMs - pcPaceMs</c>) and AP queue delay rather
+    /// than raw <c>rxSpanMs</c>, eliminating positive-feedback pacing runaway while capping
+    /// total deliberate pacing strictly at 30% of the active frame period.
+    /// </summary>
+    public static (long FocusTailPaceTicks, long PeriphPaceTicks, double TotalPlannedPaceMs)
+        ComputeUnifiedFramePaceTicks(
+            int focusTailBytes,
+            int periphBytes,
+            double framePeriodMs,
+            double adaptivePaceScale,
+            double emaExcessSpanMs,
+            double qDelayMs)
+    {
+        var totalPacedBytes = Math.Max(0, focusTailBytes) + Math.Max(0, periphBytes);
+        if (totalPacedBytes <= 0 || !double.IsFinite(framePeriodMs) || framePeriodMs <= 0.0)
+            return (0L, 0L, 0.0);
+
+        var maxTotalPaceMs = framePeriodMs * 0.30;
+        var minTotalPaceMs = Math.Min(1.2, framePeriodMs * 0.10);
+        var excess = double.IsFinite(emaExcessSpanMs) ? Math.Max(0.0, emaExcessSpanMs) : 0.0;
+        var qDelay = double.IsFinite(qDelayMs) ? Math.Max(0.0, qDelayMs) : 0.0;
+        var congestionSignalMs = Math.Max(excess, qDelay);
+        var congestionFrac = Math.Clamp(congestionSignalMs / (framePeriodMs * 0.35), 0.0, 1.0);
+
+        var targetTotalMs = minTotalPaceMs + (maxTotalPaceMs - minTotalPaceMs) * congestionFrac;
+        targetTotalMs = Math.Clamp(
+            targetTotalMs * Math.Clamp(adaptivePaceScale, 0.50, 1.25),
+            minTotalPaceMs, maxTotalPaceMs);
+
+        var focusShare = (double)Math.Max(0, focusTailBytes) / totalPacedBytes;
+        var focusMs = targetTotalMs * focusShare;
+        var periphMs = targetTotalMs - focusMs;
+        var ticksPerMs = Stopwatch.Frequency / 1000.0;
+        return ((long)(focusMs * ticksPerMs), (long)(periphMs * ticksPerMs), targetTotalMs);
+    }
+
+    /// <summary>
+    /// Subtracts bounded high-bitrate wire serialization delta (capped at 20% of frame period)
+    /// from <paramref name="effFbRttMs"/> on zero-loss, non-saturated links so normal transmission
+    /// time at high bitrates does not trip false delay ABR cuts without masking real AP queue spikes.
+    /// </summary>
+    public static double ComputeSerializationAdjustedRttMs(
+        double effFbRttMs,
+        double minFeedbackRttMs,
+        uint lossCount,
+        uint fecRepairedDelta,
+        bool airtimeSaturated,
+        double meanWireBytes,
+        double emaDrainBytesPerMs,
+        double framePeriodMs)
+    {
+        if (lossCount > 0 || fecRepairedDelta > 0 || airtimeSaturated || effFbRttMs <= 0.0 ||
+            !double.IsFinite(emaDrainBytesPerMs) || emaDrainBytesPerMs <= 10_000.0 ||
+            meanWireBytes <= 0.0 || framePeriodMs <= 0.0)
+        {
+            return effFbRttMs;
+        }
+        var baselineBytes = 150_000_000.0 / 8.0 * (framePeriodMs / 1000.0);
+        var excessBytes = Math.Max(0.0, meanWireBytes - baselineBytes);
+        var serCreditMs = Math.Clamp(excessBytes / emaDrainBytesPerMs, 0.0, framePeriodMs * 0.20);
+        var floor = minFeedbackRttMs > 0.0 ? minFeedbackRttMs : 0.0;
+        return Math.Max(floor, effFbRttMs - serCreditMs);
+    }
+
     public const double DefaultPaceScale = 0.75;
     public const double MinPaceFloor = 0.38;
     public const double MaxPaceFloor = 0.92;
@@ -399,6 +480,105 @@ public static class StreamerScheduling
             congestionStreak = 0;
         }
         return QosAction.None;
+    }
+
+    /// <summary>
+    /// Adaptive WMM QoS (<c>AC_VI</c> vs <c>AC_BE</c>) prober timed in wall-clock seconds
+    /// (immune to 10–30 Hz adaptive feedback cadence): when sustained zero-loss queue delay
+    /// exceeds <c>0.35 * period_ms</c> for 2.5 s under <c>AC_VI</c>, probes <c>AC_BE</c> for 5.0 s,
+    /// keeps <c>AC_BE</c> on >= 8% <c>rxSpan</c> improvement (or restores <c>AC_VI</c>), and allows
+    /// re-probing after a 60 s cooldown if link conditions change.
+    /// </summary>
+    public struct WmmQosProber
+    {
+        private double _highDelayStartSec;
+        private double _probeStartSec;
+        private double _cooldownUntilSec;
+        private double _beforeRxSpanMs;
+        private double _probeRxSpanSum;
+        private int _probeRxSpanCount;
+        private bool _probing;
+        private bool _latchedAcBe;
+
+        public bool IsProbing => _probing;
+        public bool InCooldown(double nowSec) => _cooldownUntilSec > 0.0 && nowSec < _cooldownUntilSec;
+        public bool LatchedAcBe => _latchedAcBe;
+
+        public void Reset()
+        {
+            _highDelayStartSec = 0.0;
+            _probeStartSec = 0.0;
+            _cooldownUntilSec = 0.0;
+            _beforeRxSpanMs = 0.0;
+            _probeRxSpanSum = 0.0;
+            _probeRxSpanCount = 0;
+            _probing = false;
+            _latchedAcBe = false;
+        }
+
+        public QosAction Step(
+            double nowSec,
+            bool qosDisabled,
+            double queueDelayMs,
+            double framePeriodMs,
+            uint lossCount,
+            bool holdCongestion,
+            double emaRxSpanMs,
+            double sampleRxSpanMs)
+        {
+            if (framePeriodMs <= 0.0 || !double.IsFinite(nowSec))
+                return QosAction.None;
+
+            if (_probing)
+            {
+                if (sampleRxSpanMs > 0.0 && double.IsFinite(sampleRxSpanMs))
+                {
+                    _probeRxSpanSum += sampleRxSpanMs;
+                    _probeRxSpanCount++;
+                }
+                if (nowSec - _probeStartSec >= 5.0)
+                {
+                    var afterSpan = _probeRxSpanCount > 0 ? (_probeRxSpanSum / _probeRxSpanCount) : emaRxSpanMs;
+                    _probing = false;
+                    _cooldownUntilSec = nowSec + 60.0;
+                    if (_beforeRxSpanMs > 0.5 && afterSpan > 0.0 && afterSpan < _beforeRxSpanMs * 0.92)
+                    {
+                        _latchedAcBe = true;
+                        return QosAction.None; // keep AC_BE
+                    }
+                    _latchedAcBe = false;
+                    return QosAction.Restore; // restore AC_VI
+                }
+                return QosAction.None;
+            }
+
+            if (InCooldown(nowSec) || qosDisabled || holdCongestion || lossCount > 0)
+            {
+                _highDelayStartSec = 0.0;
+                return QosAction.None;
+            }
+
+            if (queueDelayMs > framePeriodMs * 0.35 && emaRxSpanMs > 0.5)
+            {
+                if (_highDelayStartSec <= 0.0)
+                    _highDelayStartSec = nowSec;
+                if (nowSec - _highDelayStartSec >= 2.5)
+                {
+                    _highDelayStartSec = 0.0;
+                    _probing = true;
+                    _probeStartSec = nowSec;
+                    _beforeRxSpanMs = emaRxSpanMs;
+                    _probeRxSpanSum = 0.0;
+                    _probeRxSpanCount = 0;
+                    return QosAction.Release; // probe AC_BE
+                }
+            }
+            else
+            {
+                _highDelayStartSec = 0.0;
+            }
+            return QosAction.None;
+        }
     }
 
     /// <summary>
@@ -632,12 +812,17 @@ public static class StreamerScheduling
         double emaGpuDecodeMs,
         uint decodeRepeats,
         double periodMs,
-        double dtSec)
+        double dtSec,
+        double emaGpuDrawMs = 0.0)
     {
         var safePeriod = periodMs > 0.0 ? periodMs : 12.5;
         var dt = Math.Clamp(dtSec, 0.0, 0.25);
-        var saturated = double.IsFinite(emaGpuDecodeMs) && emaGpuDecodeMs > 0.0 &&
-                        ((emaGpuDecodeMs > safePeriod * 0.58 && decodeRepeats > 0) || emaGpuDecodeMs > safePeriod * 0.72);
+        var validDec = double.IsFinite(emaGpuDecodeMs) && emaGpuDecodeMs > 0.0;
+        var validDraw = double.IsFinite(emaGpuDrawMs) && emaGpuDrawMs > 0.0;
+        var totalGpuFrac = ((validDec ? emaGpuDecodeMs : 0.0) + (validDraw ? emaGpuDrawMs : 0.0)) / safePeriod;
+        var saturated = (validDec && ((emaGpuDecodeMs > safePeriod * 0.55 && decodeRepeats > 0) || emaGpuDecodeMs > safePeriod * 0.72)) ||
+                        totalGpuFrac > 0.78 ||
+                        (totalGpuFrac > 0.65 && decodeRepeats > 0);
         if (saturated)
         {
             cleanHoldSec = 0.0;
@@ -645,7 +830,8 @@ public static class StreamerScheduling
                 escalationSteps++;
         }
         else if (escalationSteps > 0 && decodeRepeats == 0 &&
-                 (!double.IsFinite(emaGpuDecodeMs) || emaGpuDecodeMs <= safePeriod * 0.52))
+                 (!validDec || emaGpuDecodeMs <= safePeriod * 0.52) &&
+                 totalGpuFrac <= 0.62)
         {
             cleanHoldSec += dt;
             if (cleanHoldSec >= DynamicPeriphStepUpHoldSec)
@@ -658,6 +844,247 @@ public static class StreamerScheduling
         {
             cleanHoldSec = 0.0;
         }
+    }
+
+    /// <summary>
+    /// Wall-clock headset GPU overload governor: triggers after >= 1.5 s of sustained GPU pressure
+    /// (<c>(gpu_dec + gpu_draw) / period &gt; 0.58</c>, <c>gpu_dec &gt; 0.42 * period</c>, or
+    /// <c>wait_period_ratio &gt; 1.15</c>) to step <c>Focus 4:4:4 -&gt; 4:2:0</c>, latches the failed
+    /// Focus pixel count to prevent 13-second stutter loops, and recovers after >= 8.0 s of clean
+    /// headroom once Focus resolution is strictly below the failed pixel count (or user resets chroma).
+    /// </summary>
+    public enum ClientGpuGovernorAction
+    {
+        None = 0,
+        StepDownChroma444,
+        StepDownFocusMultiplier,
+        EscalatePeripheral,
+        RestoreChroma444,
+        RestoreFocusMultiplier,
+        ClearPeripheralEscalation
+    }
+
+    public struct ClientGpuGovernor
+    {
+        private double _overloadStartSec;
+        private double _cleanStartSec;
+        private long _failed444FocusPixels;
+        private long _failed420FocusPixels;
+        private double _focusMultiplierCap;
+        private long _lastHealthyFocusPixels;
+        private long _candidateHealthyPixels;
+        private double _candidateHealthyStartSec;
+        private double _lastStepDownSec;
+        public bool Overloaded { get; private set; }
+        public bool PeriphEscalationActive { get; private set; }
+        public ClientGpuGovernorAction LastAction { get; private set; }
+        public long Failed444FocusPixels => _failed444FocusPixels > 0 ? _failed444FocusPixels : long.MaxValue;
+        public long Failed420FocusPixels => _failed420FocusPixels > 0 ? _failed420FocusPixels : long.MaxValue;
+        public long LastHealthyFocusPixels => _lastHealthyFocusPixels;
+        public double FocusMultiplierCap => _focusMultiplierCap > 0.0 ? _focusMultiplierCap : double.PositiveInfinity;
+
+        public void Reset()
+        {
+            _overloadStartSec = 0.0;
+            _cleanStartSec = 0.0;
+            _failed444FocusPixels = long.MaxValue;
+            _failed420FocusPixels = long.MaxValue;
+            _focusMultiplierCap = 0.0;
+            _lastHealthyFocusPixels = 0;
+            _candidateHealthyPixels = 0;
+            _candidateHealthyStartSec = 0.0;
+            _lastStepDownSec = 0.0;
+            Overloaded = false;
+            PeriphEscalationActive = false;
+            LastAction = ClientGpuGovernorAction.None;
+        }
+
+        public void ResetFocusMultiplierCap()
+        {
+            _overloadStartSec = 0.0;
+            _cleanStartSec = 0.0;
+            _failed420FocusPixels = long.MaxValue;
+            _focusMultiplierCap = 0.0;
+            PeriphEscalationActive = false;
+            LastAction = ClientGpuGovernorAction.None;
+        }
+
+        public bool Step(
+            double nowSec,
+            double emaGpuDecodeMs,
+            double emaGpuDrawMs,
+            double waitPeriodRatio,
+            double framePeriodMs,
+            long focusPixels = 0,
+            bool focusCurrently444 = true,
+            double currentFocusMultiplier = 1.0,
+            double requestedFocusMultiplier = 1.0)
+        {
+            LastAction = ClientGpuGovernorAction.None;
+            if (framePeriodMs <= 0.0 || !double.IsFinite(nowSec))
+                return Overloaded;
+
+            var dec = (double.IsFinite(emaGpuDecodeMs) && emaGpuDecodeMs > 0.0) ? emaGpuDecodeMs : 0.0;
+            var draw = (double.IsFinite(emaGpuDrawMs) && emaGpuDrawMs > 0.0) ? emaGpuDrawMs : 0.0;
+            var totalFrac = (dec + draw) / framePeriodMs;
+            var ratio = (double.IsFinite(waitPeriodRatio) && waitPeriodRatio > 0.0) ? waitPeriodRatio : 1.0;
+
+            var isOverloadedNow = (totalFrac > 0.58) || (dec > framePeriodMs * 0.42) || (ratio > 1.15);
+            var isCleanNow = (totalFrac <= 0.42) && (dec <= framePeriodMs * 0.32) && (ratio <= 1.05);
+            var isHealthyForBudget = (totalFrac <= 0.72) && (ratio <= 1.05);
+
+            if (isHealthyForBudget && focusPixels > 0)
+            {
+                if (_candidateHealthyPixels > 0 &&
+                    Math.Abs(focusPixels - _candidateHealthyPixels) <= _candidateHealthyPixels * 0.05)
+                {
+                    if (_candidateHealthyStartSec <= 0.0) _candidateHealthyStartSec = nowSec;
+                    if (nowSec - _candidateHealthyStartSec >= 4.0)
+                    {
+                        _lastHealthyFocusPixels = Math.Max(_lastHealthyFocusPixels, focusPixels);
+                    }
+                }
+                else
+                {
+                    _candidateHealthyPixels = focusPixels;
+                    _candidateHealthyStartSec = nowSec;
+                }
+            }
+            else
+            {
+                _candidateHealthyPixels = 0;
+                _candidateHealthyStartSec = 0.0;
+            }
+
+            if (isOverloadedNow)
+            {
+                _cleanStartSec = 0.0;
+                if (_overloadStartSec <= 0.0) _overloadStartSec = nowSec;
+                if (nowSec - _overloadStartSec >= 1.5)
+                {
+                    _overloadStartSec = 0.0;
+                    if (focusCurrently444 && !Overloaded)
+                    {
+                        // Step 1: Drop 4:4:4 -> 4:2:0 first (cuts focus GPU decode ~45%) and latch failed pixel count.
+                        Overloaded = true;
+                        if (focusPixels > 0)
+                        {
+                            var prev = _failed444FocusPixels > 0 ? _failed444FocusPixels : long.MaxValue;
+                            _failed444FocusPixels = Math.Min(prev, focusPixels);
+                        }
+                        _lastStepDownSec = nowSec;
+                        LastAction = ClientGpuGovernorAction.StepDownChroma444;
+                    }
+                    else
+                    {
+                        // Enforce 3.0 s cooldown so residual resize stalls in feedback don't cascade.
+                        if (_lastStepDownSec > 0.0 && (nowSec - _lastStepDownSec) < 3.0)
+                            return Overloaded;
+
+                        // Step 2: Already on 4:2:0 — jump proportionally in one step based on load &
+                        // LastHealthyFocusPixels so any mobile SoC stabilizes without 5 cascading notches.
+                        if (focusPixels > 0)
+                        {
+                            var prev420 = _failed420FocusPixels > 0 ? _failed420FocusPixels : long.MaxValue;
+                            _failed420FocusPixels = Math.Min(prev420, focusPixels);
+                        }
+                        var effMult = double.IsFinite(currentFocusMultiplier) && currentFocusMultiplier > 0.0
+                            ? currentFocusMultiplier
+                            : 1.0;
+                        if (effMult > 0.60 + 1e-3)
+                        {
+                            const double HealthyCeiling = 0.72;
+                            var actualLoad = Math.Max(totalFrac, ratio);
+                            var loadScale = actualLoad > HealthyCeiling
+                                ? Math.Sqrt(HealthyCeiling / actualLoad)
+                                : 0.90;
+                            var proposedMult = effMult * loadScale;
+                            if (_lastHealthyFocusPixels > 0 && focusPixels > _lastHealthyFocusPixels)
+                            {
+                                var healthyMult = effMult * Math.Sqrt((double)_lastHealthyFocusPixels / focusPixels);
+                                proposedMult = Math.Min(proposedMult, healthyMult);
+                            }
+                            proposedMult = Math.Min(proposedMult, effMult - 0.10);
+                            var nextMult = Math.Clamp(Math.Floor(proposedMult / 0.05) * 0.05, 0.60, effMult);
+                            if (nextMult < effMult - 1e-4)
+                            {
+                                var curCap = _focusMultiplierCap > 0.0 ? _focusMultiplierCap : double.PositiveInfinity;
+                                _focusMultiplierCap = Math.Min(curCap, nextMult);
+                                _lastStepDownSec = nowSec;
+                                LastAction = ClientGpuGovernorAction.StepDownFocusMultiplier;
+                                return Overloaded;
+                            }
+                        }
+                        if (!PeriphEscalationActive)
+                        {
+                            // Step 3: FocusMultiplier already at floor — escalate peripheral scale step-down.
+                            PeriphEscalationActive = true;
+                            _lastStepDownSec = nowSec;
+                            LastAction = ClientGpuGovernorAction.EscalatePeripheral;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                _overloadStartSec = 0.0;
+                var hasActiveStepDown = PeriphEscalationActive ||
+                                        (_focusMultiplierCap > 0.0 && _focusMultiplierCap < requestedFocusMultiplier - 1e-3) ||
+                                        Overloaded;
+                if (hasActiveStepDown && isCleanNow)
+                {
+                    if (_cleanStartSec <= 0.0) _cleanStartSec = nowSec;
+                    if (nowSec - _cleanStartSec >= 8.0)
+                    {
+                        _cleanStartSec = 0.0;
+                        var failed420Limit = _failed420FocusPixels > 0 ? _failed420FocusPixels : long.MaxValue;
+                        var failed444Limit = _failed444FocusPixels > 0 ? _failed444FocusPixels : long.MaxValue;
+                        if (PeriphEscalationActive)
+                        {
+                            PeriphEscalationActive = false;
+                            LastAction = ClientGpuGovernorAction.ClearPeripheralEscalation;
+                        }
+                        else if (_focusMultiplierCap > 0.0 && _focusMultiplierCap < requestedFocusMultiplier - 1e-3 &&
+                                 (focusPixels <= 0 || focusPixels < failed420Limit))
+                        {
+                            var restored = Math.Min(requestedFocusMultiplier, Math.Round(_focusMultiplierCap + 0.10, 2));
+                            _focusMultiplierCap = restored >= requestedFocusMultiplier - 1e-3 ? 0.0 : restored;
+                            LastAction = ClientGpuGovernorAction.RestoreFocusMultiplier;
+                        }
+                        else if (Overloaded && (focusPixels <= 0 || focusPixels < failed444Limit))
+                        {
+                            Overloaded = false;
+                            LastAction = ClientGpuGovernorAction.RestoreChroma444;
+                        }
+                    }
+                }
+                else
+                {
+                    _cleanStartSec = 0.0;
+                }
+            }
+            return Overloaded;
+        }
+    }
+
+    /// <summary>
+    /// Gently re-anchors <paramref name="minFeedbackRttMs"/> only when it sits far above the
+    /// expected queue-free full-frame floor (idle 100-byte ping + baseline frame serialization/RX
+    /// overhead). Never drags <paramref name="minFeedbackRttMs"/> down to a bare idle ping.
+    /// </summary>
+    public static double ReanchorMinFeedbackRttMs(
+        double minFeedbackRttMs,
+        double pingMinRttMs,
+        double framePeriodMs,
+        uint lossCount)
+    {
+        if (lossCount > 0 || !double.IsFinite(pingMinRttMs) || pingMinRttMs <= 0.5 || !double.IsFinite(minFeedbackRttMs))
+            return minFeedbackRttMs;
+        var safePeriod = framePeriodMs > 0.0 ? framePeriodMs : 12.5;
+        var expectedFrameFloorMs = pingMinRttMs + Math.Max(2.5, safePeriod * 0.25);
+        if (minFeedbackRttMs > expectedFrameFloorMs + 0.5)
+            return minFeedbackRttMs * 0.92 + expectedFrameFloorMs * 0.08;
+        return minFeedbackRttMs;
     }
 
     public static double ComputeTargetDynamicPeripheralScale(
@@ -674,7 +1101,8 @@ public static class StreamerScheduling
         int decodeEscalationSteps = 0,
         double gpuEncodeMs = 0.0)
     {
-        var maxScale = Math.Clamp(userMaxScale, DynamicPeriphMinScale, 1.0);
+        var maxScale = Math.Clamp(userMaxScale, PyrolinkVR.Video.ViewSplitSettings.MinPeripheralScale, 1.0);
+        var effectiveMinScale = Math.Min(DynamicPeriphMinScale, maxScale);
         if (!double.IsFinite(baseMbps) || baseMbps <= 0.0 || targetFps <= 0 || eyeWidth <= 0 || eyeHeight <= 0)
             return maxScale;
 
@@ -687,7 +1115,7 @@ public static class StreamerScheduling
         double bppTarget;
         if (periphBudgetPixelsPerEye <= 0.0)
         {
-            bppTarget = DynamicPeriphMinScale;
+            bppTarget = effectiveMinScale;
         }
         else
         {
@@ -695,7 +1123,7 @@ public static class StreamerScheduling
             if (idealScale >= maxScale)
                 bppTarget = maxScale;
             else
-                bppTarget = Math.Clamp(Math.Round(Math.Round(idealScale / DynamicPeriphStepSize) * DynamicPeriphStepSize, 2), DynamicPeriphMinScale, maxScale);
+                bppTarget = Math.Clamp(Math.Round(Math.Round(idealScale / DynamicPeriphStepSize) * DynamicPeriphStepSize, 2), effectiveMinScale, maxScale);
         }
 
         // Close both the headset GPU decode-time loop and the PC GPU encode-time loop.
@@ -717,7 +1145,7 @@ public static class StreamerScheduling
         var activeSteps = Math.Clamp(Math.Max(decodeSteps, encodeSteps), 0, 3);
         if (activeSteps > 0)
         {
-            var loadCap = Math.Round(Math.Max(DynamicPeriphMinScale, bppTarget - activeSteps * DynamicPeriphStepSize), 2);
+            var loadCap = Math.Round(Math.Max(effectiveMinScale, bppTarget - activeSteps * DynamicPeriphStepSize), 2);
             return Math.Min(bppTarget, loadCap);
         }
         return bppTarget;
@@ -736,9 +1164,10 @@ public static class StreamerScheduling
         ref double holdTimerSec,
         ref double cooldownSec)
     {
-        var maxScale = Math.Clamp(userMaxScale, DynamicPeriphMinScale, 1.0);
-        var cur = Math.Clamp(currentScale, DynamicPeriphMinScale, maxScale);
-        var desired = Math.Clamp(desiredScale, DynamicPeriphMinScale, maxScale);
+        var maxScale = Math.Clamp(userMaxScale, PyrolinkVR.Video.ViewSplitSettings.MinPeripheralScale, 1.0);
+        var effectiveMinScale = Math.Min(DynamicPeriphMinScale, maxScale);
+        var cur = Math.Clamp(currentScale, effectiveMinScale, maxScale);
+        var desired = Math.Clamp(desiredScale, effectiveMinScale, maxScale);
         var dt = Math.Clamp(dtSec, 0.0, 0.25);
 
         if (cooldownSec > 0.0)
@@ -886,7 +1315,8 @@ public static class StreamerScheduling
         double effectiveGameMs,
         double smoothedEncodeMs,
         double smoothedNetworkRttMs,
-        bool halfRateLocked = false)
+        bool halfRateLocked = false,
+        double gazeAgeMs = 0.0)
     {
         var displayPeriodSec = 1.0 / Math.Max(60, targetFps);
         var streamPeriodSec = halfRateLocked ? (displayPeriodSec * 2.0) : displayPeriodSec;
@@ -897,7 +1327,8 @@ public static class StreamerScheduling
 
         var encMs = double.IsFinite(smoothedEncodeMs) ? Math.Max(0.0, smoothedEncodeMs) : 0.0;
         var rttMs = double.IsFinite(smoothedNetworkRttMs) ? Math.Max(0.0, smoothedNetworkRttMs) : 0.0;
-        var pipelineSec = (encMs / 1000.0) + (rttMs / 2000.0);
+        var ageMs = double.IsFinite(gazeAgeMs) ? Math.Clamp(gazeAgeMs, 0.0, 15.0) : 0.0;
+        var pipelineSec = (encMs / 1000.0) + (rttMs / 2000.0) + (ageMs / 1000.0);
         var leadSec = (effectiveFramePeriodSec * 1.25) + (pipelineSec * 0.5);
 
         return Math.Clamp(leadSec, 0.011, halfRateLocked ? 0.048 : 0.032);
@@ -1132,7 +1563,8 @@ public static class StreamerScheduling
         bool withinPcStallCooldown = false,
         double meanFrameWireBytes = 0.0,
         double pingMinRttMs = 0.0,
-        bool repeatedCutsInWindow = false)
+        bool repeatedCutsInWindow = false,
+        double lastPlannedPcPaceMs = 0.0)
     {
         if (feedbackRttMs > 0.0f)
         {
@@ -1154,20 +1586,31 @@ public static class StreamerScheduling
             }
             else if (lossFrames == 0)
             {
-                minFeedbackRttMs += Math.Min(0.15, (feedbackRttMs - minFeedbackRttMs) * 0.015);
+                // Cap upward baseline creep at the realistic queue-free full-frame floor so
+                // sustained queueing can never drift minFeedbackRttMs up and hide real qDelay.
+                var safeFloorPeriod = periodMs > 0.0 ? periodMs : 12.5;
+                var expectedFrameFloorMs = (double.IsFinite(pingMinRttMs) && pingMinRttMs > 0.5)
+                    ? pingMinRttMs + Math.Max(2.5, safeFloorPeriod * 0.25)
+                    : double.MaxValue;
+                if (minFeedbackRttMs < expectedFrameFloorMs)
+                {
+                    var step = Math.Min(0.15, (feedbackRttMs - minFeedbackRttMs) * 0.015);
+                    minFeedbackRttMs = Math.Min(expectedFrameFloorMs, minFeedbackRttMs + step);
+                }
             }
             else
             {
-                minFeedbackRttMs += 0.02;
+                var safeFloorPeriod = periodMs > 0.0 ? periodMs : 12.5;
+                var expectedFrameFloorMs = (double.IsFinite(pingMinRttMs) && pingMinRttMs > 0.5)
+                    ? pingMinRttMs + Math.Max(2.5, safeFloorPeriod * 0.25)
+                    : double.MaxValue;
+                if (minFeedbackRttMs < expectedFrameFloorMs)
+                    minFeedbackRttMs = Math.Min(expectedFrameFloorMs, minFeedbackRttMs + 0.02);
             }
         }
-        // Re-anchor baseline against idle Channel::Ping min RTT so prolonged busy stretches
-        // cannot leave minFeedbackRttMs permanently inflated above the true link floor.
-        if (elapsedMs >= 2500.0 && lossFrames == 0 && pingMinRttMs > 0.0 && double.IsFinite(pingMinRttMs) &&
-            minFeedbackRttMs > pingMinRttMs + 4.0)
-        {
-            minFeedbackRttMs -= Math.Min(0.4, (minFeedbackRttMs - pingMinRttMs) * 0.08);
-        }
+        // Re-anchor baseline against realistic full-frame floor (idle ping + serialization/RX)
+        // so early-session queueing cannot bias qDelay without dragging minRtt down to a 100-byte ping.
+        minFeedbackRttMs = ReanchorMinFeedbackRttMs(minFeedbackRttMs, pingMinRttMs, periodMs, lossFrames);
 
         if (elapsedMs < 2500.0)
             return false;
@@ -1181,10 +1624,11 @@ public static class StreamerScheduling
             ? Math.Min(rateController.DelayThresholdMs, periodScaledDelayMs)
             : periodScaledDelayMs;
         var moderateQueueDelayMs = safePeriod * 0.48;
-        // Period-normalized airtime occupancy: >72% triggers congestion when paired with queue bloat or misses;
-        // >=78% represents genuine near-saturation that holds recovery and learns a throughput ceiling.
-        var airtimeSaturated = rxSpanMs > safePeriod * 0.72;
-        var airtimeNearFull = rxSpanMs >= safePeriod * 0.78;
+        // Subtract deliberate PC pacing before checking airtime saturation so our own
+        // pacer never triggers false zero-loss ABR cuts, while still guarding total rxSpan > 85%.
+        var effectiveAirSpanMs = Math.Max(0.0, rxSpanMs - Math.Max(0.0, lastPlannedPcPaceMs) * 0.75);
+        var airtimeSaturated = (effectiveAirSpanMs > safePeriod * 0.65) || (rxSpanMs > safePeriod * 0.85);
+        var airtimeNearFull = (effectiveAirSpanMs >= safePeriod * 0.72) || (rxSpanMs >= safePeriod * 0.88);
         var clientRepeatingFromLoad = !withinPcStallCooldown && clientRepeats >= 2 &&
                                       (airtimeSaturated || queueDelay > effDelayThresholdMs * 0.8 || lossFrames > 0);
         // During a PC-side render/pose stall, residual poseAge-to-EMA lag leaks into queueDelay

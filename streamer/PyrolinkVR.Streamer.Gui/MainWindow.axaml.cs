@@ -55,6 +55,7 @@ public sealed partial class MainWindow : Window
     private int _activePeriphHeight;
     private int _activeFocusWidth;
     private int _activeFocusHeight;
+    private FocusResolutionStatus _latestFocusStatus;
     private bool _activeFoveatedStreaming;
 
     public MainWindow()
@@ -426,7 +427,6 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    // Hand Tracking is currently disabled for release stability (native SteamVR controller skeleton only).
     private HandTrackingMode SelectedHandTrackingMode() => HandTrackingMode.Off;
 
     private void OnHandTrackingModeChanged(object? sender, SelectionChangedEventArgs e)
@@ -643,7 +643,7 @@ public sealed partial class MainWindow : Window
         var fps = (int)FpsSlider.Value;
         FpsLabel.Text = fps <= 0 ? "Auto" : $"{fps} Hz";
         PeriphLabel.Text = PeriphSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
-        FocusMultLabel.Text = FocusMultSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
+        FocusMultLabel.Text = $"{FocusMultSlider.Value:0.00}×";
         FocusXLabel.Text = FocusXSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
         FocusYLabel.Text = FocusYSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
         if (HapticsLabel is not null)
@@ -678,14 +678,42 @@ public sealed partial class MainWindow : Window
             FocusSectionY = FocusYSlider.Value,
         };
         var (livePeriphW, livePeriphH) = FoveatedGeometry.ComputePeriphCodedExtent(_connectedEyeWidth, _connectedEyeHeight, split);
-        var (liveFocusW, liveFocusH) = FoveatedGeometry.ComputeFocusCodedExtent(_connectedEyeWidth, _connectedEyeHeight, split);
+        var gpuGovCap = _latestFocusStatus.CapReason == FocusCapReason.HeadsetGpuGovernor
+            ? _latestFocusStatus.EffectiveMultiplier
+            : double.PositiveInfinity;
+        var liveStatus = FocusResolutionStatus.Resolve(
+            canvasEyeW: _connectedEyeWidth,
+            canvasEyeH: _connectedEyeHeight,
+            settledGameEyeW: _latestFocusStatus.ActiveGameEyeW,
+            settledGameEyeH: _latestFocusStatus.ActiveGameEyeH,
+            requestedSplit: split,
+            gpuGovernorMultCap: gpuGovCap,
+            runtimeMaxFocusW: _latestFocusStatus.RuntimeMaxFocusW,
+            runtimeMaxFocusH: _latestFocusStatus.RuntimeMaxFocusH);
         var periphW = livePeriphW > 0 ? livePeriphW : _activePeriphWidth;
         var periphH = livePeriphH > 0 ? livePeriphH : _activePeriphHeight;
-        var focusW = liveFocusW > 0 ? liveFocusW : _activeFocusWidth;
-        var focusH = liveFocusH > 0 ? liveFocusH : _activeFocusHeight;
+        var focusW = liveStatus.EffectiveFocusW > 0 ? liveStatus.EffectiveFocusW : _activeFocusWidth;
+        var focusH = liveStatus.EffectiveFocusH > 0 ? liveStatus.EffectiveFocusH : _activeFocusHeight;
+
+        FocusMultLabel.Text = FocusResolutionStatus.FormatFocusMultiplierReadout(liveStatus);
         FoveatedResBadgeText.Text = $"Periph {periphW}×{periphH}  ·  Focus {focusW}×{focusH}";
         FoveatedResBadgeText.Foreground = Brush.Parse("#22D3EE");
         FoveatedResBadge.BorderBrush = Brush.Parse("#0E7490");
+
+        if (FocusCapBadge is not null && FocusCapBadgeText is not null)
+        {
+            var capBadge = FocusResolutionStatus.FormatFocusCapBadge(liveStatus);
+            if (capBadge is not null)
+            {
+                FocusCapBadgeText.Text = capBadge;
+                Avalonia.Controls.ToolTip.SetTip(FocusCapBadge, FocusResolutionStatus.FormatFocusCapTooltip(liveStatus));
+                FocusCapBadge.IsVisible = true;
+            }
+            else
+            {
+                FocusCapBadge.IsVisible = false;
+            }
+        }
     }
 
     private bool _isStopping;
@@ -832,6 +860,7 @@ public sealed partial class MainWindow : Window
                 _activePeriphHeight = status.FoveatedPeriphHeight;
                 _activeFocusWidth = status.FoveatedFocusWidth;
                 _activeFocusHeight = status.FoveatedFocusHeight;
+                _latestFocusStatus = status.FocusStatus;
                 SetRunningState(true, "Streaming", streamingActive: true);
                 StatusDot.Fill = Brush.Parse("#29B6F6");
                 UpdateFoveatedResolutionBadge();
@@ -863,6 +892,8 @@ public sealed partial class MainWindow : Window
         _activePeriphHeight = 0;
         _activeFocusWidth = 0;
         _activeFocusHeight = 0;
+        _latestFocusStatus = default;
+        if (FocusCapBadge is not null) FocusCapBadge.IsVisible = false;
         UpdateFoveatedResolutionBadge();
     }
 
@@ -884,7 +915,8 @@ public sealed partial class MainWindow : Window
             _activePeriphHeight = snap.FoveatedPeriphHeight;
             _activeFocusWidth = snap.FoveatedFocusWidth;
             _activeFocusHeight = snap.FoveatedFocusHeight;
-            UpdateFoveatedResolutionBadge();
+            _latestFocusStatus = snap.FocusStatus;
+            UpdateLabels();
         }
         if (snap.HeadsetBatteryPercent <= 100 && !string.IsNullOrEmpty(_baseStatusText))
         {
@@ -1510,7 +1542,7 @@ public sealed partial class MainWindow : Window
             _session.ApplyLiveCommand(micCmd, out _);
         if (_liveTuning.TryCreateHapticsCommand(next.HapticsStrengthPercent, out var hapticsCmd))
             _session.ApplyLiveCommand(hapticsCmd, out _);
-        if (_liveTuning.TryCreateHandTrackingCommand(HandTrackingMode.Off, out var handCmd))
+        if (_liveTuning.TryCreateHandTrackingCommand(next.HandTrackingMode, out var handCmd))
             _session.ApplyLiveCommand(handCmd, out _);
 
         if (previous.HudOverlay != next.HudOverlay)

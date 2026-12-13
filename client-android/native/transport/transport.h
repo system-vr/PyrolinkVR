@@ -39,7 +39,14 @@ constexpr int kHandshakeOpticsExtra = 76;            // magic + fov0(4) + fov1(4
 constexpr uint32_t kClientDeviceMagic = 0x31564544u; // 'DEV1' little-endian
 constexpr int kHandshakeDeviceExtra = 216;           // magic(4)+family(1)+stage(1)+pad(2)+mf(32)+mdl(48)+dev(32)+rt(48)+ip(48)
 constexpr uint8_t kClientCapMotionReprojection = 0x02; // DEV1 reserved capability byte (+6) bit 1
+constexpr uint8_t kClientCapYCoCg = 0x04;              // DEV1 reserved capability byte (+6) bit 2
+constexpr uint8_t kClientCapHostVersion = 0x08;        // DEV1 reserved capability byte (+6) bit 3 ('VER1' reply trailer)
+constexpr uint32_t kHostVersionMagic = 0x31524556u;    // 'VER1' little-endian (4B magic + 1B len + UTF-8)
+constexpr size_t kMaxHostVersionBytes = 32;
+constexpr uint8_t kHostFlagYCoCg = 0x80;               // RoleHostReply extra_flags bit 7
 constexpr int kHandshakeIdn1Extra = 100;             // 'IDN1'(4) + ed25519_pk(32) + sig(64)
+constexpr uint32_t kClientMaxRectMagic = 0x3158414Du; // 'MAX1' little-endian
+constexpr int kHandshakeMaxRectExtra = 12;           // 'MAX1'(4) + max_w(4) + max_h(4)
 
 void AppendIdn1Trailer(std::vector<uint8_t>& hello_buf,
                        const uint8_t ephemeral_x25519_pk[32],
@@ -175,11 +182,15 @@ void WriteHandshakeWithOpticsAndDevice(uint8_t* dest, const uint8_t* public_key,
                                        int req_refresh_hz, int req_height,
                                        const HandshakeOptics& optics,
                                        const HandshakeDeviceProfile& profile);
+// Normalizes a version string for comparison (trims whitespace, strips leading 'v'/'V' and '+build' suffix).
+std::string NormalizeVersionString(const std::string& raw);
+
 bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
                    uint8_t* public_key, int& width, int& height, uint8_t& layout,
                    uint8_t* focus_x_pct = nullptr, uint8_t* focus_y_pct = nullptr,
                    uint8_t* periph_pct = nullptr, uint8_t* focus_mult_pct = nullptr,
-                   bool* chroma444 = nullptr, uint8_t* extra_flags = nullptr);
+                   bool* chroma444 = nullptr, uint8_t* extra_flags = nullptr,
+                   std::string* streamer_version = nullptr);
 
 // ---- Frame reassembly ----
 
@@ -316,11 +327,15 @@ public:
     int RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_ms);
 
 private:
-    bool ReadExact(uint8_t* dst, size_t len, int timeout_ms);
+    bool RefillRxBuffer(int timeout_ms, bool& timed_out);
     bool WriteAll(const uint8_t* src, size_t len);
 
+    static constexpr size_t kRxBufSize = 65536;
     int fd_ = -1;
     std::mutex send_mu_;
+    std::vector<uint8_t> rx_buf_;
+    size_t rx_head_ = 0;
+    size_t rx_tail_ = 0;
 };
 
 } // namespace pyrolinkvr

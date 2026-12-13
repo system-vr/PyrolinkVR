@@ -331,6 +331,150 @@ public sealed class DatagramCodec
         return written;
     }
 
+    /// <summary>
+    /// Deterministically computes the exact wire length of every datagram that
+    /// <see cref="FragmentsWithFec"/> or <see cref="FragmentsWithFecAtOffsets"/> will emit
+    /// for a view of <paramref name="viewLength"/> bytes.
+    /// </summary>
+    public int ComputePacketLengthsWithFec(int viewLength, int groupSize, Span<int> outLengths)
+    {
+        var dataCount = FragmentCount(viewLength);
+        if (dataCount < 2 || groupSize < 2)
+        {
+            for (var i = 0; i < dataCount; i++)
+                outLengths[i] = DatagramLength(viewLength, i);
+            return dataCount;
+        }
+
+        var written = 0;
+        for (var groupStart = 0; groupStart < dataCount; groupStart += groupSize)
+        {
+            var groupEnd = Math.Min(dataCount, groupStart + groupSize);
+            var maxFragLen = 0;
+            for (var i = groupStart; i < groupEnd; i++)
+            {
+                var len = FragmentLength(viewLength, i);
+                if (len > maxFragLen) maxFragLen = len;
+                outLengths[written++] = DatagramHeader.Size + len + SessionCrypto.TagSize;
+            }
+            outLengths[written++] = DatagramHeader.Size + 2 + maxFragLen + SessionCrypto.TagSize;
+        }
+        return written;
+    }
+
+    /// <summary>
+    /// Fragments, computes SIMD XOR-FEC parity, and AES-256-GCM encrypts a coded view directly
+    /// into caller-supplied disjoint byte offsets inside <paramref name="destination"/> using
+    /// pre-reserved sequence numbers. Safe to invoke concurrently for Left and Right views on
+    /// separate worker threads with zero intermediate copy and zero lock contention.
+    /// </summary>
+    public int FragmentsWithFecAtOffsets(
+        ReadOnlySpan<byte> viewBytes,
+        Channel channel,
+        uint frameIndex,
+        byte viewIndex,
+        Span<byte> destination,
+        ReadOnlySpan<int> packetOffsets,
+        ReadOnlySpan<uint> sequences,
+        int groupSize = DefaultFecGroupSize)
+    {
+        var dataCount = FragmentCount(viewBytes.Length);
+        var lastFragment = dataCount - 1;
+        if (dataCount < 2 || groupSize < 2)
+        {
+            for (var i = 0; i < dataCount; i++)
+            {
+                var offset = i * _payloadSize;
+                var length = FragmentLength(viewBytes.Length, i);
+                var payload = viewBytes.Slice(offset, length);
+                var datagramLength = DatagramHeader.Size + length + SessionCrypto.TagSize;
+                var slot = destination.Slice(packetOffsets[i], datagramLength);
+
+                var header = new DatagramHeader
+                {
+                    Version = SessionCrypto.ProtocolVersion,
+                    Channel = channel,
+                    Flags = DatagramFlags.Fragment | (i == lastFragment ? DatagramFlags.LastFragment : DatagramFlags.None),
+                    SessionId = _session.SessionId,
+                    Sequence = 0,
+                    FrameIndex = frameIndex,
+                    FragmentIndex = (ushort)i,
+                    FragmentCount = (ushort)dataCount,
+                    ViewIndex = viewIndex,
+                };
+                _session.ProtectWithSequence(ref header, sequences[i], payload, slot[DatagramHeader.Size..]);
+                header.WriteTo(slot);
+            }
+            return dataCount;
+        }
+
+        var burstFlag = groupSize <= BurstFecGroupSize ? DatagramFlags.FecBurst : DatagramFlags.None;
+        var written = 0;
+        Span<byte> parityPlain = stackalloc byte[2 + _payloadSize];
+
+        for (var groupStart = 0; groupStart < dataCount; groupStart += groupSize)
+        {
+            var groupIndex = groupStart / groupSize;
+            var groupEnd = Math.Min(dataCount, groupStart + groupSize);
+            ushort xorLen = 0;
+            var maxFragLen = 0;
+            parityPlain[..(2 + _payloadSize)].Clear();
+
+            for (var i = groupStart; i < groupEnd; i++)
+            {
+                var offset = i * _payloadSize;
+                var length = FragmentLength(viewBytes.Length, i);
+                var payload = viewBytes.Slice(offset, length);
+                var datagramLength = DatagramHeader.Size + length + SessionCrypto.TagSize;
+                var slot = destination.Slice(packetOffsets[written], datagramLength);
+
+                var header = new DatagramHeader
+                {
+                    Version = SessionCrypto.ProtocolVersion,
+                    Channel = channel,
+                    Flags = DatagramFlags.Fragment | burstFlag | (i == lastFragment ? DatagramFlags.LastFragment : DatagramFlags.None),
+                    SessionId = _session.SessionId,
+                    Sequence = 0,
+                    FrameIndex = frameIndex,
+                    FragmentIndex = (ushort)i,
+                    FragmentCount = (ushort)dataCount,
+                    ViewIndex = viewIndex,
+                };
+                _session.ProtectWithSequence(ref header, sequences[written], payload, slot[DatagramHeader.Size..]);
+                header.WriteTo(slot);
+                written++;
+
+                xorLen ^= (ushort)length;
+                if (length > maxFragLen) maxFragLen = length;
+                XorInto(parityPlain[2..], payload);
+            }
+
+            BinaryPrimitives.WriteUInt16LittleEndian(parityPlain[..2], xorLen);
+            var parityPayloadLen = 2 + maxFragLen;
+            var parityDatagramLen = DatagramHeader.Size + parityPayloadLen + SessionCrypto.TagSize;
+            var paritySlot = destination.Slice(packetOffsets[written], parityDatagramLen);
+
+            var pHeader = new DatagramHeader
+            {
+                Version = SessionCrypto.ProtocolVersion,
+                Channel = channel,
+                Flags = DatagramFlags.Fragment | DatagramFlags.Parity | burstFlag,
+                SessionId = _session.SessionId,
+                Sequence = 0,
+                FrameIndex = frameIndex,
+                FragmentIndex = (ushort)groupIndex,
+                FragmentCount = (ushort)dataCount,
+                ViewIndex = viewIndex,
+            };
+            _session.ProtectWithSequence(ref pHeader, sequences[written], parityPlain[..parityPayloadLen],
+                paritySlot[DatagramHeader.Size..]);
+            pHeader.WriteTo(paritySlot);
+            written++;
+        }
+
+        return written;
+    }
+
     private static void XorInto(Span<byte> dst, ReadOnlySpan<byte> src)
     {
         var i = 0;

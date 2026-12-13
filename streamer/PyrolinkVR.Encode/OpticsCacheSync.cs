@@ -132,6 +132,7 @@ public static class OpticsCacheSync
         ControllerFamily.Pico4 => "Pico4",
         ControllerFamily.Pico4Ultra => "Pico4Ultra",
         ControllerFamily.ViveFocus => "ViveFocus",
+        ControllerFamily.SteamFrame => "SteamFrame",
         _ => "Generic",
     };
 
@@ -182,6 +183,7 @@ public static class OpticsCacheSync
             "Pico4" => ControllerFamily.Pico4,
             "Pico4Ultra" => ControllerFamily.Pico4Ultra,
             "ViveFocus" => ControllerFamily.ViveFocus,
+            "SteamFrame" => ControllerFamily.SteamFrame,
             _ => ControllerFamily.Generic,
         };
         if (string.IsNullOrEmpty(mf) && string.IsNullOrEmpty(mdl) && string.IsNullOrEmpty(fam))

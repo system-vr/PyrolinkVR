@@ -15,6 +15,9 @@
 #if !defined(_MSC_VER)
 #include <csignal>
 #include <unistd.h>
+#if !defined(__ANDROID__) && defined(__GLIBC__)
+#include <execinfo.h>
+#endif
 #endif
 
 // localtime_r is POSIX; MSVC only has the bounds-checked localtime_s with reversed
@@ -63,15 +66,29 @@ void SafeWriteStr(int fd, const char* s) {
 void CrashSignalHandler(int sig) {
     const int fd = g_log_fd.load(std::memory_order_relaxed);
     const char* stage = g_crash_stage.load(std::memory_order_relaxed);
-    SafeWriteStr(fd, "\n!!! FATAL NATIVE CRASH: ");
-    SafeWriteStr(fd, SignalName(sig));
-    SafeWriteStr(fd, " at stage=");
-    SafeWriteStr(fd, stage ? stage : "unknown");
-    SafeWriteStr(fd, " !!!\n");
+    auto write_both = [&](const char* s) {
+        SafeWriteStr(fd, s);
+        SafeWriteStr(STDERR_FILENO, s);
+    };
+    write_both("\n!!! FATAL NATIVE CRASH: ");
+    write_both(SignalName(sig));
+    write_both(" at stage=");
+    write_both(stage ? stage : "unknown");
+    write_both(" !!!\n");
+#if !defined(__ANDROID__) && defined(__GLIBC__)
+    void* frames[48];
+    const int nframes = ::backtrace(frames, 48);
+    if (nframes > 0) {
+        write_both("--- native backtrace ---\n");
+        if (fd >= 0) ::backtrace_symbols_fd(frames, nframes, fd);
+        ::backtrace_symbols_fd(frames, nframes, STDERR_FILENO);
+        write_both("--- end backtrace ---\n");
+    }
+#endif
     if (fd >= 0) {
         (void)::fsync(fd);
     }
-    // SA_RESETHAND restored SIG_DFL; re-raise so Android writes a tombstone.
+    // SA_RESETHAND restored SIG_DFL; re-raise so Android/Linux writes a tombstone/core.
     ::raise(sig);
 }
 

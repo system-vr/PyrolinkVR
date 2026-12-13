@@ -18,7 +18,7 @@ DecodeWorker::~DecodeWorker() {
     Stop();
 }
 
-void DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled) {
+bool DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled) {
     Stop();
     presenter_ = &presenter;
     ops_ = std::move(ops);
@@ -43,7 +43,22 @@ void DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_s
     resize_requested_.store(false, std::memory_order_release);
     failed_count_.store(0, std::memory_order_relaxed);
     mailbox_overwritten_.store(0, std::memory_order_relaxed);
-    thread_ = std::thread([this] { RunWorker(); });
+
+    std::promise<bool> start_promise;
+    std::future<bool> start_future = start_promise.get_future();
+    thread_ = std::thread([this, promise = std::move(start_promise)]() mutable {
+        RunWorker(std::move(promise));
+    });
+    const bool started = start_future.get();
+    if (!started) {
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        presenter_ = nullptr;
+        ops_ = {};
+        return false;
+    }
+    return true;
 }
 
 void DecodeWorker::Stop() {
@@ -96,7 +111,9 @@ void DecodeWorker::SetTargetQueueDepth(int depth, bool prime_if_expanded) {
             prime_hold_pending_ = false;
             starved_single_streak_ = 0;
             reprime_cooldown_frames_ = 0;
-            if (queue_count_ > clamped) {
+            // Only drop an older queued frame when shrinking depth if the newest queued frame
+            // is valid and complete (never discard a complete frame in favor of an incomplete one).
+            if (queue_count_ > clamped && queue_[queue_count_ - 1].valid && !queue_[queue_count_ - 1].focus_only) {
                 queue_[0] = queue_[queue_count_ - 1];
                 for (int i = clamped; i < kMaxQueueDepth; ++i) queue_[i] = {};
                 queue_count_ = clamped;
@@ -264,7 +281,7 @@ bool DecodeWorker::RequestResizeAndWait() {
     return true;
 }
 
-void DecodeWorker::RunWorker() {
+void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
     if (setpriority(PRIO_PROCESS, 0, -4) != 0) {
         CLOG("decode_worker: setpriority(-4) failed: %s (%d)", std::strerror(errno), errno);
     }
@@ -273,6 +290,13 @@ void DecodeWorker::RunWorker() {
         ops_.register_thread((uint32_t)gettid());
     }
 #endif
+
+    bool started_ok = true;
+    if (ops_.on_start) {
+        started_ok = ops_.on_start();
+        ops_.on_start = {};
+    }
+    start_promise.set_value(started_ok);
 
     uint32_t pre_focus_frame = UINT32_MAX;
     uint32_t pre_periph0_frame = UINT32_MAX;
@@ -283,7 +307,7 @@ void DecodeWorker::RunWorker() {
     double pre_focus_prep_ms = 0.0;
     double pre_focus_rec_ms = 0.0;
 
-    while (true) {
+    while (started_ok) {
         int target_slot = 0;
         int cur_target_depth = 1;
         uint64_t wait_draw_seq = 0;
@@ -626,6 +650,12 @@ void DecodeWorker::RunWorker() {
             }
             consume_cv_.notify_all();
         }
+    }
+
+    // Always tear down worker-owned resources (decoders_ + codec_device_) on this exact
+    // same thread before exiting, even if on_start() partially initialized and returned false.
+    if (ops_.on_stop) {
+        ops_.on_stop();
     }
 }
 

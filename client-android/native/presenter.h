@@ -36,6 +36,8 @@ public:
               std::string& error);
 
     void Shutdown();
+    // Destroys cached Layer-1 focus VkFramebuffers/VkImageViews before focus swapchains are recreated.
+    void ClearFocusFramebuffers();
 
     // The decode targets, filled in for pyrowave_decoder_decode_gpu_buffer.
     pyrowave_gpu_buffers& buffers(int view = 0) { return view_buffers_[recording_plane_slot_][view]; }
@@ -60,10 +62,13 @@ public:
 
     void set_layout(Layout layout) { layout_ = layout; }
     void set_chroma444(bool chroma444) { chroma444_ = chroma444; }
+    void set_ycocg(bool ycocg) { ycocg_ = ycocg; }
+    void set_frame_period_ms(float period_ms) { if (period_ms > 1.0f && period_ms < 100.0f) frame_period_ms_ = period_ms; }
     void SetLumaSharpen(bool enabled) { luma_sharpen_.store(enabled, std::memory_order_relaxed); }
     bool luma_sharpen() const { return luma_sharpen_.load(std::memory_order_relaxed); }
     void set_foveation_fdm(bool enabled) { foveation_fdm_ = enabled; }
     void set_direct_fdm(bool enabled) { direct_fdm_ = enabled; }
+    void set_optical_flow_enabled(bool enabled) { optical_flow_enabled_ = enabled; }
     Layout layout() const { return layout_; }
     void set_foveated_extents(uint32_t periph_w, uint32_t periph_h, uint32_t focus_w, uint32_t focus_h) {
         periph_w_ = periph_w; periph_h_ = periph_h; focus_w_ = focus_w; focus_h_ = focus_h;
@@ -124,7 +129,8 @@ public:
     // runtime requires at xrEndFrame. Returns false if the image view / framebuffer could
     // not be created, in which case nothing was recorded for that eye.
     bool RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width, uint32_t height,
-                   uint32_t eye, VkImage fdm_image = VK_NULL_HANDLE, bool periph_only = false);
+                   uint32_t eye, VkImage fdm_image = VK_NULL_HANDLE, bool periph_only = false,
+                   uint32_t viewport_w = 0, uint32_t viewport_h = 0);
     bool RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
                         uint32_t swapchain_w, uint32_t swapchain_h,
                         uint32_t rect_w, uint32_t rect_h, uint32_t eye);
@@ -142,6 +148,9 @@ public:
     void CancelDecodeRecording();
     bool SubmitDecodeRecording();
     bool WaitForDecodePending();
+    // Bounded drain of in-flight decode fences for shutdown (ignores draw_wait_abort_ so
+    // worker-thread codec teardown never destroys Vulkan resources still used by the GPU).
+    void DrainDecodeFencesForShutdown();
 
     /// <summary>
     /// Waits for the last submit to finish, publishing the planes' read-only layout.
@@ -206,6 +215,7 @@ public:
         bool reproj_active = false;
         bool has_pc_stats = false;
         char gpu_name[48]{};
+        char warning_banner[160]{};
 #ifndef PYROLINKVR_VER_MAJOR
 #define PYROLINKVR_VER_MAJOR 0
 #endif
@@ -231,6 +241,7 @@ public:
     bool hud_visible() const { return hud_visible_.load(std::memory_order_relaxed); }
     void SetWhiteFade(float fade) { white_fade_ = fade; }
     void UpdateHudText(const char* text);
+    void UpdateHudWarningBanner(const char* text);
     void UpdateHud(const HudStats& stats);
     void RecordHudUpload(VkCommandBuffer cmd);
 
@@ -253,7 +264,6 @@ public:
         // Level-4 LL contribution is zero reads as a flat ~128 regardless of content, so it
         // stands out as a low-variance band next to textured neighbours.
         // view: 0=periph L, 1=periph R, 2=focus L, 3=focus R. Returns false on any failure.
-        bool ProbePlaneRows(int view, uint32_t band_rows, int* out_means, size_t out_count);
 
 private:
     bool CreatePlanes(std::string& error);
@@ -277,6 +287,8 @@ private:
     bool fragment_path_ = false;
     Layout layout_ = Layout::Mono;
     bool chroma444_ = false;
+    bool ycocg_ = false;
+    float frame_period_ms_ = 12.5f;
     bool foveation_fdm_ = false;
     bool direct_fdm_ = false;
     bool dual_chroma_supported_ = false;
@@ -337,6 +349,8 @@ private:
     uint32_t mv_width_ = 0;
     uint32_t mv_height_ = 0;
     float reproj_warp_factor_ = 0.0f;
+    bool optical_flow_enabled_ = true;
+    bool mv_layout_inited_ = false;
     void CreateOpticalFlowResources();
     void DestroyOpticalFlowResources();
 
@@ -366,6 +380,11 @@ private:
     int hud_upload_slot_ = -1;
     void WaitForHudStagingIdle();
     float white_fade_ = 0.0f;
+    // Per-eye countdown of frames to wipe unused outer swapchain strips [pad_w..width) / [pad_h..height)
+    // to opaque black via vkCmdClearAttachments (covers startup FlashIn + mid-session shrinks).
+    uint32_t outer_clear_frames_[2] = {4u, 4u};
+    uint32_t last_render_w_[2]      = {0u, 0u};
+    uint32_t last_render_h_[2]      = {0u, 0u};
     VkImage hud_image_ = VK_NULL_HANDLE;
     VkDeviceMemory hud_memory_ = VK_NULL_HANDLE;
     VkImageView hud_view_ = VK_NULL_HANDLE;
@@ -408,7 +427,7 @@ private:
     bool WaitForOldest();
 
     // Dedicated worker-thread decode recording state (separate pool/multi-buffered cmds+fences/queries).
-    static constexpr int kDecodeSlots = 4;
+    static constexpr int kDecodeSlots = 8;
     VkCommandPool decode_cmd_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer decode_cmds_[kDecodeSlots] = {};
     VkFence decode_fences_[kDecodeSlots] = {};

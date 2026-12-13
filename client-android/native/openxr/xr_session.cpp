@@ -1749,8 +1749,25 @@ bool XrSessionManager::SamplePoseAtElapsedNs(int64_t elapsed_since_wake_ns, Trac
             }
         }
     }
-    if (!input_.ReadGaze(view_space_, target_time, out.have_gaze, out.gaze_pose)) {
-        out.have_gaze = trackers_.SampleEyeGazeOnly(view_space_, target_time, out.gaze_pose);
+    // On mid-poses, prefer direct XR_FB_eye_tracking_social sampling at current XR time when
+    // available, because XR_EXT_eye_gaze_interaction only refreshes on xrSyncActions (1x/frame).
+    bool got_social_gaze = false;
+    if (trackers_.HasSocialEyeTracking()) {
+        XrTime gaze_time = target_time;
+        if (convert_timespec_to_time_) {
+            struct timespec now_ts{};
+            if (::clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0) {
+                XrTime now_xr = 0;
+                if (convert_timespec_to_time_(instance_, &now_ts, &now_xr) == XR_SUCCESS && now_xr > 0) {
+                    gaze_time = now_xr;
+                }
+            }
+        }
+        got_social_gaze = trackers_.SampleEyeGazeOnly(view_space_, gaze_time, out.gaze_pose);
+        out.have_gaze = got_social_gaze;
+    }
+    if (!got_social_gaze) {
+        input_.ReadGaze(view_space_, target_time, out.have_gaze, out.gaze_pose);
     }
     return true;
 }
@@ -1912,7 +1929,11 @@ bool XrSessionManager::EndFrame(bool rendered) {
         for (uint32_t i = 0; i < eye_count_; i++) {
             XrEye& eye = eyes_[i];
             sub_images_[i].swapchain = eye.swapchain;
-            sub_images_[i].imageRect = {{0, 0}, {(int32_t)eye.width, (int32_t)eye.height}};
+            const uint32_t eye_rw = (eye_layer_rect_w_[i] >= 2 && eye_layer_rect_w_[i] <= eye.width)
+                ? eye_layer_rect_w_[i] : eye.width;
+            const uint32_t eye_rh = (eye_layer_rect_h_[i] >= 2 && eye_layer_rect_h_[i] <= eye.height)
+                ? eye_layer_rect_h_[i] : eye.height;
+            sub_images_[i].imageRect = {{0, 0}, {(int32_t)eye_rw, (int32_t)eye_rh}};
             sub_images_[i].imageArrayIndex = 0;
 
             proj_views_[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
@@ -2011,6 +2032,8 @@ bool XrSessionManager::EndFrame(bool rendered) {
         }
     }
     focus_layer_active_ = false;
+    eye_layer_rect_w_[0] = eye_layer_rect_w_[1] = 0;
+    eye_layer_rect_h_[0] = eye_layer_rect_h_[1] = 0;
 
     XrCompositionLayerSpaceWarpInfoFB sw_info[2]{};
     if (rendered && reproj_runtime_active_ && all_sw_acquired && IsSpaceWarpSupported() &&
@@ -2113,6 +2136,114 @@ void XrSessionManager::RegisterWorkerThread(uint32_t tid) {
 #endif
 }
 
+bool XrSessionManager::RegisterRealtimeThread(uint32_t tid) {
+#ifdef __ANDROID__
+    if (has_thread_settings_ && set_thread_fn_ && session_ != XR_NULL_HANDLE) {
+        XrResult res = set_thread_fn_(session_, XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, tid);
+        if (res == XR_SUCCESS) {
+            CLOG("XR_KHR_android_thread_settings: registered renderer-worker thread tid=%u", (unsigned)tid);
+            return true;
+        }
+        CLOG("XR_KHR_android_thread_settings: renderer-worker thread tid=%u failed (%s)", (unsigned)tid, XrResultString(res));
+    }
+#else
+    (void)tid;
+#endif
+    return false;
+}
+
+bool XrSessionManager::EnsureFocusSwapchainSize(uint32_t req_w, uint32_t req_h) {
+    if (!focus_layer_supported_ || eye_count_ == 0 || session_ == XR_NULL_HANDLE || req_w < 2 || req_h < 2) {
+        return false;
+    }
+    const uint32_t max_w = focus_max_width();
+    const uint32_t max_h = focus_max_height();
+    if (max_w < 2 || max_h < 2) {
+        return false;
+    }
+    const uint32_t aligned_w = (req_w + 1u) & ~1u;
+    const uint32_t aligned_h = (req_h + 1u) & ~1u;
+    const uint32_t target_w = std::min(aligned_w, max_w);
+    const uint32_t target_h = std::min(aligned_h, max_h);
+
+    if (focus_eyes_[0].width >= target_w && focus_eyes_[0].height >= target_h) {
+        return true;
+    }
+
+    if (device_ != VK_NULL_HANDLE) {
+        auto q_lock = LockQueue();
+        vkDeviceWaitIdle(device_);
+    }
+
+    for (uint32_t i = 0; i < eye_count_; i++) {
+        if (focus_eyes_[i].swapchain != XR_NULL_HANDLE) {
+            xrDestroySwapchain(focus_eyes_[i].swapchain);
+            focus_eyes_[i].swapchain = XR_NULL_HANDLE;
+        }
+        focus_eyes_[i].images.clear();
+        focus_eyes_[i].width = 0;
+        focus_eyes_[i].height = 0;
+        focus_frame_acquired_[i] = false;
+    }
+
+    bool all_ok = true;
+    for (uint32_t i = 0; i < eye_count_; i++) {
+        XrEye& fe = focus_eyes_[i];
+        fe.width = target_w;
+        fe.height = target_h;
+        fe.format = swapchain_format_;
+
+        XrSwapchainCreateInfo fsci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        fsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        fsci.format = swapchain_format_;
+        fsci.width = fe.width;
+        fsci.height = fe.height;
+        fsci.faceCount = 1;
+        fsci.arraySize = 1;
+        fsci.mipCount = 1;
+        fsci.sampleCount = 1;
+        XrResult fr = xrCreateSwapchain(session_, &fsci, &fe.swapchain);
+        if (fr != XR_SUCCESS) {
+            fsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+            fr = xrCreateSwapchain(session_, &fsci, &fe.swapchain);
+        }
+        if (fr != XR_SUCCESS) {
+            CLOG("focus swapchain(%u) resize to %ux%u failed (%s)", i, target_w, target_h, XrResultString(fr));
+            all_ok = false;
+            break;
+        }
+        uint32_t fcount = 0;
+        xrEnumerateSwapchainImages(fe.swapchain, 0, &fcount, nullptr);
+        fe.images.assign(fcount, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+        fr = xrEnumerateSwapchainImages(fe.swapchain, fcount, &fcount,
+                                        reinterpret_cast<XrSwapchainImageBaseHeader*>(fe.images.data()));
+        if (fr != XR_SUCCESS || fcount == 0) {
+            CLOG("focus swapchain(%u) enumerate after resize failed (%s)", i, XrResultString(fr));
+            all_ok = false;
+            break;
+        }
+    }
+
+    if (!all_ok) {
+        for (uint32_t i = 0; i < eye_count_; i++) {
+            if (focus_eyes_[i].swapchain != XR_NULL_HANDLE) {
+                xrDestroySwapchain(focus_eyes_[i].swapchain);
+                focus_eyes_[i].swapchain = XR_NULL_HANDLE;
+            }
+            focus_eyes_[i].images.clear();
+            focus_eyes_[i].width = 0;
+            focus_eyes_[i].height = 0;
+            focus_frame_acquired_[i] = false;
+        }
+        focus_layer_supported_ = false;
+        return false;
+    }
+
+    CLOG("Resized Layer-1 focus swapchains to %ux%u (runtime max %ux%u)",
+         target_w, target_h, max_w, max_h);
+    return true;
+}
+
 void XrSessionManager::Shutdown() {
     if (session_ != XR_NULL_HANDLE && running_) {
         xrRequestExitSession(session_);
@@ -2161,6 +2292,8 @@ void XrSessionManager::Shutdown() {
     reproj_runtime_active_ = false;
     focus_layer_supported_ = false;
     focus_layer_active_ = false;
+    eye_layer_rect_w_[0] = eye_layer_rect_w_[1] = 0;
+    eye_layer_rect_h_[0] = eye_layer_rect_h_[1] = 0;
     logged_focus_layer_ok_ = false;
     has_foveation_fdm_ = false;
     has_vk_fdm_ = false;

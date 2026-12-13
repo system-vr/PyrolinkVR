@@ -29,6 +29,7 @@ layout(constant_id = 2) const bool kIsMono = false;
 layout(constant_id = 3) const bool kIsFoveated = false;
 // 0 = full / blend border, 1 = Foveated Streaming peripheral-only, 2 = Foveated Streaming focus-only
 layout(constant_id = 4) const int kPassMode = 0;
+layout(constant_id = 5) const bool kIsYCoCg = false;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D u_plane_y;
 layout(set = 0, binding = 1) uniform mediump sampler2D u_plane_cb;
@@ -44,6 +45,16 @@ const mediump mat3 kYuvToRgb = mat3(
     vec3(0.0,       -0.13397432 / 0.7152, 1.8556),
     vec3(1.5748,    -0.33480248 / 0.7152, 0.0));
 const mediump vec3 kYuvBias = kYuvToRgb * vec3(0.0, -128.0 / 255.0, -128.0 / 255.0);
+
+mediump vec3 decode_color(mediump float y, mediump float u, mediump float v) {
+    if (kIsYCoCg) {
+        mediump float co = u - (128.0 / 255.0);
+        mediump float cg = v - (128.0 / 255.0);
+        mediump float tmp = y - cg;
+        return clamp(vec3(tmp + co, y + cg, tmp - co), 0.0, 1.0);
+    }
+    return clamp(kYuvToRgb * vec3(y, u, v) + kYuvBias, 0.0, 1.0);
+}
 
 // Fast branchless sRGB->linear polynomial (3 FMAs vs pow(2.4) SFU ops across 27M px/frame).
 mediump vec3 srgb_to_linear(mediump vec3 c) {
@@ -72,31 +83,39 @@ mediump float sample_sharpened_y(mediump sampler2D tex, vec2 uv, mediump float k
     mediump float w = texture(tex, uv + vec2(-step_uv.x, 0.0)).r;
     mediump float lo = min(c, min(min(n, s), min(e, w)));
     mediump float hi = max(c, max(max(n, s), max(e, w)));
+    // 2-ALU polynomial approximation of sqrt(ring_amp) avoids SFU sqrt across every sharpened pixel.
+    mediump float ring_amp = clamp(min(lo, 1.0 - hi) / max(hi, 1e-4), 0.0, 1.0);
+    mediump float k_eff = k * (ring_amp * (1.5 - 0.5 * ring_amp));
     mediump float detail = 4.0 * c - (n + s + e + w);
-    return clamp(c + k * detail, lo, hi);
+    return clamp(c + k_eff * detail, lo, hi);
 }
 
 mediump vec3 sample_yuv_periph(vec2 uv) {
-    // Scale-aware peripheral sharpening (0 at <=0.35x, ramping up to base k at >=0.70x)
-    // avoids amplifying low-resolution peripheral aliasing and temporal shimmer.
+    // Scale-aware peripheral sharpening (0 at <=0.35x, ramping up to base k at >=0.70x),
+    // donut-modulated when foveated so the high-detail ring bordering the focus tile keeps
+    // full sharpening while the outer FOV edge tapers smoothly to 0.3x.
     mediump float k_periph = region.basis_c.w;
+    if (kIsFoveated && !kIsMono && k_periph > 0.001) {
+        vec2 focus_center = region.focus_offset + 0.5 * region.focus_scale;
+        float outerness = clamp(length((v_eye_uv - focus_center) / max(region.focus_scale, vec2(0.1))) - 0.5, 0.0, 1.0);
+        // Skip the 4 extra CAS neighbor fetches in the far outer periphery (>= 0.85 outerness).
+        k_periph = (outerness >= 0.85) ? 0.0 : (k_periph * mix(1.0, 0.3, outerness));
+    }
     mediump float y = sample_sharpened_y(u_plane_y, uv, k_periph);
     if (kDualPeriph) {
         mediump vec2 cbcr = texture(u_plane_cb, uv).rg;
-        return clamp(kYuvToRgb * vec3(y, cbcr.x, cbcr.y) + kYuvBias, 0.0, 1.0);
+        return decode_color(y, cbcr.x, cbcr.y);
     }
-    mediump vec3 ycc = vec3(y, texture(u_plane_cb, uv).r, texture(u_plane_cr, uv).r);
-    return clamp(kYuvToRgb * ycc + kYuvBias, 0.0, 1.0);
+    return decode_color(y, texture(u_plane_cb, uv).r, texture(u_plane_cr, uv).r);
 }
 
 mediump vec3 sample_yuv_focus(vec2 uv) {
     mediump float y = sample_sharpened_y(u_focus_y, uv, region.mono_inv_half.w);
     if (kDualFocus) {
         mediump vec2 cbcr = texture(u_focus_cb, uv).rg;
-        return clamp(kYuvToRgb * vec3(y, cbcr.x, cbcr.y) + kYuvBias, 0.0, 1.0);
+        return decode_color(y, cbcr.x, cbcr.y);
     }
-    mediump vec3 ycc = vec3(y, texture(u_focus_cb, uv).r, texture(u_focus_cr, uv).r);
-    return clamp(kYuvToRgb * ycc + kYuvBias, 0.0, 1.0);
+    return decode_color(y, texture(u_focus_cb, uv).r, texture(u_focus_cr, uv).r);
 }
 
 mediump vec4 apply_white_fade(mediump vec3 linear_rgb) {
@@ -167,21 +186,27 @@ void main() {
         if (kPassMode == 3) {
             // Never pixel-warp the high-res focus layer (prevents melting cockpit gauges & UI text).
             mediump vec3 focus_rgb = sample_yuv_focus(v_eye_uv);
-            mediump float edge = min(min(v_eye_uv.x, 1.0 - v_eye_uv.x), min(v_eye_uv.y, 1.0 - v_eye_uv.y));
-            mediump float alpha = smoothstep(0.0, 0.04, edge);
+            vec2 periph_texel_in_tile = vec2(1.0) / max(vec2(textureSize(u_plane_y, 0)) * focus_scale_safe, vec2(1.0));
+            vec2 blend_uv = max(vec2(0.04), 2.5 * periph_texel_in_tile);
+            vec2 edge_dist = min(v_eye_uv, 1.0 - v_eye_uv);
+            vec2 fade_xy = smoothstep(vec2(0.0), blend_uv, edge_dist);
+            mediump float alpha = fade_xy.x * fade_xy.y;
             mediump vec4 out_col = apply_white_fade(srgb_to_linear(focus_rgb));
             frag_color = vec4(out_col.rgb, alpha);
             return;
         }
-        mediump float edge = min(min(v_focus_uv.x, 1.0 - v_focus_uv.x), min(v_focus_uv.y, 1.0 - v_focus_uv.y));
-        if (edge >= 0.0) {
+        vec2 edge_dist = min(v_focus_uv, 1.0 - v_focus_uv);
+        if (edge_dist.x >= 0.0 && edge_dist.y >= 0.0) {
             mediump vec3 focus_rgb = sample_yuv_focus(clamp(w_focus_uv, vec2(0.001), vec2(0.999)));
-            if (edge >= 0.03) {
+            vec2 periph_texel_in_tile = vec2(1.0) / max(vec2(textureSize(u_plane_y, 0)) * focus_scale_safe, vec2(1.0));
+            vec2 blend_uv = max(vec2(0.03), 2.5 * periph_texel_in_tile);
+            if (edge_dist.x >= blend_uv.x && edge_dist.y >= blend_uv.y) {
                 frag_color = apply_white_fade(srgb_to_linear(focus_rgb));
                 return;
             }
             mediump vec3 periph_rgb = sample_yuv_periph(w_periph_uv);
-            mediump float alpha = smoothstep(0.0, 0.03, edge);
+            vec2 fade_xy = smoothstep(vec2(0.0), blend_uv, edge_dist);
+            mediump float alpha = fade_xy.x * fade_xy.y;
             frag_color = apply_white_fade(mix(srgb_to_linear(periph_rgb), srgb_to_linear(focus_rgb), alpha));
             return;
         }

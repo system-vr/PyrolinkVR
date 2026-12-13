@@ -18,6 +18,7 @@ public enum ControllerFamily : byte
   Pico4 = 8,
   Pico4Ultra = 9,
   ViveFocus = 10,
+  SteamFrame = 11,
 };
 
 

@@ -124,9 +124,9 @@ public static class ShutdownSignal
 
         private void WaitLoop()
         {
-            var handles = new[] { handle, _cts.Token.WaitHandle };
             try
             {
+                var handles = new[] { handle, _cts.Token.WaitHandle };
                 while (true)
                 {
                     // WaitAny rather than WaitOne so disposal can end the thread instead of

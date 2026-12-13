@@ -527,12 +527,33 @@ public class HandshakeTests
             out _, out _, out _, out _, out _, out _, out var legacyDev));
         Assert.False(legacyDev!.Value.SupportsSkipFrames);
 
-        // S1-capable client sets DEV1 +6 bit 0 -> SupportsSkipFrames is true.
+        // S1-capable client sets DEV1 +6 bit 0 -> SupportsSkipFrames is true, SupportsYCoCg is still false.
         raw[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + 6] = BringUpHandshake.ClientCapSkipFrames;
         Assert.True(BringUpHandshake.TryRead(
             raw, out _, out _, out _, out _, out _,
             out _, out _, out _, out _, out _, out _, out var capDev));
         Assert.True(capDev!.Value.SupportsSkipFrames);
+        Assert.False(capDev!.Value.SupportsYCoCg);
+
+        // YCoCg-capable client sets DEV1 +6 bit 2 -> SupportsYCoCg is true.
+        raw[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + 6] =
+            (byte)(BringUpHandshake.ClientCapSkipFrames | BringUpHandshake.ClientCapYCoCg);
+        Assert.True(BringUpHandshake.TryRead(
+            raw, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out var ycocgDev));
+        Assert.True(ycocgDev!.Value.SupportsSkipFrames);
+        Assert.True(ycocgDev!.Value.SupportsYCoCg);
+
+        // Host reply extraFlags bit 7 (HostFlagYCoCg) toggles cleanly for backwards compatibility.
+        var hostReplyOff = new byte[BringUpHandshake.Size + BringUpHandshake.FoveatedStreamingExtraSize];
+        BringUpHandshake.Write(hostReplyOff, BringUpHandshake.RoleHostReply, own.PublicKey,
+            3840, 2160, BringUpHandshake.LayoutFoveated, ycocg: false);
+        Assert.Equal(0, hostReplyOff[BringUpHandshake.Size + 4] & BringUpHandshake.HostFlagYCoCg);
+
+        var hostReplyOn = new byte[BringUpHandshake.Size + BringUpHandshake.FoveatedStreamingExtraSize];
+        BringUpHandshake.Write(hostReplyOn, BringUpHandshake.RoleHostReply, own.PublicKey,
+            3840, 2160, BringUpHandshake.LayoutFoveated, ycocg: true);
+        Assert.Equal(BringUpHandshake.HostFlagYCoCg, hostReplyOn[BringUpHandshake.Size + 4] & BringUpHandshake.HostFlagYCoCg);
 
         // Foveated header bit 14 (skip) and bit 15 (chroma444) round-trip cleanly alongside 14-bit heights.
         Span<byte> hdr = stackalloc byte[FoveatedGeometry.FoveatedViewHeaderSize];
@@ -619,5 +640,65 @@ public class HandshakeTests
         Assert.Equal(72f, BringUpHandshake.SanitizeRefreshRateHz(float.NaN, 0));
         Assert.Equal(90f, BringUpHandshake.SanitizeRefreshRateHz(90f, 120));
         Assert.Equal(144f, BringUpHandshake.SanitizeRefreshRateHz(144f, 90));
+    }
+
+    [Fact]
+    public void HostReply_Ver1Trailer_RoundTripsAndStaysBackwardsCompatible()
+    {
+        var streamerVer = BringUpHandshake.GetStreamerVersionString();
+        Assert.False(string.IsNullOrWhiteSpace(streamerVer));
+
+        var pub = new byte[SessionCrypto.KeySize];
+        pub[0] = 0x42;
+        var baseLen = BringUpHandshake.Size + BringUpHandshake.FoveatedStreamingExtraSize;
+        var buf = new byte[baseLen + 5 + 32];
+        BringUpHandshake.Write(buf.AsSpan(0, baseLen), BringUpHandshake.RoleHostReply, pub,
+            2880, 1440, BringUpHandshake.LayoutFoveated, 35, 35, 30, 100, chroma444: true);
+        var verBytes = BringUpHandshake.WriteHostVersionTrailer(buf.AsSpan(baseLen), "0.107");
+        Assert.Equal(10, verBytes);
+
+        var full = buf.AsSpan(0, baseLen + verBytes);
+        Assert.True(BringUpHandshake.TryRead(full, out var role, out _, out var w, out var h, out var layout,
+            out var fx, out var fy, out var pp, out var fm, out var c444));
+        Assert.Equal(BringUpHandshake.RoleHostReply, role);
+        Assert.Equal(2880, w);
+        Assert.Equal(1440, h);
+        Assert.Equal(BringUpHandshake.LayoutFoveated, layout);
+        Assert.Equal(35, fx);
+        Assert.Equal(35, fy);
+        Assert.Equal(30, pp);
+        Assert.Equal(100, fm);
+        Assert.True(c444);
+        Assert.Equal("0.107", BringUpHandshake.TryReadHostVersionTrailer(full));
+
+        // Legacy reply without VER1 trailer returns null version and still parses cleanly.
+        Assert.Null(BringUpHandshake.TryReadHostVersionTrailer(buf.AsSpan(0, baseLen)));
+    }
+
+    [Fact]
+    public void FlatBuffers_Settings_StreamerVersion_RoundTripsAndIsOptional()
+    {
+        var fb = new Google.FlatBuffers.FlatBufferBuilder(128);
+        var verOff = fb.CreateString("0.106");
+        PyrolinkVR.Protocol.Settings.StartSettings(fb);
+        PyrolinkVR.Protocol.Settings.AddCanvasW(fb, 2048);
+        PyrolinkVR.Protocol.Settings.AddCanvasH(fb, 2048);
+        PyrolinkVR.Protocol.Settings.AddStreamerVersion(fb, verOff);
+        var off = PyrolinkVR.Protocol.Settings.EndSettings(fb);
+        fb.Finish(off.Value);
+
+        var parsed = PyrolinkVR.Protocol.Settings.GetRootAsSettings(fb.DataBuffer);
+        Assert.Equal(2048, parsed.CanvasW);
+        Assert.Equal("0.106", parsed.StreamerVersion);
+
+        // Missing streamer_version (older streamer) resolves cleanly to null.
+        var fbLegacy = new Google.FlatBuffers.FlatBufferBuilder(64);
+        PyrolinkVR.Protocol.Settings.StartSettings(fbLegacy);
+        PyrolinkVR.Protocol.Settings.AddCanvasW(fbLegacy, 1920);
+        var offLegacy = PyrolinkVR.Protocol.Settings.EndSettings(fbLegacy);
+        fbLegacy.Finish(offLegacy.Value);
+        var parsedLegacy = PyrolinkVR.Protocol.Settings.GetRootAsSettings(fbLegacy.DataBuffer);
+        Assert.Equal(1920, parsedLegacy.CanvasW);
+        Assert.Null(parsedLegacy.StreamerVersion);
     }
 }

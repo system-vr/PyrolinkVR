@@ -46,6 +46,7 @@ enum class ControllerFamily {
     Pico4,
     Pico4Ultra,
     ViveFocus,
+    SteamFrame,
 };
 
 struct DeviceSpecs {
@@ -114,12 +115,16 @@ inline DeviceProfileHint load_device_profile_hint() {
     return parse_device_profile_hint(text);
 }
 
-inline bool load_hand_tracking_enabled_config() {
+inline int load_hand_tracking_mode_config() {
     std::ifstream f(appdata_pyro_path("hand_tracking.cfg"));
-    if (!f) return false;
+    if (!f) return 0;
     int mode = 0;
     f >> mode;
-    return mode == 1 || mode == 2;
+    return (mode == 1 || mode == 2) ? mode : 0;
+}
+
+inline bool load_hand_tracking_enabled_config() {
+    return load_hand_tracking_mode_config() != 0;
 }
 
 inline DeviceSpecs select_device_specs(const DeviceProfileHint& hint, bool has_pfd_driver) {
@@ -227,6 +232,19 @@ inline DeviceSpecs select_device_specs(const DeviceProfileHint& hint, bool has_p
         return s;
     }
 
+    if (contains_ci(fam, "SteamFrame") || contains_ci(ip, "valve/frame_controller") ||
+        (contains_ci(mf, "Valve") && contains_ci(mdl, "SM8650"))) {
+        s.family = ControllerFamily::SteamFrame;
+        s.hmd_model_number = mdl.empty() ? "Steam Frame" : mdl;
+        s.hmd_manufacturer = "Valve";
+        s.ctrl_manufacturer = "Valve";
+        s.ctrl_model_left = "Steam Frame (Left Controller)";
+        s.ctrl_model_right = "Steam Frame (Right Controller)";
+        s.left_render_candidates = {"oculus_quest_plus_controller_left", "oculus_quest2_controller_left", "generic_controller"};
+        s.right_render_candidates = {"oculus_quest_plus_controller_right", "oculus_quest2_controller_right", "generic_controller"};
+        return s;
+    }
+
     // Generic fallback when no headset-specific hint matched: never assume PFD MR!
     if (!mdl.empty()) s.hmd_model_number = mdl;
     if (!mf.empty()) {
@@ -319,6 +337,7 @@ inline void resolve_device_icons(
             s.ctrl_right_icons = build_named_icon_set("vrlink", "right_vivefocusvision", roots, has_vr_resources, vr_probe);
             break;
 
+        case ControllerFamily::SteamFrame:
         case ControllerFamily::GenericTouch:
         default:
             break;

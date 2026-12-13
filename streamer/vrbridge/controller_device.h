@@ -37,7 +37,7 @@ inline bool pfd_driver_available() {
     return cached != 0;
 }
 
-class Controller : public vr::ITrackedDeviceServerDriver {
+class Controller final : public vr::ITrackedDeviceServerDriver {
 public:
     Controller(bool right, PoseState* pose, const DeviceSpecs& specs)
         : right_(right), pose_(pose), specs_(specs) {}
@@ -122,6 +122,8 @@ public:
         vr::VRProperties()->SetInt32Property(c, vr::Prop_ControllerRoleHint_Int32,
                                              right_ ? vr::TrackedControllerRole_RightHand
                                                     : vr::TrackedControllerRole_LeftHand);
+        // Priority 0 beats optical HandTrackerDevice (-1) whenever physical controllers are active.
+        vr::VRProperties()->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32, 0);
         vr::VRProperties()->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
 
         auto boolean = [&](const char* path, vr::VRInputComponentHandle_t& handle) {
@@ -238,9 +240,21 @@ public:
     vr::DriverPose_t GetPose() override {
         vr::DriverPose_t p = {};
         const ControllerState& s = right_ ? pose_->right : pose_->left;
-        p.deviceIsConnected = true;
         p.qWorldFromDriverRotation.w = 1;
         p.qDriverFromHeadRotation.w = 1;
+
+        // When bare-hand optical tracking has taken over this side (and no controller input is
+        // pressed), disconnect the physical controller device so SteamVR immediately yields
+        // hand assignment to PLVR-HAND-L/R (priority -1).
+        const bool ctrl_touched = s.active && (s.buttons != 0 || s.trigger > 0.05f || s.grip > 0.05f);
+        if (!ctrl_touched && pose_->bare_hand_active[right_ ? 1 : 0].load(std::memory_order_acquire)) {
+            p.deviceIsConnected = false;
+            p.poseIsValid = false;
+            p.result = vr::TrackingResult_Uninitialized;
+            return p;
+        }
+
+        p.deviceIsConnected = true;
 
         if (s.active || hold_last_pose()) {
             p.poseIsValid = true;

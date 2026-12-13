@@ -34,6 +34,7 @@ enum ControllerFamily : ubyte {
   Pico4 = 8,
   Pico4Ultra = 9,
   ViveFocus = 10,
+  SteamFrame = 11,
 }
 
 enum Codec : ubyte {
@@ -108,6 +109,8 @@ table Settings {
   audio_sample_rate:int = 48000;
   audio_channels:int = 2;
   opus_bitrate_kbps:int = 128;
+  // Human-readable streamer version (e.g. "0.106") for non-blocking client mismatch warning.
+  streamer_version:string;
 }
 
 // One pose sample. Tracking channel carries a stream of PoseFrames;

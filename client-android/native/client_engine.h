@@ -129,7 +129,12 @@ private:
     void CleanupStreamSessionResources();
     void ReportSessionFailure(const std::string& reason);
     void ReceiveLoop();
+    void ComputeInitialFoveatedExtents();
+    DecodeWorker::HostOps BuildDecodeWorkerOps();
     bool InitCodec(std::string& error);
+    void WarmupDecoders();
+    void ShutdownCodec();
+    void AssertCodecThread(const char* caller) const;
     bool CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::string& error);
     bool NeedsFoveatedResize(int required_views, uint16_t& out_pw, uint16_t& out_ph,
                              uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444) const;
@@ -196,6 +201,7 @@ private:
     uint8_t periph_pct_ = 30;
     uint8_t focus_mult_pct_ = 100;
     std::atomic<bool> chroma444_{false};
+    bool use_ycocg_ = false;
     static constexpr uint16_t kCodedHeightChroma444Flag = 0x8000u;
     static constexpr uint16_t kCodedHeightSkipFlag = 0x4000u;
     static constexpr uint16_t kCodedHeightMask = 0x3FFFu;
@@ -341,6 +347,10 @@ private:
     std::atomic<uint64_t> partial_decodes_{0};
     std::atomic<uint64_t> focus_only_decodes_{0};
     std::atomic<uint64_t> skip_frames_honored_{0};
+    // Server caps consecutive skips at 30 (~375 ms at 80 Hz); allow 50% margin before
+    // treating an unbroken stream of skip_all frames as a sender/link stall.
+    static constexpr uint32_t kMaxConsecutiveClientSkips = 45;
+    uint32_t consecutive_skip_frames_ = 0;
     std::atomic<uint64_t> inflight_diag_{0}; // valid|focL%|focR%|periphL prefix%|periphR prefix%
     uint64_t partial_decodes_reported_ = 0;
     uint64_t focus_only_decodes_reported_ = 0;
@@ -361,14 +371,21 @@ private:
     std::atomic<uint32_t> rx_last_frame_idx_{0};
     std::mutex exit_mutex_;
     std::string exit_error_;
+    mutable std::mutex version_warn_mu_;
+    std::string version_mismatch_warning_;
     bool prev_both_sticks_ = false;
     std::vector<uint8_t> bitstream_;
 
-    // codec
+    // codec (created, warmed up, resized, decoded, and destroyed strictly on DecodeWorker)
     pyrowave_device codec_device_ = nullptr;
     pyrowave_decoder decoders_[4]{};
+    std::thread::id codec_thread_id_{};
     bool use_dual_chroma_ = false;
     uint32_t periph_w_ = 0, periph_h_ = 0, focus_w_ = 0, focus_h_ = 0;
+    float last_focus_rects_[2][4]{};
+    float prev_focus_rects_[2][4]{};
+    uint32_t last_focus_rects_frame_ = UINT32_MAX;
+    bool has_prev_focus_rects_ = false;
     bool has_identity_keypair_ = false;
     uint8_t identity_ed25519_pk_[32]{};
     uint8_t identity_ed25519_sk_[64]{};
@@ -380,6 +397,10 @@ public:
     }
     void SetTurnOffAnimation(bool off) { turn_off_animation_.store(off, std::memory_order_relaxed); }
     bool IsTurnOffAnimation() const { return turn_off_animation_.load(std::memory_order_relaxed); }
+    std::string GetVersionMismatchWarning() const {
+        std::lock_guard<std::mutex> lk(version_warn_mu_);
+        return version_mismatch_warning_;
+    }
 
 private:
 

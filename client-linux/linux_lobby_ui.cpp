@@ -88,6 +88,9 @@ constexpr uint32_t kPrimaryHoverColor = 0xFF7733FFu;
 constexpr uint32_t kTextColor = 0xF0F4FFFFu;
 constexpr uint32_t kMutedTextColor = 0xA0B2D6FFu;
 constexpr uint32_t kErrorTextColor = 0xFF6B6BFFu;
+constexpr uint32_t kWarnBgColor = 0x2A1B05FFu;
+constexpr uint32_t kWarnBorderColor = 0xF59E0BFFu;
+constexpr uint32_t kWarnTextColor = 0xFDE68AFFu;
 constexpr uint32_t kAccentTextColor = 0xFF9955FFu;
 constexpr uint32_t kProgressTrackColor = 0x0D1220FFu;
 constexpr uint32_t kProgressFillColor = 0x10B981FFu;
@@ -605,6 +608,12 @@ void LinuxLobbyUi::StampCursor(int x, int y) {
     }
 }
 
+void LinuxLobbyUi::SetVersionWarning(const std::string& warning) {
+    if (version_warning_ == warning) return;
+    version_warning_ = warning;
+    layout_dirty_ = true;
+}
+
 bool LinuxLobbyUi::RenderIfDirty() {
     if (!layout_dirty_ && !cursor_dirty_) return false;
 
@@ -687,11 +696,16 @@ bool LinuxLobbyUi::RenderIfDirty() {
             DrawText(b.x + 20, text_y, b.label, b.text_scale, kTextColor);
         }
 
-        // Status banner (Main and ManualIp)
+        // Status banner (Main and ManualIp); amber non-blocking version mismatch warning when no error is active
         if (view_mode_ == ViewMode::Main || view_mode_ == ViewMode::ManualIp) {
-            FillRect(72, 574, 1136, 68, kCardColor);
-            StrokeRect(72, 574, 1136, 68, 2, status_is_error_ ? kErrorTextColor : kBorderColor);
-            DrawText(96, 598, status_, 2, status_is_error_ ? kErrorTextColor : kTextColor);
+            const bool show_warn = !status_is_error_ && !version_warning_.empty();
+            const uint32_t bg = show_warn ? kWarnBgColor : kCardColor;
+            const uint32_t border = status_is_error_ ? kErrorTextColor : (show_warn ? kWarnBorderColor : kBorderColor);
+            const uint32_t fg = status_is_error_ ? kErrorTextColor : (show_warn ? kWarnTextColor : kTextColor);
+            const std::string& line = show_warn ? ("! " + version_warning_) : status_;
+            FillRect(72, 574, 1136, 68, bg);
+            StrokeRect(72, 574, 1136, 68, 2, border);
+            DrawText(96, 598, line, 2, fg);
         }
 
         // Snapshot cursor-free base framebuffer before stamping the cursor dot

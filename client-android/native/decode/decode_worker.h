@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 
@@ -55,6 +56,8 @@ public:
 
     struct HostOps {
         std::function<void(uint32_t tid)> register_thread;
+        std::function<bool()> on_start;
+        std::function<void()> on_stop;
         std::function<bool(double wait_ms, uint32_t skip_focus_frame_index,
                            uint32_t& out_frame_index, ReadyMeta& out_meta,
                            bool& out_had_skipped)> pick_ready_frame;
@@ -81,8 +84,9 @@ public:
 
     // Launches the decode thread targeting initial_target_slot. When start_enabled is false,
     // the worker remains idle until SetDecodeEnabled(true) is called so connection-transition
-    // readiness checks are not starved.
-    void Start(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled);
+    // readiness checks are not starved. If ops.on_start is provided, Start waits for it to
+    // finish on the worker thread and returns its result (joining on failure).
+    bool Start(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled);
 
     // Signals stop, unblocks any pending mailbox/resize/draw waits, and joins the worker thread.
     void Stop();
@@ -118,7 +122,7 @@ public:
 private:
     static constexpr int kMaxQueueDepth = 2;
 
-    void RunWorker();
+    void RunWorker(std::promise<bool> start_promise);
     bool RequestResizeAndWait();
     bool IsSlotQueuedLocked(int slot) const;
     int PickFreeSlotLocked() const;

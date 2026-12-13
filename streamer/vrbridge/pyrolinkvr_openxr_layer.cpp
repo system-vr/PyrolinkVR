@@ -301,14 +301,6 @@ bool TryReadSnapshotLocked(FaceEyeWirePacket& out) {
     return g_shm.ReadFresh(out);
 }
 
-bool IsLayerManagedExtension(const char* name) {
-    return std::strcmp(name, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0 ||
-           std::strcmp(name, XR_FB_EYE_TRACKING_SOCIAL_EXTENSION_NAME) == 0 ||
-           std::strcmp(name, XR_FB_FACE_TRACKING2_EXTENSION_NAME) == 0 ||
-           std::strcmp(name, XR_FB_FACE_TRACKING_EXTENSION_NAME) == 0 ||
-           std::strcmp(name, XR_HTC_FACIAL_TRACKING_EXTENSION_NAME) == 0;
-}
-
 std::string GetPathStr(LayerInstance* inst, XrPath path) {
     if (!inst || !inst->next_path_to_string || path == XR_NULL_PATH) return {};
     uint32_t out_len = 0;
@@ -395,7 +387,8 @@ XrResult XRAPI_CALL Hook_xrCreateSession(XrInstance instance, const XrSessionCre
         ls->inst = inst;
         ls->handle = *session;
         if (inst->next_create_reference_space) {
-            XrReferenceSpaceCreateInfo rsci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+            XrReferenceSpaceCreateInfo rsci{};
+            rsci.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
             rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
             rsci.poseInReferenceSpace = {{0, 0, 0, 1}, {0, 0, 0}};
             if (inst->next_create_reference_space(*session, &rsci, &ls->view_space) != XR_SUCCESS) {
@@ -643,7 +636,8 @@ XrResult XRAPI_CALL Hook_xrLocateSpace(
                 return XR_SUCCESS;
             }
             if (ls->view_space != XR_NULL_HANDLE && ls->inst->next_locate_space) {
-                XrSpaceLocation view_loc{XR_TYPE_SPACE_LOCATION};
+                XrSpaceLocation view_loc{};
+                view_loc.type = XR_TYPE_SPACE_LOCATION;
                 const XrResult vr = ls->inst->next_locate_space(ls->view_space, baseSpace, time, &view_loc);
                 if (XR_SUCCEEDED(vr) &&
                     (view_loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
@@ -704,7 +698,8 @@ XrResult XRAPI_CALL Hook_xrGetEyeGazesFB(
     eyeGazes->gaze[1].isValid = XR_FALSE;
     if (!ok || ls->view_space == XR_NULL_HANDLE || !ls->inst->next_locate_space) return XR_SUCCESS;
 
-    XrSpaceLocation view_loc{XR_TYPE_SPACE_LOCATION};
+    XrSpaceLocation view_loc{};
+    view_loc.type = XR_TYPE_SPACE_LOCATION;
     if (XR_SUCCEEDED(ls->inst->next_locate_space(ls->view_space, gazeInfo->baseSpace, gazeInfo->time, &view_loc)) &&
         (view_loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
         const bool social = (pkt.flags & kFaceEyeFlagSocialEyes) != 0;
@@ -1305,7 +1300,9 @@ XrResult XRAPI_CALL PyrolinkXrCreateApiLayerInstance(
                   reinterpret_cast<PFN_xrVoidFunction*>(&next_enum_ext)) == XR_SUCCESS && next_enum_ext) {
         uint32_t cnt = 0;
         if (next_enum_ext(nullptr, 0, &cnt, nullptr) == XR_SUCCESS && cnt > 0) {
-            std::vector<XrExtensionProperties> exts(cnt, {XR_TYPE_EXTENSION_PROPERTIES});
+            XrExtensionProperties ext_proto{};
+            ext_proto.type = XR_TYPE_EXTENSION_PROPERTIES;
+            std::vector<XrExtensionProperties> exts(cnt, ext_proto);
             if (next_enum_ext(nullptr, cnt, &cnt, exts.data()) == XR_SUCCESS) {
                 for (uint32_t i = 0; i < cnt; i++) {
                     if (std::strcmp(exts[i].extensionName, XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME) == 0) rt_eye_gaze = true;

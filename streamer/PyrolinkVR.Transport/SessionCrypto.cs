@@ -364,7 +364,9 @@ public sealed class SessionKeys : IDisposable
         private const int ChannelSlots = 8;
 
         private readonly SessionKeys _keys;
-        private readonly AesGcm _sendAead;
+        // Per-thread AesGcm avoids OpenSSL 3 EVP_CIPHER_CTX contention on Linux while keeping
+        // parallel ProtectWithSequence calls completely lock-free.
+        private readonly ThreadLocal<AesGcm> _sendAead;
         private readonly AesGcm _recvAead;
         private readonly uint[] _sendSequence = new uint[ChannelSlots];
         private readonly ReplayWindow[] _recvWindows = new ReplayWindow[ChannelSlots];
@@ -374,7 +376,7 @@ public sealed class SessionKeys : IDisposable
         {
             _keys = keys ?? throw new ArgumentNullException(nameof(keys));
             _sessionId = sessionId;
-            _sendAead = new AesGcm(keys.SendKey, SessionCrypto.TagSize);
+            _sendAead = new ThreadLocal<AesGcm>(() => new AesGcm(_keys.SendKey, SessionCrypto.TagSize), trackAllValues: true);
             _recvAead = new AesGcm(keys.RecvKey, SessionCrypto.TagSize);
             for (var i = 0; i < ChannelSlots; i++) _recvWindows[i] = new ReplayWindow(replayWindowBits);
         }
@@ -395,8 +397,39 @@ public sealed class SessionKeys : IDisposable
         {
             ThrowIfDisposed();
             var channel = ValidateChannel(header.Channel);
-            header = header with { Sequence = ++_sendSequence[channel] };
-            SessionCrypto.Protect(_sendAead, _keys.SendNoncePrefix, header, plaintext, destination);
+            var seq = Interlocked.Increment(ref _sendSequence[channel]);
+            header = header with { Sequence = seq };
+            SessionCrypto.Protect(_sendAead.Value!, _keys.SendNoncePrefix, header, plaintext, destination);
+        }
+
+        /// <summary>
+        /// Atomically reserves a contiguous range of <paramref name="count"/> outgoing sequence
+        /// numbers on <paramref name="channel"/> and returns the first reserved sequence number.
+        /// Enables lock-free parallel encryption of left/right eyes with strictly monotonic wire order.
+        /// </summary>
+        public uint ReserveSequenceRange(Channel channel, int count)
+        {
+            ThrowIfDisposed();
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
+            var idx = ValidateChannel(channel);
+            var last = Interlocked.Add(ref _sendSequence[idx], (uint)count);
+            return last - (uint)count + 1u;
+        }
+
+        /// <summary>
+        /// Thread-safe encryption using a caller-reserved sequence number from
+        /// <see cref="ReserveSequenceRange"/>. <see cref="AesGcm.Encrypt"/> is stateless per call.
+        /// </summary>
+        public void ProtectWithSequence(
+            ref DatagramHeader header,
+            uint sequence,
+            ReadOnlySpan<byte> plaintext,
+            Span<byte> destination)
+        {
+            ThrowIfDisposed();
+            ValidateChannel(header.Channel);
+            header = header with { Sequence = sequence };
+            SessionCrypto.Protect(_sendAead.Value!, _keys.SendNoncePrefix, header, plaintext, destination);
         }
 
         /// <summary>
@@ -447,9 +480,13 @@ public sealed class SessionKeys : IDisposable
         public void Dispose()
         {
             if (_disposed) return;
+            _disposed = true;
+            foreach (var aead in _sendAead.Values)
+            {
+                aead.Dispose();
+            }
             _sendAead.Dispose();
             _recvAead.Dispose();
             _keys.Dispose();
-            _disposed = true;
         }
     }

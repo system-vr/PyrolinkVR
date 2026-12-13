@@ -1,0 +1,53 @@
+diff --git a/video/scaler.cpp b/video/scaler.cpp
+index 1111111..2222222 100644
+--- a/video/scaler.cpp
++++ b/video/scaler.cpp
+@@ -164,6 +164,11 @@ void VideoScaler::set_ycbcr_chroma_midpoint(float midpoint)
+ {
+ 	ycbcr_chroma_midpoint = midpoint;
+ }
++
++void VideoScaler::set_ycocg(bool enable)
++{
++	ycocg = enable;
++}
+ 
+ void VideoScaler::rescale(CommandBuffer &cmd, const RescaleInfo &info)
+ {
+@@ -349,7 +354,15 @@ void VideoScaler::rescale(CommandBuffer &cmd, const RescaleInfo &info)
+ 	};
+ 	auto *ubo = cmd.allocate_typed_constant_data<UBO>(0, 4, 1);
+ 
+-	if (info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
++	if (ycocg && info.output_color_space != VK_COLOR_SPACE_HDR10_ST2084_EXT)
++	{
++		// Full-range YCoCg (higher coding gain than BT.709 YCbCr for rendered VR content):
++		// Row 0 -> Cr/Cg plane, Row 1 -> Y plane, Row 2 -> Cb/Co plane.
++		ubo->gamma_space_transform[0] = vec4(-0.25f, 0.50f, -0.25f, ycbcr_chroma_midpoint);
++		ubo->gamma_space_transform[1] = vec4(0.25f, 0.50f, 0.25f, 0.0f);
++		ubo->gamma_space_transform[2] = vec4(0.50f, 0.00f, -0.50f, ycbcr_chroma_midpoint);
++	}
++	else if (info.output_color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT)
+ 	{
+ 		ubo->gamma_space_transform[0] = vec4(0.5f, -0.459786f, -0.0402143f, ycbcr_chroma_midpoint);
+ 		ubo->gamma_space_transform[1] = vec4(0.2627f, 0.678f, 0.0593f, 0.0f);
+diff --git a/video/scaler.hpp b/video/scaler.hpp
+index 1111111..2222222 100644
+--- a/video/scaler.hpp
++++ b/video/scaler.hpp
+@@ -50,6 +50,7 @@ public:
+ 	};
+ 
+ 	void set_ycbcr_chroma_midpoint(float midpoint);
++	void set_ycocg(bool enable);
+ 	void rescale(Vulkan::CommandBuffer &cmd, const RescaleInfo &info);
+ 
+ private:
+@@ -58,6 +59,7 @@ private:
+ 	uint32_t last_input_width = 0, last_input_height = 0;
+ 	uint32_t last_output_width = 0, last_output_height = 0;
+ 	float ycbcr_chroma_midpoint = 0.5f;
++	bool ycocg = false;
+ 
+ 	void update_weights(Vulkan::CommandBuffer &cmd, const RescaleInfo &info);
+ };

@@ -48,7 +48,21 @@ public sealed class FocusStabilizer
     private double _prevRawRX;
     private double _prevRawRY;
     private double _prevRawSpeed;
+    private const double MinBlinkDurationForSettleSec = 0.045;
+    private const double DownwardNdcSign = -1.0; // OpenXR NDC: negative Y is downward
+    private const double LidLiftMinDownwardNdc = 0.12;
+    private const double LidLiftMaxHorizontalNdc = 0.10;
+    private const double SettleConfirmRadiusNdc = 0.06;
+    private const int MaxPostBlinkSettleHoldFrames = 1;
+
     private double _lastLeadNdc;
+    private long _prevGazeTimestampUs;
+    private bool _awaitingPostBlinkSettle;
+    private int _postBlinkSettleFramesHeld;
+    private double _postBlinkHeldLX;
+    private double _postBlinkHeldLY;
+    private double _postBlinkHeldRX;
+    private double _postBlinkHeldRY;
 
     public FocusStabilizer(double positionSmoothing = 0.35, double sectionHysteresis = 0.04)
     {
@@ -85,6 +99,12 @@ public sealed class FocusStabilizer
     /// <summary>Magnitude of bounded saccade lead (in NDC) applied on the last adaptive update.</summary>
     public double LastLeadNdc => _lastLeadNdc;
 
+    /// <summary>True on the current frame if the tile was intentionally held by the post-blink eyelid-lift filter.</summary>
+    public bool IsHoldingPostBlinkSettle { get; private set; }
+
+    /// <summary>True on the frame a new post-blink settle hold began (for event counting in gaze perf).</summary>
+    public bool StartedPostBlinkSettleThisFrame { get; private set; }
+
     /// <summary>Drops accumulated state; the next update adopts its input directly.</summary>
     public void Reset()
     {
@@ -107,6 +127,13 @@ public sealed class FocusStabilizer
         _prevRawRY = 0;
         _prevRawSpeed = 0;
         _lastLeadNdc = 0;
+        _prevGazeTimestampUs = 0;
+        _awaitingPostBlinkSettle = false;
+        _postBlinkSettleFramesHeld = 0;
+        _postBlinkHeldLX = _postBlinkHeldLY = 0;
+        _postBlinkHeldRX = _postBlinkHeldRY = 0;
+        IsHoldingPostBlinkSettle = false;
+        StartedPostBlinkSettleThisFrame = false;
     }
 
     /// <summary>
@@ -207,18 +234,21 @@ public sealed class FocusStabilizer
         double staticCenterYRight,
         ViewSplitSettings requested,
         double dtSec,
-        double blinkHoldSec = 0.22,
+        double blinkHoldSec = 1.25,
         double deadbandNdc = 0.025,
         double saccadeJumpNdc = 0.08,
         double saccadeSpeedNdcPerSec = 2.8,
         double saccadeLeadSec = 0.014,
         double maxLeadNdc = 0.12,
-        double tileSafeFraction = 0.35)
+        double tileSafeFraction = 0.35,
+        long gazeTimestampUs = 0)
     {
         var want = requested.Clamped();
         var dt = Math.Clamp(dtSec, 0.002, 0.100);
         _lastFrameSnapped = false;
         _isHoldingBlink = false;
+        IsHoldingPostBlinkSettle = false;
+        StartedPostBlinkSettleThisFrame = false;
         _lastLeadNdc = 0;
 
         // Section hysteresis is always applied consistently.
@@ -244,12 +274,20 @@ public sealed class FocusStabilizer
         {
             _hasPrevRaw = false;
             _prevRawSpeed = 0;
+            _prevGazeTimestampUs = 0;
             if (_hasLiveGazeState && _hasState && _hasRightState)
             {
                 _gazeLostSec += dt;
+                // Only arm post-blink eyelid-lift filtering after a real blink/squint (>= 45 ms),
+                // never on a 1-3 frame mid-saccade tracker dropout.
+                if (_gazeLostSec >= MinBlinkDurationForSettleSec)
+                {
+                    _awaitingPostBlinkSettle = true;
+                    _postBlinkSettleFramesHeld = 0;
+                }
                 if (_gazeLostSec <= blinkHoldSec)
                 {
-                    // Blink or brief dropout: keep the focus tile locked where the user was looking.
+                    // Blink or squint: keep the focus tile locked where the user was looking.
                     _isHoldingBlink = true;
                     return ViewLayout.Create(_centerX, _centerY, _centerXRight, _centerYRight, sectionSettings);
                 }
@@ -276,21 +314,106 @@ public sealed class FocusStabilizer
             return ViewLayout.Create(_centerX, _centerY, _centerXRight, _centerYRight, sectionSettings);
         }
 
-        _gazeLostSec = 0;
         var reqLX = gazeXLeft!.Value;
         var reqLY = gazeYLeft!.Value;
         var reqRX = gazeXRight!.Value;
         var reqRY = gazeYRight!.Value;
 
-        // Compute raw eye velocity from the un-predicted previous gaze sample so lead never
-        // feeds back into velocity estimation.
+        // Direction-selective, hard-capped 1-frame post-blink eyelid-lift filter:
+        // only holds Frame 1 if the ray drops sharply downward (eyelid-lift artifact),
+        // never on horizontal/upward saccades or mid-saccade dropouts.
+        if (_awaitingPostBlinkSettle && _hasState && _hasRightState)
+        {
+            double avgDx = 0.5 * ((reqLX - _centerX) + (reqRX - _centerXRight));
+            double avgDownDy = 0.5 * (((reqLY - _centerY) + (reqRY - _centerYRight)) * DownwardNdcSign);
+            bool looksLikeLidLiftPull =
+                avgDownDy >= LidLiftMinDownwardNdc &&
+                Math.Abs(avgDx) <= LidLiftMaxHorizontalNdc;
+
+            if (_postBlinkSettleFramesHeld < MaxPostBlinkSettleHoldFrames && looksLikeLidLiftPull)
+            {
+                _postBlinkHeldLX = reqLX;
+                _postBlinkHeldLY = reqLY;
+                _postBlinkHeldRX = reqRX;
+                _postBlinkHeldRY = reqRY;
+                _postBlinkSettleFramesHeld++;
+                _gazeLostSec = 0;
+                _isHoldingBlink = true;
+                IsHoldingPostBlinkSettle = true;
+                StartedPostBlinkSettleThisFrame = (_postBlinkSettleFramesHeld == 1);
+                return ViewLayout.Create(_centerX, _centerY, _centerXRight, _centerYRight, sectionSettings);
+            }
+
+            bool hadHeldFrame = _postBlinkSettleFramesHeld > 0;
+            _awaitingPostBlinkSettle = false;
+            _postBlinkSettleFramesHeld = 0;
+            _gazeLostSec = 0;
+
+            bool fallThroughToSaccade = false;
+            if (hadHeldFrame)
+            {
+                double dxHL = reqLX - _postBlinkHeldLX;
+                double dyHL = reqLY - _postBlinkHeldLY;
+                double dxHR = reqRX - _postBlinkHeldRX;
+                double dyHR = reqRY - _postBlinkHeldRY;
+                double deltaFromHeldL = Math.Sqrt(dxHL * dxHL + dyHL * dyHL);
+                double deltaFromHeldR = Math.Sqrt(dxHR * dxHR + dyHR * dyHR);
+                if (Math.Max(deltaFromHeldL, deltaFromHeldR) > SettleConfirmRadiusNdc)
+                {
+                    double heldDownDy = 0.5 * (((_postBlinkHeldLY - _centerY) + (_postBlinkHeldRY - _centerYRight)) * DownwardNdcSign);
+                    if (avgDownDy >= heldDownDy - 0.05)
+                    {
+                        // Continuous fast saccade: seed _prevRaw from held Frame 1 and fall through to saccade + lead.
+                        _prevRawLX = _postBlinkHeldLX;
+                        _prevRawLY = _postBlinkHeldLY;
+                        _prevRawRX = _postBlinkHeldRX;
+                        _prevRawRY = _postBlinkHeldRY;
+                        _prevRawSpeed = 0;
+                        _hasPrevRaw = true;
+                        fallThroughToSaccade = true;
+                    }
+                }
+            }
+
+            if (!fallThroughToSaccade)
+            {
+                _hasLiveGazeState = true;
+                _centerX = reqLX;
+                _centerY = reqLY;
+                _centerXRight = reqRX;
+                _centerYRight = reqRY;
+                _prevRawLX = reqLX;
+                _prevRawLY = reqLY;
+                _prevRawRX = reqRX;
+                _prevRawRY = reqRY;
+                _prevRawSpeed = 0;
+                _hasPrevRaw = true;
+                if (gazeTimestampUs > 0) _prevGazeTimestampUs = gazeTimestampUs;
+                _lastFrameSnapped = true;
+                return ViewLayout.Create(_centerX, _centerY, _centerXRight, _centerYRight, sectionSettings);
+            }
+        }
+
+        _awaitingPostBlinkSettle = false;
+        _postBlinkSettleFramesHeld = 0;
+        _gazeLostSec = 0;
+
+        // Compute raw eye velocity from the un-predicted previous gaze sample using the true
+        // inter-sample gaze dt (when timestamps are provided) so half-rate lock or PC frame jitter
+        // never distorts saccade velocity thresholds.
+        double gazeDt = (_prevGazeTimestampUs > 0 && gazeTimestampUs > _prevGazeTimestampUs)
+            ? Math.Clamp((gazeTimestampUs - _prevGazeTimestampUs) * 1e-6, 0.002, 0.050)
+            : dt;
+        if (gazeTimestampUs > 0)
+            _prevGazeTimestampUs = gazeTimestampUs;
+
         double rawVxL = 0, rawVyL = 0, rawVxR = 0, rawVyR = 0, rawSpeed = 0;
         if (_hasPrevRaw)
         {
-            rawVxL = (reqLX - _prevRawLX) / dt;
-            rawVyL = (reqLY - _prevRawLY) / dt;
-            rawVxR = (reqRX - _prevRawRX) / dt;
-            rawVyR = (reqRY - _prevRawRY) / dt;
+            rawVxL = (reqLX - _prevRawLX) / gazeDt;
+            rawVyL = (reqLY - _prevRawLY) / gazeDt;
+            rawVxR = (reqRX - _prevRawRX) / gazeDt;
+            rawVyR = (reqRY - _prevRawRY) / gazeDt;
             rawSpeed = Math.Max(
                 Math.Sqrt(rawVxL * rawVxL + rawVyL * rawVyL),
                 Math.Sqrt(rawVxR * rawVxR + rawVyR * rawVyR));

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
@@ -70,14 +71,24 @@ public sealed class FramedTcpDatagramChannel : IDisposable
     public const int MaxFrameSize = 65507;
     public const int DefaultMaxQueuedVideoBytes = 1536 * 1024; // ~1.5 MB (~2 frames)
 
+    private readonly record struct QueuedFrame(byte[] Buffer, int Length);
+    private const int WriteBatchCapacity = 64 * 1024;
+    private const int ReadBufferCapacity = 64 * 1024;
+
     private readonly TcpClient _client;
     private readonly Socket _socket;
     private readonly int _maxQueuedVideoBytes;
     private readonly object _queueLock = new();
-    private readonly Queue<byte[]> _controlQueue = new();
-    private readonly Queue<byte[]> _videoQueue = new();
+    private readonly Queue<QueuedFrame> _controlQueue = new();
+    private readonly Queue<QueuedFrame> _videoQueue = new();
     private readonly AutoResetEvent _sendSignal = new(false);
+    private readonly byte[] _writeBatchBuf = new byte[WriteBatchCapacity];
+    private readonly byte[] _rxBuf = new byte[ReadBufferCapacity];
+    private readonly byte[] _asyncHdrBuf = new byte[2];
+    private int _rxHead;
+    private int _rxTail;
     private readonly Thread _writerThread;
+    private bool _writerWaiting;
     private int _queuedVideoBytes;
     private long _droppedVideoPackets;
     private volatile bool _closed;
@@ -119,30 +130,43 @@ public sealed class FramedTcpDatagramChannel : IDisposable
         if (_closed || datagram.Length == 0 || datagram.Length > MaxFrameSize)
             return false;
 
-        var framed = new byte[2 + datagram.Length];
-        BinaryPrimitives.WriteUInt16LittleEndian(framed.AsSpan(0, 2), (ushort)datagram.Length);
-        datagram.CopyTo(framed.AsSpan(2));
+        int framedLen = 2 + datagram.Length;
+        var rented = ArrayPool<byte>.Shared.Rent(framedLen);
+        BinaryPrimitives.WriteUInt16LittleEndian(rented.AsSpan(0, 2), (ushort)datagram.Length);
+        datagram.CopyTo(rented.AsSpan(2));
 
+        bool shouldSignal = false;
         lock (_queueLock)
         {
-            if (_closed) return false;
+            if (_closed)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+                return false;
+            }
             if (isVideo)
             {
-                while (_queuedVideoBytes + framed.Length > _maxQueuedVideoBytes && _videoQueue.Count > 0)
+                while (_queuedVideoBytes + framedLen > _maxQueuedVideoBytes && _videoQueue.Count > 0)
                 {
                     var dropped = _videoQueue.Dequeue();
                     _queuedVideoBytes -= dropped.Length;
+                    ArrayPool<byte>.Shared.Return(dropped.Buffer);
                     Interlocked.Increment(ref _droppedVideoPackets);
                 }
-                _videoQueue.Enqueue(framed);
-                _queuedVideoBytes += framed.Length;
+                _videoQueue.Enqueue(new QueuedFrame(rented, framedLen));
+                _queuedVideoBytes += framedLen;
             }
             else
             {
-                _controlQueue.Enqueue(framed);
+                _controlQueue.Enqueue(new QueuedFrame(rented, framedLen));
+            }
+            if (_writerWaiting)
+            {
+                _writerWaiting = false;
+                shouldSignal = true;
             }
         }
-        _sendSignal.Set();
+        if (shouldSignal)
+            _sendSignal.Set();
         return true;
     }
 
@@ -150,42 +174,97 @@ public sealed class FramedTcpDatagramChannel : IDisposable
     {
         while (!_closed)
         {
-            byte[]? next = null;
+            int batchLen = 0;
+            QueuedFrame oversized = default;
+
             lock (_queueLock)
             {
-                if (_controlQueue.Count > 0)
+                // Coalesce queued control (priority) and video frames into a single 64 KB batch
+                // write to cut Winsock + adb loopback TCP syscalls by ~45x at high bitrates.
+                while (_controlQueue.Count > 0)
                 {
-                    next = _controlQueue.Dequeue();
+                    var peek = _controlQueue.Peek();
+                    if (peek.Length > WriteBatchCapacity)
+                    {
+                        if (batchLen > 0) break;
+                        oversized = _controlQueue.Dequeue();
+                        break;
+                    }
+                    if (batchLen + peek.Length > WriteBatchCapacity) break;
+                    var item = _controlQueue.Dequeue();
+                    Buffer.BlockCopy(item.Buffer, 0, _writeBatchBuf, batchLen, item.Length);
+                    batchLen += item.Length;
+                    ArrayPool<byte>.Shared.Return(item.Buffer);
                 }
-                else if (_videoQueue.Count > 0)
+
+                if (oversized.Buffer is null)
                 {
-                    next = _videoQueue.Dequeue();
-                    _queuedVideoBytes -= next.Length;
+                    while (_videoQueue.Count > 0)
+                    {
+                        var peek = _videoQueue.Peek();
+                        if (peek.Length > WriteBatchCapacity)
+                        {
+                            if (batchLen > 0) break;
+                            oversized = _videoQueue.Dequeue();
+                            _queuedVideoBytes -= oversized.Length;
+                            break;
+                        }
+                        if (batchLen + peek.Length > WriteBatchCapacity) break;
+                        var item = _videoQueue.Dequeue();
+                        _queuedVideoBytes -= item.Length;
+                        Buffer.BlockCopy(item.Buffer, 0, _writeBatchBuf, batchLen, item.Length);
+                        batchLen += item.Length;
+                        ArrayPool<byte>.Shared.Return(item.Buffer);
+                    }
+                }
+
+                if (batchLen == 0 && oversized.Buffer is null)
+                {
+                    _writerWaiting = true;
                 }
             }
 
-            if (next is null)
+            if (batchLen == 0 && oversized.Buffer is null)
             {
                 _sendSignal.WaitOne(25);
                 continue;
             }
 
-            if (!SendAll(next))
+            bool ok;
+            if (oversized.Buffer is not null)
+            {
+                ok = SendAll(oversized.Buffer, oversized.Length);
+                ArrayPool<byte>.Shared.Return(oversized.Buffer);
+            }
+            else
+            {
+                ok = SendAll(_writeBatchBuf, batchLen);
+            }
+
+            if (!ok)
             {
                 MarkClosed();
                 break;
             }
         }
+
+        // Return any remaining pooled buffers on shutdown.
+        lock (_queueLock)
+        {
+            while (_controlQueue.Count > 0) ArrayPool<byte>.Shared.Return(_controlQueue.Dequeue().Buffer);
+            while (_videoQueue.Count > 0) ArrayPool<byte>.Shared.Return(_videoQueue.Dequeue().Buffer);
+            _queuedVideoBytes = 0;
+        }
     }
 
-    private bool SendAll(byte[] buffer)
+    private bool SendAll(byte[] buffer, int length)
     {
         int offset = 0;
-        while (offset < buffer.Length && !_closed)
+        while (offset < length && !_closed)
         {
             try
             {
-                int sent = _socket.Send(buffer, offset, buffer.Length - offset, SocketFlags.None);
+                int sent = _socket.Send(buffer, offset, length - offset, SocketFlags.None);
                 if (sent <= 0) return false;
                 offset += sent;
             }
@@ -198,11 +277,12 @@ public sealed class FramedTcpDatagramChannel : IDisposable
                 return false;
             }
         }
-        return offset == buffer.Length;
+        return offset == length;
     }
 
     /// <summary>
-    /// Reads one complete framed datagram synchronously with <paramref name="timeoutMs"/> poll wait.
+    /// Reads one complete framed datagram synchronously with <paramref name="timeoutMs"/> poll wait
+    /// using a 64 KB user-space read buffer to minimize socket syscalls during active streaming.
     /// Returns: <c>&gt; 0</c> bytes received, <c>0</c> on timeout, or <c>-1</c> on EOF/error.
     /// </summary>
     public int TryReceiveDatagram(byte[] buffer, int timeoutMs)
@@ -210,27 +290,52 @@ public sealed class FramedTcpDatagramChannel : IDisposable
         if (_closed) return -1;
         try
         {
-            if (!_socket.Poll(timeoutMs * 1000, SelectMode.SelectRead))
-                return 0;
-
-            Span<byte> hdr = stackalloc byte[2];
-            if (!ReceiveExact(hdr, 2000))
+            if (_rxTail - _rxHead < 2)
             {
-                MarkClosed();
-                return -1;
+                if (!RefillRxBuffer(timeoutMs, out bool timedOut))
+                {
+                    if (timedOut) return 0;
+                    MarkClosed();
+                    return -1;
+                }
+                while (_rxTail - _rxHead < 2)
+                {
+                    if (!RefillRxBuffer(2000, out _))
+                    {
+                        MarkClosed();
+                        return -1;
+                    }
+                }
             }
 
-            int len = BinaryPrimitives.ReadUInt16LittleEndian(hdr);
+            int len = BinaryPrimitives.ReadUInt16LittleEndian(_rxBuf.AsSpan(_rxHead, 2));
             if (len <= 0 || len > MaxFrameSize || len > buffer.Length)
             {
                 MarkClosed();
                 return -1;
             }
+            _rxHead += 2;
 
-            if (!ReceiveExact(buffer.AsSpan(0, len), 2000))
+            int copied = 0;
+            while (copied < len)
             {
-                MarkClosed();
-                return -1;
+                int avail = _rxTail - _rxHead;
+                if (avail > 0)
+                {
+                    int take = Math.Min(avail, len - copied);
+                    Buffer.BlockCopy(_rxBuf, _rxHead, buffer, copied, take);
+                    _rxHead += take;
+                    copied += take;
+                    if (_rxHead == _rxTail) _rxHead = _rxTail = 0;
+                }
+                else
+                {
+                    if (!RefillRxBuffer(2000, out _))
+                    {
+                        MarkClosed();
+                        return -1;
+                    }
+                }
             }
 
             return len;
@@ -247,19 +352,46 @@ public sealed class FramedTcpDatagramChannel : IDisposable
         }
     }
 
+    private bool RefillRxBuffer(int timeoutMs, out bool timedOut)
+    {
+        timedOut = false;
+        int avail = _rxTail - _rxHead;
+        if (avail > 0 && _rxHead > 0)
+        {
+            Buffer.BlockCopy(_rxBuf, _rxHead, _rxBuf, 0, avail);
+            _rxHead = 0;
+            _rxTail = avail;
+        }
+        else if (avail == 0)
+        {
+            _rxHead = 0;
+            _rxTail = 0;
+        }
+
+        if (!_socket.Poll(timeoutMs * 1000, SelectMode.SelectRead))
+        {
+            timedOut = true;
+            return false;
+        }
+
+        int n = _socket.Receive(_rxBuf, _rxTail, _rxBuf.Length - _rxTail, SocketFlags.None);
+        if (n <= 0) return false;
+        _rxTail += n;
+        return true;
+    }
+
     public async Task<int> TryReceiveDatagramAsync(Memory<byte> buffer, CancellationToken ct)
     {
         if (_closed) return -1;
         try
         {
-            var hdr = new byte[2];
-            if (!await ReceiveExactAsync(hdr, ct))
+            if (!await ReceiveExactAsync(_asyncHdrBuf, ct))
             {
                 MarkClosed();
                 return -1;
             }
 
-            int len = BinaryPrimitives.ReadUInt16LittleEndian(hdr);
+            int len = BinaryPrimitives.ReadUInt16LittleEndian(_asyncHdrBuf);
             if (len <= 0 || len > MaxFrameSize || len > buffer.Length)
             {
                 MarkClosed();

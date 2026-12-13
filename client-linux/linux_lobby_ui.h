@@ -42,6 +42,7 @@ public:
 
     void SetHosts(const std::vector<DiscoveredHost>& hosts);
     void SetStatus(const std::string& text, bool is_error = false);
+    void SetVersionWarning(const std::string& warning);
     void SetLastHostIp(const std::string& ip);
     void SetRefreshHz(int hz);
     void SetFloorCm(int cm);
@@ -96,6 +97,7 @@ private:
     std::vector<DiscoveredHost> hosts_;
     std::string status_ = "SYSTEM READY // Point controller and pull Trigger to connect";
     bool status_is_error_ = false;
+    std::string version_warning_;
     int hover_x_ = -1;
     int hover_y_ = -1;
     int hovered_btn_ = -1;

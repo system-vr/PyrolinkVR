@@ -4,6 +4,25 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.107
+
+Steam Frame Vulkan crash fix & automated CI validation, DecodeWorker thread confinement, eye-tracking/foveated quality & latency optimizations, swapchain guard-band fix, and non-blocking version mismatch warning.
+
+- **Steam Frame Crash Fix, Diagnostics & Automated CI:**
+  - Fixed a deterministic `SIGSEGV` in `Presenter::Init()` caused by `MakeShaderModule()` passing `4×` the SPIR-V byte size to `vkCreateShaderModule()` (`spv_data.inc` sizes are already in bytes), and added a one-shot `UNDEFINED → GENERAL` layout transition for unused motion-vector textures.
+  - Added Linux glibc `backtrace()`/`backtrace_symbols_fd()` (`-rdynamic`) to `CrashSignalHandler`, sub-stage `LogSetStage` breadcrumbs in `Presenter::Init()`, `ControllerFamily::SteamFrame`, and lazy optical-flow gating when SpaceWarp is disabled.
+  - Added an automated headless Steam Frame Vulkan validation suite (`vulkan_steam_frame_test.cpp`, `spirv-val` + Mesa Lavapipe + `VK_LAYER_KHRONOS_validation`) wired into GitHub CI and `scripts/test-linux-docker.ps1`.
+  - Fixed Linux OpenSSL 3 parallel `AesGcm` contention in `SecureSession` (`ThreadLocal<AesGcm>`) and GCC 13 `<cmath>` include in `pyrowave_decoder.cpp` patch.
+- **DecodeWorker Granite Thread Confinement & Multi-Layer Skip:**
+  - Moved `InitCodec()`, `WarmupDecoders()`, and `ShutdownCodec()` onto the `DecodeWorker` thread via synchronous `on_start`/`on_stop` hooks (with `Presenter::DrainDecodeFencesForShutdown()` and `codec_thread_id_` guard) so 100% of `pyrowave_*` calls execute on one thread.
+  - Added multi-layer Tier-1 `is_dup` skip detection in Windows/Linux drivers and `kMaxConsecutiveClientSkips = 45` skip-storm guard.
+- **Eye-Tracking, Foveated Quality & Swapchain Guard-Band:**
+  - Added 8-pixel `VkViewport`-expanded edge guard band + 4-frame `vkCmdClearAttachments` outer black wipe on Layer 0 and 8-pixel transparent guard band on Layer 1 to eliminate bottom-right white hairlines and stale resize edges.
+  - Added sub-`256×256` dummy `L0` startup texture filtering in drivers and `GameEyeResolutionFilter`, `1.00×` source ceiling + `'MAX1'` `maxImageRect` plumbing, and threshold-triggered `Requested → Effective` UI cap badge.
+  - Hardened peripheral stability, squint/blink gaze filtering, proportional single-jump `ClientGpuGovernor`, and distortion-preserving Focus byte split (`0.29 bpp` peripheral floor / `78%` max Focus).
+- **Client–Streamer Version Mismatch Warning:**
+  - Added non-blocking `PYROLINKVR_VERSION` comparison via capability-gated `'VER1'` handshake trailer and `Settings.streamer_version`, surfacing a 10-second amber VR HUD toast and lobby warning banner without blocking connections.
+
 ## 0.106
 
 Direct USB 3 (`adb reverse`) transport, MSFS 2024 / OpenXR API layer hardening, haptics strength control, and Steam Frame UX/performance improvements.

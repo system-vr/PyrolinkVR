@@ -1,8 +1,8 @@
 diff --git a/pyrowave-shared.def b/pyrowave-shared.def
-index ee69f4f..6acb211 100644
+index ee69f4f..307aa73 100644
 --- a/pyrowave-shared.def
 +++ b/pyrowave-shared.def
-@@ -43,6 +43,8 @@ EXPORTS
+@@ -43,7 +43,10 @@ EXPORTS
  	pyrowave_decoder_decode_is_ready
  	pyrowave_decoder_decode_is_ready_with_sideband
  	pyrowave_decoder_decode_gpu_buffer
@@ -11,11 +11,13 @@ index ee69f4f..6acb211 100644
  	pyrowave_decoder_decode_cpu_buffer_synchronous
  	pyrowave_decoder_destroy
  	pyrowave_decoder_set_wavelet_profile
++	pyrowave_decoder_set_opaque_core_uv
+ 
 diff --git a/pyrowave.h b/pyrowave.h
-index af0bff2..dd2619b 100644
+index af0bff2..77ef7f0 100644
 --- a/pyrowave.h
 +++ b/pyrowave.h
-@@ -604,8 +604,9 @@ typedef struct pyrowave_decoder_create_info
+@@ -604,11 +604,18 @@ typedef struct pyrowave_decoder_create_info
  
  // Selects the CDF 5/3 wavelet profile (compute path only).
  // mode 0 = off (standard idwt.comp), mode 1 = scalar planes (R8/R8/R8),
@@ -27,7 +29,16 @@ index af0bff2..dd2619b 100644
  PYROWAVE_PUBLIC_API pyrowave_result
  pyrowave_decoder_set_wavelet_profile(pyrowave_decoder decoder, int mode);
  
-@@ -653,6 +654,20 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
++// Optional opaque interior rect in normalized [0..1] UV (inset from any focus blend border).
++// When max_x > min_x and max_y > min_y, final-level CDF 5/3 iDWT workgroups strictly inside
++// this rect early-out without writing pixels. Pass all zeros to disable.
++PYROWAVE_PUBLIC_API void
++pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y);
++
+ // Fragment path is optimized for typical mobile GPUs which have weak compute support.
+ // iDWT is instead computed entirely in traditional render passes and fragment shaders.
+ // This path is *not* recommended for desktop-class chips.
+@@ -653,6 +660,20 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
                                     const pyrowave_gpu_sync_operation *release,
                                     const pyrowave_gpu_buffers *buffers);
  
@@ -49,7 +60,7 @@ index af0bff2..dd2619b 100644
  PYROWAVE_PUBLIC_API pyrowave_result
  pyrowave_decoder_decode_cpu_buffer_synchronous(pyrowave_decoder decoder, const pyrowave_cpu_buffer *buffers);
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
-index dc03604..667118c 100644
+index dc03604..e69de7a 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
 @@ -957,6 +957,77 @@ void pyrowave_image_destroy(pyrowave_image image)
@@ -601,7 +612,21 @@ index dc03604..667118c 100644
  bool pyrowave_decoder_device_prefers_fragment_path(pyrowave_device device)
  {
  	Util::set_thread_logging_interface(&null_logger);
-@@ -1741,8 +1895,9 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+@@ -1697,6 +1851,13 @@ pyrowave_result pyrowave_decoder_set_wavelet_profile(pyrowave_decoder decoder, i
+ 	return decoder->decoder.set_wavelet_profile(mode) ? PYROWAVE_SUCCESS : PYROWAVE_ERROR_NOT_IMPLEMENTED;
+ }
+ 
++void pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y)
++{
++	if (!decoder)
++		return;
++	decoder->decoder.set_opaque_core_uv(min_x, min_y, max_x, max_y);
++}
++
+ void pyrowave_decoder_clear(pyrowave_decoder decoder)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+@@ -1741,8 +1902,9 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
  	auto *device = decoder->device;
  	device->next_frame_context();
  
@@ -613,7 +638,7 @@ index dc03604..667118c 100644
  		return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
  
  	// Just use normal graphics queue here since the result will likely be consumed there.
-@@ -1777,7 +1932,7 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+@@ -1777,7 +1939,7 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
  		}
  	}
  
@@ -622,7 +647,7 @@ index dc03604..667118c 100644
  	if (!ret)
  	{
  		device->submit_discard(cmd);
-@@ -1813,6 +1968,167 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+@@ -1813,6 +1975,171 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
  	return PYROWAVE_SUCCESS;
  }
  
@@ -677,11 +702,15 @@ index dc03604..667118c 100644
 +	else
 +	{
 +		cmd->begin_region("Decode uploads");
++		bool any_gpu_copy = false;
 +		for (size_t i = 0; i < count; i++)
-+			decoders[i]->decoder.decode_upload(*cmd);
-+		cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-+		             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-+		             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++			any_gpu_copy |= decoders[i]->decoder.decode_upload(*cmd);
++		if (any_gpu_copy)
++		{
++			cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++			             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++			             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++		}
 +		cmd->end_region();
 +
 +		static const bool batch_interleave = []() {
@@ -791,7 +820,7 @@ index dc03604..667118c 100644
  pyrowave_decoder_decode_cpu_buffer_synchronous(pyrowave_decoder decoder, const pyrowave_cpu_buffer *buffers)
  {
 diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
-index 61d99c5..c79497a 100644
+index 61d99c5..d3b95f9 100644
 --- a/pyrowave_decoder.cpp
 +++ b/pyrowave_decoder.cpp
 @@ -47,7 +47,6 @@ struct Decoder::Impl final : public WaveletBuffers
@@ -802,11 +831,45 @@ index 61d99c5..c79497a 100644
  	bool idwt(CommandBuffer &cmd, const ViewBuffers &views);
  	bool idwt_fragment(CommandBuffer &cmd, const ViewBuffers &views);
  	void init_block_meta() override;
-@@ -59,6 +58,18 @@ struct Decoder::Impl final : public WaveletBuffers
+@@ -59,6 +58,52 @@ struct Decoder::Impl final : public WaveletBuffers
  
  	bool wavelet_pass_active = false;
  	bool paired_chroma_output = false;
 +	bool band_packed = false;
++	float opaque_core_uv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
++	static constexpr unsigned kUmaRingSlots = 8;
++	struct UmaUploadSlot
++	{
++		BufferHandle payload;
++		BufferViewHandle u8_view;
++		BufferViewHandle u16_view;
++		BufferViewHandle u32_view;
++		BufferHandle offsets;
++	};
++	UmaUploadSlot uma_slots[kUmaRingSlots];
++	unsigned uma_ring_idx = 0;
++	bool uma_zero_copy = false;
++	bool detect_uma_zero_copy() const
++	{
++		static const bool uma_env = []() {
++			const char *v = getenv("PYROWAVE_UMA_ZERO_COPY");
++			return !(v && v[0] == '0');
++		}();
++		if (!uma_env || !device ||
++		    device->get_gpu_properties().deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
++			return false;
++		const auto &mem = device->get_memory_properties();
++		const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++		                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++		                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++		for (uint32_t i = 0; i < mem.memoryTypeCount; i++)
++		{
++			if ((mem.memoryTypes[i].propertyFlags & want) == want)
++				return true;
++		}
++		return false;
++	}
++	bool upload_uma_ring(CommandBuffer &cmd);
 +	static constexpr int kPackedLevelCount = 4;
 +	Vulkan::ImageHandle band_packed_img;
 +	Vulkan::ImageViewHandle packed_band_views[NumComponents][kPackedLevelCount];
@@ -821,7 +884,87 @@ index 61d99c5..c79497a 100644
  	bool can_wavelet_pass(bool need_dual = false) const
  	{
  		return legall53 && !fragment_path && (!need_dual || chroma == ChromaSubsampling::Chroma420);
-@@ -352,11 +363,28 @@ void Decoder::Impl::init_block_meta()
+@@ -191,6 +236,79 @@ void Decoder::Impl::upload_payload(CommandBuffer &cmd)
+ 		memcpy(cmd.update_buffer(*payload_data, 0, required_size), payload_data_cpu.data(), required_size);
+ }
+ 
++bool Decoder::Impl::upload_uma_ring(CommandBuffer &cmd)
++{
++	if (!uma_zero_copy)
++		return false;
++
++	uma_ring_idx = (uma_ring_idx + 1) % kUmaRingSlots;
++	UmaUploadSlot &slot = uma_slots[uma_ring_idx];
++	bool did_gpu_copy = false;
++
++	// Upload payload_data directly into persistently mapped UMA memory when linear 2D image
++	// aliasing is not active; otherwise keep the aliased linear image staging path.
++	if (!payload_r8_image)
++	{
++		const VkDeviceSize required_size = payload_data_cpu.size() * sizeof(uint32_t);
++		const VkDeviceSize required_size_padded = required_size + 16;
++		if (!slot.payload || required_size_padded > slot.payload->get_create_info().size)
++		{
++			BufferCreateInfo bufinfo;
++			bufinfo.size = std::max<VkDeviceSize>(64 * 1024, required_size_padded * 2);
++			bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
++			bufinfo.domain = BufferDomain::LinkedDeviceHost;
++			slot.payload = device->create_buffer(bufinfo);
++			device->set_name(*slot.payload, "payload-data-uma");
++			if (use_readonly_texel_buffer)
++			{
++				BufferViewCreateInfo view_info = {};
++				view_info.buffer = slot.payload.get();
++				view_info.range = VK_WHOLE_SIZE;
++				view_info.format = VK_FORMAT_R8_UINT;
++				slot.u8_view = device->create_buffer_view(view_info);
++				view_info.format = VK_FORMAT_R16_UINT;
++				slot.u16_view = device->create_buffer_view(view_info);
++				view_info.format = VK_FORMAT_R32_UINT;
++				slot.u32_view = device->create_buffer_view(view_info);
++			}
++		}
++		if (!payload_data_cpu.empty())
++		{
++			void *mapped = device->map_host_buffer(*slot.payload, MEMORY_ACCESS_WRITE_BIT);
++			memcpy(mapped, payload_data_cpu.data(), required_size);
++			device->unmap_host_buffer(*slot.payload, MEMORY_ACCESS_WRITE_BIT);
++		}
++		payload_data = slot.payload;
++		payload_u8_view = slot.u8_view;
++		payload_u16_view = slot.u16_view;
++		payload_u32_view = slot.u32_view;
++	}
++	else
++	{
++		upload_payload(cmd);
++		did_gpu_copy = true;
++	}
++
++	if (!dequant_offset_buffer_cpu.empty())
++	{
++		const size_t bytes = dequant_offset_buffer_cpu.size() * sizeof(dequant_offset_buffer_cpu.front());
++		if (!slot.offsets || bytes > slot.offsets->get_create_info().size)
++		{
++			BufferCreateInfo bufinfo;
++			bufinfo.size = bytes;
++			bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++			bufinfo.domain = BufferDomain::LinkedDeviceHost;
++			slot.offsets = device->create_buffer(bufinfo);
++			device->set_name(*slot.offsets, "dequant-offsets-uma");
++		}
++		void *mapped = device->map_host_buffer(*slot.offsets, MEMORY_ACCESS_WRITE_BIT);
++		memcpy(mapped, dequant_offset_buffer_cpu.data(), bytes);
++		device->unmap_host_buffer(*slot.offsets, MEMORY_ACCESS_WRITE_BIT);
++		dequant_offset_buffer = slot.offsets;
++	}
++	return did_gpu_copy;
++}
++
+ bool Decoder::Impl::decode_packet(const BitstreamHeader *header)
+ {
+ 	auto &offset = dequant_offset_buffer_cpu[header->block_index];
+@@ -352,11 +470,28 @@ void Decoder::Impl::init_block_meta()
  	payload_data_cpu.reserve(1024 * 1024);
  }
  
@@ -853,7 +996,7 @@ index 61d99c5..c79497a 100644
  	cmd.enable_subgroup_size_control(true);
  
  	if (device->supports_subgroup_size_log2(true, 4, 7))
-@@ -373,76 +401,106 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
+@@ -373,76 +508,106 @@ bool Decoder::Impl::dequant(CommandBuffer &cmd)
  		return false;
  	}
  
@@ -1014,7 +1157,59 @@ index 61d99c5..c79497a 100644
  	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
  	            fragment_path ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
  	            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-@@ -840,139 +898,109 @@ bool Decoder::Impl::idwt_wavelet_pass(CommandBuffer &cmd, const ViewBuffers &vie
+@@ -784,8 +949,17 @@ bool Decoder::Impl::idwt_wavelet_pass_level(CommandBuffer &cmd, const ViewBuffer
+ 		ivec2 band_size;
+ 		ivec2 output_size;
+ 		ivec2 output_offset;
++		ivec2 opaque_min_px;
++		ivec2 opaque_max_px;
+ 	} push = {};
+ 
++	static const bool skip_opaque_core_enabled = []() {
++		const char *v = getenv("PYROWAVE_SKIP_OPAQUE_CORE");
++		return !(v && v[0] == '0');
++	}();
++	const bool has_opaque_core = skip_opaque_core_enabled &&
++		opaque_core_uv[2] > opaque_core_uv[0] && opaque_core_uv[3] > opaque_core_uv[1];
++
+ 	const bool gpu_markers = gpu_markers_enabled();
+ 	cmd.set_specialization_constant_mask(7);
+ 	for (int c = 0; c < NumComponents; c++)
+@@ -814,6 +988,33 @@ bool Decoder::Impl::idwt_wavelet_pass_level(CommandBuffer &cmd, const ViewBuffer
+ 		push.output_size.x = int(output.get_view_width());
+ 		push.output_size.y = int(output.get_view_height());
+ 		push.output_offset = ivec2(0);
++		if (final_pass && !packed_ll && has_opaque_core)
++		{
++			push.opaque_min_px.x = int(ceilf(opaque_core_uv[0] * float(push.output_size.x)));
++			push.opaque_min_px.y = int(ceilf(opaque_core_uv[1] * float(push.output_size.y)));
++			push.opaque_max_px.x = int(floorf(opaque_core_uv[2] * float(push.output_size.x)));
++			push.opaque_max_px.y = int(floorf(opaque_core_uv[3] * float(push.output_size.y)));
++		}
++		else if (!final_pass && input_level == 1 && has_opaque_core)
++		{
++			// Inset Level-1 LL skip rect by 1 full workgroup on all 4 sides to preserve
++			// the CDF 5/3 filter apron for Level-0 boundary workgroups.
++			const int apron_pad = packed_ll ? 16 : 32;
++			push.opaque_min_px.x = int(ceilf(opaque_core_uv[0] * float(push.output_size.x))) + apron_pad;
++			push.opaque_min_px.y = int(ceilf(opaque_core_uv[1] * float(push.output_size.y))) + apron_pad;
++			push.opaque_max_px.x = int(floorf(opaque_core_uv[2] * float(push.output_size.x))) - apron_pad;
++			push.opaque_max_px.y = int(floorf(opaque_core_uv[3] * float(push.output_size.y))) - apron_pad;
++			if (push.opaque_max_px.x <= push.opaque_min_px.x || push.opaque_max_px.y <= push.opaque_min_px.y)
++			{
++				push.opaque_min_px = ivec2(0);
++				push.opaque_max_px = ivec2(0);
++			}
++		}
++		else
++		{
++			push.opaque_min_px = ivec2(0);
++			push.opaque_max_px = ivec2(0);
++		}
+ 		cmd.push_constants(&push, 0, sizeof(push));
+ 
+ 		if (gpu_markers)
+@@ -840,139 +1041,109 @@ bool Decoder::Impl::idwt_wavelet_pass(CommandBuffer &cmd, const ViewBuffers &vie
  		return false;
  	}
  
@@ -1223,7 +1418,13 @@ index 61d99c5..c79497a 100644
  	}
  
  	auto end_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-@@ -1242,6 +1270,41 @@ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampl
+@@ -1237,11 +1408,47 @@ bool Decoder::init(Vulkan::Device *device, int width, int height, ChromaSubsampl
+ 	}
+ 
+ 	impl->check_linear_texture_support();
++	impl->uma_zero_copy = impl->detect_uma_zero_copy();
+ 
+ 	clear();
  	return true;
  }
  
@@ -1265,7 +1466,7 @@ index 61d99c5..c79497a 100644
  bool Decoder::set_wavelet_profile(int mode)
  {
  	Decoder::Impl::WaveletProfile profile;
-@@ -1274,6 +1337,90 @@ bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)
+@@ -1274,6 +1481,114 @@ bool Decoder::decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views)
  	return impl->decode(cmd, views);
  }
  
@@ -1274,8 +1475,11 @@ index 61d99c5..c79497a 100644
 +	return impl->fragment_path;
 +}
 +
-+void Decoder::decode_upload(Vulkan::CommandBuffer &cmd)
++bool Decoder::decode_upload(Vulkan::CommandBuffer &cmd)
 +{
++	if (impl->uma_zero_copy)
++		return impl->upload_uma_ring(cmd);
++
 +	impl->upload_payload(cmd);
 +
 +	if (!impl->dequant_offset_buffer_cpu.empty())
@@ -1284,6 +1488,7 @@ index 61d99c5..c79497a 100644
 +		memcpy(cmd.update_buffer(*impl->dequant_offset_buffer, 0, bytes),
 +		       impl->dequant_offset_buffer_cpu.data(), bytes);
 +	}
++	return true;
 +}
 +
 +void Decoder::decode_dequant_barriers(Vulkan::CommandBuffer &cmd)
@@ -1326,6 +1531,26 @@ index 61d99c5..c79497a 100644
 +		: impl->idwt_scalar_level(cmd, views, input_level);
 +}
 +
++void Decoder::set_opaque_core_uv(float min_x, float min_y, float max_x, float max_y)
++{
++	if (max_x > min_x && max_y > min_y &&
++	    std::isfinite(min_x) && std::isfinite(min_y) &&
++	    std::isfinite(max_x) && std::isfinite(max_y))
++	{
++		impl->opaque_core_uv[0] = std::max(0.0f, std::min(1.0f, min_x));
++		impl->opaque_core_uv[1] = std::max(0.0f, std::min(1.0f, min_y));
++		impl->opaque_core_uv[2] = std::max(0.0f, std::min(1.0f, max_x));
++		impl->opaque_core_uv[3] = std::max(0.0f, std::min(1.0f, max_y));
++	}
++	else
++	{
++		impl->opaque_core_uv[0] = 0.0f;
++		impl->opaque_core_uv[1] = 0.0f;
++		impl->opaque_core_uv[2] = 0.0f;
++		impl->opaque_core_uv[3] = 0.0f;
++	}
++}
++
 +void Decoder::mark_decoded()
 +{
 +	impl->decoded_frame_for_current_sequence = true;
@@ -1357,19 +1582,22 @@ index 61d99c5..c79497a 100644
  {
  	return impl->decode_is_ready(allow_partial_frame);
 diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
-index 24299ef..65db8e8 100644
+index 24299ef..153cbc7 100644
 --- a/pyrowave_decoder.hpp
 +++ b/pyrowave_decoder.hpp
-@@ -39,6 +39,22 @@ public:
+@@ -38,6 +38,24 @@ public:
+ 	// To synchronize, synchronize with COLOR_OUTPUT / COLOR_ATTACHMENT_WRITE / COLOR_ATTACHMENT_OPTIMAL.
  	// Views must be created with VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT.
  	bool decode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views);
- 
++	void set_opaque_core_uv(float min_x, float min_y, float max_x, float max_y);
++
 +	// Split helpers for multi-view batched decode on compute path:
 +	// 1) decode_upload() stages all views' payloads & offset tables before a single COPY->COMPUTE barrier.
 +	// 2) decode_dequant_and_idwt() runs each view's dequant + full iDWT cascade contiguously so its LL
 +	//    pyramid stays hot in GPU L2 cache instead of thrashing across views at every level.
 +	bool is_fragment_path() const;
-+	void decode_upload(Vulkan::CommandBuffer &cmd);
++	// Returns true if a GPU vkCmdCopyBuffer was recorded (requiring a COPY->COMPUTE barrier).
++	bool decode_upload(Vulkan::CommandBuffer &cmd);
 +	void decode_dequant_barriers(Vulkan::CommandBuffer &cmd);
 +	bool decode_dequant(Vulkan::CommandBuffer &cmd, bool run_barriers = true);
 +	bool decode_idwt_validate(const ViewBuffers &views) const;
@@ -1379,10 +1607,38 @@ index 24299ef..65db8e8 100644
 +	void prepare_warmup_payload();
 +	static constexpr int num_levels() { return 5; }
 +	bool decode_dequant_and_idwt(Vulkan::CommandBuffer &cmd, const ViewBuffers &views);
-+
+ 
  	bool decode_is_ready(bool allow_partial_frame) const;
  
- 	// A more refined version of decode_is_ready() that allows a bit more control.
+diff --git a/shaders/idwt_quad_synth.comp b/shaders/idwt_quad_synth.comp
+index c3fd202..0ffe2cb 100644
+--- a/shaders/idwt_quad_synth.comp
++++ b/shaders/idwt_quad_synth.comp
+@@ -67,6 +67,8 @@ layout(push_constant) uniform Registers
+ 	ivec2 band_size;     // coefficients per band, also when PACKED_INPUT
+ 	ivec2 output_size;   // texels this pass may write, before output_offset
+ 	ivec2 output_offset; // added to every store (mode 5 chroma: the right half of the image)
++	ivec2 opaque_min_px; // inclusive pixel min of opaque focus core (FINAL pass only; disabled when max <= min)
++	ivec2 opaque_max_px; // exclusive pixel max of opaque focus core (FINAL pass only)
+ };
+ 
+ FLOAT intermediate(FLOAT v)
+@@ -185,6 +187,15 @@ void reconstruct(mediump sampler2DArray bands, ivec2 quad, FLOAT dc, out FLOAT r
+ 
+ void main()
+ {
++	if (opaque_max_px.x > opaque_min_px.x && opaque_max_px.y > opaque_min_px.y)
++	{
++		ivec2 wg_step = ivec2(gl_WorkGroupSize.xy) * (PACK_OUTPUT ? 2 : 4);
++		ivec2 wg_min = ivec2(gl_WorkGroupID.xy) * wg_step;
++		ivec2 wg_max = wg_min + wg_step;
++		if (all(greaterThanEqual(wg_min, opaque_min_px)) && all(lessThanEqual(wg_max, opaque_max_px)))
++			return;
++	}
++
+ 	ivec2 quad = ivec2(gl_GlobalInvocationID.xy);
+ 	if (any(greaterThanEqual(2 * quad, band_size)))
+ 		return;
 diff --git a/shaders/wavelet_dequant.comp b/shaders/wavelet_dequant.comp
 index ebce604..68693ed 100644
 --- a/shaders/wavelet_dequant.comp

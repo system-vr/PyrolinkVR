@@ -167,7 +167,12 @@ void DirectMode::CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* 
 
     const bool colour_set =
         format != DXGI_FORMAT_R32G8X24_TYPELESS && format != DXGI_FORMAT_R32_TYPELESS;
-    if (colour_set) ensure_targets(desc->nWidth, desc->nHeight);
+    if (colour_set) {
+        ensure_targets(desc->nWidth, desc->nHeight);
+        if (compositor_pid_ == 0 && pid != 0) {
+            compositor_pid_ = pid;
+        }
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (colour_set) {
@@ -214,6 +219,16 @@ void DirectMode::DestroySwapTextureSet(SharedTextureHandle_t handle) {
 
 void DirectMode::DestroyAllSwapTextureSets(uint32_t pid) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (pid != 0 && pid == latched_game_pid_) {
+        latched_game_pid_ = 0;
+        latched_game_eye_w_ = 0;
+        latched_game_eye_h_ = 0;
+    }
+    if (pid != 0 && pid == compositor_pid_) {
+        compositor_pid_ = 0;
+    }
+    has_prev_pub_ = false;
+    prev_pub_layers_ = 0;
     for (auto it = sets_.begin(); it != sets_.end();) {
         TextureSet* set = it->second.first;
         if (set->pid != pid) { ++it; continue; }
@@ -329,6 +344,17 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
             log(text.str());
         }
     }
+    if (layers >= 2) {
+        const uint32_t l1_pid = texture_pid(reinterpret_cast<HANDLE>(submitted_layers_[1][0].hTexture));
+        if (l1_pid != 0) {
+            compositor_pid_ = l1_pid;
+        }
+    }
+    uint32_t raw_l0_game_w = 0;
+    uint32_t raw_l0_game_h = 0;
+    const uint32_t l0_pid = (layers > 0)
+        ? texture_pid(reinterpret_cast<HANDLE>(submitted_layers_[0][0].hTexture))
+        : 0;
     for (int layer = 0; layer < layers; ++layer) {
         for (int eye = 0; eye < 2; ++eye) {
             const auto& sub = submitted_layers_[layer][eye];
@@ -339,6 +365,14 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
                     log("Present: could not open an eye texture; that half will be black");
                 }
                 continue;
+            }
+            if (layer == 0 && eye == 0 && l0_pid != 0 && l0_pid != compositor_pid_) {
+                D3D11_TEXTURE2D_DESC l0_desc = {};
+                eye_texture->GetDesc(&l0_desc);
+                const float u_span = std::clamp(std::fabs(sub.bounds.uMax - sub.bounds.uMin), 0.10f, 1.0f);
+                const float v_span = std::clamp(std::fabs(sub.bounds.vMax - sub.bounds.vMin), 0.10f, 1.0f);
+                raw_l0_game_w = static_cast<uint32_t>(std::lround(double(l0_desc.Width) * double(u_span)));
+                raw_l0_game_h = static_cast<uint32_t>(std::lround(double(l0_desc.Height) * double(v_span)));
             }
             if (layer == 0 &&
                 (!logged_bounds_ ||
@@ -387,20 +421,62 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         context_->Flush();
     }
 
-    // Tier-1 deterministic duplicate detection: vrcompositor re-presented the exact same
-    // single-layer eye textures, bounds, and matched pose (no overlay layer active).
-    const bool is_dup = (layers == 1 && prev_pub_layers_ == 1 &&
-        frame_pose_id_ != 0 && frame_pose_id_ == prev_pub_pose_id_ &&
-        submitted_layers_[0][0].hTexture == prev_pub_tex_[0] &&
-        submitted_layers_[0][1].hTexture == prev_pub_tex_[1] &&
-        std::memcmp(&submitted_layers_[0][0].bounds, &prev_pub_bounds_[0], sizeof(vr::VRTextureBounds_t)) == 0 &&
-        std::memcmp(&submitted_layers_[0][1].bounds, &prev_pub_bounds_[1], sizeof(vr::VRTextureBounds_t)) == 0);
-    prev_pub_layers_ = layers;
+    // Tier-1 deterministic duplicate detection across all active layers (0 .. layers - 1):
+    // every layer must match the previous published frame's pose, texture handles, and UV bounds.
+    const int dup_layers = std::min(layers, kMaxSubmittedLayers);
+    bool is_dup = has_prev_pub_ &&
+                  dup_layers > 0 &&
+                  dup_layers == prev_pub_layers_ &&
+                  frame_pose_id_ != 0 &&
+                  frame_pose_id_ == prev_pub_pose_id_;
+    if (is_dup) {
+        for (int i = 0; i < dup_layers; ++i) {
+            const auto& cur_l = submitted_layers_[i][0];
+            const auto& cur_r = submitted_layers_[i][1];
+            const auto& prev_i = prev_pub_layer_id_[i];
+            if (cur_l.hTexture != prev_i.left_handle ||
+                cur_r.hTexture != prev_i.right_handle ||
+                cur_l.bounds.uMin != prev_i.left_bounds.uMin ||
+                cur_l.bounds.uMax != prev_i.left_bounds.uMax ||
+                cur_l.bounds.vMin != prev_i.left_bounds.vMin ||
+                cur_l.bounds.vMax != prev_i.left_bounds.vMax ||
+                cur_r.bounds.uMin != prev_i.right_bounds.uMin ||
+                cur_r.bounds.uMax != prev_i.right_bounds.uMax ||
+                cur_r.bounds.vMin != prev_i.right_bounds.vMin ||
+                cur_r.bounds.vMax != prev_i.right_bounds.vMax) {
+                is_dup = false;
+                break;
+            }
+        }
+    }
+    has_prev_pub_ = (dup_layers > 0);
+    prev_pub_layers_ = dup_layers;
     prev_pub_pose_id_ = frame_pose_id_;
-    prev_pub_tex_[0] = submitted_layers_[0][0].hTexture;
-    prev_pub_tex_[1] = submitted_layers_[0][1].hTexture;
-    prev_pub_bounds_[0] = submitted_layers_[0][0].bounds;
-    prev_pub_bounds_[1] = submitted_layers_[0][1].bounds;
+    for (int i = 0; i < dup_layers; ++i) {
+        prev_pub_layer_id_[i].left_handle = submitted_layers_[i][0].hTexture;
+        prev_pub_layer_id_[i].right_handle = submitted_layers_[i][1].hTexture;
+        prev_pub_layer_id_[i].left_bounds = submitted_layers_[i][0].bounds;
+        prev_pub_layer_id_[i].right_bounds = submitted_layers_[i][1].bounds;
+    }
+
+    constexpr uint32_t kMinValidGameEyePx = 256u;
+    uint32_t active_game_eye_w = 0;
+    uint32_t active_game_eye_h = 0;
+    if (l0_pid != 0 && l0_pid != compositor_pid_ &&
+        raw_l0_game_w >= kMinValidGameEyePx && raw_l0_game_h >= kMinValidGameEyePx) {
+        latched_game_pid_ = l0_pid;
+        latched_game_eye_w_ = raw_l0_game_w;
+        latched_game_eye_h_ = raw_l0_game_h;
+        active_game_eye_w = raw_l0_game_w;
+        active_game_eye_h = raw_l0_game_h;
+    } else if (latched_game_pid_ != 0 &&
+               latched_game_eye_w_ >= kMinValidGameEyePx &&
+               latched_game_eye_h_ >= kMinValidGameEyePx) {
+        // Hold the running game's latched eye resolution while SteamVR Dashboard/Desktop View,
+        // loading fades, or sub-256x256 dummy startup textures temporarily appear on L0.
+        active_game_eye_w = latched_game_eye_w_;
+        active_game_eye_h = latched_game_eye_h_;
+    }
 
     if (zero_copy_ && fval > 0 && !fallback_busy_.load(std::memory_order_acquire)) {
         const uint64_t pres_us = now_us();
@@ -409,7 +485,8 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         }
         const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
         publisher_->publish_zero_copy(static_cast<uint32_t>(target_index_), ++frames_,
-                                      frame_pose_id_, submit_time_us_, fval, game_gpu, is_dup);
+                                      frame_pose_id_, submit_time_us_, fval, game_gpu, is_dup,
+                                      active_game_eye_w, active_game_eye_h);
         published_++;
         target_index_ = (target_index_ + 1) % kTargets;
         return;
@@ -423,6 +500,8 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         pending_pose_ = frame_pose_id_;
         pending_submit_us_ = submit_time_us_;
         pending_fence_value_ = fval;
+        pending_game_eye_w_ = active_game_eye_w;
+        pending_game_eye_h_ = active_game_eye_h;
         pending_is_dup_ = is_dup;
         have_pending_ = true;
         fallback_busy_.store(true, std::memory_order_release);
@@ -435,6 +514,7 @@ void DirectMode::publish_loop() {
     while (publish_running_) {
         int slot = -1;
         uint64_t frame = 0, pose = 0, submit_us = 0, fence_val = 0;
+        uint32_t game_eye_w = 0, game_eye_h = 0;
         bool is_dup = false;
         {
             std::unique_lock<std::mutex> lock(publish_mutex_);
@@ -446,6 +526,8 @@ void DirectMode::publish_loop() {
             pose = pending_pose_;
             submit_us = pending_submit_us_;
             fence_val = pending_fence_value_;
+            game_eye_w = pending_game_eye_w_;
+            game_eye_h = pending_game_eye_h_;
             is_dup = pending_is_dup_;
             have_pending_ = false;
         }
@@ -461,14 +543,16 @@ void DirectMode::publish_loop() {
             }
             if (!publish_running_) break;
             const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
-            publisher_->publish_zero_copy(static_cast<uint32_t>(slot), frame, pose, submit_us, fence_val, game_gpu, is_dup);
+            publisher_->publish_zero_copy(static_cast<uint32_t>(slot), frame, pose, submit_us, fence_val, game_gpu, is_dup,
+                                          game_eye_w, game_eye_h);
             published_++;
             continue;
         }
         if (staging_[slot] == nullptr) continue;
         context_->CopyResource(staging_[slot], targets_[slot]);
         const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
-        publisher_->publish(context_, staging_[slot], frame, pose, submit_us, game_gpu, is_dup);
+        publisher_->publish(context_, staging_[slot], frame, pose, submit_us, game_gpu, is_dup,
+                            game_eye_w, game_eye_h);
         published_++;
     }
     fallback_busy_.store(false, std::memory_order_release);

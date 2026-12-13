@@ -49,12 +49,13 @@ dotnet test PyrolinkVR.Linux.slnf --no-build \
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq cmake ninja-build g++ gcc pkg-config libx11-dev libxext-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers dbus pipewire wireplumber libpipewire-0.3-dev python3-dbus python3-gi >/dev/null
+apt-get install -y -qq cmake ninja-build g++ gcc pkg-config libx11-dev libxext-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers spirv-tools dbus pipewire wireplumber libpipewire-0.3-dev python3-dbus python3-gi >/dev/null
 bash scripts/build-codec.sh
 dotnet restore PyrolinkVR.Linux.slnf --force
 $unitCmd
 bash scripts/test-linux-driver.sh
 bash scripts/test-linux-portal.sh
+bash scripts/test-steam-frame-vulkan.sh
 "@
     Invoke-DockerBash 'mcr.microsoft.com/dotnet/sdk:10.0' $sdkScript
 }

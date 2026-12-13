@@ -143,11 +143,12 @@ enum class ControllerFamily : uint8_t {
   Pico4 = 8,
   Pico4Ultra = 9,
   ViveFocus = 10,
+  SteamFrame = 11,
   MIN = Generic,
-  MAX = ViveFocus
+  MAX = SteamFrame
 };
 
-inline const ControllerFamily (&EnumValuesControllerFamily())[11] {
+inline const ControllerFamily (&EnumValuesControllerFamily())[12] {
   static const ControllerFamily values[] = {
     ControllerFamily::Generic,
     ControllerFamily::Quest1,
@@ -159,13 +160,14 @@ inline const ControllerFamily (&EnumValuesControllerFamily())[11] {
     ControllerFamily::Pico3,
     ControllerFamily::Pico4,
     ControllerFamily::Pico4Ultra,
-    ControllerFamily::ViveFocus
+    ControllerFamily::ViveFocus,
+    ControllerFamily::SteamFrame
   };
   return values;
 }
 
 inline const char * const *EnumNamesControllerFamily() {
-  static const char * const names[12] = {
+  static const char * const names[13] = {
     "Generic",
     "Quest1",
     "Quest2",
@@ -177,13 +179,14 @@ inline const char * const *EnumNamesControllerFamily() {
     "Pico4",
     "Pico4Ultra",
     "ViveFocus",
+    "SteamFrame",
     nullptr
   };
   return names;
 }
 
 inline const char *EnumNameControllerFamily(ControllerFamily e) {
-  if (::flatbuffers::IsOutRange(e, ControllerFamily::Generic, ControllerFamily::ViveFocus)) return "";
+  if (::flatbuffers::IsOutRange(e, ControllerFamily::Generic, ControllerFamily::SteamFrame)) return "";
   const size_t index = static_cast<size_t>(e);
   return EnumNamesControllerFamily()[index];
 }
@@ -624,7 +627,8 @@ struct Settings FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_FOVEA_CENTER_Y = 24,
     VT_AUDIO_SAMPLE_RATE = 26,
     VT_AUDIO_CHANNELS = 28,
-    VT_OPUS_BITRATE_KBPS = 30
+    VT_OPUS_BITRATE_KBPS = 30,
+    VT_STREAMER_VERSION = 32
   };
   PyrolinkVR::Protocol::Codec codec() const {
     return static_cast<PyrolinkVR::Protocol::Codec>(GetField<uint8_t>(VT_CODEC, 0));
@@ -668,6 +672,9 @@ struct Settings FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   int32_t opus_bitrate_kbps() const {
     return GetField<int32_t>(VT_OPUS_BITRATE_KBPS, 128);
   }
+  const ::flatbuffers::String *streamer_version() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_STREAMER_VERSION);
+  }
   bool Verify(::flatbuffers::Verifier &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyField<uint8_t>(verifier, VT_CODEC, 1) &&
@@ -684,6 +691,8 @@ struct Settings FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyField<int32_t>(verifier, VT_AUDIO_SAMPLE_RATE, 4) &&
            VerifyField<int32_t>(verifier, VT_AUDIO_CHANNELS, 4) &&
            VerifyField<int32_t>(verifier, VT_OPUS_BITRATE_KBPS, 4) &&
+           VerifyOffset(verifier, VT_STREAMER_VERSION) &&
+           verifier.VerifyString(streamer_version()) &&
            verifier.EndTable();
   }
 };
@@ -734,6 +743,9 @@ struct SettingsBuilder {
   void add_opus_bitrate_kbps(int32_t opus_bitrate_kbps) {
     fbb_.AddElement<int32_t>(Settings::VT_OPUS_BITRATE_KBPS, opus_bitrate_kbps, 128);
   }
+  void add_streamer_version(::flatbuffers::Offset<::flatbuffers::String> streamer_version) {
+    fbb_.AddOffset(Settings::VT_STREAMER_VERSION, streamer_version);
+  }
   explicit SettingsBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -760,8 +772,10 @@ inline ::flatbuffers::Offset<Settings> CreateSettings(
     float fovea_center_y = 0.5f,
     int32_t audio_sample_rate = 48000,
     int32_t audio_channels = 2,
-    int32_t opus_bitrate_kbps = 128) {
+    int32_t opus_bitrate_kbps = 128,
+    ::flatbuffers::Offset<::flatbuffers::String> streamer_version = 0) {
   SettingsBuilder builder_(_fbb);
+  builder_.add_streamer_version(streamer_version);
   builder_.add_opus_bitrate_kbps(opus_bitrate_kbps);
   builder_.add_audio_channels(audio_channels);
   builder_.add_audio_sample_rate(audio_sample_rate);
@@ -777,6 +791,43 @@ inline ::flatbuffers::Offset<Settings> CreateSettings(
   builder_.add_chroma_420(chroma_420);
   builder_.add_codec(codec);
   return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<Settings> CreateSettingsDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    PyrolinkVR::Protocol::Codec codec = PyrolinkVR::Protocol::Codec::Pyrowave,
+    int32_t canvas_w = 0,
+    int32_t canvas_h = 0,
+    int32_t refresh_hz = 0,
+    uint32_t bitrate_kbps = 0,
+    bool chroma_420 = true,
+    bool foveation_enabled = false,
+    float fovea_fraction = 0.35f,
+    float peripheral_floor_bpp = 0.05f,
+    float fovea_center_x = 0.5f,
+    float fovea_center_y = 0.5f,
+    int32_t audio_sample_rate = 48000,
+    int32_t audio_channels = 2,
+    int32_t opus_bitrate_kbps = 128,
+    const char *streamer_version = nullptr) {
+  auto streamer_version__ = streamer_version ? _fbb.CreateString(streamer_version) : 0;
+  return PyrolinkVR::Protocol::CreateSettings(
+      _fbb,
+      codec,
+      canvas_w,
+      canvas_h,
+      refresh_hz,
+      bitrate_kbps,
+      chroma_420,
+      foveation_enabled,
+      fovea_fraction,
+      peripheral_floor_bpp,
+      fovea_center_x,
+      fovea_center_y,
+      audio_sample_rate,
+      audio_channels,
+      opus_bitrate_kbps,
+      streamer_version__);
 }
 
 struct Pose FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {

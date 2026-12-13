@@ -13,6 +13,7 @@
 #include "controller_device.h"
 #include "frame_channel.h"
 #include "frame_publisher.h"
+#include "hand_tracker_device.h"
 #include "hmd_device.h"
 #include "pose_channel.h"
 #include "pose_state.h"
@@ -98,6 +99,17 @@ public:
                                                      TrackedDeviceClass_Controller, controllers_[i]);
         }
 
+        // Register separate low-priority (-1) optical hand trackers ONLY in Hands + Controllers
+        // (Auto) mode. Physical oculus_touch controllers stay on SteamVR's native calibrated
+        // skeleton at priority 0.
+        if (load_hand_tracking_mode_config() == 2) {
+            for (int i = 0; i < 2; i++) {
+                hand_trackers_[i] = new HandTrackerDevice(i == 1, &pose_);
+                VRServerDriverHost()->TrackedDeviceAdded(i == 1 ? "PLVR-HAND-R" : "PLVR-HAND-L",
+                                                         TrackedDeviceClass_Controller, hand_trackers_[i]);
+            }
+        }
+
         running_ = true;
 #ifdef _WIN32
         init_pacer_timer();
@@ -142,6 +154,7 @@ public:
         if (context_) { context_->Release(); context_ = nullptr; }
         if (device_) { device_->Release(); device_ = nullptr; }
 #endif
+        for (int i = 0; i < 2; i++) { delete hand_trackers_[i]; hand_trackers_[i] = nullptr; }
         for (int i = 0; i < 2; i++) { delete controllers_[i]; controllers_[i] = nullptr; }
         delete direct_mode_; direct_mode_ = nullptr;
         delete hmd_; hmd_ = nullptr;
@@ -180,6 +193,9 @@ public:
         for (int hand = 0; hand < 2; ++hand) {
             if (controllers_[hand] != nullptr) {
                 controllers_[hand]->FlushPendingSkeleton();
+            }
+            if (hand_trackers_[hand] != nullptr) {
+                hand_trackers_[hand]->FlushPendingSkeleton();
             }
         }
         VREvent_t ev{};
@@ -389,6 +405,16 @@ private:
         if (hmd_ != nullptr && hmd_->object_id() != k_unTrackedDeviceIndexInvalid) {
             VRServerDriverHost()->TrackedDevicePoseUpdated(hmd_->object_id(), hmd_->GetPose(),
                                                            sizeof(DriverPose_t));
+        }
+        // Update hand trackers first so pose_.bare_hand_active[] is fresh before controllers_
+        // decide whether to yield hand assignment on this tick.
+        for (int i = 0; i < 2; i++) {
+            if (hand_trackers_[i] == nullptr) continue;
+            const uint32_t hid = hand_trackers_[i]->object_id();
+            if (hid == k_unTrackedDeviceIndexInvalid) continue;
+            VRServerDriverHost()->TrackedDevicePoseUpdated(hid, hand_trackers_[i]->GetPose(),
+                                                           sizeof(DriverPose_t));
+            hand_trackers_[i]->UpdateInput();
         }
         for (int i = 0; i < 2; i++) {
             if (controllers_[i] == nullptr) continue;
@@ -850,6 +876,7 @@ private:
     Hmd* hmd_ = nullptr;
     DirectMode* direct_mode_ = nullptr;
     Controller* controllers_[2] = {nullptr, nullptr};
+    HandTrackerDevice* hand_trackers_[2] = {nullptr, nullptr};
     SharedMemoryRegion pose_mapping_;
     NamedWakeEvent pose_event_;
     uint8_t* pose_base_ = nullptr;

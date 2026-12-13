@@ -1,4 +1,5 @@
 #include "xr_trackers.h"
+#include "clock.h"
 #include "log.h"
 
 #include <algorithm>
@@ -137,9 +138,11 @@ void XrTrackerManager::SetHandTrackingMode(HandTrackingMode mode) {
 
     if (!needs_trackers && !has_trackers) {
         hand_mode_ = mode;
-        CLOG("hand tracking: mode=%u (no XR trackers needed; using %s)",
+        CLOG("hand tracking: mode=%u (no XR trackers needed; supports_ht=%d data_source=%d; using %s)",
              (unsigned)mode,
-             mode == HandTrackingMode::Off ? "disabled" : "PC driver capacitive finger curl");
+             caps_.supports_hand_tracking ? 1 : 0,
+             caps_.has_hand_data_source ? 1 : 0,
+             mode == HandTrackingMode::Off ? "disabled" : "native controller capacitive fingers");
         return;
     }
 
@@ -304,6 +307,75 @@ bool XrTrackerManager::SampleHands(XrSpace ref_space, XrTime display_time, float
     return any_active;
 }
 
+// Treat a social eye ray as usable only if isValid == XR_TRUE AND its confidence
+// is >= 0.50f (falling back to isValid alone when a runtime leaves gazeConfidence == 0.0f).
+static inline bool IsSocialEyeGazeConfident(const XrEyeGazeFB& g) noexcept {
+    if (g.isValid != XR_TRUE) {
+        return false;
+    }
+    if (g.gazeConfidence > 0.0f && g.gazeConfidence < 0.50f) {
+        return false;
+    }
+    return true;
+}
+
+void XrTrackerManager::RecordSocialGazeConfidence(const XrEyeGazesFB& gazes, bool valid_l, bool valid_r) {
+    const auto& gl = gazes.gaze[XR_EYE_POSITION_LEFT_FB];
+    const auto& gr = gazes.gaze[XR_EYE_POSITION_RIGHT_FB];
+    const bool raw_l = (gl.isValid == XR_TRUE);
+    const bool raw_r = (gr.isValid == XR_TRUE);
+    const bool rej_l = raw_l && !valid_l;
+    const bool rej_r = raw_r && !valid_r;
+
+    if ((raw_l && gl.gazeConfidence == 0.0f) || (raw_r && gr.gazeConfidence == 0.0f)) {
+        social_conf_zero_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    if (rej_l && rej_r) social_conf_rej_both_.fetch_add(1, std::memory_order_relaxed);
+    else if (rej_l) social_conf_rej_left_.fetch_add(1, std::memory_order_relaxed);
+    else if (rej_r) social_conf_rej_right_.fetch_add(1, std::memory_order_relaxed);
+    else if (valid_l || valid_r) social_conf_accepted_.fetch_add(1, std::memory_order_relaxed);
+
+    const double now_ms = SteadyNowMs();
+    std::lock_guard<std::mutex> lock(social_conf_log_mu_);
+    if (raw_l && gl.gazeConfidence > 0.0f) social_conf_min_seen_ = std::min(social_conf_min_seen_, gl.gazeConfidence);
+    if (raw_r && gr.gazeConfidence > 0.0f) social_conf_min_seen_ = std::min(social_conf_min_seen_, gr.gazeConfidence);
+
+    if (last_social_conf_log_ms_ == 0.0) {
+        last_social_conf_log_ms_ = now_ms;
+        return;
+    }
+
+    const double elapsed_ms = now_ms - last_social_conf_log_ms_;
+    const uint64_t rl = social_conf_rej_left_.load(std::memory_order_relaxed);
+    const uint64_t rr = social_conf_rej_right_.load(std::memory_order_relaxed);
+    const uint64_t rb = social_conf_rej_both_.load(std::memory_order_relaxed);
+    const bool has_rej = (rl > 0 || rr > 0 || rb > 0);
+    const bool should_log =
+        (!social_conf_logged_once_ && elapsed_ms >= 10000.0) ||
+        (has_rej && elapsed_ms >= 10000.0) ||
+        (elapsed_ms >= 30000.0);
+
+    if (should_log) {
+        const uint64_t ok = social_conf_accepted_.exchange(0, std::memory_order_relaxed);
+        const uint64_t zc = social_conf_zero_.exchange(0, std::memory_order_relaxed);
+        const uint64_t rej_left = social_conf_rej_left_.exchange(0, std::memory_order_relaxed);
+        const uint64_t rej_right = social_conf_rej_right_.exchange(0, std::memory_order_relaxed);
+        const uint64_t rej_both = social_conf_rej_both_.exchange(0, std::memory_order_relaxed);
+        CLOG("gaze conf (%.0fs): ok=%llu zeroConf=%llu rejL=%llu rejR=%llu rejBoth=%llu minConf=%.2f",
+             elapsed_ms / 1000.0,
+             (unsigned long long)ok,
+             (unsigned long long)zc,
+             (unsigned long long)rej_left,
+             (unsigned long long)rej_right,
+             (unsigned long long)rej_both,
+             social_conf_min_seen_);
+        social_conf_logged_once_ = true;
+        social_conf_min_seen_ = 1.0f;
+        last_social_conf_log_ms_ = now_ms;
+    }
+}
+
 bool XrTrackerManager::SampleEyeGazeOnly(XrSpace view_space, XrTime display_time, XrPosef& gaze_pose_out) {
     if (eye_tracker_fb_ == XR_NULL_HANDLE || !get_eye_gazes_fb_ || view_space == XR_NULL_HANDLE) {
         return false;
@@ -312,12 +384,21 @@ bool XrTrackerManager::SampleEyeGazeOnly(XrSpace view_space, XrTime display_time
     gi.baseSpace = view_space;
     gi.time = display_time;
     XrEyeGazesFB gazes{XR_TYPE_EYE_GAZES_FB};
-    if (get_eye_gazes_fb_(eye_tracker_fb_, &gi, &gazes) != XR_SUCCESS ||
-        gazes.gaze[0].isValid != XR_TRUE || gazes.gaze[1].isValid != XR_TRUE) {
+    if (get_eye_gazes_fb_(eye_tracker_fb_, &gi, &gazes) != XR_SUCCESS) {
         return false;
     }
-    const auto& ql = gazes.gaze[XR_EYE_POSITION_LEFT_FB].gazePose.orientation;
-    const auto& qr = gazes.gaze[XR_EYE_POSITION_RIGHT_FB].gazePose.orientation;
+    const bool valid_l = IsSocialEyeGazeConfident(gazes.gaze[XR_EYE_POSITION_LEFT_FB]);
+    const bool valid_r = IsSocialEyeGazeConfident(gazes.gaze[XR_EYE_POSITION_RIGHT_FB]);
+    RecordSocialGazeConfidence(gazes, valid_l, valid_r);
+    if (!valid_l && !valid_r) {
+        return false;
+    }
+    // Single-eye fallback: at steep gaze angles one eye may drop out; mirror the valid eye
+    // so foveation stays locked instead of snapping back to static center.
+    const auto& ql = valid_l ? gazes.gaze[XR_EYE_POSITION_LEFT_FB].gazePose.orientation
+                             : gazes.gaze[XR_EYE_POSITION_RIGHT_FB].gazePose.orientation;
+    const auto& qr = valid_r ? gazes.gaze[XR_EYE_POSITION_RIGHT_FB].gazePose.orientation
+                             : gazes.gaze[XR_EYE_POSITION_LEFT_FB].gazePose.orientation;
     const float dot = ql.x * qr.x + ql.y * qr.y + ql.z * qr.z + ql.w * qr.w;
     const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
     const float sx = ql.x + sgn * qr.x, sy = ql.y + sgn * qr.y, sz = ql.z + sgn * qr.z, sw = ql.w + sgn * qr.w;
@@ -335,24 +416,30 @@ void XrTrackerManager::Sample(XrSpace view_space, XrTime display_time,
         gi.baseSpace = view_space;
         gi.time = display_time;
         XrEyeGazesFB gazes{XR_TYPE_EYE_GAZES_FB};
-        if (get_eye_gazes_fb_(eye_tracker_fb_, &gi, &gazes) == XR_SUCCESS &&
-            gazes.gaze[0].isValid == XR_TRUE && gazes.gaze[1].isValid == XR_TRUE) {
-            face_eye.has_social_eyes = true;
-            const auto& ql = gazes.gaze[XR_EYE_POSITION_LEFT_FB].gazePose.orientation;
-            const auto& qr = gazes.gaze[XR_EYE_POSITION_RIGHT_FB].gazePose.orientation;
-            face_eye.eye_l_rot[0] = ql.x; face_eye.eye_l_rot[1] = ql.y; face_eye.eye_l_rot[2] = ql.z; face_eye.eye_l_rot[3] = ql.w;
-            face_eye.eye_r_rot[0] = qr.x; face_eye.eye_r_rot[1] = qr.y; face_eye.eye_r_rot[2] = qr.z; face_eye.eye_r_rot[3] = qr.w;
-            if (!have_gaze) {
-                const float dot = ql.x * qr.x + ql.y * qr.y + ql.z * qr.z + ql.w * qr.w;
-                const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
-                const float sx = ql.x + sgn * qr.x, sy = ql.y + sgn * qr.y, sz = ql.z + sgn * qr.z, sw = ql.w + sgn * qr.w;
-                const float n = std::sqrt(sx * sx + sy * sy + sz * sz + sw * sw);
-                if (n > 1e-5f) {
-                    gaze_pose.orientation = {sx / n, sy / n, sz / n, sw / n};
-                    gaze_pose.position = {0, 0, 0};
-                    have_gaze = true;
-                    face_eye.has_gaze = true;
-                    face_eye.gaze_rot[0] = sx / n; face_eye.gaze_rot[1] = sy / n; face_eye.gaze_rot[2] = sz / n; face_eye.gaze_rot[3] = sw / n;
+        if (get_eye_gazes_fb_(eye_tracker_fb_, &gi, &gazes) == XR_SUCCESS) {
+            const bool valid_l = IsSocialEyeGazeConfident(gazes.gaze[XR_EYE_POSITION_LEFT_FB]);
+            const bool valid_r = IsSocialEyeGazeConfident(gazes.gaze[XR_EYE_POSITION_RIGHT_FB]);
+            RecordSocialGazeConfidence(gazes, valid_l, valid_r);
+            if (valid_l || valid_r) {
+                face_eye.has_social_eyes = true;
+                const auto& ql = valid_l ? gazes.gaze[XR_EYE_POSITION_LEFT_FB].gazePose.orientation
+                                         : gazes.gaze[XR_EYE_POSITION_RIGHT_FB].gazePose.orientation;
+                const auto& qr = valid_r ? gazes.gaze[XR_EYE_POSITION_RIGHT_FB].gazePose.orientation
+                                         : gazes.gaze[XR_EYE_POSITION_LEFT_FB].gazePose.orientation;
+                face_eye.eye_l_rot[0] = ql.x; face_eye.eye_l_rot[1] = ql.y; face_eye.eye_l_rot[2] = ql.z; face_eye.eye_l_rot[3] = ql.w;
+                face_eye.eye_r_rot[0] = qr.x; face_eye.eye_r_rot[1] = qr.y; face_eye.eye_r_rot[2] = qr.z; face_eye.eye_r_rot[3] = qr.w;
+                if (!have_gaze) {
+                    const float dot = ql.x * qr.x + ql.y * qr.y + ql.z * qr.z + ql.w * qr.w;
+                    const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
+                    const float sx = ql.x + sgn * qr.x, sy = ql.y + sgn * qr.y, sz = ql.z + sgn * qr.z, sw = ql.w + sgn * qr.w;
+                    const float n = std::sqrt(sx * sx + sy * sy + sz * sz + sw * sw);
+                    if (n > 1e-5f) {
+                        gaze_pose.orientation = {sx / n, sy / n, sz / n, sw / n};
+                        gaze_pose.position = {0, 0, 0};
+                        have_gaze = true;
+                        face_eye.has_gaze = true;
+                        face_eye.gaze_rot[0] = sx / n; face_eye.gaze_rot[1] = sy / n; face_eye.gaze_rot[2] = sz / n; face_eye.gaze_rot[3] = sw / n;
+                    }
                 }
             }
         }

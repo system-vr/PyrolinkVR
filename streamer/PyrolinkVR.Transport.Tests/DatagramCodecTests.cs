@@ -350,4 +350,79 @@ public class DatagramCodecTests
             Assert.True((h.Flags & DatagramFlags.FecBurst) != 0);
         }
     }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    [InlineData(10)]
+    public async Task FragmentsWithFecAtOffsets_supportsParallelInterleavedScatterAndStrictMonotonicSequences(int groupSize)
+    {
+        var (sender, receiver) = Sessions();
+        using var s = sender;
+        using var r = receiver;
+        var codec = new DatagramCodec(s);
+        var wire = new DatagramCodec(r);
+
+        var leftView = Pattern(11 * codec.PayloadSize + 123);
+        var rightView = Pattern(9 * codec.PayloadSize + 45);
+
+        var countL = codec.FragmentCountWithFec(leftView.Length, groupSize);
+        var countR = codec.FragmentCountWithFec(rightView.Length, groupSize);
+        var lensL = new int[countL];
+        var lensR = new int[countR];
+        Assert.Equal(countL, codec.ComputePacketLengthsWithFec(leftView.Length, groupSize, lensL));
+        Assert.Equal(countR, codec.ComputePacketLengthsWithFec(rightView.Length, groupSize, lensR));
+
+        var totalCount = countL + countR;
+        var totalBytes = codec.FragmentedSizeWithFec(leftView.Length, groupSize) +
+                         codec.FragmentedSizeWithFec(rightView.Length, groupSize);
+        var dest = new byte[totalBytes];
+        var destLens = new int[totalCount];
+        var offsetsL = new int[countL];
+        var offsetsR = new int[countR];
+        var seqsL = new uint[countL];
+        var seqsR = new uint[countR];
+
+        var baseSeq = s.ReserveSequenceRange(Channel.Video, totalCount);
+        int dOff = 0, dIdx = 0, iL = 0, iR = 0;
+        while (iL < countL || iR < countR)
+        {
+            if (iL < countL)
+            {
+                offsetsL[iL] = dOff;
+                seqsL[iL] = baseSeq + (uint)dIdx;
+                destLens[dIdx++] = lensL[iL];
+                dOff += lensL[iL++];
+            }
+            if (iR < countR)
+            {
+                offsetsR[iR] = dOff;
+                seqsR[iR] = baseSeq + (uint)dIdx;
+                destLens[dIdx++] = lensR[iR];
+                dOff += lensR[iR++];
+            }
+        }
+
+        // Encrypt Left and Right concurrently into the same destination buffer at disjoint offsets.
+        var tR = Task.Run(() => codec.FragmentsWithFecAtOffsets(
+            rightView, Channel.Video, 99, 3, dest, offsetsR, seqsR, groupSize));
+        var wL = codec.FragmentsWithFecAtOffsets(
+            leftView, Channel.Video, 99, 2, dest, offsetsL, seqsL, groupSize);
+        var wR = await tR;
+        Assert.Equal(countL, wL);
+        Assert.Equal(countR, wR);
+
+        // Verify every packet decrypts cleanly in strictly monotonic sequence order.
+        var payload = new byte[DatagramHeader.MaxPayloadSize];
+        var cursor = 0;
+        uint expectedSeq = baseSeq;
+        for (var i = 0; i < totalCount; i++)
+        {
+            var span = dest.AsSpan(cursor, destLens[i]);
+            cursor += destLens[i];
+            Assert.True(wire.TryDecode(span, payload, out var h, out _));
+            Assert.Equal(expectedSeq++, h.Sequence);
+            Assert.Equal(99u, h.FrameIndex);
+        }
+    }
 }

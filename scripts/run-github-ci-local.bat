@@ -269,35 +269,44 @@ if not exist "%REPO_ROOT%\protocol\cpp\thirdparty\flatc\flatc.exe" (
     exit /b 1
 )
 
+set "SCHEMA_TMP=%TEMP%\pyrolinkvr-schema-check"
+if exist "%SCHEMA_TMP%" rmdir /s /q "%SCHEMA_TMP%"
+mkdir "%SCHEMA_TMP%\cpp" "%SCHEMA_TMP%\csharp"
+
 echo.
-echo == [Direct Schema] Regenerating C++ FlatBuffers bindings and verifying git diff ...
-"%REPO_ROOT%\protocol\cpp\thirdparty\flatc\flatc.exe" --cpp --scoped-enums -o protocol/cpp/conformance/generated protocol/schema/pyrolinkvr.fbs
+echo == [Direct Schema] Verifying C++ FlatBuffers bindings match protocol/schema/pyrolinkvr.fbs ...
+"%REPO_ROOT%\protocol\cpp\thirdparty\flatc\flatc.exe" --cpp --scoped-enums -o "%SCHEMA_TMP%\cpp" protocol/schema/pyrolinkvr.fbs
 if errorlevel 1 (
     set "EXIT_CODE=%ERRORLEVEL%"
+    rmdir /s /q "%SCHEMA_TMP%" 2>nul
     echo [FAIL] flatc --cpp failed with exit code !EXIT_CODE!.
     exit /b !EXIT_CODE!
 )
-git diff --exit-code -- protocol/cpp/conformance/generated
+git diff --no-index --exit-code -- "%REPO_ROOT%\protocol\cpp\conformance\generated\pyrolinkvr_generated.h" "%SCHEMA_TMP%\cpp\pyrolinkvr_generated.h"
 if errorlevel 1 (
     set "EXIT_CODE=%ERRORLEVEL%"
+    rmdir /s /q "%SCHEMA_TMP%" 2>nul
     echo [FAIL] Generated C++ FlatBuffers bindings are out of date with protocol/schema/pyrolinkvr.fbs.
     exit /b !EXIT_CODE!
 )
 
 echo.
-echo == [Direct Schema] Regenerating C# FlatBuffers bindings and verifying git diff ...
-"%REPO_ROOT%\protocol\cpp\thirdparty\flatc\flatc.exe" --csharp -o protocol/csharp/PyrolinkVR.Protocol protocol/schema/pyrolinkvr.fbs
+echo == [Direct Schema] Verifying C# FlatBuffers bindings match protocol/schema/pyrolinkvr.fbs ...
+"%REPO_ROOT%\protocol\cpp\thirdparty\flatc\flatc.exe" --csharp -o "%SCHEMA_TMP%\csharp" protocol/schema/pyrolinkvr.fbs
 if errorlevel 1 (
     set "EXIT_CODE=%ERRORLEVEL%"
+    rmdir /s /q "%SCHEMA_TMP%" 2>nul
     echo [FAIL] flatc --csharp failed with exit code !EXIT_CODE!.
     exit /b !EXIT_CODE!
 )
-git diff --exit-code -- protocol/csharp/PyrolinkVR.Protocol
+git diff --no-index --exit-code -- "%REPO_ROOT%\protocol\csharp\PyrolinkVR.Protocol\PyrolinkVR\Protocol" "%SCHEMA_TMP%\csharp\PyrolinkVR\Protocol"
 if errorlevel 1 (
     set "EXIT_CODE=%ERRORLEVEL%"
+    rmdir /s /q "%SCHEMA_TMP%" 2>nul
     echo [FAIL] Generated C# FlatBuffers bindings are out of date with protocol/schema/pyrolinkvr.fbs.
     exit /b !EXIT_CODE!
 )
+rmdir /s /q "%SCHEMA_TMP%" 2>nul
 exit /b 0
 
 :step_linux_direct
@@ -332,7 +341,7 @@ if not exist "%REPO_ROOT%\codec\build\android-arm64\libpyrowave-shared-0.so" (
 )
 
 echo.
-echo == [Direct Android] Building & signing Android APK ^(scripts\build-client.ps1^)...
+echo == [Direct Android] Building ^& signing Android APK ^(scripts\build-client.ps1^)...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%REPO_ROOT%\scripts\build-client.ps1"
 if errorlevel 1 (
     set "EXIT_CODE=%ERRORLEVEL%"

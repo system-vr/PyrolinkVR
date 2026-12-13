@@ -85,6 +85,16 @@ foreach ($sm in $Submodules) {
     Get-Tarball -Repo $sm.Repo -Sha $sm.Sha -Dest $dest
 }
 
+# Apply optional Granite YCoCg scaler matrix patch idempotently.
+$granitePatch = Join-Path $repo 'codec\granite-ycocg.patch'
+$scalerHdr = Join-Path $granite 'video\scaler.hpp'
+if ((Test-Path $granitePatch) -and (Test-Path $scalerHdr) -and -not (Select-String -Path $scalerHdr -SimpleMatch 'set_ycocg' -Quiet)) {
+    Write-Host "Applying Granite patch granite-ycocg.patch"
+    & git -C $granite init -q
+    & git -C $granite apply --unsafe-paths --whitespace=nowarn $granitePatch
+    if ($LASTEXITCODE -ne 0) { throw "Failed to apply $granitePatch to $granite" }
+}
+
 # Stage a fresh copy so the Android build cannot pick up MSVC artefacts from the Windows
 # build tree, and so vendor\ stays authoritative. This is a separate staging tree from
 # the Windows build's; re-running this script must never touch codec\build\stage.

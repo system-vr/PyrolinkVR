@@ -4,6 +4,8 @@
 #include "tracking/tracking_uplink.h"
 
 #include <openxr/openxr.h>
+#include <atomic>
+#include <mutex>
 
 namespace pyrolinkvr {
 
@@ -35,6 +37,7 @@ public:
     void CreateTrackers(XrSession session, const XrTrackerCaps& caps);
     void Sample(XrSpace view_space, XrTime display_time,
                 bool& have_gaze, XrPosef& gaze_pose, FaceEyeSample& sample);
+    bool HasSocialEyeTracking() const { return eye_tracker_fb_ != XR_NULL_HANDLE && get_eye_gazes_fb_ != nullptr; }
     bool SampleEyeGazeOnly(XrSpace view_space, XrTime display_time, XrPosef& gaze_pose_out);
     void SetHandTrackingMode(HandTrackingMode mode);
     HandTrackingMode hand_tracking_mode() const { return hand_mode_; }
@@ -81,6 +84,17 @@ private:
     PFN_xrLocateHandJointsEXT locate_hand_joints_ext_ = nullptr;
     XrHandTrackerEXT left_hand_tracker_ = XR_NULL_HANDLE;
     XrHandTrackerEXT right_hand_tracker_ = XR_NULL_HANDLE;
+
+    std::atomic<uint64_t> social_conf_accepted_{0};
+    std::atomic<uint64_t> social_conf_zero_{0};
+    std::atomic<uint64_t> social_conf_rej_left_{0};
+    std::atomic<uint64_t> social_conf_rej_right_{0};
+    std::atomic<uint64_t> social_conf_rej_both_{0};
+    std::mutex social_conf_log_mu_;
+    float social_conf_min_seen_ = 1.0f;
+    double last_social_conf_log_ms_ = 0.0;
+    bool social_conf_logged_once_ = false;
+    void RecordSocialGazeConfidence(const XrEyeGazesFB& gazes, bool valid_l, bool valid_r);
 
 #ifdef XR_META_simultaneous_hands_and_controllers
     PFN_xrResumeSimultaneousHandsAndControllersTrackingMETA resume_simultaneous_hands_meta_ = nullptr;

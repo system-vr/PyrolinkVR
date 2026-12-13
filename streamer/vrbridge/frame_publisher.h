@@ -42,7 +42,8 @@ public:
 
     void publish_bgra(const uint8_t* src, uint32_t src_row_pitch,
                       uint64_t frame_index, uint64_t pose_id, uint64_t submit_time_us = 0,
-                      uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false) {
+                      uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false,
+                      uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0) {
         uint8_t* base = mapping_.data();
         if (base == nullptr || src == nullptr) return;
 
@@ -58,6 +59,8 @@ public:
         header->pose_id = pose_id;
         header->submit_time_us = submit_time_us;
         header->render_time_us = now_us();
+        header->active_game_eye_width = active_game_eye_w;
+        header->active_game_eye_height = active_game_eye_h;
 
         const uint32_t row_bytes = width_ * 4;
         if (src_row_pitch == stride_) {
@@ -96,7 +99,8 @@ public:
 
     void publish_zero_copy(uint32_t slot, uint64_t frame_index, uint64_t pose_id,
                            uint64_t submit_time_us = 0, uint64_t fence_value = 0,
-                           uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false) {
+                           uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false,
+                           uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0) {
         uint8_t* base = mapping_.data();
         if (base == nullptr) return;
         auto* header = reinterpret_cast<pyrolinkvr::FrameChannelHeader*>(base);
@@ -122,6 +126,8 @@ public:
         header->pose_id = pose_id;
         header->submit_time_us = submit_time_us;
         header->render_time_us = now_us();
+        header->active_game_eye_width = active_game_eye_w;
+        header->active_game_eye_height = active_game_eye_h;
 
         memory_barrier();
         header->sequence = write_seq + 1ull;
@@ -137,12 +143,14 @@ public:
     template <typename D3DContext, typename D3DTexture>
     void publish(D3DContext* context, D3DTexture* staging,
                  uint64_t frame_index, uint64_t pose_id, uint64_t submit_time_us = 0,
-                 uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false) {
+                 uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false,
+                 uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0) {
         if (mapping_.data() == nullptr || context == nullptr || staging == nullptr) return;
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         if (FAILED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) return;
         publish_bgra(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch,
-                     frame_index, pose_id, submit_time_us, game_gpu_10us, is_duplicate);
+                     frame_index, pose_id, submit_time_us, game_gpu_10us, is_duplicate,
+                     active_game_eye_w, active_game_eye_h);
         context->Unmap(staging, 0);
     }
 #endif

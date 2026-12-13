@@ -139,6 +139,8 @@ class VrActivity : Activity() {
                     if (!inSpeedTestUi) startDiscovery()
                     val lastErr = NativeBridge.lastError()
                     val summary = NativeBridge.stats()
+                    val verWarn = NativeBridge.versionMismatchWarning()
+                    ui.setVersionWarning(verWarn.ifBlank { null })
                     when {
                         lastErr.isNotEmpty() -> ui.setStatus(lastErr, isError = true)
                         summary.startsWith("ERROR", ignoreCase = true) ->

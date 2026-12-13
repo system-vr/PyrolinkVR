@@ -24,7 +24,10 @@
 //   40      8     render_time_us (driver clock, for latency accounting)
 //   48      8     sequence (odd while a write is in progress, even when stable)
 //   56      8     submit_time_us (when SteamVR submitted the eyes; same clock as render_time_us)
-//   64      ...   BGRA pixels, stride * height bytes
+//   64      4     active_game_eye_width (L0 game layer submitted eye width; 0 = unknown / compositor-only)
+//   68      4     active_game_eye_height (L0 game layer submitted eye height; 0 = unknown / compositor-only)
+//   72      56    reserved_v2 (zeroed for future extensions)
+//   128     ...   BGRA pixels, stride * height bytes (or 8-byte fence value in zero-copy mode)
 //
 // The sequence counter is a seqlock: the writer makes it odd before touching pixels and even
 // after. A reader that sees an odd value, or an even value that changed across its copy, was
@@ -37,8 +40,8 @@
 namespace pyrolinkvr {
 
 constexpr uint32_t kFrameChannelMagic = 0x4B564C50;  // 'PLVK' little-endian
-constexpr uint32_t kFrameChannelVersion = 1;
-constexpr uint32_t kFrameChannelHeaderSize = 64;
+constexpr uint32_t kFrameChannelVersion = 2;
+constexpr uint32_t kFrameChannelHeaderSize = 128;
 
 // Named objects. Local\ keeps them per-session, so two users on one machine do not collide.
 constexpr const char* kFrameChannelName = "Local\\PyrolinkVR.Frame";
@@ -76,6 +79,9 @@ struct FrameChannelHeader {
         // here to the streamer's pickup is the hand-off cost. Without it "the PC is slow" cannot be
         // attributed to the game, the driver or the encoder.
         uint64_t submit_time_us;
+    uint32_t active_game_eye_width;
+    uint32_t active_game_eye_height;
+    uint8_t reserved_v2[56];
 };
 
 static_assert(sizeof(FrameChannelHeader) == kFrameChannelHeaderSize,

@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install native codec & Linux capture dependencies
-        run: bash scripts/ci-apt-install.sh cmake ninja-build g++ gcc pkg-config libx11-dev libxext-dev libpipewire-0.3-dev dpkg-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers dbus pipewire wireplumber python3-dbus python3-gi
+        run: bash scripts/ci-apt-install.sh cmake ninja-build g++ gcc pkg-config libx11-dev libxext-dev libpipewire-0.3-dev dpkg-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers spirv-tools dbus pipewire wireplumber python3-dbus python3-gi
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v4
@@ -122,6 +122,9 @@ jobs:
 
       - name: Run automated Linux Wayland Portal + PipeWire capture harness
         run: bash scripts/test-linux-portal.sh
+
+      - name: Run automated Steam Frame Vulkan validation suite (Lavapipe + Khronos Validation)
+        run: bash scripts/test-steam-frame-vulkan.sh
 
       - name: Upload test results
         if: always()

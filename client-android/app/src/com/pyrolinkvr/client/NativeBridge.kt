@@ -66,6 +66,7 @@ object NativeBridge {
     external fun nativeStop()
     external fun nativeStats(): String
     external fun nativeLastError(): String
+    external fun nativeGetVersionMismatchWarning(): String
     external fun nativeSetLogPath(path: String)
     external fun nativeSetIdentityKeyPath(path: String)
     external fun nativeSetTurnOffAnimation(off: Boolean)
@@ -201,6 +202,15 @@ object NativeBridge {
         if (!loaded) return ""
         return try {
             nativePollSpeedTestStats(outArr)
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    fun versionMismatchWarning(): String {
+        if (!loaded) return ""
+        return try {
+            nativeGetVersionMismatchWarning()
         } catch (_: Throwable) {
             ""
         }

@@ -136,8 +136,8 @@ public class PacedUdpSenderTests
     {
         // PFDM MR 450 Mbps @ 80 Hz with 10% FEC headroom: 632,812 B/frame across 1036x960 + 1728x1600.
         var (periphCap, focusCap) = FoveatedGeometry.ComputeFoveatedCaps(632_812, 1036, 960, 1728, 1600);
-        Assert.InRange(periphCap, 48_000, 60_000);
-        Assert.InRange(focusCap, 250_000, 280_000);
+        Assert.InRange(periphCap, 65_000, 80_000);
+        Assert.InRange(focusCap, 235_000, 260_000);
         Assert.True(2L * (periphCap + focusCap) <= 632_812);
     }
 
@@ -602,7 +602,8 @@ public class PacedUdpSenderTests
 
         Assert.Equal(propPeriphCap, steadyPeriphCap);
         Assert.Equal(propFocusCap, steadyFocusCap);
-        Assert.True(steadyPeriphCap >= 130_000, $"Peripheral should keep balanced share: periph={steadyPeriphCap}");
+        Assert.True(steadyPeriphCap >= 65_000, $"Peripheral should keep comfort floor (>= 0.22 bpp): periph={steadyPeriphCap}");
+        Assert.True(steadyFocusCap > steadyPeriphCap, $"Focus-first should prioritize Focus over periphery: focus={steadyFocusCap} periph={steadyPeriphCap}");
     }
 
     [Fact]

@@ -39,6 +39,8 @@ struct PoseState {
     std::atomic<bool> scene_changed{false};
     std::atomic<uint64_t> last_vsync_us{0};
     std::atomic<uint64_t> latest_recv_us{0};
+    // Set by HandTrackerDevice when optical bare-hand tracking has taken over a side (0=L, 1=R).
+    std::atomic<bool> bare_hand_active[2]{{false}, {false}};
 
     struct PoseEntry {
         vr::HmdQuaternion_t rot{1, 0, 0, 0};

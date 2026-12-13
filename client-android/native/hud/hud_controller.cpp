@@ -1,4 +1,5 @@
 #include "hud_controller.h"
+#include "clock.h"
 #include "log.h"
 #include "presenter.h"
 
@@ -12,6 +13,13 @@ void HudController::ResetSession() {
     visible_.store(false, std::memory_order_relaxed);
     last_pc_seq_ = 0;
     last_update_ms_.store(0.0, std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> blk(banner_mutex_);
+        warning_banner_text_.clear();
+        warning_banner_until_ms_ = 0.0;
+        warning_banner_drawn_ = false;
+    }
 
     std::lock_guard<std::mutex> lk(pc_stat_mutex_);
     has_pc_stat_ = false;
@@ -30,7 +38,13 @@ void HudController::ApplyRemoteToggle(bool want_hud, uint8_t hud_seq, Presenter&
     if (want_hud == visible_.load(std::memory_order_relaxed)) return;
 
     visible_.store(want_hud, std::memory_order_relaxed);
-    presenter.SetHudVisible(want_hud);
+    bool banner_active = false;
+    {
+        std::lock_guard<std::mutex> blk(banner_mutex_);
+        banner_active = !warning_banner_text_.empty() && SteadyNowMs() < warning_banner_until_ms_;
+        if (!want_hud && banner_active) warning_banner_drawn_ = false;
+    }
+    presenter.SetHudVisible(want_hud || banner_active);
     last_update_ms_.store(0.0, std::memory_order_relaxed);
     CLOG("HUD overlay: %s (streamer)", want_hud ? "ON" : "OFF");
 }
@@ -69,21 +83,89 @@ void HudController::OnRemoteStatPacket(const uint8_t* plaintext, size_t plaintex
 void HudController::ToggleLocal(Presenter& presenter) {
     const bool next_hud = !visible_.load(std::memory_order_relaxed);
     visible_.store(next_hud, std::memory_order_relaxed);
-    presenter.SetHudVisible(next_hud);
+    bool banner_active = false;
+    {
+        std::lock_guard<std::mutex> blk(banner_mutex_);
+        banner_active = !warning_banner_text_.empty() && SteadyNowMs() < warning_banner_until_ms_;
+        if (!next_hud && banner_active) warning_banner_drawn_ = false;
+    }
+    presenter.SetHudVisible(next_hud || banner_active);
     last_update_ms_.store(0.0, std::memory_order_relaxed);
     CLOG("HUD overlay: %s", next_hud ? "ON" : "OFF");
 }
 
+void HudController::ShowWarningBanner(const std::string& message, double duration_sec, Presenter& presenter) {
+    if (message.empty() || duration_sec <= 0.0) return;
+    {
+        std::lock_guard<std::mutex> blk(banner_mutex_);
+        warning_banner_text_ = message;
+        warning_banner_until_ms_ = SteadyNowMs() + duration_sec * 1000.0;
+        warning_banner_drawn_ = false;
+    }
+    presenter.SetHudVisible(true);
+    last_update_ms_.store(0.0, std::memory_order_relaxed);
+}
+
+bool HudController::HasActiveWarningBanner(double now_ms) const {
+    std::lock_guard<std::mutex> blk(banner_mutex_);
+    return !warning_banner_text_.empty() && now_ms < warning_banner_until_ms_;
+}
+
+bool HudController::IsActive(double now_ms) const {
+    if (visible_.load(std::memory_order_relaxed)) return true;
+    std::lock_guard<std::mutex> blk(banner_mutex_);
+    return !warning_banner_text_.empty() && warning_banner_until_ms_ > 0.0;
+}
+
 bool HudController::IsDue(double now_ms) const {
-    if (!visible_.load(std::memory_order_relaxed)) return false;
-    const double prev = last_update_ms_.load(std::memory_order_relaxed);
-    return prev <= 0.0 || (now_ms - prev) >= 250.0;
+    if (visible_.load(std::memory_order_relaxed)) {
+        const double prev = last_update_ms_.load(std::memory_order_relaxed);
+        return prev <= 0.0 || (now_ms - prev) >= 250.0;
+    }
+    std::lock_guard<std::mutex> blk(banner_mutex_);
+    if (warning_banner_text_.empty() || warning_banner_until_ms_ <= 0.0) return false;
+    return !warning_banner_drawn_ || now_ms >= warning_banner_until_ms_;
 }
 
 void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, Presenter& presenter) {
-    if (!visible_.load(std::memory_order_relaxed)) return;
+    const bool hud_on = visible_.load(std::memory_order_relaxed);
+    std::string active_banner;
+    bool banner_needs_draw = false;
+    bool banner_expired = false;
+    {
+        std::lock_guard<std::mutex> blk(banner_mutex_);
+        if (!warning_banner_text_.empty() && warning_banner_until_ms_ > 0.0) {
+            if (now_ms >= warning_banner_until_ms_) {
+                warning_banner_text_.clear();
+                warning_banner_until_ms_ = 0.0;
+                warning_banner_drawn_ = false;
+                banner_expired = true;
+            } else {
+                active_banner = warning_banner_text_;
+                if (!hud_on && !warning_banner_drawn_) {
+                    warning_banner_drawn_ = true;
+                    banner_needs_draw = true;
+                }
+            }
+        }
+    }
+
+    if (!hud_on) {
+        if (banner_expired) {
+            presenter.SetHudVisible(false);
+            last_update_ms_.store(now_ms, std::memory_order_relaxed);
+            return;
+        }
+        if (banner_needs_draw && !active_banner.empty()) {
+            presenter.SetHudVisible(true);
+            presenter.UpdateHudWarningBanner(active_banner.c_str());
+            last_update_ms_.store(now_ms, std::memory_order_relaxed);
+        }
+        return;
+    }
+
     const double prev_ms = last_update_ms_.load(std::memory_order_relaxed);
-    if (prev_ms > 0.0 && (now_ms - prev_ms) < 250.0) return;
+    if (!banner_expired && prev_ms > 0.0 && (now_ms - prev_ms) < 250.0) return;
     last_update_ms_.store(now_ms, std::memory_order_relaxed);
 
     Presenter::HudStats hs{};
@@ -142,6 +224,10 @@ void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, 
         ? (inputs.pose_rtt_mean_ms + decode_spill_ms)
         : sum_stages;
 
+    if (!active_banner.empty()) {
+        std::strncpy(hs.warning_banner, active_banner.c_str(), sizeof(hs.warning_banner) - 1);
+        hs.warning_banner[sizeof(hs.warning_banner) - 1] = '\0';
+    }
     presenter.UpdateHud(hs);
 }
 

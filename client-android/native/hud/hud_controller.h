@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <string>
 
 namespace pyrolinkvr {
 
@@ -53,10 +54,15 @@ public:
     // Flips HUD visibility from local controller input (both thumbsticks clicked).
     void ToggleLocal(Presenter& presenter);
 
+    // Displays a non-blocking timed amber warning banner (even if the full telemetry HUD is off).
+    void ShowWarningBanner(const std::string& message, double duration_sec, Presenter& presenter);
+
     // Re-rasterizes the HUD onto Presenter at most once every 250 ms (or immediately when dirtied).
     void RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, Presenter& presenter);
 
     bool visible() const { return visible_.load(std::memory_order_relaxed); }
+    bool HasActiveWarningBanner(double now_ms) const;
+    bool IsActive(double now_ms) const;
     double last_update_ms() const { return last_update_ms_.load(std::memory_order_relaxed); }
     bool IsDue(double now_ms) const;
 
@@ -66,6 +72,11 @@ private:
     std::atomic<bool> visible_{false};
     uint8_t last_pc_seq_ = 0;
     std::atomic<double> last_update_ms_{0.0};
+
+    mutable std::mutex banner_mutex_;
+    std::string warning_banner_text_;
+    double warning_banner_until_ms_ = 0.0;
+    bool warning_banner_drawn_ = false;
 
     std::mutex pc_stat_mutex_;
     bool has_pc_stat_ = false;

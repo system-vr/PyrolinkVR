@@ -297,7 +297,7 @@ void WriteDeviceBlock(uint8_t* dst, const HandshakeDeviceProfile& p) {
     StoreU32(dst, kClientDeviceMagic);
     dst[4] = p.family;
     dst[5] = p.prefer_stage_space ? 1 : 0;
-    dst[6] = 0x01;  // kClientCapSkipFrames: honors foveated skip-view headers
+    dst[6] = 0x01 | kClientCapYCoCg | kClientCapHostVersion;  // bit 0 = skip-view, bit 2 = YCoCg, bit 3 = VER1 host version trailer
     dst[7] = 0;
     WriteFixedCString(dst + 8, 32, p.manufacturer);
     WriteFixedCString(dst + 40, 48, p.model);
@@ -322,30 +322,81 @@ void WriteHandshakeWithOpticsAndDevice(uint8_t* d, const uint8_t* public_key,
     WriteDeviceBlock(d + kHandshakeSize + kHandshakeOpticsExtra, profile);
 }
 
+std::string NormalizeVersionString(const std::string& raw) {
+    size_t start = 0;
+    size_t end = raw.size();
+    while (start < end && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) {
+        ++start;
+    }
+    while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) {
+        --end;
+    }
+    if (start < end && (raw[start] == 'v' || raw[start] == 'V')) {
+        ++start;
+    }
+    const size_t plus = raw.find('+', start);
+    if (plus != std::string::npos && plus < end) {
+        end = plus;
+    }
+    return raw.substr(start, end - start);
+}
+
 bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
                    uint8_t* public_key, int& width, int& height, uint8_t& layout,
                    uint8_t* focus_x_pct, uint8_t* focus_y_pct, uint8_t* periph_pct,
-                   uint8_t* focus_mult_pct, bool* chroma444, uint8_t* extra_flags) {
-    if (len != kHandshakeSize && len != kHandshakeSize + 1 &&
-        len != kHandshakeSize + 4 && len != kHandshakeSize + kHandshakeFoveatedExtra) return false;
+                   uint8_t* focus_mult_pct, bool* chroma444, uint8_t* extra_flags,
+                   std::string* streamer_version) {
+    if (streamer_version) streamer_version->clear();
+    if (len < (size_t)kHandshakeSize) return false;
     if (data[0] != kHandshakeMagic || data[1] != kHandshakeVersion) return false;
     role = data[2];
     if (role != kRoleClientHello && role != kRoleHostReply && role != kRolePairingPending) return false;
+
+    size_t base_len = len;
+    if (role == kRoleHostReply && len > (size_t)kHandshakeSize) {
+        static constexpr size_t kBaseCandidates[4] = {
+            (size_t)(kHandshakeSize + kHandshakeFoveatedExtra),
+            (size_t)(kHandshakeSize + 4),
+            (size_t)(kHandshakeSize + 1),
+            (size_t)kHandshakeSize
+        };
+        for (size_t cand : kBaseCandidates) {
+            if (len >= cand + 5 && LoadU32(data + cand) == kHostVersionMagic) {
+                const uint8_t vlen = data[cand + 4];
+                if (vlen <= kMaxHostVersionBytes && len == cand + 5 + vlen) {
+                    if (streamer_version && vlen > 0) {
+                        streamer_version->assign(reinterpret_cast<const char*>(data + cand + 5), vlen);
+                    }
+                    base_len = cand;
+                    break;
+                }
+            }
+        }
+    }
+    if (base_len != (size_t)kHandshakeSize && base_len != (size_t)(kHandshakeSize + 1) &&
+        base_len != (size_t)(kHandshakeSize + 4) && base_len != (size_t)(kHandshakeSize + kHandshakeFoveatedExtra)) {
+        if (streamer_version) streamer_version->clear();
+        return false;
+    }
+
     memcpy(public_key, data + 3, kKeySize);
     width = (int)LoadU32(data + 3 + kKeySize);
     height = (int)LoadU32(data + 3 + kKeySize + 4);
     layout = data[3 + kKeySize + 8];
     uint8_t fx = 35, fy = 35, pp = 30, fm = 100;
     uint8_t flags = 0;
-    if (len == kHandshakeSize + 1) {
+    if (base_len == (size_t)(kHandshakeSize + 1)) {
         flags = data[kHandshakeSize];
-    } else if (len >= kHandshakeSize + 4) {
-        if (layout != kLayoutFoveated) return false;
+    } else if (base_len >= (size_t)(kHandshakeSize + 4)) {
+        if (layout != kLayoutFoveated) {
+            if (streamer_version) streamer_version->clear();
+            return false;
+        }
         fx = data[kHandshakeSize];
         fy = data[kHandshakeSize + 1];
         pp = data[kHandshakeSize + 2];
         fm = data[kHandshakeSize + 3];
-        if (len == kHandshakeSize + kHandshakeFoveatedExtra) {
+        if (base_len == (size_t)(kHandshakeSize + kHandshakeFoveatedExtra)) {
             flags = data[kHandshakeSize + 4];
         }
     }
@@ -356,7 +407,11 @@ bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
     if (chroma444) *chroma444 = (flags & 0x01u) != 0;
     if (extra_flags) *extra_flags = flags;
     // An unknown layout would render something wrong whichever way it was guessed.
-    return layout == kLayoutMono || layout == kLayoutSideBySide || layout == kLayoutFoveated;
+    if (layout != kLayoutMono && layout != kLayoutSideBySide && layout != kLayoutFoveated) {
+        if (streamer_version) streamer_version->clear();
+        return false;
+    }
+    return true;
 }
 
 // ---- FrameAssembler ----
@@ -641,6 +696,8 @@ void FramedTcpSocket::Close() {
 #endif
         fd_ = -1;
     }
+    rx_head_ = 0;
+    rx_tail_ = 0;
 }
 
 bool FramedTcpSocket::Connect(const char* ip, uint16_t port, int timeout_ms) {
@@ -789,82 +846,107 @@ bool FramedTcpSocket::SendDatagram(const uint8_t* data, size_t len) {
 #endif
 }
 
-bool FramedTcpSocket::ReadExact(uint8_t* dst, size_t len, int timeout_ms) {
-    size_t off = 0;
-    while (off < len) {
-        if (fd_ < 0) return false;
-#ifdef _WIN32
-        WSAPOLLFD pfd{};
-        pfd.fd = static_cast<SOCKET>(fd_);
-        pfd.events = POLLIN;
-        int pr = ::WSAPoll(&pfd, 1, timeout_ms);
-        if (pr <= 0) return false;
-        int n = ::recv(static_cast<SOCKET>(fd_), reinterpret_cast<char*>(dst + off),
-                       static_cast<int>(len - off), 0);
-        if (n <= 0) return false;
-        off += static_cast<size_t>(n);
-#else
-        pollfd pfd{fd_, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, timeout_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (pr == 0) return false;
-        ssize_t n = ::recv(fd_, dst + off, len - off, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        off += static_cast<size_t>(n);
-#endif
+bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
+    timed_out = false;
+    if (fd_ < 0) return false;
+    if (rx_buf_.size() < kRxBufSize) rx_buf_.resize(kRxBufSize);
+
+    const size_t avail = rx_tail_ - rx_head_;
+    if (avail > 0 && rx_head_ > 0) {
+        std::memmove(rx_buf_.data(), rx_buf_.data() + rx_head_, avail);
+        rx_head_ = 0;
+        rx_tail_ = avail;
+    } else if (avail == 0) {
+        rx_head_ = 0;
+        rx_tail_ = 0;
     }
-    return true;
-}
 
-int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_ms) {
-    if (fd_ < 0 || !out_buf || max_len == 0) return -1;
-
-    // Poll for initial readability so timeout returns 0 (not error -1).
 #ifdef _WIN32
     WSAPOLLFD pfd{};
     pfd.fd = static_cast<SOCKET>(fd_);
     pfd.events = POLLIN;
     int pr = ::WSAPoll(&pfd, 1, timeout_ms);
-    if (pr == 0) return 0;
-    if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
-        Close();
-        return -1;
+    if (pr == 0) { timed_out = true; return false; }
+    if (pr < 0 || ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN))) {
+        return false;
     }
+    int n = ::recv(static_cast<SOCKET>(fd_), reinterpret_cast<char*>(rx_buf_.data() + rx_tail_),
+                   static_cast<int>(kRxBufSize - rx_tail_), 0);
+    if (n <= 0) return false;
+    rx_tail_ += static_cast<size_t>(n);
+    return true;
 #else
-    pollfd pfd{fd_, POLLIN, 0};
-    int pr = ::poll(&pfd, 1, timeout_ms);
-    if (pr == 0) return 0;
-    if (pr < 0) {
-        if (errno == EINTR) return 0;
-        Close();
-        return -1;
-    }
-    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
-        Close();
-        return -1;
+    for (;;) {
+        pollfd pfd{fd_, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr == 0) { timed_out = true; return false; }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+            return false;
+        }
+        ssize_t n = ::recv(fd_, rx_buf_.data() + rx_tail_, kRxBufSize - rx_tail_, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        rx_tail_ += static_cast<size_t>(n);
+        return true;
     }
 #endif
+}
 
-    uint8_t hdr[2]{};
-    if (!ReadExact(hdr, 2, 2000)) {
-        Close();
-        return -1;
+int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_ms) {
+    if (fd_ < 0 || !out_buf || max_len == 0) return -1;
+
+    // Fast path: serve framed datagrams directly out of the 64 KB user-space read buffer
+    // with zero kernel syscalls (~200x fewer poll+recv calls at 500-800 Mbps over USB).
+    if (rx_tail_ - rx_head_ < 2) {
+        bool timed_out = false;
+        if (!RefillRxBuffer(timeout_ms, timed_out)) {
+            if (timed_out) return 0;
+            Close();
+            return -1;
+        }
+        while (rx_tail_ - rx_head_ < 2) {
+            bool ignored_to = false;
+            if (!RefillRxBuffer(2000, ignored_to)) {
+                Close();
+                return -1;
+            }
+        }
     }
-    const size_t frame_len = static_cast<size_t>(hdr[0]) | (static_cast<size_t>(hdr[1]) << 8);
+
+    const size_t frame_len = static_cast<size_t>(rx_buf_[rx_head_]) |
+                             (static_cast<size_t>(rx_buf_[rx_head_ + 1]) << 8);
     if (frame_len == 0 || frame_len > kMaxFrameSize || frame_len > max_len) {
         Close();
         return -1;
     }
-    if (!ReadExact(out_buf, frame_len, 2000)) {
-        Close();
-        return -1;
+    rx_head_ += 2;
+
+    size_t copied = 0;
+    while (copied < frame_len) {
+        const size_t avail = rx_tail_ - rx_head_;
+        if (avail > 0) {
+            const size_t take = std::min(avail, frame_len - copied);
+            std::memcpy(out_buf + copied, rx_buf_.data() + rx_head_, take);
+            rx_head_ += take;
+            copied += take;
+            if (rx_head_ == rx_tail_) {
+                rx_head_ = 0;
+                rx_tail_ = 0;
+            }
+        } else {
+            bool ignored_to = false;
+            if (!RefillRxBuffer(2000, ignored_to)) {
+                Close();
+                return -1;
+            }
+        }
     }
     return static_cast<int>(frame_len);
 }

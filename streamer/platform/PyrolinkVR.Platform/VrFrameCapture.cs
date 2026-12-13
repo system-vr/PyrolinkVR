@@ -30,8 +30,10 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
 {
     /// <summary>Must match <c>kFrameChannelMagic</c> in streamer/vrbridge/frame_channel.h.</summary>
     private const uint Magic = 0x4B564C50;  // 'PLVK'
-    private const uint Version = 1;
-    private const int HeaderSize = 64;
+    private const uint Version1 = 1;
+    private const uint Version2 = 2;
+    private const int HeaderSizeV1 = 64;
+    private const int HeaderSizeV2 = 128;
 
     // Named object; Local\ keeps it per-session so two users on one machine do not collide.
     private const string ChannelName = @"Local\PyrolinkVR.Frame";
@@ -62,17 +64,21 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
     private bool _linuxTargetsTried;
     private readonly byte[] _pixels;
     private readonly int _stride;
+    private readonly int _headerSize;
+    private readonly uint _version;
     private ulong _lastFrameIndex;
     private bool _disposed;
 
     private VrFrameCapture(MemoryMappedFile mapping, MemoryMappedViewAccessor view,
-        int width, int height, int stride)
+        int width, int height, int stride, uint version, int headerSize)
     {
         _mapping = mapping;
         _view = view;
         Width = width;
         Height = height;
         _stride = stride;
+        _version = version;
+        _headerSize = headerSize;
         _pixels = new byte[width * height * 4];
         _readyEvent = VrSharedMemory.VrWakeSignal.TryOpen(ReadyEventName);
     }
@@ -121,6 +127,12 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
 
     /// <summary>True when the driver flagged this frame as a deterministic single-layer duplicate re-publish.</summary>
     public bool LastIsDuplicate { get; private set; }
+
+    /// <summary>Active Layer-0 game eye width submitted to the driver (0 = unknown / compositor-only).</summary>
+    public int LastActiveGameEyeWidth { get; private set; }
+
+    /// <summary>Active Layer-0 game eye height submitted to the driver (0 = unknown / compositor-only).</summary>
+    public int LastActiveGameEyeHeight { get; private set; }
 
     /// <inheritdoc/>
     public int LinuxSemaphoreFd => _linuxTargets?.SemaphoreFd ?? -1;
@@ -172,7 +184,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
     public static VrFrameCapture? TryOpen(out string? reason)
     {
         reason = null;
-        if (!VrSharedMemory.TryOpenExisting(ActiveChannelName, HeaderSize, writable: false,
+        if (!VrSharedMemory.TryOpenExisting(ActiveChannelName, HeaderSizeV1, writable: false,
                 out var mapping, out var header, out var openErr) || mapping is null || header is null)
         {
             reason = openErr ?? "the PyrolinkVR SteamVR driver is not running (start SteamVR with the driver installed)";
@@ -190,12 +202,13 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
                 mapping.Dispose();
                 return null;
             }
-            if (version != Version)
+            if (version != Version1 && version != Version2)
             {
-                reason = $"VR frame channel version {version} is not supported (expected {Version}); rebuild the driver";
+                reason = $"VR frame channel version {version} is not supported (expected {Version1} or {Version2}); rebuild the driver";
                 mapping.Dispose();
                 return null;
             }
+            var headerSize = version == Version2 ? HeaderSizeV2 : HeaderSizeV1;
 
             var width = (int)header.ReadUInt32(8);
             var height = (int)header.ReadUInt32(12);
@@ -207,9 +220,9 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
                 return null;
             }
 
-            view = mapping.CreateViewAccessor(0, HeaderSize + (long)stride * height,
+            view = mapping.CreateViewAccessor(0, headerSize + (long)stride * height,
                 MemoryMappedFileAccess.Read);
-            return new VrFrameCapture(mapping, view, width, height, stride);
+            return new VrFrameCapture(mapping, view, width, height, stride, version, headerSize);
         }
         catch (IOException e)
         {
@@ -333,7 +346,9 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
         var id = _view.ReadUInt64(32);
             var submitUs = _view.ReadUInt64(56);
             var renderUs = _view.ReadUInt64(40);
-        var fenceVal = hasFenceSync ? _view.ReadUInt64(HeaderSize) : 0UL;
+        var gameEyeW = _version >= Version2 ? (int)_view.ReadUInt32(64) : 0;
+        var gameEyeH = _version >= Version2 ? (int)_view.ReadUInt32(68) : 0;
+        var fenceVal = hasFenceSync ? _view.ReadUInt64(_headerSize) : 0UL;
         if (!isZeroCopy)
             ReadPixels();
 
@@ -353,6 +368,8 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
             LastZeroCopySlot = isZeroCopy ? (int)(reserved0 & 0xFFu) : 0;
             LastFenceValue = hasFenceSync ? fenceVal : 0UL;
             LastIsDuplicate = (reserved0 & DuplicateFlag) != 0;
+            LastActiveGameEyeWidth = gameEyeW;
+            LastActiveGameEyeHeight = gameEyeH;
         return true;
     }
 
@@ -362,7 +379,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
         try
         {
             _view.SafeMemoryMappedViewHandle.AcquirePointer(ref source);
-            var origin = source + HeaderSize;
+            var origin = source + _headerSize;
             fixed (byte* dest = _pixels)
             {
                 if (_stride == Width * 4)

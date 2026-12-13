@@ -47,6 +47,12 @@ public interface IVrFrameTelemetry
     /// <summary>True when the driver verified this frame is a deterministic single-layer compositor re-publish of the previous eye textures, bounds, and pose.</summary>
     bool LastIsDuplicate => false;
 
+    /// <summary>Active Layer-0 game eye width submitted to the driver (0 = unknown / compositor-only).</summary>
+    int LastActiveGameEyeWidth => 0;
+
+    /// <summary>Active Layer-0 game eye height submitted to the driver (0 = unknown / compositor-only).</summary>
+    int LastActiveGameEyeHeight => 0;
+
     /// <summary>
     /// Shared Linux OPAQUE_FD timeline semaphore descriptor for GPU-to-GPU VR sync, or -1 when unavailable.
     /// </summary>

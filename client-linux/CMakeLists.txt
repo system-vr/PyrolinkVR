@@ -126,7 +126,10 @@ target_compile_definitions(pyrolinkvr-frame PRIVATE
     PYROLINK_NATIVE_LINUX=1
     PYROLINKVR_VER_MAJOR=${PYROLINKVR_VER_MAJOR}
     PYROLINKVR_VER_MINOR=${PYROLINKVR_VER_MINOR}
+    PYROLINKVR_VERSION="${_ver_line}"
 )
+
+target_link_options(pyrolinkvr-frame PRIVATE -rdynamic)
 
 target_link_libraries(pyrolinkvr-frame PRIVATE
     ${OPENXR_TARGET}

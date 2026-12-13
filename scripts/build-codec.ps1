@@ -81,6 +81,16 @@ foreach ($sm in $Submodules) {
     Get-Tarball -Repo $sm.Repo -Sha $sm.Sha -Dest $dest
 }
 
+# Apply optional Granite YCoCg scaler matrix patch idempotently.
+$granitePatch = Join-Path $repo 'codec\granite-ycocg.patch'
+$scalerHdr = Join-Path $granite 'video\scaler.hpp'
+if ((Test-Path $granitePatch) -and (Test-Path $scalerHdr) -and -not (Select-String -Path $scalerHdr -SimpleMatch 'set_ycocg' -Quiet)) {
+    Write-Host "Applying Granite patch granite-ycocg.patch"
+    & git -C $granite init -q
+    & git -C $granite apply --unsafe-paths --whitespace=nowarn $granitePatch
+    if ($LASTEXITCODE -ne 0) { throw "Failed to apply $granitePatch to $granite" }
+}
+
 # 3. Staged build tree: the vendored source is read-only, so build from a copy with
 #    Granite placed where CMakeLists.txt expects it (a Git submodule junction
 #    directory). Refreshing the copy keeps vendor/ authoritative.

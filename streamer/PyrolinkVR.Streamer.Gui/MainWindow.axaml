@@ -285,6 +285,10 @@
                     </Grid>
                     <Slider x:Name="FocusMultSlider" Minimum="0.25" Maximum="2.00" Value="1.00" TickFrequency="0.05" IsSnapToTickEnabled="True"
                             ValueChanged="OnSliderChanged" />
+                    <Border x:Name="FocusCapBadge" IsVisible="False" Background="#2B2111" BorderBrush="#B45309" BorderThickness="1"
+                            CornerRadius="4" Padding="6,2" Margin="0,2,0,0" HorizontalAlignment="Left">
+                      <TextBlock x:Name="FocusCapBadgeText" Text="" FontSize="10" FontWeight="SemiBold" Foreground="#FBBF24" />
+                    </Border>
                   </StackPanel>
 
                   <StackPanel x:Name="FocusXRow" Grid.Row="1" Grid.Column="0" Classes="SettingRow" Margin="0,0,10,0">
@@ -358,8 +362,9 @@
                 <Slider x:Name="HapticsSlider" Minimum="0" Maximum="200" Value="100" TickFrequency="5" IsSnapToTickEnabled="True"
                         ValueChanged="OnSliderChanged" />
               </StackPanel>
-              <Grid x:Name="HandTrackingRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0" IsVisible="False"
-                    ToolTip.Tip="Off: disabled (zero overhead). Controller Fingers Only: finger curl while holding controllers. Hands + Controllers: bare-hand passthrough &amp; multimodal.">
+              <Grid x:Name="HandTrackingRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0"
+                    IsVisible="False" IsEnabled="False"
+                    ToolTip.Tip="Off: disabled (zero overhead). Controller Fingers Only: native capacitive fingers + OpenXR controller-hand passthrough. Hands + Controllers (Auto): automatic bare-hand tracker when controllers are set down (requires SteamVR restart to toggle).">
                 <TextBlock Classes="FieldLabel" Text="Hand Tracking" />
                 <ComboBox x:Name="HandTrackingCombo" Grid.Column="2" Classes="StretchCombo"
                           SelectedIndex="0" SelectionChanged="OnHandTrackingModeChanged">

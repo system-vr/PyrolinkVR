@@ -122,12 +122,34 @@ public:
         }
         uint32_t focus_eye_width(uint32_t eye) const { return focus_eyes_[eye].width; }
         uint32_t focus_eye_height(uint32_t eye) const { return focus_eyes_[eye].height; }
+        uint32_t focus_max_width() const {
+            if (eye_count_ == 0) return 0;
+            uint32_t w = eyes_[0].width;
+            if (config_views_[0].maxImageRectWidth > 0) w = std::min(w, config_views_[0].maxImageRectWidth);
+            return w & ~1u;
+        }
+        uint32_t focus_max_height() const {
+            if (eye_count_ == 0) return 0;
+            uint32_t h = eyes_[0].height;
+            if (config_views_[0].maxImageRectHeight > 0) h = std::min(h, config_views_[0].maxImageRectHeight);
+            return h & ~1u;
+        }
+        // Dynamically grows Layer-1 focus swapchains on demand (up to min(eye, maxImageRect))
+        // so large focus regions render 1:1 without bilinear downscale aliasing.
+        // Caller must drain GPU work and clear any cached focus VkFramebuffers before calling.
+        bool EnsureFocusSwapchainSize(uint32_t req_w, uint32_t req_h);
         void SetFocusLayerFrame(uint32_t eye, uint32_t rect_w, uint32_t rect_h, const float focus_rect[4]) {
             if (eye >= 2 || !focus_rect) return;
             focus_rect_w_[eye] = rect_w;
             focus_rect_h_[eye] = rect_h;
             for (int i = 0; i < 4; ++i) focus_uv_[eye][i] = focus_rect[i];
             focus_layer_active_ = true;
+        }
+        // Optional per-frame subImage.imageRect extent for Layer 0 (0 = full swapchain extent).
+        void SetEyeLayerExtent(uint32_t eye, uint32_t rect_w, uint32_t rect_h) {
+            if (eye >= 2) return;
+            eye_layer_rect_w_[eye] = rect_w;
+            eye_layer_rect_h_[eye] = rect_h;
         }
     // Diagnostics for the frame loop: how long xrWaitFrame blocked, and the view state flags
     // it reported (position/orientation validity). A wait near the display period with valid
@@ -164,6 +186,7 @@ public:
     const HandTrackingPacket& hand_tracking_packet() const { return hand_tracking_packet_; }
     bool session_lost() const { return logged_pump_fail_; }
     void RegisterWorkerThread(uint32_t tid);
+    bool RegisterRealtimeThread(uint32_t tid);
     void SetQueueMutex(std::mutex* queue_mutex) { queue_mutex_ = queue_mutex; }
     void Shutdown();
 
@@ -419,6 +442,8 @@ private:
         XrCompositionLayerProjection layer_focus_{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         XrCompositionLayerSettingsFB layer_focus_settings_{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
         uint32_t focus_rect_w_[2]{};
+        uint32_t eye_layer_rect_w_[2]{};
+        uint32_t eye_layer_rect_h_[2]{};
         uint32_t focus_rect_h_[2]{};
         float focus_uv_[2][4]{};
         bool focus_frame_acquired_[2]{};

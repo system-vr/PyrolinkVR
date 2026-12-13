@@ -32,9 +32,10 @@ VkImageLayout DecodeLayout(bool fragment_path) {
     return fragment_path ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
 }
 
-VkShaderModule MakeShaderModule(VkDevice device, const uint32_t* code, size_t size) {
+VkShaderModule MakeShaderModule(VkDevice device, const uint32_t* code, size_t size_bytes) {
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    ci.codeSize = size * sizeof(uint32_t);
+    // spv_data.inc defines k*SpvSize = sizeof(k*Spv), which is already in bytes.
+    ci.codeSize = size_bytes;
     ci.pCode = code;
     VkShaderModule module = VK_NULL_HANDLE;
     if (vkCreateShaderModule(device, &ci, nullptr, &module) != VK_SUCCESS) return VK_NULL_HANDLE;
@@ -72,10 +73,16 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     active_periph_slot_ = 0;
     recording_plane_slot_ = 0;
     recording_periph_slot_ = 0;
+    outer_clear_frames_[0] = outer_clear_frames_[1] = 4u;
+    last_render_w_[0] = last_render_w_[1] = 0u;
+    last_render_h_[0] = last_render_h_[1] = 0u;
+    mv_layout_inited_ = false;
     for (int i = 0; i < kFlightSlots; i++) slot_sampled_[i] = -1;
     if (direct_fdm_ && (foveation_fdm_ || layout_ != Layout::Foveated)) {
         direct_fdm_ = false;
     }
+    LogSetStage("PresenterInit:CreatePlanes");
+    LogFlush();
     if (!CreatePlanes(error)) return false;
     if (direct_fdm_) {
         std::string fdm_err;
@@ -84,17 +91,27 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
             direct_fdm_ = false;
         }
     }
-    CLOG("presenter: canvas %ux%u, render fmt %d, %s path, dual_rg8=%s, fdm=%s, direct_fdm=%s",
+    CLOG("presenter: canvas %ux%u, render fmt %d, %s path, dual_rg8=%s, fdm=%s, direct_fdm=%s, optflow=%s",
          canvas_width_, canvas_height_, (int)format_, fragment_path_ ? "fragment" : "compute",
          dual_chroma_supported_ ? "yes" : "no", foveation_fdm_ ? "yes" : "no",
-         direct_fdm_ ? "yes" : "no");
+         direct_fdm_ ? "yes" : "no", optical_flow_enabled_ ? "yes" : "no");
+    LogSetStage("PresenterInit:PipelineCache");
+    LogFlush();
     VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     if (vkCreatePipelineCache(device_, &pcci, nullptr, &pipeline_cache_) != VK_SUCCESS) {
         pipeline_cache_ = VK_NULL_HANDLE;
     }
+    LogSetStage("PresenterInit:CreateRenderPass");
+    LogFlush();
     if (!CreateRenderPass(error)) return false;
+    LogSetStage("PresenterInit:CreatePipeline");
+    LogFlush();
     if (!CreatePipeline(error)) return false;
+    LogSetStage("PresenterInit:CreateHud");
+    LogFlush();
     if (!CreateHud(error)) { CLOG("presenter: HUD init skipped (%s)", error.c_str()); error.clear(); }
+    LogSetStage("PresenterInit:CmdPools");
+    LogFlush();
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -669,8 +686,14 @@ bool Presenter::CreateRenderPass(std::string& error) {
 }
 
 bool Presenter::CreatePipeline(std::string& error) {
-    CreateOpticalFlowResources();
+    if (optical_flow_enabled_) {
+        LogSetStage("PresenterInit:CreateOpticalFlow");
+        LogFlush();
+        CreateOpticalFlowResources();
+    }
 
+    LogSetStage("PresenterInit:EyeDescriptors");
+    LogFlush();
     VkDescriptorSetLayoutBinding bindings[7]{};
     for (uint32_t i = 0; i < 7; i++) {
         bindings[i].binding = i;
@@ -743,22 +766,24 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
     const int periph_view = 0;
     const int focus_view = (layout_ == Layout::Foveated) ? 2 : 0;
     const bool focus_dual = view_uses_dual_chroma(focus_view);
-    VkBool32 spec_vals[5] = {
+    VkBool32 spec_vals[6] = {
         view_uses_dual_chroma(periph_view) ? VK_TRUE : VK_FALSE,
         focus_dual ? VK_TRUE : VK_FALSE,
         (layout_ == Layout::Mono) ? VK_TRUE : VK_FALSE,
         (layout_ == Layout::Foveated) ? VK_TRUE : VK_FALSE,
-        0, // kPassMode: 0 = full/blend, 1 = periph only, 2 = focus only
+        0, // kPassMode: 0 = full/blend, 1 = periph only, 2 = focus only, 3 = dedicated focus layer
+        ycocg_ ? VK_TRUE : VK_FALSE,
     };
-    const VkSpecializationMapEntry spec_entries[5] = {
+    const VkSpecializationMapEntry spec_entries[6] = {
         {0, 0 * sizeof(VkBool32), sizeof(VkBool32)},
         {1, 1 * sizeof(VkBool32), sizeof(VkBool32)},
         {2, 2 * sizeof(VkBool32), sizeof(VkBool32)},
         {3, 3 * sizeof(VkBool32), sizeof(VkBool32)},
         {4, 4 * sizeof(VkBool32), sizeof(VkBool32)},
+        {5, 5 * sizeof(VkBool32), sizeof(VkBool32)},
     };
     VkSpecializationInfo spec_info{};
-    spec_info.mapEntryCount = 5;
+    spec_info.mapEntryCount = 6;
     spec_info.pMapEntries = spec_entries;
     spec_info.dataSize = sizeof(spec_vals);
     spec_info.pData = spec_vals;
@@ -820,17 +845,25 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
     gpci.renderPass = render_pass_;
     gpci.subpass = 0;
 
+    LogSetStage("PresenterInit:GraphicsPipeline:base");
+    LogFlush();
     const VkResult pr = vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_);
     if (pr == VK_SUCCESS && layout_ == Layout::Foveated) {
+        LogSetStage("PresenterInit:GraphicsPipeline:periph");
+        LogFlush();
         spec_vals[4] = 1;
         if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_periph_) != VK_SUCCESS) {
             pipeline_periph_ = VK_NULL_HANDLE;
         }
+        LogSetStage("PresenterInit:GraphicsPipeline:focus");
+        LogFlush();
         spec_vals[4] = 2;
         if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_focus_) != VK_SUCCESS) {
             pipeline_focus_ = VK_NULL_HANDLE;
         }
         if (focus_render_pass_ != VK_NULL_HANDLE) {
+            LogSetStage("PresenterInit:GraphicsPipeline:focus_layer");
+            LogFlush();
             spec_vals[4] = 3;
             gpci.renderPass = focus_render_pass_;
             if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_focus_layer_) != VK_SUCCESS) {
@@ -922,12 +955,35 @@ void Presenter::RecordAfterDecode(VkCommandBuffer cmd, int start_view, int view_
 }
 
 bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width, uint32_t height,
-                          uint32_t eye, VkImage fdm_image, bool periph_only) {
+                          uint32_t eye, VkImage fdm_image, bool periph_only,
+                          uint32_t viewport_w, uint32_t viewport_h) {
+    const uint32_t render_w = (viewport_w >= 2 && viewport_w <= width) ? viewport_w : width;
+    const uint32_t render_h = (viewport_h >= 2 && viewport_h <= height) ? viewport_h : height;
+    // 8-pixel guard band past (render_w, render_h) so OpenXR compositor bilinear/distortion
+    // filtering never samples leftover FlashIn white pixels or stale pre-resize pixels
+    // sitting outside subImage.imageRect on the right/bottom edges.
+    constexpr uint32_t kEdgeGuardPx = 8u;
+    const uint32_t pad_w = std::min(width, render_w + kEdgeGuardPx);
+    const uint32_t pad_h = std::min(height, render_h + kEdgeGuardPx);
+
+    const uint32_t eye_idx = eye & 1u;
+    if ((last_render_w_[eye_idx] > 0 && render_w < last_render_w_[eye_idx]) ||
+        (last_render_h_[eye_idx] > 0 && render_h < last_render_h_[eye_idx])) {
+        outer_clear_frames_[eye_idx] = 4u;
+    }
+    last_render_w_[eye_idx] = render_w;
+    last_render_h_[eye_idx] = render_h;
+
+    const bool do_outer_clear = (outer_clear_frames_[eye_idx] > 0) && (pad_w < width || pad_h < height);
+    if (outer_clear_frames_[eye_idx] > 0) {
+        --outer_clear_frames_[eye_idx];
+    }
+
     // The render pass handles UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL (loadOp = DONT_CARE) and
     // leaves the eye image in COLOR_ATTACHMENT_OPTIMAL as required at xrEndFrame.
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = render_pass_;
-    rbi.renderArea = {{0, 0}, {width, height}};
+    rbi.renderArea = {{0, 0}, do_outer_clear ? VkExtent2D{width, height} : VkExtent2D{pad_w, pad_h}};
     rbi.clearValueCount = 0;
     rbi.pClearValues = nullptr;
 
@@ -1066,6 +1122,17 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         const float t = std::clamp((p_scale - 0.35f) / 0.35f, 0.0f, 1.0f);
         k_periph = k_base * t;
     }
+    // Dynamic GPU-headroom peripheral CAS gate: back off peripheral sharpening smoothly when
+    // total GPU load (decode + draw) exceeds 45% of the frame period, and snap tiny values to 0
+    // so the fragment shader takes the 1-tap fast path instead of 5 texture fetches.
+    if (k_periph > 0.0f) {
+        const float gpu_util = float(gpu_decode_ms() + gpu_draw_ms_) / std::max(frame_period_ms_, 1.0f);
+        const float cas_budget_scale = std::clamp((0.60f - gpu_util) / 0.15f, 0.0f, 1.0f);
+        k_periph *= cas_budget_scale;
+        if (k_periph < 0.04f) {
+            k_periph = 0.0f;
+        }
+    }
     region.basis_c[3] = k_periph;
     region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
     region.mono_inv_half[0] = 1.0f / mono_w;
@@ -1073,33 +1140,72 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
     region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
     region.mono_inv_half[3] = k_base;
 
+    // Expand VkViewport to (pad_w, pad_h) so Vulkan's NDC clip volume does not clip the
+    // 8-pixel guard band before rasterization, and compensate push-constant UVs so every
+    // pixel inside [0, render_w) x [0, render_h) samples the exact same texel while the
+    // guard band evaluates UV > 1.0 and clamps to 0.999 in yuv2rgb.frag.
+    if (layout_ != Layout::Mono && (pad_w != render_w || pad_h != render_h)) {
+        const float sx = static_cast<float>(pad_w) / static_cast<float>(render_w);
+        const float sy = static_cast<float>(pad_h) / static_cast<float>(render_h);
+        region.periph_scale[0] *= sx;
+        region.periph_scale[1] *= sy;
+        region.focus_offset[0] /= sx;
+        region.focus_offset[1] /= sy;
+        region.focus_scale[0]  /= sx;
+        region.focus_scale[1]  /= sy;
+    }
+
     vkCmdPushConstants(cmd, pipeline_layout_,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(region), &region);
 
-    // Fill the WHOLE eye. The projection layer submitted to OpenXR claims the eye's full
-    // FoV, so the image must cover the full swapchain: any inset scales the content down
-    // relative to the FoV it was rendered for, and because each eye insets toward its own
-    // centre the two images diverge. That is what made text impossible to fuse ("left eye
-    // too left, right eye too right") — a scaling bug, not an IPD problem.
-    //
-    // The reference client does exactly this (glViewport(0, 0, width, height)). Aspect is
-    // handled upstream instead: the driver derives its render target from the headset's
-    // real FoV, so the eye's half-canvas already has the eye's aspect and no letterbox is
-    // needed. Letterboxing here was double-correcting a mismatch that no longer exists.
-    VkViewport viewport{0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    // Fill the WHOLE eye (plus the clamped 8-pixel guard band when rendering a sub-rect).
+    VkViewport viewport{0.0f, 0.0f, (float)pad_w, (float)pad_h, 0.0f, 1.0f};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     (void)region_width;
 
     if (periph_only && layout_ == Layout::Foveated && pipeline_periph_ != VK_NULL_HANDLE) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_periph_);
-        VkRect2D scissor{{0, 0}, {width, height}};
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
+        const int32_t W = (int32_t)render_w;
+        const int32_t H = (int32_t)render_h;
+        const int32_t PW = (int32_t)pad_w;
+        const int32_t PH = (int32_t)pad_h;
+        if (focus[2] > 0.12f && focus[3] > 0.12f && periph_w_ > 0 && periph_h_ > 0) {
+            // Scissor out the opaque interior strictly inside Layer 1's alpha-blend border
+            // (inset by max(0.05, 3.0 * periph_texel_in_tile) > Layer 1's 0.04 / 2.5 texel feather).
+            const float margin_u = std::max(0.05f, 3.0f / std::max(float(periph_w_) * focus[2], 1.0f));
+            const float margin_v = std::max(0.05f, 3.0f / std::max(float(periph_h_) * focus[3], 1.0f));
+            const int32_t cx0 = std::clamp((int32_t)std::ceil((focus[0] + margin_u * focus[2]) * float(W)), 0, W);
+            const int32_t cy0 = std::clamp((int32_t)std::ceil((focus[1] + margin_v * focus[3]) * float(H)), 0, H);
+            const int32_t cx1 = std::clamp((int32_t)std::floor((focus[0] + (1.0f - margin_u) * focus[2]) * float(W)), cx0, W);
+            const int32_t cy1 = std::clamp((int32_t)std::floor((focus[1] + (1.0f - margin_v) * focus[3]) * float(H)), cy0, H);
+            if (cx1 > cx0 && cy1 > cy0) {
+                auto draw_sc = [&](int32_t x, int32_t y, int32_t w, int32_t h) {
+                    if (w <= 0 || h <= 0) return;
+                    VkRect2D sc{{x, y}, {(uint32_t)w, (uint32_t)h}};
+                    vkCmdSetScissor(cmd, 0, 1, &sc);
+                    vkCmdDraw(cmd, 3, 1, 0, 0);
+                };
+                draw_sc(0, 0, PW, cy0);
+                draw_sc(0, cy1, PW, PH - cy1);
+                draw_sc(0, cy0, cx0, cy1 - cy0);
+                draw_sc(cx1, cy0, PW - cx1, cy1 - cy0);
+            } else {
+                VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
+                vkCmdSetScissor(cmd, 0, 1, &scissor);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+            }
+        } else {
+            VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
     } else if (layout_ == Layout::Foveated && focus[2] > 0.0f && focus[3] > 0.0f &&
         pipeline_periph_ != VK_NULL_HANDLE && pipeline_focus_ != VK_NULL_HANDLE) {
-        const int32_t W = (int32_t)width;
-        const int32_t H = (int32_t)height;
+        const int32_t W = (int32_t)render_w;
+        const int32_t H = (int32_t)render_h;
+        const int32_t PW = (int32_t)pad_w;
+        const int32_t PH = (int32_t)pad_h;
         const int32_t px0 = std::clamp((int32_t)std::floor(focus[0] * float(W)), 0, W);
         const int32_t py0 = std::clamp((int32_t)std::floor(focus[1] * float(H)), 0, H);
         const int32_t px1 = std::clamp((int32_t)std::ceil((focus[0] + focus[2]) * float(W)), px0, W);
@@ -1118,10 +1224,10 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         };
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_periph_);
-        draw_scissor(0, 0, W, py0);
-        draw_scissor(0, py1, W, H - py1);
+        draw_scissor(0, 0, PW, py0);
+        draw_scissor(0, py1, PW, PH - py1);
         draw_scissor(0, py0, px0, py1 - py0);
-        draw_scissor(px1, py0, W - px1, py1 - py0);
+        draw_scissor(px1, py0, PW - px1, py1 - py0);
 
         if (cx1 > cx0 && cy1 > cy0) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_);
@@ -1137,12 +1243,41 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
             draw_scissor(px0, py0, px1 - px0, py1 - py0);
         }
     } else {
-        VkRect2D scissor{{0, 0}, {width, height}};
+        VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         vkCmdDraw(cmd, 3, 1, 0, 0);
     }
+    if (do_outer_clear) {
+        VkClearAttachment clear_att{};
+        clear_att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        clear_att.colorAttachment = 0;
+        clear_att.clearValue.color.float32[0] = 0.0f;
+        clear_att.clearValue.color.float32[1] = 0.0f;
+        clear_att.clearValue.color.float32[2] = 0.0f;
+        clear_att.clearValue.color.float32[3] = 1.0f;
+
+        VkClearRect clear_rects[2]{};
+        uint32_t clear_count = 0;
+        if (pad_w < width) {
+            clear_rects[clear_count].rect = {{static_cast<int32_t>(pad_w), 0}, {width - pad_w, height}};
+            clear_rects[clear_count].baseArrayLayer = 0;
+            clear_rects[clear_count].layerCount = 1;
+            ++clear_count;
+        }
+        if (pad_h < height) {
+            clear_rects[clear_count].rect = {{0, static_cast<int32_t>(pad_h)}, {pad_w, height - pad_h}};
+            clear_rects[clear_count].baseArrayLayer = 0;
+            clear_rects[clear_count].layerCount = 1;
+            ++clear_count;
+        }
+        if (clear_count > 0) {
+            vkCmdClearAttachments(cmd, 1, &clear_att, clear_count, clear_rects);
+        }
+    }
     if (hud_visible_.load(std::memory_order_relaxed) && hud_pipeline_ != VK_NULL_HANDLE) {
-        VkRect2D full_scissor{{0, 0}, {width, height}};
+        VkViewport hud_vp{0.0f, 0.0f, (float)render_w, (float)render_h, 0.0f, 1.0f};
+        vkCmdSetViewport(cmd, 0, 1, &hud_vp);
+        VkRect2D full_scissor{{0, 0}, {render_w, render_h}};
         vkCmdSetScissor(cmd, 0, 1, &full_scissor);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hud_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hud_pipeline_layout_, 0, 1,
@@ -1175,6 +1310,18 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
     return true;
 }
 
+void Presenter::ClearFocusFramebuffers() {
+    if (device_ == VK_NULL_HANDLE) {
+        focus_framebuffers_.clear();
+        return;
+    }
+    for (auto& entry : focus_framebuffers_) {
+        if (entry.second.framebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(device_, entry.second.framebuffer, nullptr);
+        if (entry.second.view != VK_NULL_HANDLE) vkDestroyImageView(device_, entry.second.view, nullptr);
+    }
+    focus_framebuffers_.clear();
+}
+
 bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
                                uint32_t swapchain_w, uint32_t swapchain_h,
                                uint32_t rect_w, uint32_t rect_h, uint32_t eye) {
@@ -1184,6 +1331,11 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
     }
     const uint32_t rw = std::min(rect_w, swapchain_w);
     const uint32_t rh = std::min(rect_h, swapchain_h);
+    // 8-pixel transparent guard band past (rw, rh) cleared via vkCmdClearAttachments so
+    // compositor bilinear filtering never samples stale focus pixels on focus shrinks.
+    constexpr uint32_t kEdgeGuardPx = 8u;
+    const uint32_t pad_rw = std::min(swapchain_w, rw + kEdgeGuardPx);
+    const uint32_t pad_rh = std::min(swapchain_h, rh + kEdgeGuardPx);
 
     auto it = focus_framebuffers_.find(focus_image);
     VkFramebuffer fb = VK_NULL_HANDLE;
@@ -1218,7 +1370,7 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
     VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rbi.renderPass = focus_render_pass_;
     rbi.framebuffer = fb;
-    rbi.renderArea = {{0, 0}, {rw, rh}};
+    rbi.renderArea = {{0, 0}, {pad_rw, pad_rh}};
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_layer_);
@@ -1255,9 +1407,39 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdDraw(cmd, 3, 1, 0, 0);
 
+    if (pad_rw > rw || pad_rh > rh) {
+        VkClearAttachment clear_att{};
+        clear_att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        clear_att.colorAttachment = 0;
+        clear_att.clearValue.color.float32[0] = 0.0f;
+        clear_att.clearValue.color.float32[1] = 0.0f;
+        clear_att.clearValue.color.float32[2] = 0.0f;
+        clear_att.clearValue.color.float32[3] = 0.0f; // Transparent alpha
+
+        VkClearRect clear_rects[2]{};
+        uint32_t clear_count = 0;
+        if (pad_rw > rw) {
+            clear_rects[clear_count].rect = {{static_cast<int32_t>(rw), 0}, {pad_rw - rw, pad_rh}};
+            clear_rects[clear_count].baseArrayLayer = 0;
+            clear_rects[clear_count].layerCount = 1;
+            ++clear_count;
+        }
+        if (pad_rh > rh) {
+            clear_rects[clear_count].rect = {{0, static_cast<int32_t>(rh)}, {rw, pad_rh - rh}};
+            clear_rects[clear_count].baseArrayLayer = 0;
+            clear_rects[clear_count].layerCount = 1;
+            ++clear_count;
+        }
+        if (clear_count > 0) {
+            vkCmdClearAttachments(cmd, 1, &clear_att, clear_count, clear_rects);
+        }
+    }
+
     // Also project HUD onto the focus layer using its exact sub-FOV so the HUD stays sharp
     // and is never occluded when the user looks directly at it.
     if (hud_visible_.load(std::memory_order_relaxed) && focus_hud_pipeline_ != VK_NULL_HANDLE) {
+        VkRect2D hud_scissor{{0, 0}, {rw, rh}};
+        vkCmdSetScissor(cmd, 0, 1, &hud_scissor);
         const float* focus = focus_regions_[eye & 1];
         const EyeOptics& opt = eye_optics_[eye & 1];
         const float tl = tanf(opt.fov[0]);
@@ -1335,6 +1517,31 @@ VkCommandBuffer Presenter::Begin(bool preserve_decode_timing) {
     slot_drew_[current_] = false;
     slot_preserve_decode_[current_] = preserve_decode_timing;
     if (timestamps_ok_) vkCmdResetQueryPool(cmd_, query_pool_, current_ * 3, 3);
+    if (!mv_layout_inited_) {
+        VkImageMemoryBarrier mv_barriers[4]{};
+        uint32_t mv_count = 0;
+        for (int p = 0; p < 2; ++p) {
+            for (int e = 0; e < 2; ++e) {
+                if (mv_image_[p][e] == VK_NULL_HANDLE) continue;
+                auto& b = mv_barriers[mv_count++];
+                b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.srcAccessMask = 0;
+                b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = mv_image_[p][e];
+                b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+        }
+        if (mv_count > 0) {
+            vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, mv_count, mv_barriers);
+        }
+        mv_layout_inited_ = true;
+    }
     return cmd_;
 }
 
@@ -1364,6 +1571,31 @@ VkCommandBuffer Presenter::PrepareDecode() {
     slot_drew_[current_] = false;
     slot_preserve_decode_[current_] = false;
     if (timestamps_ok_) vkCmdResetQueryPool(cmd_, query_pool_, current_ * 3, 3);
+    if (!mv_layout_inited_) {
+        VkImageMemoryBarrier mv_barriers[4]{};
+        uint32_t mv_count = 0;
+        for (int p = 0; p < 2; ++p) {
+            for (int e = 0; e < 2; ++e) {
+                if (mv_image_[p][e] == VK_NULL_HANDLE) continue;
+                auto& b = mv_barriers[mv_count++];
+                b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.srcAccessMask = 0;
+                b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = mv_image_[p][e];
+                b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+        }
+        if (mv_count > 0) {
+            vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, mv_count, mv_barriers);
+        }
+        mv_layout_inited_ = true;
+    }
     return cmd_;
 }
 
@@ -1457,123 +1689,6 @@ bool Presenter::ProbeEye(VkImage eye_image, uint32_t width, uint32_t height, uin
                         memcpy(out_rgba, mapped, 4);
                         vkUnmapMemory(device_, memory);
                         ok = true;
-                    }
-                }
-            }
-        }
-        vkDestroyCommandPool(device_, pool, nullptr);
-    }
-    vkDestroyBuffer(device_, buffer, nullptr);
-    vkFreeMemory(device_, memory, nullptr);
-    return ok;
-}
-
-bool Presenter::ProbePlaneRows(int view, uint32_t band_rows, int* out_means, size_t out_count) {
-    if (view < 0 || view >= view_count_ || !out_means || out_count == 0 || band_rows == 0) return false;
-    const Plane& p = view_planes_[active_decode_slot_][view][0];
-    if (p.image == VK_NULL_HANDLE || p.width == 0 || p.height == 0) return false;
-    if ((size_t)band_rows > p.height) return false;
-
-    // Copy the whole Y plane out. Rows are packed at width, so a single linear copy is enough;
-    // 4-byte row alignment holds for R8 whenever width is a multiple of 4, and the decoder's
-    // planes are always even (the codec requires it), so a tight copy is valid here.
-    const VkDeviceSize bytes = (VkDeviceSize)p.width * p.height;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = bytes;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (vkCreateBuffer(device_, &bci, nullptr, &buffer) != VK_SUCCESS) return false;
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(device_, buffer, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = FindMemoryType(physical_, req.memoryTypeBits,
-                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mai.memoryTypeIndex == UINT32_MAX ||
-        vkAllocateMemory(device_, &mai, nullptr, &memory) != VK_SUCCESS ||
-        vkBindBufferMemory(device_, buffer, memory, 0) != VK_SUCCESS) {
-        vkDestroyBuffer(device_, buffer, nullptr);
-        if (memory != VK_NULL_HANDLE) vkFreeMemory(device_, memory, nullptr);
-        return false;
-    }
-
-    VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    bool ok = false;
-    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-    pci.queueFamilyIndex = queue_family_;
-    if (vkCreateCommandPool(device_, &pci, nullptr, &pool) == VK_SUCCESS) {
-        VkCommandBufferAllocateInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbi.commandPool = pool;
-        cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbi.commandBufferCount = 1;
-        if (vkAllocateCommandBuffers(device_, &cbi, &cmd) == VK_SUCCESS) {
-            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            vkBeginCommandBuffer(cmd, &bi);
-
-            // The planes sit in READ_ONLY_OPTIMAL after a decode, ready for the eye pass to
-            // sample. Borrow them for a transfer and put them back exactly as found, so this
-            // diagnostic cannot change what the compositor sees.
-            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            to_src.oldLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
-            to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            to_src.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            to_src.image = p.image;
-            to_src.subresourceRange = range;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
-
-            VkBufferImageCopy copy{};
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.imageExtent = {p.width, p.height, 1};
-            vkCmdCopyImageToBuffer(cmd, p.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                   buffer, 1, &copy);
-
-            VkImageMemoryBarrier back = to_src;
-            back.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            back.newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
-            back.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            back.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &back);
-
-            if (vkEndCommandBuffer(cmd) == VK_SUCCESS) {
-                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                si.commandBufferCount = 1;
-                si.pCommandBuffers = &cmd;
-                bool submitted_ok = false;
-                {
-                    std::lock_guard<std::mutex> qlk(queue_mutex_);
-                    submitted_ok = (vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
-                                    vkQueueWaitIdle(queue_) == VK_SUCCESS);
-                }
-                if (submitted_ok) {
-                    void* mapped = nullptr;
-                    if (vkMapMemory(device_, memory, 0, bytes, 0, &mapped) == VK_SUCCESS) {
-                        const auto* rows_px = static_cast<const uint8_t*>(mapped);
-                        const uint32_t bands = p.height / band_rows;
-                        for (size_t b = 0; b < out_count && b < bands; b++) {
-                            const uint8_t* row = rows_px + (size_t)b * band_rows * p.width;
-                            // Sample a horizontal strip rather than every pixel: the question is
-                            // whether the band is flat grey, and a sparse sample answers it for a
-                            // 2304-row plane without a long CPU pass per diagnostic frame.
-                            uint64_t sum = 0;
-                            uint32_t n = 0;
-                            for (uint32_t r = 0; r < band_rows; r += 2) {
-                                const uint8_t* line = row + (size_t)r * p.width;
-                                for (uint32_t x = 0; x < p.width; x += 8) { sum += line[x]; n++; }
-                            }
-                            out_means[b] = n ? (int)(sum / n) : 0;
-                        }
-                        ok = true;
-                        vkUnmapMemory(device_, memory);
                     }
                 }
             }
@@ -1765,6 +1880,20 @@ bool Presenter::WaitForDecodePending() {
         if (!WaitForDecodeSlot(i)) return false;
     }
     return true;
+}
+
+void Presenter::DrainDecodeFencesForShutdown() {
+    if (device_ == VK_NULL_HANDLE || gpu_lost_.load(std::memory_order_acquire)) return;
+    for (int i = 0; i < kDecodeSlots; ++i) {
+        if (decode_fence_in_flight_[i] && decode_fences_[i] != VK_NULL_HANDLE) {
+            if (vkWaitForFences(device_, 1, &decode_fences_[i], VK_TRUE, 500000000ULL) == VK_SUCCESS) {
+                vkResetFences(device_, 1, &decode_fences_[i]);
+                decode_fence_in_flight_[i] = false;
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 bool Presenter::BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out_cmd, uint64_t wait_draw_seq, bool timed) {
@@ -2078,6 +2207,7 @@ void Presenter::DestroyOpticalFlowResources() {
     }
     mv_width_ = 0;
     mv_height_ = 0;
+    mv_layout_inited_ = false;
 }
 
 void Presenter::DispatchOpticalFlow(VkCommandBuffer cmd, int eye, int prev_slot, int curr_slot,
@@ -2202,11 +2332,7 @@ void Presenter::Shutdown() {
         if (entry.second.view != VK_NULL_HANDLE) vkDestroyImageView(device_, entry.second.view, nullptr);
     }
     eye_framebuffers_.clear();
-    for (auto& entry : focus_framebuffers_) {
-        if (entry.second.framebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(device_, entry.second.framebuffer, nullptr);
-        if (entry.second.view != VK_NULL_HANDLE) vkDestroyImageView(device_, entry.second.view, nullptr);
-    }
-    focus_framebuffers_.clear();
+    ClearFocusFramebuffers();
     for (auto f : fences_) {
         if (f != VK_NULL_HANDLE) vkDestroyFence(device_, f, nullptr);
     }
@@ -2487,13 +2613,17 @@ bool Presenter::CreateHud(std::string& error) {
     VkPipelineMultisampleStateCreateInfo msci{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     msci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = 0xF;
+    // Preserve destination alpha on both Layer 0 and Layer 1 (focus_hud_pipeline_) so
+    // transparent HUD pixels never punch a hole through Layer 1 into Layer 0's scissored interior.
+    blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                           VK_COLOR_COMPONENT_G_BIT |
+                           VK_COLOR_COMPONENT_B_BIT;
     blend.blendEnable = VK_TRUE;
     blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
     blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     blend.colorBlendOp = VK_BLEND_OP_ADD;
-    blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
     blend.alphaBlendOp = VK_BLEND_OP_ADD;
     VkPipelineColorBlendStateCreateInfo cbci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cbci.attachmentCount = 1;
@@ -2564,6 +2694,72 @@ void Presenter::UpdateHudText(const char* text) {
             }
         }
         x += adv;
+    }
+    hud_upload_pending_ = true;
+}
+
+void Presenter::UpdateHudWarningBanner(const char* text) {
+    if (!hud_staging_mapped_ || !text) return;
+    WaitForHudStagingIdle();
+    auto* px = static_cast<uint32_t*>(hud_staging_mapped_);
+    // Transparent canvas everywhere except the compact top amber toast card so we never
+    // obscure the user's VR view during the 10-second non-blocking version mismatch notice.
+    std::memset(px, 0, size_t(kHudWidth) * kHudHeight * sizeof(uint32_t));
+
+    // ABGR (0xAABBGGRR): dark amber card (#2A1B05) + amber border (#F59E0B) + warm ink (#FDE68A)
+    constexpr uint32_t kBannerBg     = 0xEB051B2A;
+    constexpr uint32_t kBannerBorder = 0xFF0B9EF5;
+    constexpr uint32_t kAmberTitle   = 0xFF24BFFB; // #FBBF24
+    constexpr uint32_t kAmberText    = 0xFF8AE6FD; // #FDE68A
+
+    constexpr uint32_t kBx = 12;
+    constexpr uint32_t kBy = 12;
+    constexpr uint32_t kBw = kHudWidth - 24;
+    constexpr uint32_t kBh = 112;
+
+    for (uint32_t y = kBy; y < kBy + kBh && y < kHudHeight; ++y) {
+        for (uint32_t x = kBx; x < kBx + kBw && x < kHudWidth; ++x) {
+            const bool on_border = (x < kBx + 2 || x >= kBx + kBw - 2 ||
+                                    y < kBy + 2 || y >= kBy + kBh - 2);
+            px[y * kHudWidth + x] = on_border ? kBannerBorder : kBannerBg;
+        }
+    }
+
+    auto draw_str = [&](uint32_t sx, uint32_t sy, const char* s, uint32_t col, uint32_t scale) {
+        const uint32_t adv = 5 * scale + scale;
+        uint32_t cx = sx;
+        for (const char* p = s; *p; ++p) {
+            if (cx + 5 * scale > kBx + kBw - 14) break;
+            if (sy + 7 * scale > kBy + kBh - 8) break;
+            uint8_t cols[5]{};
+            GetGlyph5x7(*p, cols);
+            for (uint32_t c = 0; c < 5; ++c) {
+                for (uint32_t r = 0; r < 7; ++r) {
+                    if ((cols[c] & (1u << r)) == 0) continue;
+                    for (uint32_t dy = 0; dy < scale; ++dy) {
+                        for (uint32_t dx = 0; dx < scale; ++dx) {
+                            px[(sy + r * scale + dy) * kHudWidth + (cx + c * scale + dx)] = col;
+                        }
+                    }
+                }
+            }
+            cx += adv;
+        }
+    };
+
+    draw_str(kBx + 18, kBy + 16, "! VERSION MISMATCH", kAmberTitle, 2);
+
+    // Split across up to 2 lines at " - " if present so the full message fits comfortably.
+    const char* sep = std::strstr(text, " - ");
+    if (sep && sep != text) {
+        char line1[160]{};
+        const size_t n1 = std::min<size_t>(sizeof(line1) - 1, static_cast<size_t>(sep - text));
+        std::memcpy(line1, text, n1);
+        line1[n1] = '\0';
+        draw_str(kBx + 18, kBy + 48, line1, kAmberText, 2);
+        draw_str(kBx + 18, kBy + 76, sep + 3, kAmberText, 2);
+    } else {
+        draw_str(kBx + 18, kBy + 52, text, kAmberText, 2);
     }
     hud_upload_pending_ = true;
 }
@@ -2923,6 +3119,14 @@ void Presenter::UpdateHud(const HudStats& s) {
             const int by = gy + gh - bar_h;
             fill_rect(bx, by, bar_w, bar_h, latency_color(sample));
         }
+    }
+
+    if (s.warning_banner[0] != '\0') {
+        // Compact amber warning strip along the bottom edge of the full telemetry HUD.
+        constexpr int kWy = int(kHudHeight) - 34;
+        fill_rect(12, kWy, int(kHudWidth) - 24, 24, 0xEB051B2A);
+        draw_outline_rect(12, kWy, int(kHudWidth) - 24, 24, 0xFF0B9EF5);
+        draw_text_raw(22, kWy + 8, s.warning_banner, 0xFF8AE6FD, 1);
     }
 
     hud_upload_pending_ = true;

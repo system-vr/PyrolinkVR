@@ -154,6 +154,16 @@ public sealed class CodecEncoder : IDisposable
         NativeMethods.EncoderSetEfficiencyTuning(_handle, in tuning);
     }
 
+    /// <summary>
+    /// Selects full-range YCoCg (<c>true</c>) or BT.709 YCbCr (<c>false</c>, default) on the GPU
+    /// scaler path. Must match the color space negotiated with the client during handshake.
+    /// </summary>
+    public void SetYCoCg(bool enable)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        NativeMethods.EncoderSetYCoCg(_handle, enable);
+    }
+
     public int Height { get; }
 
     /// <summary>

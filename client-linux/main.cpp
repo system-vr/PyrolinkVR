@@ -304,6 +304,7 @@ int main(int argc, char** argv) {
             was_in_lobby = true;
             if (entered) {
                 const auto stats = engine.GetStats();
+                lobby_ui.SetVersionWarning(engine.GetVersionMismatchWarning());
                 if (!stats.last_error.empty()) {
                     lobby_ui.SetStatus(stats.last_error, true);
                 }

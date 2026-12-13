@@ -16,7 +16,7 @@ namespace pyrolinkvr {
 // feedback packets every 100 ms.
 class FeedbackSender {
 public:
-    static constexpr size_t kPayloadSize = 42;
+    static constexpr size_t kPayloadSize = 50;
 
     void ResetSession();
 
@@ -47,19 +47,21 @@ public:
                                              double target_lead_ms, uint64_t repeat_count,
                                              double cliff_guard_ms = 3.0);
 
-    // Packs the 42-byte little-endian Channel::Feedback wire payload (preserving the 32-byte prefix).
+    // Packs the 50-byte little-endian Channel::Feedback wire payload (preserving the 42-byte prefix).
     static void EncodePayload(uint8_t out[kPayloadSize], uint32_t sup_delta, uint32_t drop_delta,
                               float mean_rtt, float mean_phase_err, uint32_t rep_delta, uint16_t max_burst,
                               uint16_t client_repeat_delta = 0, float rx_span_ms = 0.0f,
                               float pkt_gap_max_ms = 0.0f, uint16_t decode_repeat_delta = 0,
-                              float gpu_decode_ms = 0.0f, float ping_min_rtt_ms = 0.0f);
+                              float gpu_decode_ms = 0.0f, float ping_min_rtt_ms = 0.0f,
+                              float gpu_draw_ms = 0.0f, float wait_period_ratio = 1.0f);
 
     // Sends a feedback datagram at 100 Hz / 10 Hz when due and sock >= 0 (or tcp != nullptr).
     void MaybeSend(double now_ms, int sock, const sockaddr_in& peer, const SessionKeys& keys,
                    float refresh_hz, uint32_t last_sent_pose_id,
                    uint64_t cur_superseded, uint64_t cur_dropped, uint64_t cur_fec_repairs,
                    float gpu_decode_ms = 0.0f, float ping_min_rtt_ms = 0.0f,
-                   FramedTcpSocket* tcp = nullptr);
+                   FramedTcpSocket* tcp = nullptr,
+                   float gpu_draw_ms = 0.0f, float wait_period_ratio = 1.0f);
 
     double target_lead_ms() const { return target_lead_ms_; }
     double rf_burst_cushion_ms() const { return rf_burst_cushion_ms_; }

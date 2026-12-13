@@ -1,16 +1,17 @@
 diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
-index c79497a..e86b869 100644
+index d3b95f9..ba52169 100644
 --- a/pyrowave_decoder.cpp
 +++ b/pyrowave_decoder.cpp
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
  #include "math.hpp"
  #include "pyrowave_common.hpp"
  #include <algorithm>
++#include <cmath>
 +#include <cstdlib>
  
  namespace PyroWave
  {
-@@ -1162,6 +1163,13 @@ void Decoder::Impl::check_linear_texture_support()
+@@ -1305,6 +1307,13 @@ void Decoder::Impl::check_linear_texture_support()
  	if (!use_readonly_texel_buffer)
  		return;
  
@@ -24,7 +25,7 @@ index c79497a..e86b869 100644
  	// Texel buffers hit LS path on at least Mali, and most likely they hit slow paths on most mobile IHVs.
  	// Try to promote to linear 2D images instead if we can get away with it.
  	// Texture sampling performance is what mobile IHVs tend to optimize for.
-@@ -1215,8 +1223,34 @@ void Decoder::Impl::check_linear_texture_support()
+@@ -1358,8 +1367,34 @@ void Decoder::Impl::check_linear_texture_support()
  		}
  	}
  

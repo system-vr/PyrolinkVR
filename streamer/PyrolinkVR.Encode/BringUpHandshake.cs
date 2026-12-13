@@ -30,7 +30,11 @@ public readonly record struct ClientDeviceHint(
     string Device,
     string RuntimeName,
     string InteractionProfile,
-    bool SupportsSkipFrames = false);
+    bool SupportsSkipFrames = false,
+    bool SupportsYCoCg = false,
+    int MaxImageRectWidth = 0,
+    int MaxImageRectHeight = 0,
+    bool SupportsHostVersion = false);
 
 /// <summary>
 /// A deliberately minimal key exchange so the streamer and viewer can find each other
@@ -92,6 +96,19 @@ public static class BringUpHandshake
     public const byte ClientCapSkipFrames = 0x01;
     /// <summary>Bit 1 of <c>DEV1</c> reserved capability byte (+6): client supports headset-side Motion Reprojection (REPR).</summary>
     public const byte ClientCapMotionReprojection = 0x02;
+    /// <summary>Magic marker (<c>'MAX1'</c> LE) and size for optional OpenXR maxImageRect trailer.</summary>
+    public const int ClientMaxRectMagic = 0x3158414D;
+    public const int ClientMaxRectExtraSize = 12;
+    /// <summary>Bit 2 of <c>DEV1</c> reserved capability byte (+6): client supports full-range YCoCg video color space.</summary>
+    public const byte ClientCapYCoCg = 0x04;
+    /// <summary>Bit 3 of <c>DEV1</c> reserved capability byte (+6): client supports optional <c>'VER1'</c> trailer on <see cref="RoleHostReply"/>.</summary>
+    public const byte ClientCapHostVersion = 0x08;
+    /// <summary>Magic marker (<c>'VER1'</c> LE) for optional streamer version trailer on <see cref="RoleHostReply"/>: 4B magic + 1B len + UTF-8.</summary>
+    public const int HostVersionMagic = 0x31524556;
+    /// <summary>Maximum UTF-8 byte length of the streamer version string in a <c>'VER1'</c> trailer.</summary>
+    public const int MaxHostVersionBytes = 32;
+    /// <summary>Bit 7 of <see cref="RoleHostReply"/> extra flags byte: host encodes video planes in full-range YCoCg.</summary>
+    public const byte HostFlagYCoCg = 0x80;
 
     public const byte RoleClientHello = 1;
     public const byte RoleHostReply = 2;
@@ -106,6 +123,40 @@ public static class BringUpHandshake
 
     /// <summary>Four coded views per frame: peripheral left/right + focus left/right.</summary>
     public const byte LayoutFoveated = 2;
+
+    /// <summary>
+    /// Returns the clean streamer version string from assembly metadata (populated from the repo
+    /// <c>VERSION</c> file via <c>Directory.Build.props</c>), with any <c>+build</c> metadata stripped.
+    /// </summary>
+    public static string GetStreamerVersionString()
+    {
+        var asm = typeof(BringUpHandshake).Assembly;
+        var info = System.Reflection.CustomAttributeExtensions
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(asm)
+            ?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(info))
+        {
+            var plusIdx = info.IndexOf('+');
+            return (plusIdx > 0 ? info[..plusIdx] : info).Trim();
+        }
+        return asm.GetName().Version?.ToString(3) ?? "";
+    }
+
+    /// <summary>
+    /// Encodes a <c>'VER1'</c> host version trailer (4B magic + 1B length + UTF-8 bytes) into
+    /// <paramref name="destination"/>. Returns the number of bytes written (0 if version is empty).
+    /// </summary>
+    public static int WriteHostVersionTrailer(Span<byte> destination, string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version)) return 0;
+        var utf8 = System.Text.Encoding.UTF8.GetBytes(version.Trim());
+        var n = Math.Min(MaxHostVersionBytes, utf8.Length);
+        if (n <= 0 || destination.Length < 5 + n) return 0;
+        BinaryPrimitives.WriteInt32LittleEndian(destination, HostVersionMagic);
+        destination[4] = (byte)n;
+        utf8.AsSpan(0, n).CopyTo(destination.Slice(5, n));
+        return 5 + n;
+    }
 
     /// <summary>
     /// Clamps a client-reported OpenXR refresh rate to a sane VR range (59–145 Hz),
@@ -132,7 +183,8 @@ public static class BringUpHandshake
             byte focusXPct = 35, byte focusYPct = 35, byte periphPct = 30, byte focusMultPct = 100,
             bool chroma444 = false,
             bool compositorFilter = true, bool clientLumaSharpen = true,
-            bool smoothJitterBuffer = true)
+            bool smoothJitterBuffer = true,
+            bool ycocg = false)
         {
             byte extraFlags = (byte)(
                 (chroma444 ? 0x01 : 0) |
@@ -140,7 +192,8 @@ public static class BringUpHandshake
                 (clientLumaSharpen ? 0x08 : 0) |
                 0x10 |
                 (smoothJitterBuffer ? 0x20 : 0) |
-                0x40);
+                0x40 |
+                (ycocg ? HostFlagYCoCg : 0));
             var need = layout == LayoutFoveated && destination.Length >= Size + FoveatedStreamingExtraSize
                 ? Size + FoveatedStreamingExtraSize
                 : (destination.Length >= Size + 1 ? Size + 1 : Size);
@@ -214,6 +267,29 @@ public static class BringUpHandshake
             WriteUtf8Fixed(dst.Slice(88, 32), device.Device);
             WriteUtf8Fixed(dst.Slice(120, 48), device.RuntimeName);
             WriteUtf8Fixed(dst.Slice(168, 48), device.InteractionProfile);
+        }
+
+        /// <summary>
+        /// Extracts the optional <c>'VER1'</c> streamer version trailer from a <see cref="RoleHostReply"/>
+        /// datagram, or returns <see langword="null"/> if absent.
+        /// </summary>
+        public static string? TryReadHostVersionTrailer(ReadOnlySpan<byte> datagram)
+        {
+            if (datagram.Length < Size + 5 || datagram[0] != Magic || datagram[1] != Version || datagram[2] != RoleHostReply)
+                return null;
+            foreach (var baseLen in new[] { Size + FoveatedStreamingExtraSize, Size + 4, Size + 1, Size })
+            {
+                if (datagram.Length >= baseLen + 5 &&
+                    BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(baseLen, 4)) == HostVersionMagic)
+                {
+                    var vlen = datagram[baseLen + 4];
+                    if (vlen > 0 && vlen <= MaxHostVersionBytes && datagram.Length == baseLen + 5 + vlen)
+                    {
+                        return System.Text.Encoding.UTF8.GetString(datagram.Slice(baseLen + 5, vlen));
+                    }
+                }
+            }
+            return null;
         }
 
         private static void WriteUtf8Fixed(Span<byte> dst, string? value)
@@ -339,37 +415,80 @@ public static class BringUpHandshake
             var isPaddedMtuProbe = role == RoleClientHello &&
                                    datagram.Length >= MinMaxPayloadProbeUdpSize &&
                                    datagram.Length <= FullMtuProbeUdpPayloadSize;
-            if (!isPaddedMtuProbe &&
-                datagram.Length != Size && datagram.Length != Size + 1 &&
-                datagram.Length != Size + 4 && datagram.Length != Size + FoveatedStreamingExtraSize &&
-                datagram.Length != Size + ClientOpticsExtraSize &&
-                datagram.Length != Size + ClientDeviceExtraSize &&
-                datagram.Length != Size + ClientOpticsExtraSize + ClientDeviceExtraSize &&
-                datagram.Length != Size + Idn1TrailerSize &&
-                datagram.Length != Size + ClientOpticsExtraSize + Idn1TrailerSize &&
-                datagram.Length != Size + ClientDeviceExtraSize + Idn1TrailerSize &&
-                datagram.Length != Size + ClientOpticsExtraSize + ClientDeviceExtraSize + Idn1TrailerSize)
-                return false;
+            if (!isPaddedMtuProbe)
+            {
+                var unpaddedLen = datagram.Length;
+                if (role == RoleHostReply)
+                {
+                    // Strip optional 'VER1' trailer (4B magic + 1B len + UTF-8) if present after base reply.
+                    foreach (var baseLen in new[] { Size + FoveatedStreamingExtraSize, Size + 4, Size + 1, Size })
+                    {
+                        if (datagram.Length >= baseLen + 5 &&
+                            BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(baseLen, 4)) == HostVersionMagic)
+                        {
+                            var vlen = datagram[baseLen + 4];
+                            if (vlen <= MaxHostVersionBytes && datagram.Length == baseLen + 5 + vlen)
+                            {
+                                unpaddedLen = baseLen;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (role == RoleClientHello &&
+                    unpaddedLen >= Size + ClientMaxRectExtraSize &&
+                    BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(unpaddedLen - ClientMaxRectExtraSize, 4)) == ClientMaxRectMagic)
+                {
+                    unpaddedLen -= ClientMaxRectExtraSize;
+                }
+                if (unpaddedLen != Size && unpaddedLen != Size + 1 &&
+                    unpaddedLen != Size + 4 && unpaddedLen != Size + FoveatedStreamingExtraSize &&
+                    unpaddedLen != Size + ClientOpticsExtraSize &&
+                    unpaddedLen != Size + ClientDeviceExtraSize &&
+                    unpaddedLen != Size + ClientOpticsExtraSize + ClientDeviceExtraSize &&
+                    unpaddedLen != Size + Idn1TrailerSize &&
+                    unpaddedLen != Size + ClientOpticsExtraSize + Idn1TrailerSize &&
+                    unpaddedLen != Size + ClientDeviceExtraSize + Idn1TrailerSize &&
+                    unpaddedLen != Size + ClientOpticsExtraSize + ClientDeviceExtraSize + Idn1TrailerSize)
+                    return false;
+            }
 
             publicKey = datagram.Slice(3, SessionCrypto.KeySize).ToArray();
             width = BinaryPrimitives.ReadInt32LittleEndian(datagram[(3 + SessionCrypto.KeySize)..]);
             height = BinaryPrimitives.ReadInt32LittleEndian(datagram[(3 + SessionCrypto.KeySize + 4)..]);
             layout = datagram[3 + SessionCrypto.KeySize + 8];
-            if (datagram.Length == Size + 1)
+            var effectiveLen = datagram.Length;
+            if (role == RoleHostReply)
+            {
+                foreach (var baseLen in new[] { Size + FoveatedStreamingExtraSize, Size + 4, Size + 1, Size })
+                {
+                    if (datagram.Length >= baseLen + 5 &&
+                        BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(baseLen, 4)) == HostVersionMagic)
+                    {
+                        var vlen = datagram[baseLen + 4];
+                        if (vlen <= MaxHostVersionBytes && datagram.Length == baseLen + 5 + vlen)
+                        {
+                            effectiveLen = baseLen;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (effectiveLen == Size + 1)
             {
                 chroma444 = (datagram[Size] & 0x01) != 0;
             }
-            else if (datagram.Length == Size + 4 || datagram.Length == Size + FoveatedStreamingExtraSize)
+            else if (effectiveLen == Size + 4 || effectiveLen == Size + FoveatedStreamingExtraSize)
             {
                 if (layout != LayoutFoveated) return false;
                 focusXPct = datagram[Size];
                 focusYPct = datagram[Size + 1];
                 periphPct = datagram[Size + 2];
                 focusMultPct = datagram[Size + 3];
-                if (datagram.Length == Size + FoveatedStreamingExtraSize)
+                if (effectiveLen == Size + FoveatedStreamingExtraSize)
                     chroma444 = (datagram[Size + 4] & 0x01) != 0;
             }
-            else if (datagram.Length > Size)
+            else if (effectiveLen > Size)
             {
                 if (role != RoleClientHello) return false;
                 int cursor = Size;
@@ -419,7 +538,9 @@ public static class BringUpHandshake
                         ReadUtf8Fixed(dev.Slice(88, 32)),
                         ReadUtf8Fixed(dev.Slice(120, 48)),
                         ReadUtf8Fixed(dev.Slice(168, 48)),
-                        SupportsSkipFrames: (dev[6] & ClientCapSkipFrames) != 0);
+                        SupportsSkipFrames: (dev[6] & ClientCapSkipFrames) != 0,
+                        SupportsYCoCg: (dev[6] & ClientCapYCoCg) != 0,
+                        SupportsHostVersion: (dev[6] & ClientCapHostVersion) != 0);
                 }
                 if (cursor + Idn1TrailerSize <= datagram.Length &&
                     datagram.Slice(cursor, 4).SequenceEqual(Idn1Magic))
@@ -428,6 +549,21 @@ public static class BringUpHandshake
                         return false;
                     clientIdentity = verifiedId;
                     cursor += Idn1TrailerSize;
+                }
+                if (cursor + ClientMaxRectExtraSize <= datagram.Length &&
+                    BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(cursor, 4)) == ClientMaxRectMagic)
+                {
+                    var maxW = (int)BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(cursor + 4, 4));
+                    var maxH = (int)BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(cursor + 8, 4));
+                    cursor += ClientMaxRectExtraSize;
+                    if (maxW > 0 && maxH > 0 && maxW <= 16384 && maxH <= 16384)
+                    {
+                        clientDevice = clientDevice.HasValue
+                            ? clientDevice.Value with { MaxImageRectWidth = maxW, MaxImageRectHeight = maxH }
+                            : new ClientDeviceHint(
+                                ControllerFamily.Generic, false, "", "", "", "", "",
+                                MaxImageRectWidth: maxW, MaxImageRectHeight: maxH);
+                    }
                 }
                 if (cursor < datagram.Length)
                 {
@@ -676,6 +812,8 @@ public sealed class BringUpHandshakeHost : IDisposable
         /// (1436 B) fits without fragmentation.
         /// </summary>
         public bool LastClientSupportsMaxPayload { get; private set; }
+        /// <summary>True when the last accepted ClientHello advertised <see cref="BringUpHandshake.ClientCapHostVersion"/>.</summary>
+        public bool LastClientSupportsHostVersion { get; private set; }
 
     private static void ConfigureHostSocket(UdpClient socket)
     {
@@ -773,6 +911,7 @@ public sealed class BringUpHandshakeHost : IDisposable
 
             _speedTestHost.StopActive();
             LastClientSupportsMaxPayload = datagram.Length >= BringUpHandshake.FullMtuProbeUdpPayloadSize;
+            LastClientSupportsHostVersion = device?.SupportsHostVersion == true;
             RememberAcceptedHello(remote, publicKey);
             return (remote, publicKey, reqW, reqH, optics, device);
         }
@@ -854,6 +993,7 @@ public sealed class BringUpHandshakeHost : IDisposable
             _speedTestHost.StopActive();
             LastHelloWasUsbTcp = false;
             LastClientSupportsMaxPayload = datagram.Length >= BringUpHandshake.FullMtuProbeUdpPayloadSize;
+            LastClientSupportsHostVersion = device?.SupportsHostVersion == true;
             RememberAcceptedHello(remote, publicKey);
             client = remote;
             clientPublicKey = publicKey;
@@ -903,6 +1043,7 @@ public sealed class BringUpHandshakeHost : IDisposable
                 _speedTestHost.StopActive();
                 LastHelloWasUsbTcp = true;
                 LastClientSupportsMaxPayload = true;
+                LastClientSupportsHostVersion = device?.SupportsHostVersion == true;
                 RememberAcceptedHello(remote, publicKey);
                 client = remote;
                 clientPublicKey = publicKey;
@@ -943,16 +1084,29 @@ public sealed class BringUpHandshakeHost : IDisposable
         byte focusXPct, byte focusYPct, byte periphPct, byte focusMultPct, bool chroma444,
         Action<string>? log = null,
         bool compositorFilter = true, bool clientLumaSharpen = true,
-        bool smoothJitterBuffer = true)
+        bool smoothJitterBuffer = true,
+        bool ycocg = false,
+        string? streamerVersion = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var replyLen = layout == BringUpHandshake.LayoutFoveated
+        var baseLen = layout == BringUpHandshake.LayoutFoveated
             ? BringUpHandshake.Size + BringUpHandshake.FoveatedStreamingExtraSize
             : BringUpHandshake.Size + 1;
+        var verToSend = LastClientSupportsHostVersion
+            ? (streamerVersion ?? BringUpHandshake.GetStreamerVersionString())
+            : null;
+        var verUtf8Len = !string.IsNullOrWhiteSpace(verToSend)
+            ? Math.Min(BringUpHandshake.MaxHostVersionBytes, System.Text.Encoding.UTF8.GetByteCount(verToSend.Trim()))
+            : 0;
+        var replyLen = verUtf8Len > 0 ? baseLen + 5 + verUtf8Len : baseLen;
         var reply = new byte[replyLen];
-        BringUpHandshake.Write(reply, BringUpHandshake.RoleHostReply, _ownKeys.PublicKey,
+        BringUpHandshake.Write(reply.AsSpan(0, baseLen), BringUpHandshake.RoleHostReply, _ownKeys.PublicKey,
             canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct,
-            chroma444, compositorFilter, clientLumaSharpen, smoothJitterBuffer);
+            chroma444, compositorFilter, clientLumaSharpen, smoothJitterBuffer, ycocg);
+        if (verUtf8Len > 0)
+        {
+            BringUpHandshake.WriteHostVersionTrailer(reply.AsSpan(baseLen), verToSend);
+        }
         if (LastHelloWasUsbTcp && _pendingTcpChannel is not null)
         {
             _pendingTcpChannel.EnqueueSend(reply, isVideo: false);

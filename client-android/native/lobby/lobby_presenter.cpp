@@ -155,18 +155,68 @@ int LobbyPresenter::SampleControllerRays(XrSessionManager& xr, const float p00[3
     int active_hands = 0;
     for (int h = 0; h < 2; h++) {
         const auto& hs = xr.hand(h);
-        if (!hs.active) {
+        const bool ctrl_touched = hs.active && (hs.buttons != 0 || hs.trigger > 0.05f || hs.squeeze > 0.05f);
+
+        bool use_bare_hand = false;
+        const PackedHandState* opt_hand = nullptr;
+        if (!ctrl_touched && xr.has_hand_tracking_packet()) {
+            const auto& pkt = xr.hand_tracking_packet();
+            const auto& ph = (h == 1) ? pkt.right : pkt.left;
+            const bool is_active = (ph.flags & kHandFlagActive) != 0;
+            const bool is_optical = (ph.flags & kHandFlagOptical) != 0;
+            const bool is_ctrl_src = (ph.flags & kHandFlagController) != 0;
+            if (is_active && !is_ctrl_src && (is_optical || !hs.active) &&
+                (ph.joints[1].flags & kJointPositionValid) != 0 &&
+                (ph.joints[7].flags & kJointPositionValid) != 0) {
+                use_bare_hand = true;
+                opt_hand = &ph;
+            }
+        }
+
+        if (!hs.active && !use_bare_hand) {
             prev_trigger_[h] = false;
             prev_recenter_[h] = false;
             continue;
         }
         active_hands++;
         rays[h].valid = true;
-        rays[h].origin[0] = hs.aim_position[0];
-        rays[h].origin[1] = hs.aim_position[1] - floor_off;
-        rays[h].origin[2] = hs.aim_position[2];
-        const float z_neg[3] = {0.0f, 0.0f, -1.0f};
-        QRot(hs.aim_orientation, z_neg, rays[h].dir);
+
+        bool pinch_down = false;
+        if (use_bare_hand && opt_hand != nullptr) {
+            // Stable bare-hand pointer: origin at index proximal knuckle (joint 7), direction along
+            // wrist (joint 1) -> index proximal (joint 7) so pinching thumb+index does not deflect aim.
+            const auto& wrist = opt_hand->joints[1];
+            const auto& idx_prox = opt_hand->joints[7];
+            rays[h].origin[0] = idx_prox.px;
+            rays[h].origin[1] = idx_prox.py - floor_off;
+            rays[h].origin[2] = idx_prox.pz;
+            const float dx = idx_prox.px - wrist.px;
+            const float dy = idx_prox.py - wrist.py;
+            const float dz = idx_prox.pz - wrist.pz;
+            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 1e-4f) {
+                rays[h].dir[0] = dx / len;
+                rays[h].dir[1] = dy / len;
+                rays[h].dir[2] = dz / len;
+            } else {
+                rays[h].dir[0] = 0.0f; rays[h].dir[1] = 0.0f; rays[h].dir[2] = -1.0f;
+            }
+            // Pinch click with hysteresis: engage at < 2.5 cm, release at > 3.8 cm.
+            if ((opt_hand->joints[5].flags & kJointPositionValid) != 0 &&
+                (opt_hand->joints[10].flags & kJointPositionValid) != 0) {
+                const float px = opt_hand->joints[5].px - opt_hand->joints[10].px;
+                const float py = opt_hand->joints[5].py - opt_hand->joints[10].py;
+                const float pz = opt_hand->joints[5].pz - opt_hand->joints[10].pz;
+                const float dist = std::sqrt(px * px + py * py + pz * pz);
+                pinch_down = prev_trigger_[h] ? (dist < 0.038f) : (dist < 0.025f);
+            }
+        } else {
+            rays[h].origin[0] = hs.aim_position[0];
+            rays[h].origin[1] = hs.aim_position[1] - floor_off;
+            rays[h].origin[2] = hs.aim_position[2];
+            const float z_neg[3] = {0.0f, 0.0f, -1.0f};
+            QRot(hs.aim_orientation, z_neg, rays[h].dir);
+        }
 
         if (panel_inited_) {
             const float denom = Dot3(rays[h].dir, panel_normal_);
@@ -189,7 +239,9 @@ int LobbyPresenter::SampleControllerRays(XrSessionManager& xr, const float p00[3
                 }
             }
         }
-        rays[h].down = (hs.trigger > 0.60f) || ((hs.buttons & (0x01u | 0x02u)) != 0);
+        rays[h].down = use_bare_hand
+            ? pinch_down
+            : ((hs.trigger > 0.60f) || ((hs.buttons & (0x01u | 0x02u)) != 0));
         if (rays[h].hits_panel && rays[h].down && !prev_trigger_[h]) {
             preferred_hand_ = h;
             {
@@ -198,11 +250,13 @@ int LobbyPresenter::SampleControllerRays(XrSessionManager& xr, const float p00[3
                 input_.click_u = rays[h].u;
                 input_.click_v = rays[h].v;
             }
-            xr.ApplyHaptic(h, 0.025f, 180.0f, 0.45f);
+            if (!use_bare_hand) {
+                xr.ApplyHaptic(h, 0.025f, 180.0f, 0.45f);
+            }
         }
         prev_trigger_[h] = rays[h].down;
 
-        const bool recenter_btn = ((hs.buttons & (0x04u | 0x20u)) != 0); // B/Y or thumbstick click
+        const bool recenter_btn = !use_bare_hand && ((hs.buttons & (0x04u | 0x20u)) != 0); // B/Y or thumbstick click
         if (recenter_btn && !prev_recenter_[h]) {
             recenter_requested_.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lk(mutex_);

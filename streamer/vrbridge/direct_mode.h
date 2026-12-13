@@ -14,7 +14,7 @@
 
 namespace pyrolinkvr::bridge {
 
-class DirectMode : public vr::IVRDriverDirectModeComponent {
+class DirectMode final : public vr::IVRDriverDirectModeComponent {
 public:
     static constexpr int kTargets = 3;
 
@@ -93,6 +93,10 @@ private:
     uint32_t eye_width_ = 0, eye_height_ = 0;
     uint32_t rendered_eye_width_ = 0, rendered_eye_height_ = 0;
     uint32_t last_scene_pid_ = 0;
+    uint32_t compositor_pid_ = 0;
+    uint32_t latched_game_pid_ = 0;
+    uint32_t latched_game_eye_w_ = 0;
+    uint32_t latched_game_eye_h_ = 0;
     std::mutex mutex_;
     std::map<HANDLE, std::pair<TextureSet*, int>> sets_;
     std::map<HANDLE, ID3D11Texture2D*> opened_handles_;
@@ -116,10 +120,17 @@ private:
     bool logged_missing_eye_ = false;
     bool logged_no_eyes_ = false;
     bool logged_pose_match_ = false;
+    static constexpr int kMaxSubmittedLayers = 16;
+    struct PublishedLayerIdentity {
+        vr::SharedTextureHandle_t left_handle = 0;
+        vr::SharedTextureHandle_t right_handle = 0;
+        vr::VRTextureBounds_t left_bounds = {};
+        vr::VRTextureBounds_t right_bounds = {};
+    };
     int prev_pub_layers_ = 0;
     uint64_t prev_pub_pose_id_ = 0;
-    vr::SharedTextureHandle_t prev_pub_tex_[2] = {};
-    vr::VRTextureBounds_t prev_pub_bounds_[2] = {};
+    bool has_prev_pub_ = false;
+    PublishedLayerIdentity prev_pub_layer_id_[kMaxSubmittedLayers] = {};
 
     std::mutex publish_mutex_;
     std::mutex post_present_mutex_;
@@ -131,6 +142,7 @@ private:
     std::atomic<bool> fallback_busy_{false};
     int pending_slot_ = -1;
     uint64_t pending_frame_ = 0, pending_pose_ = 0, pending_submit_us_ = 0, pending_fence_value_ = 0;
+    uint32_t pending_game_eye_w_ = 0, pending_game_eye_h_ = 0;
     bool pending_is_dup_ = false;
     uint64_t overwritten_ = 0;
     std::atomic<uint64_t> published_{0};

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <mutex>
@@ -68,52 +69,47 @@ public:
     };
 
     void Reset() {
-        std::lock_guard<std::mutex> lk(mu_);
-        bins_.fill(0);
-        total_pkts_ = 0;
-        kts_pkts_ = 0;
-        gt2ms_pkts_ = 0;
-        anomalies_ = 0;
-        max_us_ = 0;
+        for (auto& b : bins_) b.store(0, std::memory_order_relaxed);
+        total_pkts_.store(0, std::memory_order_relaxed);
+        kts_pkts_.store(0, std::memory_order_relaxed);
+        gt2ms_pkts_.store(0, std::memory_order_relaxed);
+        anomalies_.store(0, std::memory_order_relaxed);
+        max_us_.store(0, std::memory_order_relaxed);
     }
 
-    void Record(bool has_k, int64_t lag_ns) {
-        std::lock_guard<std::mutex> lk(mu_);
-        total_pkts_++;
+    // Lock-free hot path called on rx_thread_ for every UDP datagram (50-65k pkt/s).
+    void Record(bool has_k, int64_t lag_ns) noexcept {
+        total_pkts_.fetch_add(1, std::memory_order_relaxed);
         if (!has_k) return;
         if (lag_ns < 0 || lag_ns > 500000000LL) {
-            anomalies_++;
+            anomalies_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        kts_pkts_++;
+        kts_pkts_.fetch_add(1, std::memory_order_relaxed);
         const uint32_t us = uint32_t(lag_ns / 1000LL);
-        if (us > max_us_) max_us_ = us;
-        if (us > 2000u) gt2ms_pkts_++;
+        uint32_t prev_max = max_us_.load(std::memory_order_relaxed);
+        while (us > prev_max &&
+               !max_us_.compare_exchange_weak(prev_max, us, std::memory_order_relaxed)) {
+        }
+        if (us > 2000u) gt2ms_pkts_.fetch_add(1, std::memory_order_relaxed);
         size_t idx = kNumEdges;
         for (size_t i = 0; i < kNumEdges; ++i) {
             if (us <= kEdgesUs[i]) { idx = i; break; }
         }
-        bins_[idx]++;
+        bins_[idx].fetch_add(1, std::memory_order_relaxed);
     }
 
     HostLagSummary ConsumeWindow() {
         HostLagSummary out{};
         std::array<uint64_t, kNumEdges + 1> snap{};
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            snap = bins_;
-            out.total_pkts = total_pkts_;
-            out.kts_pkts = kts_pkts_;
-            out.gt2ms_pkts = gt2ms_pkts_;
-            out.anomalies = anomalies_;
-            out.max_us = max_us_;
-            bins_.fill(0);
-            total_pkts_ = 0;
-            kts_pkts_ = 0;
-            gt2ms_pkts_ = 0;
-            anomalies_ = 0;
-            max_us_ = 0;
+        for (size_t i = 0; i <= kNumEdges; ++i) {
+            snap[i] = bins_[i].exchange(0, std::memory_order_relaxed);
         }
+        out.total_pkts = total_pkts_.exchange(0, std::memory_order_relaxed);
+        out.kts_pkts = kts_pkts_.exchange(0, std::memory_order_relaxed);
+        out.gt2ms_pkts = gt2ms_pkts_.exchange(0, std::memory_order_relaxed);
+        out.anomalies = anomalies_.exchange(0, std::memory_order_relaxed);
+        out.max_us = max_us_.exchange(0, std::memory_order_relaxed);
         out.p50_us = Percentile(snap, out.kts_pkts, 0.50f);
         out.p95_us = Percentile(snap, out.kts_pkts, 0.95f);
         return out;
@@ -134,13 +130,12 @@ private:
         return kEdgesUs[kNumEdges - 1];
     }
 
-    mutable std::mutex mu_;
-    std::array<uint64_t, kNumEdges + 1> bins_{};
-    uint64_t total_pkts_ = 0;
-    uint64_t kts_pkts_ = 0;
-    uint64_t gt2ms_pkts_ = 0;
-    uint64_t anomalies_ = 0;
-    uint32_t max_us_ = 0;
+    std::array<std::atomic<uint64_t>, kNumEdges + 1> bins_{};
+    std::atomic<uint64_t> total_pkts_{0};
+    std::atomic<uint64_t> kts_pkts_{0};
+    std::atomic<uint64_t> gt2ms_pkts_{0};
+    std::atomic<uint64_t> anomalies_{0};
+    std::atomic<uint32_t> max_us_{0};
 };
 
 // Stores 2 Hz Wi-Fi connection samples in a 64-entry ring (~32 s lookback), detects

@@ -58,6 +58,7 @@ class VrLobbyUi(
     private var preferUsb: Boolean = true
     private var statusText: String = "SYSTEM READY // Point controller and pull Trigger to connect"
     private var statusIsError: Boolean = false
+    private var versionWarning: String? = null
     private var turnOffAnimation: Boolean = initialTurnOffAnimation
     private var pairingPendingHost: String? = null
     private var editingIp: Boolean = false
@@ -88,6 +89,13 @@ class VrLobbyUi(
         if (statusText == msg && statusIsError == isError) return
         statusText = msg
         statusIsError = isError
+        dirty = true
+    }
+
+    fun setVersionWarning(msg: String?) {
+        val normalized = msg?.trim()?.ifEmpty { null }
+        if (versionWarning == normalized) return
+        versionWarning = normalized
         dirty = true
     }
 
@@ -374,18 +382,33 @@ class VrLobbyUi(
             onExit()
         }
 
-        // Status banner
+        // Status banner (amber non-blocking version mismatch warning takes precedence over idle ready text)
         val statusRect = RectF(26f, 126f, WIDTH - 26f, 170f)
-        btnFillPaint.color = if (statusIsError) Color.parseColor("#2A0E1C") else Color.parseColor("#081524")
-        btnStrokePaint.color = if (statusIsError) Color.parseColor("#FB7185") else Color.parseColor("#163954")
+        val activeWarning = versionWarning
+        val showWarning = !statusIsError && !activeWarning.isNullOrBlank()
+        btnFillPaint.color = when {
+            statusIsError -> Color.parseColor("#2A0E1C")
+            showWarning -> Color.parseColor("#2A1B05")
+            else -> Color.parseColor("#081524")
+        }
+        btnStrokePaint.color = when {
+            statusIsError -> Color.parseColor("#FB7185")
+            showWarning -> Color.parseColor("#F59E0B")
+            else -> Color.parseColor("#163954")
+        }
         btnStrokePaint.strokeWidth = 2f
         canvas.drawRoundRect(statusRect, 10f, 10f, btnFillPaint)
         canvas.drawRoundRect(statusRect, 10f, 10f, btnStrokePaint)
         textPaint.textAlign = Paint.Align.LEFT
-        textPaint.typeface = mono
-        textPaint.textSize = 19f
-        textPaint.color = if (statusIsError) Color.parseColor("#FDA4AF") else Color.parseColor("#67E8F9")
-        val clippedStatus = if (statusText.length > 86) statusText.take(83) + "..." else statusText
+        textPaint.typeface = if (showWarning) monoBold else mono
+        textPaint.textSize = 18f
+        textPaint.color = when {
+            statusIsError -> Color.parseColor("#FDA4AF")
+            showWarning -> Color.parseColor("#FDE68A")
+            else -> Color.parseColor("#67E8F9")
+        }
+        val bannerText = if (showWarning) "⚠ $activeWarning" else statusText
+        val clippedStatus = if (bannerText.length > 94) bannerText.take(91) + "..." else bannerText
         canvas.drawText(clippedStatus, 44f, 155f, textPaint)
 
         // Left Card: PC Streamer Host

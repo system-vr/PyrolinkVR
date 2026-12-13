@@ -237,12 +237,109 @@ public class FocusStabilizerTests
             Assert.Equal(0.20, s.CenterY, Tol);
         }
 
-        // Exceed 220 ms hold: begins smoothly returning toward static optical center.
-        for (int i = 0; i < 10; i++)
+        // Exceed 1.25 s hold: begins smoothly returning toward static optical center.
+        for (int i = 0; i < 70; i++)
         {
             s.UpdateLayoutAdaptive(false, null, null, null, null, 0.05, 0.0, -0.05, 0.0, ViewSplitSettings.Default, dtSec: 0.020);
         }
         Assert.False(s.IsHoldingBlink);
         Assert.True(Math.Abs(s.CenterX - 0.05) < 0.05, $"expected return toward 0.05, got {s.CenterX:F4}");
+    }
+
+    [Fact]
+    public void Adaptive_PostBlinkSettleHoldsLiftingLidThenSnapsSharp()
+    {
+        var s = new FocusStabilizer();
+        // Establish live gaze at (0.30, 0.15).
+        s.UpdateLayoutAdaptive(true, 0.30, 0.15, 0.30, 0.15, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+
+        // 0.9 s squint (< 1.25 s default hold): stays locked on (0.30, 0.15).
+        for (int i = 0; i < 72; i++)
+        {
+            s.UpdateLayoutAdaptive(false, null, null, null, null, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+            Assert.True(s.IsHoldingBlink);
+            Assert.Equal(0.30, s.CenterX, Tol);
+        }
+
+        // First reopening frame with drooping eyelid artefact at (0.30, -0.35): holds 1 frame.
+        s.UpdateLayoutAdaptive(true, 0.30, -0.35, 0.30, -0.35, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+        Assert.True(s.IsHoldingPostBlinkSettle);
+        Assert.Equal(0.15, s.CenterY, Tol);
+
+        // Second frame recovers to (-0.25, 0.10): snaps immediately on Frame 2.
+        s.UpdateLayoutAdaptive(true, -0.25, 0.10, -0.25, 0.10, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+        Assert.False(s.IsHoldingPostBlinkSettle);
+        Assert.True(s.LastFrameSnapped);
+        Assert.Equal(-0.25, s.CenterX, Tol);
+        Assert.Equal(0.10, s.CenterY, Tol);
+    }
+
+    [Fact]
+    public void Adaptive_SingleDroppedSampleDuringSaccade_DoesNotHoldTile()
+    {
+        var s = new FocusStabilizer();
+        s.UpdateLayoutAdaptive(true, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+
+        // 1 dropped frame (12.5 ms < 45 ms): must NOT arm post-blink settle.
+        s.UpdateLayoutAdaptive(false, null, null, null, null, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+        for (int i = 1; i <= 3; i++)
+        {
+            double x = i * 0.10;
+            s.UpdateLayoutAdaptive(true, x, 0.0, x, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+            Assert.False(s.IsHoldingPostBlinkSettle);
+            Assert.True(s.CenterX >= x - 0.01);
+        }
+    }
+
+    [Fact]
+    public void Adaptive_RealBlinkThenHorizontalOrUpwardSaccade_SnapsOnFrameOne()
+    {
+        var s = new FocusStabilizer();
+        s.UpdateLayoutAdaptive(true, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+        for (int i = 0; i < 12; i++)
+            s.UpdateLayoutAdaptive(false, null, null, null, null, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+
+        // Horizontal saccade after blink: 0 hold frames, snaps on Frame 1.
+        s.UpdateLayoutAdaptive(true, 0.50, 0.0, 0.50, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+        Assert.False(s.IsHoldingPostBlinkSettle);
+        Assert.Equal(0.50, s.CenterX, Tol);
+    }
+
+    [Fact]
+    public void Adaptive_RealBlinkThenSustainedFastMovement_NeverHoldsMoreThanOneFrame()
+    {
+        var s = new FocusStabilizer();
+        s.UpdateLayoutAdaptive(true, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+        for (int i = 0; i < 12; i++)
+            s.UpdateLayoutAdaptive(false, null, null, null, null, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+
+        int heldCount = 0;
+        for (int i = 1; i <= 20; i++)
+        {
+            double y = -0.075 * i; // sustained downward movement
+            s.UpdateLayoutAdaptive(true, 0.0, y, 0.0, y, 0, 0, 0, 0, ViewSplitSettings.Default, dtSec: 0.0125);
+            if (s.IsHoldingPostBlinkSettle) heldCount++;
+        }
+        Assert.True(heldCount <= 1, $"Expected <= 1 settle hold frame, got {heldCount}");
+    }
+
+    [Fact]
+    public void Adaptive_UsesTrueGazeTimestampDt_UnderPcFrameJitter()
+    {
+        var s = new FocusStabilizer();
+        // Frame 1 at gaze t=1,000,000 us
+        s.UpdateLayoutAdaptive(
+            true, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default,
+            dtSec: 0.025, saccadeSpeedNdcPerSec: 2.0, saccadeLeadSec: 0.015, gazeTimestampUs: 1_000_000);
+
+        // PC frame took 30 ms (half-rate / hitch), which would make 0.04 NDC look like 1.33 NDC/s
+        // (< 2.0 threshold) if using frame dt. True gaze delta is 8 ms -> 5.0 NDC/s -> triggers
+        // saccade flight + lead cleanly!
+        var layout = s.UpdateLayoutAdaptive(
+            true, 0.04, 0.0, 0.04, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default,
+            dtSec: 0.030, saccadeSpeedNdcPerSec: 2.0, saccadeLeadSec: 0.015, gazeTimestampUs: 1_008_000);
+        Assert.True(s.LastFrameSnapped);
+        Assert.True(s.LastLeadNdc > 0.05, $"expected saccade lead from true 8ms gazeDt, got {s.LastLeadNdc:F4}");
+        Assert.True(layout.FocusLeft.CenterX > 0.09);
     }
 }

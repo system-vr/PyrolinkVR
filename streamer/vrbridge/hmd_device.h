@@ -27,7 +27,7 @@ inline std::string default_chaperone_json() {
            std::to_string(kUniverseId) + "}]}";
 }
 
-class Hmd : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponent {
+class Hmd final : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponent {
 public:
     Hmd(const Config& config, PoseState* pose, const DeviceSpecs& specs)
         : config_(config), pose_(pose), specs_(specs) {

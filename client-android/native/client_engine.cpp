@@ -7,6 +7,7 @@
 #include <flatbuffers/flatbuffers.h>
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <jni.h>
 #endif
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -50,6 +51,44 @@ constexpr size_t kLogChunkBytes = 1200;
 // Upper bound on chunks sent per frame. A 512 KB log is ~437 chunks, so at 90 Hz this
 // drains in well under a second while still pacing the socket at ~1 datagram per ms.
 constexpr int kLogChunksPerService = 16;
+
+#ifdef __ANDROID__
+bool SetAndroidThreadPriorityViaJni(void* vm_ptr, int priority) {
+    if (!vm_ptr) return false;
+    auto* vm = static_cast<JavaVM*>(vm_ptr);
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint env_res = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (env_res == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+            return false;
+        }
+        attached = true;
+    } else if (env_res != JNI_OK || !env) {
+        return false;
+    }
+    bool ok = false;
+    jclass proc_cls = env->FindClass("android/os/Process");
+    if (proc_cls) {
+        jmethodID set_prio = env->GetStaticMethodID(proc_cls, "setThreadPriority", "(I)V");
+        if (set_prio) {
+            env->CallStaticVoidMethod(proc_cls, set_prio, static_cast<jint>(priority));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else {
+                ok = true;
+            }
+        }
+        env->DeleteLocalRef(proc_cls);
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    if (attached) {
+        vm->DetachCurrentThread();
+    }
+    return ok;
+}
+#endif
 
 } // namespace
 
@@ -201,10 +240,7 @@ void ClientEngine::CleanupStreamSessionResources() {
     presenter_.Shutdown();
     mic_.Stop();
     audio_.Stop();
-    for (int v = 0; v < 4; v++) {
-        if (decoders_[v]) { pyrowave_decoder_destroy(decoders_[v]); decoders_[v] = nullptr; }
-    }
-    if (codec_device_) { pyrowave_device_destroy(codec_device_); codec_device_ = nullptr; }
+    ShutdownCodec();
     if (partial_wake_fd_ >= 0) { close(partial_wake_fd_); partial_wake_fd_ = -1; }
     if (sock_ >= 0) { close(sock_); sock_ = -1; }
     usb_tcp_.Close();
@@ -402,6 +438,7 @@ void ClientEngine::ResetStreamSessionState() {
     frames_skipped_gap_.store(0);
     skip_frames_honored_.store(0);
     skip_frames_honored_reported_ = 0;
+    consecutive_skip_frames_ = 0;
     control_replay_window_.Reset();
     {
         std::lock_guard<std::mutex> lock(remote_config_mutex_);
@@ -504,6 +541,8 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
         }
 
         if (do_connect) {
+            // Hand control of hand-tracking mode over to the PC streamer's HNDP packet.
+            xr_.SetHandTrackingMode(HandTrackingMode::Off);
             xr_.set_floor_target_cm(floor_target_cm_);
             if (req_refresh_hz_ > 0) {
                 xr_.RequestRefreshRate(float(req_refresh_hz_));
@@ -560,6 +599,12 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
             lobby_.EnterLobby();
             SetState("lobby");
             continue;
+        }
+
+        // Enable optical bare-hand tracking locally in the VR lobby so users can point & pinch
+        // to connect without picking up controllers.
+        if (xr_.hand_tracking_mode() == HandTrackingMode::Off) {
+            xr_.SetHandTrackingMode(HandTrackingMode::HandsAndControllers);
         }
 
         const bool speed_test_mode = speed_test_.ui_active();
@@ -797,6 +842,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
         if (fam == "Pico4") return uint8_t(CF::Pico4);
         if (fam == "Pico4Ultra") return uint8_t(CF::Pico4Ultra);
         if (fam == "ViveFocus") return uint8_t(CF::ViveFocus);
+        if (fam == "SteamFrame") return uint8_t(CF::SteamFrame);
         return uint8_t(CF::Generic);
     };
 
@@ -849,6 +895,15 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
             std::memcpy(hello + hello_len, idn1.data(), idn1.size());
             hello_len += idn1.size();
         }
+        const uint32_t max_rect_w = xr_.focus_max_width();
+        const uint32_t max_rect_h = xr_.focus_max_height();
+        if (max_rect_w > 0 && max_rect_h > 0 && hello_len + kHandshakeMaxRectExtra <= sizeof(hello)) {
+            const uint32_t magic = kClientMaxRectMagic;
+            std::memcpy(hello + hello_len + 0, &magic, 4);
+            std::memcpy(hello + hello_len + 4, &max_rect_w, 4);
+            std::memcpy(hello + hello_len + 8, &max_rect_h, 4);
+            hello_len += kHandshakeMaxRectExtra;
+        }
     };
     rebuild_hello();
     CLOG("hello device: family=%s mf=%s model=%s dev=%s rt=%s interaction=%s",
@@ -862,6 +917,9 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
     double last_send_ms = 0.0;
     int hello_attempts = 0;
     bool tcp_closed = false;
+    bool mtu_probe_ok = false;
+    bool mtu_probe_emsgsize = false;
+    size_t last_sent_hello_len = 0;
     while (NowMs() < deadline && !got_reply && !tcp_closed &&
            !stop_requested_.load() && !cancel_connect_requested_.load(std::memory_order_acquire)) {
         PumpVortexAudio();
@@ -873,14 +931,27 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                     break;
                 }
             } else {
-                // Tiered MTU probe: 2x 1472 B (full 1500 B Ethernet MTU), then 2x 1436 B (sub-1500
-                // PPPoE/WDS links), then alternate unpadded hello and 1472 B probe so a single random
-                // packet drop never locks a full-MTU LAN down to 1400 B.
+                // Tiered MTU probe: once a 1472 B probe has received any reply (e.g. PairingPending),
+                // keep sending 1472 B on every retry so post-pairing approval always negotiates the
+                // full 1472 B MTU instead of landing on an unpadded alternating attempt.
                 static constexpr size_t kProbeSizes[4] = { kMtuProbeUdpPayload, kMtuProbeUdpPayload, 1436, 1436 };
-                const size_t send_len = (hello_attempts < 4)
-                    ? kProbeSizes[hello_attempts]
-                    : ((hello_attempts % 2 == 0) ? kMtuProbeUdpPayload : hello_len);
-                sendto(sock_, hello, send_len, 0, (sockaddr*)&host, sizeof(host));
+                size_t send_len;
+                if (mtu_probe_emsgsize) {
+                    send_len = hello_len;
+                } else if (mtu_probe_ok) {
+                    send_len = kMtuProbeUdpPayload;
+                } else {
+                    send_len = (hello_attempts < 4)
+                        ? kProbeSizes[hello_attempts]
+                        : ((hello_attempts % 2 == 0) ? kMtuProbeUdpPayload : hello_len);
+                }
+                const ssize_t sr = sendto(sock_, hello, send_len, 0, (sockaddr*)&host, sizeof(host));
+                if (sr < 0 && errno == EMSGSIZE && send_len > hello_len) {
+                    mtu_probe_emsgsize = true;
+                    send_len = hello_len;
+                    sendto(sock_, hello, send_len, 0, (sockaddr*)&host, sizeof(host));
+                }
+                last_sent_hello_len = send_len;
             }
             hello_attempts++;
             last_send_ms = now;
@@ -916,8 +987,13 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
             uint8_t fx = 35, fy = 35, pp = 30, fm = 100;
             bool c444 = false;
             uint8_t extra_flags = 0;
-            if (ReadHandshake(buf, (size_t)n, role, peer_public, w, h, layout, &fx, &fy, &pp, &fm, &c444, &extra_flags)) {
+            std::string streamer_ver_raw;
+            if (ReadHandshake(buf, (size_t)n, role, peer_public, w, h, layout,
+                              &fx, &fy, &pp, &fm, &c444, &extra_flags, &streamer_ver_raw)) {
                 if (role == kRolePairingPending) {
+                    if (last_sent_hello_len >= kMtuProbeUdpPayload) {
+                        mtu_probe_ok = true;
+                    }
                     if (!pairing_pending) {
                         pairing_pending = true;
                         lobby_.RequestRecenter();
@@ -939,6 +1015,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                     periph_pct_ = pp;
                     focus_mult_pct_ = fm;
                     chroma444_ = c444;
+                    use_ycocg_ = (extra_flags & kHostFlagYCoCg) != 0;
                     // Bit 4 (0x10) marks extended sharpness bits present; legacy hosts default to compositor filter on.
                     if ((extra_flags & 0x10u) != 0) {
                         compositor_filter_ = (extra_flags & 0x04u) != 0;
@@ -954,11 +1031,30 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                         : ((extra_flags & 0x40u) != 0 ? ((extra_flags & 0x20u) != 0) : true);
                     low_latency_mode_.store(!smooth_jitter_buffer_, std::memory_order_relaxed);
                     jitter_ctrl_.SetSmoothMode(smooth_jitter_buffer_);
+                    jitter_ctrl_.SetWarmupFrames(std::max<uint64_t>(32, uint64_t(2.5 * std::max(60.0f, xr_.refresh_hz()))));
                     if (use_usb_tcp_) {
                         peer_ = host;
                         video_peer_known_.store(true);
                     }
                     last_sharp_seq_ = 0;
+                    {
+#ifdef PYROLINKVR_VERSION
+                        const std::string client_ver = NormalizeVersionString(PYROLINKVR_VERSION);
+#else
+                        const std::string client_ver = NormalizeVersionString(
+                            PYROLINKVR_STR(PYROLINKVR_VER_MAJOR) "." PYROLINKVR_STR(PYROLINKVR_VER_MINOR));
+#endif
+                        const std::string streamer_ver = NormalizeVersionString(streamer_ver_raw);
+                        std::string warn_msg;
+                        if (!client_ver.empty() && !streamer_ver.empty() && client_ver != streamer_ver) {
+                            warn_msg = "Version mismatch: Client " + client_ver +
+                                       " vs Streamer " + streamer_ver +
+                                       " - Aligning versions is recommended";
+                            CLOG("WARNING: %s (continuing session)", warn_msg.c_str());
+                        }
+                        std::lock_guard<std::mutex> vlk(version_warn_mu_);
+                        version_mismatch_warning_ = std::move(warn_msg);
+                    }
                     got_reply = true;
                     break;
                 }
@@ -1005,15 +1101,7 @@ bool ClientEngine::InitStreamingPipeline() {
     };
 
     pump_once();
-    LogSetStage("InitStreamingPipeline:InitCodec");
-    CLOG("stage: InitCodec");
-    LogFlush();
-    const double t_codec0 = NowMs();
-    if (!InitCodec(error)) { ReportSessionFailure("InitCodec: " + error); return false; }
-    const double codec_ms = NowMs() - t_codec0;
-    CLOG("InitCodec ok");
-    LogFlush();
-    pump_once();
+    ComputeInitialFoveatedExtents();
 
     const bool fragment = false;
     const Presenter::Layout pres_layout =
@@ -1021,17 +1109,21 @@ bool ClientEngine::InitStreamingPipeline() {
         : (layout_ == kLayoutSideBySide ? Presenter::Layout::SideBySide : Presenter::Layout::Mono);
     presenter_.set_layout(pres_layout);
     presenter_.set_chroma444(chroma444_);
+    presenter_.set_ycocg(use_ycocg_);
+    presenter_.set_frame_period_ms(1000.0f / std::max(30.0f, xr_.refresh_hz()));
     presenter_.SetLumaSharpen(client_luma_sharpen_);
     compositor_quality_ = true;
     comp_gov_tier_ = compositor_filter_ ? 0 : 2;
     comp_gov_hot_windows_ = 0;
     comp_gov_cool_windows_ = 0;
     xr_.SetCompositionLayerFilter(compositor_filter_, /*quality=*/true);
-    CLOG("sharpness: compositor_filter=%s client_luma_sharpen=%s",
+    CLOG("sharpness: compositor_filter=%s client_luma_sharpen=%s color=%s",
          compositor_filter_ ? "on" : "off",
-         client_luma_sharpen_ ? "on" : "off");
+         client_luma_sharpen_ ? "on" : "off",
+         use_ycocg_ ? "YCoCg" : "BT.709");
     presenter_.set_foveation_fdm(xr_.has_foveation_fdm());
     presenter_.set_direct_fdm(xr_.has_nonsub_fdm());
+    presenter_.set_optical_flow_enabled(xr_.IsSpaceWarpSupported() || xr_.device_traits().controller_family != "SteamFrame");
     if (layout_ == kLayoutFoveated) {
         presenter_.set_foveated_extents(periph_w_, periph_h_, focus_w_, focus_h_);
     }
@@ -1052,30 +1144,42 @@ bool ClientEngine::InitStreamingPipeline() {
     LogFlush();
     pump_once();
 
-    LogSetStage("InitStreamingPipeline:DecoderWarmup");
-    CLOG("stage: pyrowave_decoder_warmup");
+    // Confine all pyrowave_* calls (device creation, decoder creation, warmup, live resizes,
+    // decode recording, and destruction) to the DecodeWorker thread so Granite's single-thread
+    // Device thread-index 0 matches every codec operation from birth to death.
+    LogSetStage("InitStreamingPipeline:InitCodec");
+    CLOG("stage: InitCodec + Warmup (on DecodeWorker)");
     LogFlush();
-    const int warm_views = (layout_ == kLayoutFoveated) ? 4 : 1;
-    const double t_warm0 = NowMs();
-    VkCommandBuffer warm_cmd = VK_NULL_HANDLE;
-    if (presenter_.BeginDecodeRecording(0, warm_cmd, 0)) {
-        presenter_.RecordBeforeDecode(warm_cmd);
-        pyrowave_gpu_buffers bufs[4];
-        const pyrowave_gpu_buffers* ptrs[4];
-        for (int v = 0; v < warm_views; v++) {
-            bufs[v] = presenter_.slot_buffers(0, v);
-            ptrs[v] = &bufs[v];
+    std::string codec_error;
+    double codec_ms = 0.0;
+    double warm_ms = 0.0;
+    DecodeWorker::HostOps worker_ops = BuildDecodeWorkerOps();
+    worker_ops.on_start = [this, &codec_error, &codec_ms, &warm_ms]() -> bool {
+        const double t_codec0 = NowMs();
+        if (!InitCodec(codec_error)) {
+            return false;
         }
-        pyrowave_device_set_command_buffer(codec_device_, warm_cmd);
-        const pyrowave_result wr = pyrowave_decoder_warmup(decoders_, ptrs, (size_t)warm_views);
-        pyrowave_device_set_command_buffer(codec_device_, VK_NULL_HANDLE);
-        presenter_.RecordAfterDecode(warm_cmd);
-        // Submit warmup asynchronously on queue_ so OpenXR WaitForFrame/EndFrame never stalls
-        // for ~450 ms waiting on shader warmup while the transition vortex is playing.
-        presenter_.SubmitDecodeRecording();
-        CLOG("decoder warmup queued (%d views, res=%d)", warm_views, (int)wr);
+        codec_ms = NowMs() - t_codec0;
+        CLOG("InitCodec ok (on DecodeWorker)");
+        LogFlush();
+
+        LogSetStage("InitStreamingPipeline:DecoderWarmup");
+        CLOG("stage: pyrowave_decoder_warmup");
+        LogFlush();
+        const double t_warm0 = NowMs();
+        WarmupDecoders();
+        warm_ms = NowMs() - t_warm0;
+        return true;
+    };
+    worker_ops.on_stop = [this]() {
+        ShutdownCodec();
+    };
+    if (!decode_worker_.Start(presenter_, std::move(worker_ops),
+                              1 - presenter_.active_decode_slot(),
+                              /*start_enabled=*/false)) {
+        ReportSessionFailure("InitCodec: " + codec_error);
+        return false;
     }
-    const double warm_ms = NowMs() - t_warm0;
     CLOG("vortex: post-handshake codec=%.0fms pres=%.0fms warm=%.0fms", codec_ms, pres_ms, warm_ms);
 
     tracking_.Init(sock_, peer_, keys_, use_usb_tcp_ ? &usb_tcp_ : nullptr);
@@ -1102,6 +1206,13 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     if (!ProbeAndHandshake(host_ip, port, out_xr_lost)) { session_return_to_lobby_ = false; return false; }
     if (!InitStreamingPipeline()) { session_return_to_lobby_ = false; return false; }
 
+    {
+        const std::string ver_warn = GetVersionMismatchWarning();
+        if (!ver_warn.empty()) {
+            hud_.ShowWarningBanner(ver_warn, /*duration_sec=*/10.0, presenter_);
+        }
+    }
+
     out_was_streaming = true;
     running_.store(true);
     SetState("streaming");
@@ -1115,6 +1226,58 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     LogSetStage("StreamOnce:Running");
     LogFlush();
 
+    if (rx_thread_.joinable()) rx_thread_.join();
+    decode_worker_.SetDecodeEnabled(transition_phase_ != TransitionPhase::Connecting);
+    rx_thread_ = std::thread([this] { ReceiveLoop(); });
+    stream_started_ms_.store(NowMs(), std::memory_order_relaxed);
+
+    while (!stop_requested_.load() && running_.load()) {
+        if (!StreamOnce()) break;
+    }
+    running_.store(false);
+    ready_cv_.notify_all();
+    presenter_.AbortDrawWaits();
+    decode_worker_.Stop();
+    if (rx_thread_.joinable()) rx_thread_.join();
+    CLOG("streaming loop exited");
+
+    out_xr_lost = xr_.session_lost();
+    std::string err;
+    {
+        std::lock_guard<std::mutex> lk(exit_mutex_);
+        err = exit_error_;
+        exit_error_.clear();
+    }
+    if (!suppress_disconnect_report || clean_bye_received_.load() || stop_requested_.load() || out_xr_lost) {
+        if (!err.empty()) {
+            ReportSessionFailure(err);
+        } else if (!stop_requested_.load() && !out_xr_lost) {
+            ReportSessionFailure("disconnected: session ended");
+        }
+    }
+    session_return_to_lobby_ = false;
+    return true;
+}
+
+void ClientEngine::ComputeInitialFoveatedExtents() {
+    if (layout_ != kLayoutFoveated) return;
+    const uint32_t eye_w = (uint32_t)(canvas_width_ / 2) & ~1u;
+    const uint32_t eye_h = (uint32_t)canvas_height_ & ~1u;
+    const double periph_scale = std::clamp(double(periph_pct_) / 100.0, 0.10, 1.00);
+    const double focus_x = std::clamp(double(focus_x_pct_) / 100.0, 0.10, 0.90);
+    const double focus_y = std::clamp(double(focus_y_pct_) / 100.0, 0.10, 0.90);
+    const double focus_mult = std::clamp(double(focus_mult_pct_) / 100.0, 0.25, 2.00);
+    periph_w_ = std::max(2u, ((uint32_t)std::lround(eye_w * periph_scale)) & ~1u);
+    periph_h_ = std::max(2u, ((uint32_t)std::lround(eye_h * periph_scale)) & ~1u);
+    focus_w_ = std::max(2u, ((uint32_t)std::lround(eye_w * focus_x * focus_mult)) & ~1u);
+    focus_h_ = std::max(2u, ((uint32_t)std::lround(eye_h * focus_y * focus_mult)) & ~1u);
+    PublishFoveatedGeometry(static_cast<uint16_t>(focus_w_),
+                            static_cast<uint16_t>(focus_h_),
+                            static_cast<uint16_t>(periph_w_),
+                            static_cast<uint16_t>(periph_h_));
+}
+
+DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
     const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
     DecodeWorker::HostOps worker_ops{};
     worker_ops.register_thread = [this](uint32_t tid) { xr_.RegisterWorkerThread(tid); };
@@ -1130,9 +1293,13 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
             : false;
     };
     worker_ops.pick_pending_periph0 = [this, required_views](uint32_t expected_frame) {
-        return (layout_ == kLayoutFoveated && required_views == 4)
-            ? PickPendingPeriph0(expected_frame)
-            : false;
+        if (layout_ != kLayoutFoveated || required_views != 4) return false;
+        // Only split Stage-1b (periph0) into a separate Vulkan submit when GPU decode is heavy
+        // (> 18% of frame period); lighter peripheral views batch cheaper with periph1 in 1 submit.
+        const double period_ms = 1000.0 / std::max(30.0, double(xr_.refresh_hz()));
+        const double gpu_dec = presenter_.gpu_decode_ms();
+        if (gpu_dec > 0.0 && gpu_dec <= period_ms * 0.18) return false;
+        return PickPendingPeriph0(expected_frame);
     };
     worker_ops.needs_foveated_resize = [this, required_views](uint16_t& pw, uint16_t& ph,
                                                               uint16_t& fw, uint16_t& fh,
@@ -1147,6 +1314,7 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
                 CLOG("foveated periph resize to %ux%u failed: %s", pw, ph, resize_err.c_str());
                 return false;
             }
+            jitter_ctrl_.SetWarmupFrames(std::max<uint64_t>(16, uint64_t(1.0 * std::max(60.0f, xr_.refresh_hz()))));
         }
         const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
         const bool focus_chroma_changed = (focus_444 != cur_444);
@@ -1184,43 +1352,67 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     worker_ops.on_decode_failed = [this](uint32_t frame_index) {
         decoded_frame_ = frame_index;
     };
+    return worker_ops;
+}
 
-    if (rx_thread_.joinable()) rx_thread_.join();
-    decode_worker_.Start(presenter_, std::move(worker_ops),
-                         1 - presenter_.active_decode_slot(),
-                         transition_phase_ != TransitionPhase::Connecting);
-    rx_thread_ = std::thread([this] { ReceiveLoop(); });
-    stream_started_ms_.store(NowMs(), std::memory_order_relaxed);
-
-    while (!stop_requested_.load() && running_.load()) {
-        if (!StreamOnce()) break;
+void ClientEngine::AssertCodecThread(const char* caller) const {
+    if (codec_thread_id_ != std::thread::id{} &&
+        std::this_thread::get_id() != codec_thread_id_) {
+        CLOG("ERROR: %s called off owning DecodeWorker thread!", caller);
     }
-    running_.store(false);
-    ready_cv_.notify_all();
-    presenter_.AbortDrawWaits();
-    decode_worker_.Stop();
-    if (rx_thread_.joinable()) rx_thread_.join();
-    CLOG("streaming loop exited");
+}
 
-    out_xr_lost = xr_.session_lost();
-    std::string err;
-    {
-        std::lock_guard<std::mutex> lk(exit_mutex_);
-        err = exit_error_;
-        exit_error_.clear();
+void ClientEngine::WarmupDecoders() {
+    AssertCodecThread("WarmupDecoders");
+    const int warm_views = (layout_ == kLayoutFoveated) ? 4 : 1;
+    VkCommandBuffer warm_cmd = VK_NULL_HANDLE;
+    if (presenter_.BeginDecodeRecording(0, warm_cmd, 0)) {
+        presenter_.RecordBeforeDecode(warm_cmd);
+        pyrowave_gpu_buffers bufs[4];
+        const pyrowave_gpu_buffers* ptrs[4];
+        for (int v = 0; v < warm_views; v++) {
+            bufs[v] = presenter_.slot_buffers(0, v);
+            ptrs[v] = &bufs[v];
+        }
+        pyrowave_device_set_command_buffer(codec_device_, warm_cmd);
+        const pyrowave_result wr = pyrowave_decoder_warmup(decoders_, ptrs, (size_t)warm_views);
+        pyrowave_device_set_command_buffer(codec_device_, VK_NULL_HANDLE);
+        presenter_.RecordAfterDecode(warm_cmd);
+        // Submit warmup asynchronously on queue_ so OpenXR WaitForFrame/EndFrame never stalls
+        // for ~450 ms waiting on shader warmup while the transition vortex is playing.
+        presenter_.SubmitDecodeRecording();
+        CLOG("decoder warmup queued (%d views, res=%d)", warm_views, (int)wr);
     }
-    if (!suppress_disconnect_report || clean_bye_received_.load() || stop_requested_.load() || out_xr_lost) {
-        if (!err.empty()) {
-            ReportSessionFailure(err);
-        } else if (!stop_requested_.load() && !out_xr_lost) {
-            ReportSessionFailure("disconnected: session ended");
+}
+
+void ClientEngine::ShutdownCodec() {
+    bool has_codec = (codec_device_ != nullptr);
+    for (int v = 0; v < 4; v++) {
+        if (decoders_[v]) has_codec = true;
+    }
+    if (!has_codec) {
+        codec_thread_id_ = {};
+        return;
+    }
+    AssertCodecThread("ShutdownCodec");
+    // Ensure any in-flight decode/warmup GPU command buffers finish before destroying
+    // Granite decoders and device resources.
+    presenter_.DrainDecodeFencesForShutdown();
+    for (int v = 0; v < 4; v++) {
+        if (decoders_[v]) {
+            pyrowave_decoder_destroy(decoders_[v]);
+            decoders_[v] = nullptr;
         }
     }
-    session_return_to_lobby_ = false;
-    return true;
+    if (codec_device_) {
+        pyrowave_device_destroy(codec_device_);
+        codec_device_ = nullptr;
+    }
+    codec_thread_id_ = {};
 }
 
 bool ClientEngine::InitCodec(std::string& error) {
+    codec_thread_id_ = std::this_thread::get_id();
     // Enable FP16 arithmetic across the CDF 5/3 wavelet-profile iDWT and wavelet dequant on Adreno GPUs (~5% faster, verified 0 bands dropped).
     setenv("PYROWAVE_PRECISION", "0", 1);
 
@@ -1262,20 +1454,13 @@ bool ClientEngine::InitCodec(std::string& error) {
          fragment ? "yes" : "no", use_dual_chroma_ ? "mode 4 (band-packed + dual RG8)" : "mode 3 (band-packed)");
 
     if (layout_ == kLayoutFoveated) {
-        const uint32_t eye_w = (uint32_t)(canvas_width_ / 2) & ~1u;
-        const uint32_t eye_h = (uint32_t)canvas_height_ & ~1u;
+        if (periph_w_ == 0 || periph_h_ == 0 || focus_w_ == 0 || focus_h_ == 0) {
+            ComputeInitialFoveatedExtents();
+        }
         const double periph_scale = std::clamp(double(periph_pct_) / 100.0, 0.10, 1.00);
         const double focus_x = std::clamp(double(focus_x_pct_) / 100.0, 0.10, 0.90);
         const double focus_y = std::clamp(double(focus_y_pct_) / 100.0, 0.10, 0.90);
         const double focus_mult = std::clamp(double(focus_mult_pct_) / 100.0, 0.25, 2.00);
-        periph_w_ = std::max(2u, ((uint32_t)std::lround(eye_w * periph_scale)) & ~1u);
-        periph_h_ = std::max(2u, ((uint32_t)std::lround(eye_h * periph_scale)) & ~1u);
-        focus_w_ = std::max(2u, ((uint32_t)std::lround(eye_w * focus_x * focus_mult)) & ~1u);
-        focus_h_ = std::max(2u, ((uint32_t)std::lround(eye_h * focus_y * focus_mult)) & ~1u);
-        PublishFoveatedGeometry(static_cast<uint16_t>(focus_w_),
-                                static_cast<uint16_t>(focus_h_),
-                                static_cast<uint16_t>(periph_w_),
-                                static_cast<uint16_t>(periph_h_));
         CLOG("foveated decoders: periph %ux%u (%.0f%%) + focus %ux%u (%.0f%%x%.0f%% @ %.2fx)",
              periph_w_, periph_h_, periph_scale * 100.0, focus_w_, focus_h_,
              focus_x * 100.0, focus_y * 100.0, focus_mult);
@@ -1318,6 +1503,7 @@ bool ClientEngine::InitCodec(std::string& error) {
 }
 
 bool ClientEngine::CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::string& error) {
+    AssertCodecThread("CreateFoveatedDecoder");
     if (decoders_[v]) {
         pyrowave_decoder_destroy(decoders_[v]);
         decoders_[v] = nullptr;
@@ -1353,6 +1539,7 @@ bool ClientEngine::CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::str
 
 bool ClientEngine::ResizeFoveatedPair(int start_view, uint32_t new_w, uint32_t new_h, std::string& error,
                                       bool force_recreate) {
+    AssertCodecThread("ResizeFoveatedPair");
     if (start_view != 0 && start_view != 2) {
         error = "invalid foveated view pair start index";
         return false;
@@ -1605,21 +1792,33 @@ void ClientEngine::ReceiveLoop() {
     sp.sched_priority = 1;
     if (pthread_setschedparam(pthread_self(), SCHED_RR, &sp) == 0) {
         CLOG("rx: elevated to SCHED_RR priority 1");
-    } else if (setpriority(PRIO_PROCESS, 0, -4) != 0) {
-        CLOG("rx: SCHED_RR and setpriority(-4) unavailable (%s); continuing at normal priority",
+    } else if (setpriority(PRIO_PROCESS, 0, -16) != 0 && setpriority(PRIO_PROCESS, 0, -10) != 0) {
+        CLOG("rx: SCHED_RR and setpriority(-16/-10) unavailable (%s); continuing at normal priority",
              std::strerror(errno));
     }
+#elif defined(__ANDROID__)
+    // 1. Prefer OpenXR XR_KHR_android_thread_settings realtime elevation.
+    bool rx_elevated = xr_.RegisterRealtimeThread((uint32_t)gettid());
+    // 2. Also elevate via Android Process.setThreadPriority(THREAD_PRIORITY_URGENT_AUDIO = -19),
+    //    which Android's cgroup/ActivityManager permits for foreground VR apps even when raw setpriority fails.
+    if (SetAndroidThreadPriorityViaJni(application_vm_, -19)) {
+        CLOG("rx: elevated via android.os.Process.setThreadPriority(-19)");
+        rx_elevated = true;
+    }
+    if (!rx_elevated) {
+        xr_.RegisterWorkerThread((uint32_t)gettid());
+        if (setpriority(PRIO_PROCESS, 0, -10) != 0 && setpriority(PRIO_PROCESS, 0, -4) != 0) {
+            CLOG("rx: fallback setpriority(-10/-4) failed: %s (%d)", std::strerror(errno), errno);
+        }
+    }
 #else
-    if (setpriority(PRIO_PROCESS, 0, -4) != 0) {
-        CLOG("rx: setpriority(-4) failed: %s (%d)", std::strerror(errno), errno);
+    if (setpriority(PRIO_PROCESS, 0, -16) != 0 && setpriority(PRIO_PROCESS, 0, -10) != 0) {
+        CLOG("rx: setpriority(-16/-10) failed: %s (%d)", std::strerror(errno), errno);
     }
 #endif
     CLOG("crypto: libsodium aes256gcm_hw=%d", crypto_aead_aes256gcm_is_available());
-#ifdef __ANDROID__
-    xr_.RegisterWorkerThread((uint32_t)gettid());
-#endif
     const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
-    constexpr int kRxBatch = 32;
+    constexpr int kRxBatch = 64;
     constexpr size_t kDatagramBufSize = kDatagramHeaderSize + kMaxPayloadSize + kTagSize;
     std::vector<uint8_t> rx_slab((size_t)kRxBatch * kDatagramBufSize);
     sockaddr_in rx_addrs[kRxBatch]{};
@@ -1691,6 +1890,8 @@ void ClientEngine::ReceiveLoop() {
             }
             if (got <= 0) break;
             drained += got;
+            const double batch_now_ms = NowMs();
+            rx_last_any_ms_.store(batch_now_ms, std::memory_order_relaxed);
 #ifdef SCM_TIMESTAMPNS
             timespec batch_u_ts{};
             clock_gettime(CLOCK_REALTIME, &batch_u_ts);
@@ -1719,7 +1920,6 @@ void ClientEngine::ReceiveLoop() {
                     host_lag_.Record(pkt_has_k, pkt_has_k ? (batch_u_rt_ns - pkt_k_rt_ns) : 0);
                 }
 #endif
-                rx_last_any_ms_.store(NowMs(), std::memory_order_relaxed);
                 const uint8_t* buffer = rx_slab.data() + (size_t)m * kDatagramBufSize;
                 const sockaddr_in& from = rx_addrs[m];
 
@@ -1924,7 +2124,7 @@ void ClientEngine::ReceiveLoop() {
                      first_peer ? "poses go here, not the handshake port" : "migrated authenticated peer");
             }
             rx_datagrams_++;
-            const double pkt_now_ms = NowMs();
+            const double pkt_now_ms = batch_now_ms;
             last_video_ms_.store(pkt_now_ms);
             const double rx_period_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
             for (int s = 0; s < kAssemblerSlots; s++) {
@@ -2117,7 +2317,6 @@ void ClientEngine::ReceiveLoop() {
                 slot.completed = true;
                 slot.focus_staged = false;
                 slot.periph0_staged = false;
-    slot.periph0_staged = false;
                 retired_frames_.Add(slot.frame_index);
                 for (int k = 0; k < required_views; k++) {
                     if (!slot.view_copied[k]) {
@@ -2127,7 +2326,6 @@ void ClientEngine::ReceiveLoop() {
                 ReadyFrame rf = std::move(slot.staged);
                 rf.frame_index = slot.frame_index;
                 rf.ready_ms = NowMs();
-                last_frame_complete_ms_.store(rf.ready_ms, std::memory_order_relaxed);
                 rf.is_partial = false;
                 rf.focus_only = false;
                 bool all_skip = (layout_ == kLayoutFoveated && required_views == 4);
@@ -2142,6 +2340,24 @@ void ClientEngine::ReceiveLoop() {
                     }
                 }
                 rf.skip_all = all_skip;
+                if (rf.skip_all) {
+                    ++consecutive_skip_frames_;
+                    if (consecutive_skip_frames_ > kMaxConsecutiveClientSkips) {
+                        if (consecutive_skip_frames_ == kMaxConsecutiveClientSkips + 1) {
+                            CLOG("skip-storm guard: %u consecutive skip_all frames exceeded cap (%u); "
+                                 "ignoring further skips until a full frame arrives",
+                                 consecutive_skip_frames_, kMaxConsecutiveClientSkips);
+                        }
+                        for (int k = 0; k < required_views; k++) {
+                            slot.staged.view_bytes[k] = 0;
+                            slot.view_copied[k] = false;
+                        }
+                        continue;
+                    }
+                } else {
+                    consecutive_skip_frames_ = 0;
+                }
+                last_frame_complete_ms_.store(rf.ready_ms, std::memory_order_relaxed);
                 if (layout_ == kLayoutFoveated && slot.focus_ready_ms > 0.0 &&
                     slot.first_focus_pkt_ms > 0.0 && slot.first_periph_pkt_ms > 0.0 &&
                     rf.ready_ms >= slot.first_periph_pkt_ms &&
@@ -2383,6 +2599,7 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
                                        int required_views, int start_view, int view_count,
                                        double& out_push_ms, double& out_rec_ms,
                                        bool& out_has_focus, float out_focus[2][4]) {
+    AssertCodecThread("PushAndRecordDecode");
     out_has_focus = false;
     const int sv = std::max(0, start_view);
     const int ev = (view_count < 0) ? required_views : std::min(required_views, sv + view_count);
@@ -2414,9 +2631,54 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
                 out_focus[eye_idx][2] = float(vw) / eye_w;
                 out_focus[eye_idx][3] = float(vh) / eye_h;
                 out_has_focus = true;
+                if (last_focus_rects_frame_ != frame_index) {
+                    if (last_focus_rects_frame_ != UINT32_MAX) {
+                        std::memcpy(prev_focus_rects_, last_focus_rects_, sizeof(prev_focus_rects_));
+                        has_prev_focus_rects_ = true;
+                    }
+                    last_focus_rects_frame_ = frame_index;
+                }
+                for (int c = 0; c < 4; ++c) last_focus_rects_[eye_idx][c] = out_focus[eye_idx][c];
             }
             ptr += kFoveatedViewHeaderSize;
             len -= kFoveatedViewHeaderSize;
+        }
+        if (layout_ == kLayoutFoveated && v < 2 && canvas_width_ > 0 && canvas_height_ > 0 &&
+            periph_w_ > 0 && periph_h_ > 0 && !decode_view_is_partial_ && !focus_decode_is_partial_) {
+            // Skip final-level peripheral iDWT workgroups strictly inside the opaque Focus core
+            // when the focus rect is valid and stationary (prevents stale pixels if a saccade
+            // is followed by a focus-only frame).
+            float rect[4]{};
+            bool have_rect = (last_focus_rects_frame_ == frame_index);
+            if (have_rect) {
+                for (int c = 0; c < 4; ++c) rect[c] = last_focus_rects_[v][c];
+            } else if (!use_focus_staging && !use_periph0_staging &&
+                       decode_view_bytes_[2 + v] >= (size_t)kFoveatedViewHeaderSize) {
+                const uint8_t* fp = decode_views_[2 + v].data();
+                const float eye_w = float(canvas_width_ / 2);
+                const float eye_h = float(canvas_height_);
+                rect[0] = float(uint16_t(fp[0] | (fp[1] << 8))) / eye_w;
+                rect[1] = float(uint16_t(fp[2] | (fp[3] << 8))) / eye_h;
+                rect[2] = float(uint16_t(fp[4] | (fp[5] << 8))) / eye_w;
+                rect[3] = float(uint16_t(fp[6] | (fp[7] << 8))) / eye_h;
+                have_rect = true;
+            }
+            // can_focus_only is false, so stale periphery is never paired with a moved focus rect;
+            // keep opaque_core_uv active even during live eye-tracking saccades.
+            if (have_rect && rect[2] > 0.12f && rect[3] > 0.12f) {
+                const float periph_texel_u = 1.0f / std::max(float(periph_w_) * rect[2], 1.0f);
+                const float periph_texel_v = 1.0f / std::max(float(periph_h_) * rect[3], 1.0f);
+                const float inset_u = rect[2] * std::max(0.06f, 4.0f * periph_texel_u);
+                const float inset_v = rect[3] * std::max(0.06f, 4.0f * periph_texel_v);
+                pyrowave_decoder_set_opaque_core_uv(
+                    decoders_[v],
+                    rect[0] + inset_u, rect[1] + inset_v,
+                    rect[0] + rect[2] - inset_u, rect[1] + rect[3] - inset_v);
+            } else {
+                pyrowave_decoder_set_opaque_core_uv(decoders_[v], 0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        } else {
+            pyrowave_decoder_set_opaque_core_uv(decoders_[v], 0.0f, 0.0f, 0.0f, 0.0f);
         }
         pyrowave_decoder_clear(decoders_[v]);
         const pyrowave_result pushed = pyrowave_decoder_push_packet(decoders_[v], ptr, len);
@@ -3057,6 +3319,7 @@ void ClientEngine::SendDeviceProfileControl() {
         if (fam == "Pico4") return CF::Pico4;
         if (fam == "Pico4Ultra") return CF::Pico4Ultra;
         if (fam == "ViveFocus") return CF::ViveFocus;
+        if (fam == "SteamFrame") return CF::SteamFrame;
         return CF::Generic;
     };
     flatbuffers::FlatBufferBuilder b(512);
@@ -3405,7 +3668,7 @@ void ClientEngine::RunPreDecodeWindow(int required_views) {
         if (now_m >= last_wake_ms_ + interval_ms * (kMidFracs[i] - 0.04) && now_m <= pre_cutoff + 0.3) {
             MaybeSendMidPose();
         }
-        if (i == 1 && hud_.visible()) {
+        if (i == 1 && hud_.IsActive(now_m)) {
             hud_.RefreshIfDue(NowMs(), BuildHudInputs(), presenter_);
         }
     }
@@ -3423,12 +3686,18 @@ void ClientEngine::SendSessionPingsAndFeedback() {
 
     // Send 10 Hz link feedback on Channel::Feedback so PC ABR & Adaptive FEC react within one RTT.
     const double fb_now = NowMs();
+    const double nom_period_ms = 1000.0 / std::max(30.0, double(xr_.refresh_hz()));
+    const float wait_ratio = (xr_.wait_ms() > 0.0 && nom_period_ms > 0.0)
+        ? float(std::clamp(xr_.wait_ms() / nom_period_ms, 0.5, 3.0))
+        : 1.0f;
     feedback_.MaybeSend(fb_now, sock_, peer_, keys_, xr_.refresh_hz(),
                         (uint32_t)last_sent_pose_id_,
                         frames_superseded_.load(), rt_frames_dropped_, fec_repairs_total_.load(),
                         float(presenter_.gpu_decode_ms()),
                         float(ping_min_rtt_ms_.load(std::memory_order_relaxed)),
-                        use_usb_tcp_ ? &usb_tcp_ : nullptr);
+                        use_usb_tcp_ ? &usb_tcp_ : nullptr,
+                        float(presenter_.gpu_draw_ms()),
+                        wait_ratio);
 
     // W3: Send 2 Hz lightweight Ping probe preferably inside the post-frame idle window (within 2.5 ms
     // of a frame completing) so probes measure unloaded path RTT instead of AP burst serialization,
@@ -3952,11 +4221,12 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         }
     }
 
-    if (hud_.visible()) {
-        // Pre-wakeup handles periodic 250 ms rasterization; only fall back here when toggled
-        // or before the first decoded frame enters the pre-wakeup window.
-        if (hud_.last_update_ms() == 0.0) {
-            hud_.RefreshIfDue(NowMs(), BuildHudInputs(), presenter_);
+    const double hud_now_ms = NowMs();
+    if (hud_.IsActive(hud_now_ms)) {
+        // Pre-wakeup handles periodic 250 ms rasterization; fall back here when toggled,
+        // when a timed warning banner starts/expires, or before the first pre-wakeup window.
+        if (hud_.IsDue(hud_now_ms)) {
+            hud_.RefreshIfDue(hud_now_ms, BuildHudInputs(), presenter_);
         }
         presenter_.RecordHudUpload(out_cmd);
     }
@@ -4048,6 +4318,16 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
     const bool use_two_layer = (layout_ == kLayoutFoveated && xr_.supports_focus_layer() &&
                                 presenter_.focus_w() >= 2 && presenter_.focus_h() >= 2 &&
                                 presenter_.focus_region(0)[2] > 0.01f && presenter_.focus_region(0)[3] > 0.01f);
+    if (use_two_layer) {
+        const uint32_t target_fw = std::min((presenter_.focus_w() + 1u) & ~1u, xr_.focus_max_width());
+        const uint32_t target_fh = std::min((presenter_.focus_h() + 1u) & ~1u, xr_.focus_max_height());
+        if (target_fw > xr_.focus_eye_width(0) || target_fh > xr_.focus_eye_height(0)) {
+            presenter_.WaitForPending();
+            presenter_.ClearFocusFramebuffers();
+            xr_.EnsureFocusSwapchainSize(target_fw, target_fh);
+        }
+    }
+    const bool active_two_layer = use_two_layer && xr_.supports_focus_layer();
     for (uint32_t eye = 0; eye < xr_.eye_count(); eye++) {
         uint32_t image_index = 0;
         const double acq_start = NowMs();
@@ -4058,18 +4338,31 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
         }
         out_acquire_ms += NowMs() - acq_start;
         if (eye == 0) eye0_index = image_index;
+        // Dynamic Layer 0 viewport sizing when 2-layer foveation is active and FDM is unavailable:
+        // size Layer 0's active imageRect to ~1.15x the peripheral stream resolution (clamped to
+        // swapchain extent) to avoid oversampling peripheral pixels into a 3840x3552 render target.
+        uint32_t l0_w = xr_.eye_width(eye);
+        uint32_t l0_h = xr_.eye_height(eye);
+        if (active_two_layer && !xr_.has_foveation_fdm() && periph_w_ > 0 && periph_h_ > 0) {
+            constexpr float kPeriphOversample = 1.15f;
+            l0_w = std::min(xr_.eye_width(eye),
+                std::max<uint32_t>(64u, (uint32_t(float(periph_w_) * kPeriphOversample) + 1u) & ~1u));
+            l0_h = std::min(xr_.eye_height(eye),
+                std::max<uint32_t>(64u, (uint32_t(float(periph_h_) * kPeriphOversample) + 1u) & ~1u));
+        }
+        xr_.SetEyeLayerExtent(eye, l0_w, l0_h);
         const double rec_start = NowMs();
         if (!presenter_.RecordEye(cmd, xr_.eye_image(eye, image_index),
                                   xr_.eye_width(eye), xr_.eye_height(eye), eye,
                                   xr_.eye_foveation_image(eye, image_index),
-                                  /*periph_only=*/use_two_layer)) {
+                                  /*periph_only=*/active_two_layer, l0_w, l0_h)) {
             CLOG("RecordEye failed for eye %u; skipping frame", eye);
             presenter_.Cancel();
             xr_.EndFrame(false);
             return false;
         }
         out_rec_eye_ms += NowMs() - rec_start;
-        if (use_two_layer) {
+        if (active_two_layer) {
             uint32_t focus_index = 0;
             const double facq_start = NowMs();
             if (xr_.AcquireFocusEye(eye, focus_index)) {

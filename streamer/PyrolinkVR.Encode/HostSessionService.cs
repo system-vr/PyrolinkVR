@@ -49,7 +49,8 @@ public sealed record HostSessionStatus(
     int FoveatedPeriphHeight = 0,
     int FoveatedFocusWidth = 0,
     int FoveatedFocusHeight = 0,
-    string? ResolvedProfileKey = null);
+    string? ResolvedProfileKey = null,
+    FocusResolutionStatus FocusStatus = default);
 
 public sealed record HostTelemetrySnapshot(
     double Fps,
@@ -85,7 +86,8 @@ public sealed record HostTelemetrySnapshot(
     int FoveatedFocusWidth = 0,
     int FoveatedFocusHeight = 0,
     byte HeadsetBatteryPercent = 255,
-    bool HeadsetBatteryCharging = false);
+    bool HeadsetBatteryCharging = false,
+    FocusResolutionStatus FocusStatus = default);
 
 /// <summary>
 /// Headless host streaming orchestrator shared by both the CLI and the Avalonia GUI.
@@ -895,6 +897,9 @@ public sealed class HostSessionService : IDisposable
                 BringUpStreamer streamer;
                 try
                 {
+                    var ycocgAllowed = !string.Equals(
+                        Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
+                    var useYCoCg = ycocgAllowed && clientDevice?.SupportsYCoCg == true;
                     handshake.SendHostReply(client, codedWidth, codedHeight, layout,
                         (byte)Math.Round(split.FocusSectionX * 100),
                         (byte)Math.Round(split.FocusSectionY * 100),
@@ -904,7 +909,8 @@ public sealed class HostSessionService : IDisposable
                         message => EmitLog($"  {message}"),
                         options.CompositorFilter,
                         options.ClientLumaSharpen,
-                        options.SmoothJitterBuffer);
+                        options.SmoothJitterBuffer,
+                        ycocg: useYCoCg);
 
                     var handedDesktop = preOpenedDesktop;
                     preOpenedDesktop = null;
@@ -914,11 +920,12 @@ public sealed class HostSessionService : IDisposable
                     var usbTcp = handshake.TakeUsbTcpChannel();
                     var clientSupportsSkipFrames = clientDevice?.SupportsSkipFrames == true;
                     EmitLog(usbTcp is not null
-                        ? $"  transport   Direct USB 3 (framed TCP, FEC off, skip-frame {(clientSupportsSkipFrames ? "on" : "off")})"
-                        : $"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}");
+                        ? $"  transport   Direct USB 3 (framed TCP, FEC off, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")})"
+                        : $"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}");
                     streamer = BringUpStreamer.Create(
                         options, client, clientKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
-                        out var note, handedDesktop, videoPayloadSize, clientSupportsSkipFrames, usbTcp);
+                        out var note, handedDesktop, videoPayloadSize, clientSupportsSkipFrames, usbTcp, useYCoCg,
+                        clientDevice?.MaxImageRectWidth ?? 0, clientDevice?.MaxImageRectHeight ?? 0);
                     if (note is not null) EmitLog($"  note        {note}");
                 }
                 catch
@@ -950,7 +957,8 @@ public sealed class HostSessionService : IDisposable
                     streamer.FoveatedPeriphHeight,
                     streamer.FoveatedFocusWidth,
                     streamer.FoveatedFocusHeight,
-                    ResolvedProfileKey: config.ResolvedProfileKey));
+                    ResolvedProfileKey: config.ResolvedProfileKey,
+                    FocusStatus: streamer.LatestFocusStatus));
 
                 EmitLog($"  streaming {streamer.CodedWidth}x{streamer.CodedHeight} at {rateHz} Hz, cap {options.BitrateMbps} Mbps" +
                     (options.FramesPerSecond > 0 ? "" : " (rate follows the headset once a pose arrives)"));
@@ -1235,19 +1243,25 @@ public sealed class HostSessionService : IDisposable
                 }
                 else
                 {
+                    var ycocgAllowed = !string.Equals(
+                        Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
+                    var resumedYCoCg = ycocgAllowed && nextDev?.SupportsYCoCg == true;
                     handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
                         fxPct, fyPct, ppPct, fmPct, options.Chroma444,
                         message => EmitLog($"  {message}"),
-                        options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer);
+                        options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer,
+                        ycocg: resumedYCoCg);
                     var resumedPayloadSize = handshake.LastClientSupportsMaxPayload
                         ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
                     var resumedSkipFrames = nextDev?.SupportsSkipFrames == true;
-                    streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey, resumedPayloadSize, resumedSkipFrames);
+                    streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
+                        resumedPayloadSize, resumedSkipFrames, resumedYCoCg,
+                        nextDev?.MaxImageRectWidth ?? 0, nextDev?.MaxImageRectHeight ?? 0);
                     activeClientKey = nextKey;
                     lastPeerSwitchTick = Stopwatch.GetTimestamp();
                     loggedNoPoseHint = false;
-                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B, skip-frame {(resumedSkipFrames ? "on" : "off")})");
+                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B, skip-frame {(resumedSkipFrames ? "on" : "off")}, color {(resumedYCoCg ? "YCoCg" : "BT.709")})");
                 }
             }
 
@@ -1516,7 +1530,8 @@ public sealed class HostSessionService : IDisposable
                     streamer.FoveatedPeriphWidth, streamer.FoveatedPeriphHeight,
                     streamer.FoveatedFocusWidth, streamer.FoveatedFocusHeight,
                     batSnap?.HeadsetPercent ?? (byte)255,
-                    batSnap?.HeadsetCharging ?? false));
+                    batSnap?.HeadsetCharging ?? false,
+                    streamer.LatestFocusStatus));
 
                 lastReport = now;
                 lastFrames = frames;

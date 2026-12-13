@@ -533,11 +533,48 @@ void test_circular_phase_and_slack_unwrap() {
     smooth_jitter.OnNewFrame(10.0, kPeriodMs, 1.0);
     CHECK(smooth_jitter.target_extra_depth == 1);
     CHECK(smooth_jitter.ConsumeJustEnabled());
-    for (int i = 0; i < 2500; ++i) {
-        smooth_jitter.OnNewFrame(2.5, kPeriodMs, 5.0);
+    for (int i = 0; i < 700; ++i) {
+        // Isolated mild Wi-Fi micro-gap every 150 frames must leaky-decay instead of trapping Smooth mode.
+        const double gap = (i == 150 || i == 300) ? 7.5 : 2.5;
+        smooth_jitter.OnNewFrame(gap, kPeriodMs, 5.0);
     }
     CHECK(smooth_jitter.target_extra_depth == 0);
     CHECK(smooth_jitter.ConsumeJustDisabled());
+    // Smooth-mode post-release cooldown ignores transition misses AND freezes jitter_score
+    // so negative-lead transition frames never snap buf=0 back to buf=1 once cooldown expires.
+    smooth_jitter.OnBurstRepeat(kPeriodMs);
+    smooth_jitter.OnBurstRepeat(kPeriodMs);
+    for (int i = 0; i < 6; ++i) {
+        smooth_jitter.OnNewFrame(2.0, kPeriodMs, -2.5);
+    }
+    for (int i = 0; i < 230; ++i) {
+        smooth_jitter.OnNewFrame(1.5, kPeriodMs, 4.0);
+    }
+    CHECK(smooth_jitter.target_extra_depth == 0);
+
+    //    (a2) Warmup frames ignore cold-start stalls so connect/resize never latches buf=1.
+    AdaptiveJitterController warmup_jitter;
+    warmup_jitter.SetWarmupFrames(20);
+    for (int i = 0; i < 20; ++i) {
+        warmup_jitter.OnNewFrame(11.0, kPeriodMs, -2.0);
+        warmup_jitter.OnBurstRepeat(kPeriodMs);
+        CHECK(warmup_jitter.target_extra_depth == 0);
+    }
+
+    //    (a3) Repeat-free probe release drops buf=1 -> buf=0 after ~15 s even with frequent
+    //         non-repeating Wi-Fi packet gaps that keep clean_frames near zero.
+    AdaptiveJitterController smooth_probe;
+    smooth_probe.OnNewFrame(10.0, kPeriodMs, 1.0);
+    smooth_probe.OnNewFrame(10.0, kPeriodMs, 1.0);
+    CHECK(smooth_probe.target_extra_depth == 1);
+    CHECK(smooth_probe.ConsumeJustEnabled());
+    for (int i = 0; i < 1250; ++i) {
+        const double gap = (i % 5 == 0) ? 9.5 : 2.5;
+        smooth_probe.OnNewFrame(gap, kPeriodMs, 3.0);
+    }
+    CHECK(smooth_probe.target_extra_depth == 0);
+    CHECK(smooth_probe.ConsumeJustDisabled());
+    CHECK(smooth_probe.last_release_was_probe);
 
     //    (b) Ultra-Low Latency mode (smooth_mode=false) ignores benign packet gaps and grace_wait
     //        catches, steps 0->1 only on sustained repeat bursts (>= 4), and releases after ~12 s
@@ -1154,6 +1191,61 @@ void test_valve_hand_skeleton_reference() {
     ++g_passed;
 }
 
+void test_version_normalization_and_ver1_handshake() {
+    CHECK(NormalizeVersionString("0.106") == "0.106");
+    CHECK(NormalizeVersionString("v0.106") == "0.106");
+    CHECK(NormalizeVersionString("V0.106") == "0.106");
+    CHECK(NormalizeVersionString("  0.106+abc123 \r\n") == "0.106");
+    CHECK(NormalizeVersionString("v0.107+dirty") == "0.107");
+    CHECK(NormalizeVersionString("0.106") != NormalizeVersionString("0.107"));
+    CHECK(NormalizeVersionString("   ").empty());
+
+    // Verify HostReply with optional 'VER1' trailer round-trips cleanly.
+    uint8_t pk[kKeySize]{};
+    for (int i = 0; i < kKeySize; ++i) pk[i] = static_cast<uint8_t>(i + 1);
+    std::vector<uint8_t> reply(kHandshakeSize + kHandshakeFoveatedExtra, 0);
+    WriteHandshake(reply.data(), kRoleHostReply, pk, 2880, 1440, kLayoutFoveated);
+    reply[kHandshakeSize + 0] = 35;
+    reply[kHandshakeSize + 1] = 35;
+    reply[kHandshakeSize + 2] = 30;
+    reply[kHandshakeSize + 3] = 100;
+    reply[kHandshakeSize + 4] = 0x5Du;
+    // Append 'VER1' + len(5) + "0.107"
+    const size_t base = reply.size();
+    reply.resize(base + 5 + 5);
+    reply[base + 0] = 'V';
+    reply[base + 1] = 'E';
+    reply[base + 2] = 'R';
+    reply[base + 3] = '1';
+    reply[base + 4] = 5;
+    std::memcpy(reply.data() + base + 5, "0.107", 5);
+
+    uint8_t role = 0, layout = 0, fx = 0, fy = 0, pp = 0, fm = 0, flags = 0;
+    uint8_t out_pk[kKeySize]{};
+    int w = 0, h = 0;
+    bool c444 = false;
+    std::string streamer_ver;
+    CHECK(ReadHandshake(reply.data(), reply.size(), role, out_pk, w, h, layout,
+                        &fx, &fy, &pp, &fm, &c444, &flags, &streamer_ver));
+    CHECK(role == kRoleHostReply);
+    CHECK(w == 2880 && h == 1440 && layout == kLayoutFoveated);
+    CHECK(fx == 35 && fy == 35 && pp == 30 && fm == 100 && c444);
+    CHECK(streamer_ver == "0.107");
+
+    // Legacy HostReply without 'VER1' trailer still parses cleanly with empty version.
+    CHECK(ReadHandshake(reply.data(), base, role, out_pk, w, h, layout,
+                        &fx, &fy, &pp, &fm, &c444, &flags, &streamer_ver));
+    CHECK(streamer_ver.empty());
+
+    // ClientHello with DEV1 advertises kClientCapHostVersion.
+    HandshakeDeviceProfile dev{};
+    std::vector<uint8_t> hello(kHandshakeSize + kHandshakeDeviceExtra, 0);
+    WriteHandshakeWithDevice(hello.data(), pk, 90, 2000, dev);
+    CHECK((hello[kHandshakeSize + 6] & kClientCapHostVersion) != 0);
+
+    ++g_passed;
+}
+
 int main() {
     test_device_traits();
     test_controller_selection_isolates_headsets();
@@ -1172,6 +1264,7 @@ int main() {
     test_gaze_sanitization_and_steam_frame_traits();
     test_linux_settings_atomic_roundtrip();
     test_valve_hand_skeleton_reference();
+    test_version_normalization_and_ver1_handshake();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

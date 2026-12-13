@@ -1,5 +1,5 @@
 diff --git a/pyrowave.h b/pyrowave.h
-index 7645949..341ae20 100644
+index 978788b..91bd1ee 100644
 --- a/pyrowave.h
 +++ b/pyrowave.h
 @@ -544,6 +544,13 @@ pyrowave_encoder_encode_gpu_scaled_synchronous(pyrowave_encoder encoder,
@@ -17,7 +17,7 @@ index 7645949..341ae20 100644
  PYROWAVE_PUBLIC_API pyrowave_result
  pyrowave_encoder_encode_cpu_synchronous(pyrowave_encoder encoder, const pyrowave_cpu_buffer *buffers,
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
-index 08f54aa..7b6c943 100644
+index 118035e..ac43254 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
 @@ -1028,26 +1028,40 @@ struct CachedViewBuffersEntry
@@ -797,7 +797,7 @@ index 08f54aa..7b6c943 100644
  	encoder->encoder.compute_block_active_words(bands, words, word_count, mapped_metadata);
  	return PYROWAVE_SUCCESS;
  }
-@@ -1850,7 +2314,7 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+@@ -1858,7 +2322,7 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
  	sinfo.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
  	sinfo.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
  	sinfo.crop_rect = &crop;
@@ -806,7 +806,7 @@ index 08f54aa..7b6c943 100644
  	sinfo.input = &dummy_img->get_view();
  	for (int i = 0; i < 3; i++)
  		sinfo.output_planes[i] = &encoder->scaler_planes[i]->get_view();
-@@ -1858,6 +2322,58 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+@@ -1866,6 +2330,58 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
  	encoder->scaler.set_ycbcr_chroma_midpoint(0.5f);
  	encoder->scaler.rescale(*cmd, sinfo);
  
@@ -866,10 +866,10 @@ index 08f54aa..7b6c943 100644
  	{
  		cmd->image_barrier(*encoder->scaler_planes[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
 diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
-index e86b869..8d584a3 100644
+index ba52169..2c5b25e 100644
 --- a/pyrowave_decoder.cpp
 +++ b/pyrowave_decoder.cpp
-@@ -1317,7 +1317,7 @@ bool Decoder::Impl::allocate_band_packed_image()
+@@ -1461,7 +1461,7 @@ bool Decoder::Impl::allocate_band_packed_image()
  	band_packed_img = device->create_image(info);
  	if (!band_packed_img)
  		return false;
@@ -879,7 +879,7 @@ index e86b869..8d584a3 100644
  	{
  		for (int component = 0; component < NumComponents; component++)
 diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
-index a121c14..1034ce0 100644
+index 6308f6d..c922283 100644
 --- a/pyrowave_encoder.cpp
 +++ b/pyrowave_encoder.cpp
 @@ -77,6 +77,51 @@ struct RDOperation
@@ -951,7 +951,7 @@ index a121c14..1034ce0 100644
  
  	float get_noise_power_normalized_quant_resolution(int level, int component, int band) const;
  	float get_wavelet_band_resolution_ratio(int level, int component, int band) const;
-@@ -264,10 +315,8 @@ void Encoder::Impl::init_block_meta()
+@@ -290,10 +341,8 @@ void Encoder::Impl::init_block_meta()
  	device->set_name(*bucket_buffer, "bucket-buffer");
  }
  
@@ -963,7 +963,7 @@ index a121c14..1034ce0 100644
  	cmd.set_program(shaders.block_packing);
  	cmd.set_storage_buffer(0, 0, *buffers.bitstream.buffer, buffers.bitstream.offset, buffers.bitstream.size);
  	cmd.set_storage_buffer(0, 1, *buffers.meta.buffer, buffers.meta.offset, buffers.meta.size);
-@@ -329,6 +378,16 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+@@ -355,6 +404,16 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
  		}
  	}
  
@@ -980,7 +980,7 @@ index a121c14..1034ce0 100644
  	auto end_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
  	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
  	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
-@@ -340,12 +399,8 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
+@@ -366,12 +425,8 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
  	return true;
  }
  
@@ -994,7 +994,7 @@ index a121c14..1034ce0 100644
  	if (target_payload_size >= sizeof(BitstreamSequenceHeader))
  		target_payload_size -= sizeof(BitstreamSequenceHeader);
  
-@@ -394,6 +449,17 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+@@ -420,6 +475,17 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
  	cmd.set_storage_buffer(0, 0, *bucket_buffer);
  	cmd.set_storage_buffer(0, 1, *quant_buffer);
  	cmd.dispatch(NumRDOBuckets * BlockSpaceSubdivision, 1, 1);
@@ -1012,7 +1012,7 @@ index a121c14..1034ce0 100644
  
  	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
  	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-@@ -401,14 +467,11 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+@@ -427,14 +493,11 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
  
  	auto end_resolve = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
  	device->register_time_interval("GPU", std::move(start_resolve), std::move(end_resolve), "Resolve");
@@ -1028,7 +1028,7 @@ index a121c14..1034ce0 100644
  	cmd.set_program(shaders.analyze_rate_control);
  
  	if (device->supports_subgroup_size_log2(true, 4, 6))
-@@ -465,11 +528,29 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+@@ -491,11 +554,29 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
  		}
  	}
  
@@ -1060,7 +1060,7 @@ index a121c14..1034ce0 100644
  
  	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
  	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-@@ -480,10 +561,8 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
+@@ -506,10 +587,8 @@ bool Encoder::Impl::analyze_rdo(CommandBuffer &cmd)
  	return true;
  }
  
@@ -1072,7 +1072,7 @@ index a121c14..1034ce0 100644
  	cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
  
  	cmd.set_specialization_constant_mask(0);
-@@ -604,6 +683,16 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -659,6 +738,16 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  		}
  	}
  
@@ -1089,7 +1089,7 @@ index a121c14..1034ce0 100644
  	cmd.end_region();
  	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
  	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-@@ -613,7 +702,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -668,7 +757,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  	return true;
  }
  
@@ -1098,7 +1098,7 @@ index a121c14..1034ce0 100644
  {
  	struct Push
  	{
-@@ -622,102 +711,106 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
+@@ -677,102 +766,106 @@ bool Encoder::Impl::dwt(CommandBuffer &cmd, const ViewBuffers &views)
  		uvec2 aligned_resolution;
  	} push = {};
  
@@ -1271,7 +1271,7 @@ index a121c14..1034ce0 100644
  	return true;
  }
  
-@@ -1389,6 +1482,132 @@ bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const Bitstre
+@@ -1444,6 +1537,132 @@ bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const Bitstre
  	return impl->encode(cmd, views, buffers);
  }
  

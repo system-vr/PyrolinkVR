@@ -79,6 +79,14 @@ if [ ! -f "$granite/third_party/khronos/vulkan-headers/CMakeLists.txt" ]; then
         "$granite/third_party/khronos/vulkan-headers"
 fi
 
+granite_patch="$repo/codec/granite-ycocg.patch"
+if [ -f "$granite_patch" ] && [ -f "$granite/video/scaler.hpp" ] && ! grep -q 'set_ycocg' "$granite/video/scaler.hpp"; then
+    log 'applying granite-ycocg.patch'
+    git -C "$granite" init -q
+    git -C "$granite" apply --unsafe-paths --whitespace=nowarn "$granite_patch" \
+        || die "failed to apply $granite_patch"
+fi
+
 # 3. Staged build tree: the vendored source is read-only, so build from a copy with Granite
 #    placed where CMakeLists.txt expects it. Refreshing the copy keeps vendor/ authoritative.
 log 'staging the build tree'

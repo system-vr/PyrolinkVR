@@ -33,6 +33,13 @@ public struct Settings : IFlatbufferObject
   public int AudioSampleRate { get { int o = __p.__offset(26); return o != 0 ? __p.bb.GetInt(o + __p.bb_pos) : (int)48000; } }
   public int AudioChannels { get { int o = __p.__offset(28); return o != 0 ? __p.bb.GetInt(o + __p.bb_pos) : (int)2; } }
   public int OpusBitrateKbps { get { int o = __p.__offset(30); return o != 0 ? __p.bb.GetInt(o + __p.bb_pos) : (int)128; } }
+  public string StreamerVersion { get { int o = __p.__offset(32); return o != 0 ? __p.__string(o + __p.bb_pos) : null; } }
+#if ENABLE_SPAN_T
+  public Span<byte> GetStreamerVersionBytes() { return __p.__vector_as_span<byte>(32, 1); }
+#else
+  public ArraySegment<byte>? GetStreamerVersionBytes() { return __p.__vector_as_arraysegment(32); }
+#endif
+  public byte[] GetStreamerVersionArray() { return __p.__vector_as_array<byte>(32); }
 
   public static Offset<PyrolinkVR.Protocol.Settings> CreateSettings(FlatBufferBuilder builder,
       PyrolinkVR.Protocol.Codec codec = PyrolinkVR.Protocol.Codec.Pyrowave,
@@ -48,8 +55,10 @@ public struct Settings : IFlatbufferObject
       float fovea_center_y = 0.5f,
       int audio_sample_rate = 48000,
       int audio_channels = 2,
-      int opus_bitrate_kbps = 128) {
-    builder.StartTable(14);
+      int opus_bitrate_kbps = 128,
+      StringOffset streamer_versionOffset = default(StringOffset)) {
+    builder.StartTable(15);
+    Settings.AddStreamerVersion(builder, streamer_versionOffset);
     Settings.AddOpusBitrateKbps(builder, opus_bitrate_kbps);
     Settings.AddAudioChannels(builder, audio_channels);
     Settings.AddAudioSampleRate(builder, audio_sample_rate);
@@ -67,7 +76,7 @@ public struct Settings : IFlatbufferObject
     return Settings.EndSettings(builder);
   }
 
-  public static void StartSettings(FlatBufferBuilder builder) { builder.StartTable(14); }
+  public static void StartSettings(FlatBufferBuilder builder) { builder.StartTable(15); }
   public static void AddCodec(FlatBufferBuilder builder, PyrolinkVR.Protocol.Codec codec) { builder.AddByte(0, (byte)codec, 0); }
   public static void AddCanvasW(FlatBufferBuilder builder, int canvasW) { builder.AddInt(1, canvasW, 0); }
   public static void AddCanvasH(FlatBufferBuilder builder, int canvasH) { builder.AddInt(2, canvasH, 0); }
@@ -82,6 +91,7 @@ public struct Settings : IFlatbufferObject
   public static void AddAudioSampleRate(FlatBufferBuilder builder, int audioSampleRate) { builder.AddInt(11, audioSampleRate, 48000); }
   public static void AddAudioChannels(FlatBufferBuilder builder, int audioChannels) { builder.AddInt(12, audioChannels, 2); }
   public static void AddOpusBitrateKbps(FlatBufferBuilder builder, int opusBitrateKbps) { builder.AddInt(13, opusBitrateKbps, 128); }
+  public static void AddStreamerVersion(FlatBufferBuilder builder, StringOffset streamerVersionOffset) { builder.AddOffset(14, streamerVersionOffset.Value, 0); }
   public static Offset<PyrolinkVR.Protocol.Settings> EndSettings(FlatBufferBuilder builder) {
     int o = builder.EndTable();
     return new Offset<PyrolinkVR.Protocol.Settings>(o);
@@ -108,6 +118,7 @@ static public class SettingsVerify
       && verifier.VerifyField(tablePos, 26 /*AudioSampleRate*/, 4 /*int*/, 4, false)
       && verifier.VerifyField(tablePos, 28 /*AudioChannels*/, 4 /*int*/, 4, false)
       && verifier.VerifyField(tablePos, 30 /*OpusBitrateKbps*/, 4 /*int*/, 4, false)
+      && verifier.VerifyString(tablePos, 32 /*StreamerVersion*/, false)
       && verifier.VerifyTableEnd(tablePos);
   }
 }

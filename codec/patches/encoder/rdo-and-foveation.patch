@@ -1,20 +1,21 @@
 diff --git a/pyrowave-shared.def b/pyrowave-shared.def
-index 6acb211..6ae8c1b 100644
+index 307aa73..4478541 100644
 --- a/pyrowave-shared.def
 +++ b/pyrowave-shared.def
-@@ -48,4 +48,7 @@ EXPORTS
- 	pyrowave_decoder_decode_cpu_buffer_synchronous
+@@ -49,4 +49,8 @@ EXPORTS
  	pyrowave_decoder_destroy
  	pyrowave_decoder_set_wavelet_profile
+ 	pyrowave_decoder_set_opaque_core_uv
 +	pyrowave_encoder_set_spatial_roi
 +	pyrowave_encoder_warmup
 +	pyrowave_encoder_set_efficiency_tuning
++	pyrowave_encoder_set_ycocg
  
 diff --git a/pyrowave.h b/pyrowave.h
-index dd2619b..7645949 100644
+index 77ef7f0..978788b 100644
 --- a/pyrowave.h
 +++ b/pyrowave.h
-@@ -584,6 +584,46 @@ PYROWAVE_PUBLIC_API pyrowave_result
+@@ -584,6 +584,51 @@ PYROWAVE_PUBLIC_API pyrowave_result
  pyrowave_encoder_compute_block_active_words(pyrowave_encoder encoder,
  		int bands, uint32_t *words, size_t word_count);
  
@@ -58,14 +59,19 @@ index dd2619b..7645949 100644
 +PYROWAVE_PUBLIC_API void
 +pyrowave_encoder_set_efficiency_tuning(pyrowave_encoder encoder, const pyrowave_efficiency_tuning *tuning);
 +
++// Enables or disables full-range YCoCg color conversion on the encoder's GPU scaler
++// (false = BT.709 YCbCr default; true = YCoCg for negotiated clients).
++PYROWAVE_PUBLIC_API void
++pyrowave_encoder_set_ycocg(pyrowave_encoder encoder, bool enable);
++
  // Implementation ensures GPU is idle before destroying objects.
  PYROWAVE_PUBLIC_API void
  pyrowave_encoder_destroy(pyrowave_encoder encoder);
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
-index 667118c..08f54aa 100644
+index e69de7a..118035e 100644
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
-@@ -1755,6 +1755,141 @@ pyrowave_encoder_packetize(pyrowave_encoder encoder, pyrowave_packet *packets, s
+@@ -1755,6 +1755,149 @@ pyrowave_encoder_packetize(pyrowave_encoder encoder, pyrowave_packet *packets, s
  			encoder, packets, packet_boundary, 0, out_packets, bitstream, size);
  }
  
@@ -99,6 +105,14 @@ index 667118c..08f54aa 100644
 +		cfg.periph_chroma_outer_scale = tuning->periph_chroma_outer_scale > 0.0f ? tuning->periph_chroma_outer_scale : 1.0f;
 +	}
 +	encoder->encoder.set_efficiency_tuning(cfg);
++}
++
++void pyrowave_encoder_set_ycocg(pyrowave_encoder encoder, bool enable)
++{
++	if (!encoder)
++		return;
++	encoder->scaler.set_ycocg(enable);
++	encoder->scaler_stage2.set_ycocg(enable);
 +}
 +
 +pyrowave_result
@@ -233,7 +247,7 @@ index 5b0e79d..7547acc 100644
  	});
  
 diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
-index fcaeb32..a121c14 100644
+index fcaeb32..6308f6d 100644
 --- a/pyrowave_encoder.cpp
 +++ b/pyrowave_encoder.cpp
 @@ -36,6 +36,12 @@ struct QuantizerPushData
@@ -281,14 +295,40 @@ index fcaeb32..a121c14 100644
  
  	float cpd = std::sqrt(horiz_midpoint * horiz_midpoint + vert_midpoint * vert_midpoint) *
  	                  cpd_nyquist * std::exp2(-float(level));
-@@ -130,12 +144,16 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
+@@ -130,12 +144,42 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
  
  	float csf = 2.6f * (0.0192f + 0.114f * cpd) * std::exp(-std::pow(0.114f * cpd, 1.1f));
  
 +	if (height >= 480 && level >= 3)
 +		csf *= 6.0f;
 +
-+	static const float chroma_csf_420 = [] { const char *v = getenv("PYROWAVE_CHROMA_CSF"); return v ? float(atof(v)) : 1.6f; }();
++	// Oblique-effect attenuation on finest-level diagonal (HH, band == 3) sub-band:
++	// human vision is less sensitive to diagonal high-frequency noise than H/V edges.
++	static const float hh_l0_csf = [] {
++		if (const char *v = getenv("PYROWAVE_HH_CSF"))
++		{
++			char *end = nullptr;
++			float parsed = strtof(v, &end);
++			if (end != v && std::isfinite(parsed) && parsed >= 0.2f && parsed <= 1.5f)
++				return parsed;
++		}
++		return 0.80f;
++	}();
++	if (height >= 480 && level == 0 && band == 3)
++		csf *= hh_l0_csf;
++
++	// Default 4:2:0 chroma RDO weight: balanced between upstream 0.6f and previous 1.6f
++	// so chroma stays clean without starving luma detail inside the per-view byte cap.
++	static const float chroma_csf_420 = [] {
++		if (const char *v = getenv("PYROWAVE_CHROMA_CSF"))
++		{
++			char *end = nullptr;
++			float parsed = strtof(v, &end);
++			if (end != v && std::isfinite(parsed) && parsed >= 0.1f && parsed <= 4.0f)
++				return parsed;
++		}
++		return 0.95f;
++	}();
  	// Heavily discount chroma quality.
  	if (component != 0 && level != DecompositionLevels - 1)
  	{
@@ -299,7 +339,7 @@ index fcaeb32..a121c14 100644
  	}
  
  	// Due to filtering, distortion in lower bands will result in more noise power.
-@@ -202,6 +220,21 @@ void Encoder::Impl::init_block_meta()
+@@ -202,6 +246,21 @@ void Encoder::Impl::init_block_meta()
  {
  	WaveletBuffers::init_block_meta();
  
@@ -321,7 +361,7 @@ index fcaeb32..a121c14 100644
  	BufferCreateInfo info;
  	info.domain = BufferDomain::Device;
  	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-@@ -345,10 +378,18 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+@@ -345,10 +404,18 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
  	{
  		uint32_t target_payload_size;
  		uint32_t num_blocks_per_subdivision;
@@ -340,7 +380,7 @@ index fcaeb32..a121c14 100644
  	cmd.push_constants(&push, 0, sizeof(push));
  	cmd.set_storage_buffer(0, 0, *bucket_buffer);
  	cmd.set_storage_buffer(0, 1, *quant_buffer);
-@@ -443,7 +484,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -443,7 +510,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  {
  	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
  	cmd.begin_region("DWT quantize");
@@ -349,7 +389,7 @@ index fcaeb32..a121c14 100644
  
  	cmd.set_specialization_constant_mask(0);
  	if (device->supports_subgroup_size_log2(true, 3, 7))
-@@ -473,8 +514,6 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -473,8 +540,6 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  
  			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
  			{
@@ -358,7 +398,7 @@ index fcaeb32..a121c14 100644
  				push.resolution.x = wavelet_img_high_res->get_width(level);
  				push.resolution.y = wavelet_img_high_res->get_height(level);
  				push.resolution_8x8_blocks.x = (push.resolution.x + 7) / 8;
-@@ -482,9 +521,11 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -482,9 +547,32 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  				push.inv_resolution.x = 1.0f / float(push.resolution.x);
  				push.inv_resolution.y = 1.0f / float(push.resolution.y);
  				push.input_layer = float(band);
@@ -370,10 +410,31 @@ index fcaeb32..a121c14 100644
 +					: 1.0f / decode_quant(encode_quant(1.0f / quant_scale));
 +				push.rdo_distortion_scale = rdo_distortion_scale_table[level][component][band];
 +				push.rdo_skip_weight = rdo_skip_weight_table[level][component][band];
++
++				// Relax the 6.0x coarse-band (level >= 3) CSF boost on Focus views (default 3.5x,
++				// overridable via PYROWAVE_FOCUS_COARSE_CSF in [1.0, 8.0]) so Focus views stop
++				// over-polishing coarse LSBs and keep bit budget on finest-level LH/HL text & edges.
++				static const float focus_coarse_csf = [] {
++					if (const char *v = getenv("PYROWAVE_FOCUS_COARSE_CSF"))
++					{
++						char *end = nullptr;
++						float parsed = strtof(v, &end);
++						if (end != v && std::isfinite(parsed) && parsed >= 1.0f && parsed <= 8.0f)
++							return parsed;
++					}
++					return 3.5f;
++				}();
++				if (height >= 480 && level >= 3 && spatial_roi.mode == 1)
++				{
++					const float coarse_ratio = focus_coarse_csf / 6.0f;
++					const float coarse_power = coarse_ratio * coarse_ratio;
++					push.rdo_distortion_scale *= coarse_power;
++					push.rdo_skip_weight *= coarse_power;
++				}
  
  				int blocks_x = (push.resolution.x + 31) / 32;
  				int blocks_y = (push.resolution.y + 31) / 32;
-@@ -492,6 +533,63 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -492,6 +580,71 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  				push.block_offset = block_meta[component][level][band].block_offset_8x8;
  				push.block_stride = block_meta[component][level][band].block_stride_8x8;
  
@@ -402,7 +463,9 @@ index fcaeb32..a121c14 100644
 +					}
 +					else if (level == 0)
 +					{
-+						push.deadzone_bias = (band == 3 ? dz_base * 1.35f : dz_base);
++						// Oblique-effect dead-zone boost on finest-level diagonal (HH), clamped < 0.48
++						// so mid-amplitude diagonal edges are never over-zeroed.
++						push.deadzone_bias = (band == 3 ? std::min(dz_base * 1.35f, 0.48f) : dz_base);
 +					}
 +					else
 +					{
@@ -413,9 +476,15 @@ index fcaeb32..a121c14 100644
 +				{
 +					push.deadzone_bias = 0.0f;
 +				}
++				static const bool adaptive_dz_enabled = [] {
++					const char *v = getenv("PYROWAVE_ADAPTIVE_DZ");
++					return !(v && v[0] == '0');
++				}();
 +				push.mask_flags = (apply_roi && spatial_roi.mode == 2 && efficiency_tuning.periph_hf_outer_scale < 0.99f)
 +					? 3
 +					: 0;
++				if (adaptive_dz_enabled && component == 0 && level == 0 && band >= 1 && push.deadzone_bias > 0.0f)
++					push.mask_flags |= 4;
 +				push.roi_rect = apply_roi
 +					? vec4(spatial_roi.rect[0], spatial_roi.rect[1], spatial_roi.rect[2], spatial_roi.rect[3])
 +					: vec4(0.0f);
@@ -437,7 +506,7 @@ index fcaeb32..a121c14 100644
  				cmd.push_constants(&push, 0, sizeof(push));
  
  				cmd.set_texture(0, 0, *component_layer_views[component][level], *border_sampler);
-@@ -1339,6 +1437,21 @@ void Encoder::compute_block_active_words(int bands, uint32_t *words, size_t word
+@@ -1339,6 +1492,21 @@ void Encoder::compute_block_active_words(int bands, uint32_t *words, size_t word
  	impl->compute_block_active_words(bands, words, word_count, mapped_meta);
  }
  
@@ -534,7 +603,7 @@ index 0b8f8e2..9e86b65 100644
              atomicMax(quant_data.data[block_offset], op.quant);
  
 diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
-index 3d1f855..7bb489c 100644
+index 3d1f855..1b9ddbe 100644
 --- a/shaders/wavelet_quant.comp
 +++ b/shaders/wavelet_quant.comp
 @@ -12,6 +12,10 @@
@@ -662,35 +731,50 @@ index 3d1f855..7bb489c 100644
      result.block4x2_shifted = block4x2_max;
  
      result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
-@@ -170,8 +227,22 @@ float square(float v)
+@@ -170,9 +227,36 @@ float square(float v)
      return v * v;
  }
  
 -void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
 +void encode_payload(ivec2 block_index_8x8, mat2x4 texels, float roi_scale)
  {
+-    precise float max_subblock_texel = max(max4(abs(texels[0])), max4(abs(texels[1])));
++    vec4 abs0 = abs(texels[0]);
++    vec4 abs1 = abs(texels[1]);
 +    if (registers.deadzone_bias > 0.0)
 +    {
++        float base_dz = registers.deadzone_bias;
++        // Bit 2: energy-adaptive contrast masking on Level-0 luma HF subbands.
++        // High-variance noisy textures boost dead-zone up to +25% (clamped <= 0.48) to prune
++        // imperceptible LSB-0 noise + sign bits; clean/smooth blocks keep base dead-zone intact.
++        if ((registers.mask_flags & 4) != 0)
++        {
++            float lane_abs_sum = dot(abs0, vec4(1.0)) + dot(abs1, vec4(1.0));
++            float local_mean_abs = subgroupClusteredAdd(lane_abs_sum, 8) * (1.0 / 64.0);
++            float norm_energy = clamp((local_mean_abs - 1.5) * 0.125, 0.0, 1.0);
++            base_dz = min(base_dz * mix(1.0, 1.25, norm_energy), 0.48);
++        }
 +        // Frame-invariant spatial hash of 8x8 block coordinates (breaks coherent block-edge chatter).
 +        uint h = uint(block_index_8x8.x) * 747796405u + uint(block_index_8x8.y) * 2891336453u + registers.block_offset;
 +        h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-+        float dither = (float((h >> 22u) ^ h) * (1.0 / 4294967296.0) - 0.5) * (0.28 * registers.deadzone_bias);
-+        float dz = max(0.0, registers.deadzone_bias + dither);
++        float dither = (float((h >> 22u) ^ h) * (1.0 / 4294967296.0) - 0.5) * (0.28 * base_dz);
++        float dz = max(0.0, base_dz + dither);
 +        // Continuous soft-threshold shrinkage eliminates the discontinuous 0 <-> (1+bias) cliff
 +        // that causes temporal shimmer when peripheral coefficients hover near the dead-zone.
-+        vec4 a0 = abs(texels[0]);
-+        vec4 a1 = abs(texels[1]);
-+        texels[0] = sign(texels[0]) * max(a0 - vec4(dz), vec4(0.0));
-+        texels[1] = sign(texels[1]) * max(a1 - vec4(dz), vec4(0.0));
++        abs0 = max(abs0 - vec4(dz), vec4(0.0));
++        abs1 = max(abs1 - vec4(dz), vec4(0.0));
++        texels[0] = sign(texels[0]) * abs0;
++        texels[1] = sign(texels[1]) * abs1;
 +    }
-     precise float max_subblock_texel = max(max4(abs(texels[0])), max4(abs(texels[1])));
++    precise float max_subblock_texel = max(max4(abs0), max4(abs1));
      precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
      float quant_scale;
-@@ -204,8 +275,10 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+     uint quant_code;
+@@ -204,8 +288,10 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
      }
  
      int msb = findMSB(max_absolute_value);
-+    mat2x4 abs_texels = mat2x4(abs(texels[0]), abs(texels[1]));
++    mat2x4 abs_texels = mat2x4(abs0 * quant_scale, abs1 * quant_scale);
  
 -    QuantResult result = compute_quant_stats(texels, 0, msb, block4x2_max, inv_quant_squared);
 +    mat2x4 q0_iv;
@@ -698,7 +782,7 @@ index 3d1f855..7bb489c 100644
      int scan = scan_clustered8(result.encode_cost_early);
  
      uint global_offset = 0;
-@@ -238,10 +311,23 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+@@ -238,10 +324,23 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
              uint16_t(result.encode_cost_late_bits));
      }
  
@@ -724,7 +808,7 @@ index 3d1f855..7bb489c 100644
  
          if ((gl_SubgroupInvocationID & 7u) == 0)
          {
-@@ -254,7 +340,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+@@ -254,7 +353,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
      // Distortion of dropping the plane outright: rdo_skip_weight scales it by the same band weight
      // the kept-plane errors above use (docs/ENCODER-CSF.md).
      float square_error = subgroupClusteredAdd((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, 8) *
@@ -733,7 +817,7 @@ index 3d1f855..7bb489c 100644
      if ((gl_SubgroupInvocationID & 7u) == 0)
          block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
  
-@@ -315,5 +401,11 @@ void main()
+@@ -315,5 +414,11 @@ void main()
      precise vec4 scaled_texels1 = texels1 * registers.quant_resolution;
      bool in_bounds = all(lessThan(block_index, registers.resolution_8x8_blocks));
      if (in_bounds)

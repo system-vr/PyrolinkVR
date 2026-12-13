@@ -284,6 +284,13 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeLastError(JNIEnv* env, jobject) {
     return env->NewStringUTF(s.last_error.c_str());
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeGetVersionMismatchWarning(JNIEnv* env, jobject) {
+    if (!g_engine) return env->NewStringUTF("");
+    const std::string warn = g_engine->GetVersionMismatchWarning();
+    return env->NewStringUTF(warn.c_str());
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeUploadLogToHost(
     JNIEnv* env, jobject, jstring j_host_ip, jint port, jstring j_log_path) {

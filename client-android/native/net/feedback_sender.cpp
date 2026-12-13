@@ -207,7 +207,8 @@ float FeedbackSender::AdjustPhaseErrorForTailSafety(float raw_mean_err, double w
 void FeedbackSender::EncodePayload(uint8_t out[kPayloadSize], uint32_t sup_delta, uint32_t drop_delta,
                                    float mean_rtt, float mean_phase_err, uint32_t rep_delta, uint16_t max_burst,
                                    uint16_t client_repeat_delta, float rx_span_ms, float pkt_gap_max_ms,
-                                   uint16_t decode_repeat_delta, float gpu_decode_ms, float ping_min_rtt_ms) {
+                                   uint16_t decode_repeat_delta, float gpu_decode_ms, float ping_min_rtt_ms,
+                                   float gpu_draw_ms, float wait_period_ratio) {
     WriteU32Le(out + 0, sup_delta);
     WriteU32Le(out + 4, drop_delta);
     WriteF32Le(out + 8, mean_rtt);
@@ -220,13 +221,16 @@ void FeedbackSender::EncodePayload(uint8_t out[kPayloadSize], uint32_t sup_delta
     WriteU16Le(out + 32, decode_repeat_delta);
     WriteF32Le(out + 34, gpu_decode_ms);
     WriteF32Le(out + 38, ping_min_rtt_ms);
+    WriteF32Le(out + 42, gpu_draw_ms);
+    WriteF32Le(out + 46, wait_period_ratio);
 }
 
 void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer, const SessionKeys& keys,
                                float refresh_hz, uint32_t last_sent_pose_id,
                                uint64_t cur_superseded, uint64_t cur_dropped, uint64_t cur_fec_repairs,
                                float gpu_decode_ms, float ping_min_rtt_ms,
-                               FramedTcpSocket* tcp) {
+                               FramedTcpSocket* tcp,
+                               float gpu_draw_ms, float wait_period_ratio) {
     if (last_feedback_ms_ <= 0.0) last_feedback_ms_ = now_ms;
     if (sock < 0 && tcp == nullptr) return;
     const double period_check_ms = refresh_hz > 0.0f ? (1000.0 / double(refresh_hz)) : last_period_ms_;
@@ -333,7 +337,8 @@ void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer,
     uint8_t fb_plain[kPayloadSize];
     EncodePayload(fb_plain, sup_delta, drop_delta, mean_rtt, mean_phase_err, rep_delta, max_burst,
                   client_repeat_delta, rx_span_win, pkt_gap_win,
-                  decode_repeat_delta, gpu_decode_ms, ping_min_rtt_ms);
+                  decode_repeat_delta, gpu_decode_ms, ping_min_rtt_ms,
+                  gpu_draw_ms, wait_period_ratio);
 
     DatagramHeader fh;
     fh.version = kProtocolVersion;

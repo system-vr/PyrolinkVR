@@ -370,6 +370,12 @@ public sealed class TrackingReceiver
                 var pingMinRttMs = payloadLength >= 42
                     ? System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(_payload.AsSpan(38, 4))
                     : 0f;
+                var gpuDrawMs = payloadLength >= 46
+                    ? System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(_payload.AsSpan(42, 4))
+                    : 0f;
+                var waitPeriodRatio = payloadLength >= 50
+                    ? System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(_payload.AsSpan(46, 4))
+                    : 1.0f;
                 lock (SyncRoot)
                 {
                     _fbSuperseded += sup;
@@ -381,6 +387,10 @@ public sealed class TrackingReceiver
                     _fbDecodeRepeats += decodeRepeats;
                     if (float.IsFinite(gpuDecodeMs) && gpuDecodeMs > 0f && gpuDecodeMs < 100f && gpuDecodeMs > _fbGpuDecodeMs)
                         _fbGpuDecodeMs = gpuDecodeMs;
+                    if (float.IsFinite(gpuDrawMs) && gpuDrawMs > 0f && gpuDrawMs < 100f && gpuDrawMs > _fbGpuDrawMs)
+                        _fbGpuDrawMs = gpuDrawMs;
+                    if (float.IsFinite(waitPeriodRatio) && waitPeriodRatio >= 0.5f && waitPeriodRatio <= 3.0f && waitPeriodRatio > _fbWaitPeriodRatio)
+                        _fbWaitPeriodRatio = waitPeriodRatio;
                     if (float.IsFinite(pingMinRttMs) && pingMinRttMs > 0f && pingMinRttMs < 200f)
                         _fbPingMinRttMs = pingMinRttMs;
                     if (float.IsFinite(rxSpanMs) && rxSpanMs >= 0f && rxSpanMs > _fbRxSpanMax)
@@ -551,6 +561,8 @@ public sealed class TrackingReceiver
     private uint _fbClientRepeats;
     private uint _fbDecodeRepeats;
     private float _fbGpuDecodeMs;
+    private float _fbGpuDrawMs;
+    private float _fbWaitPeriodRatio;
     private float _fbPingMinRttMs;
     private float _fbRxSpanMax;
     private float _fbPktGapMax;
@@ -597,6 +609,25 @@ public sealed class TrackingReceiver
         out uint decodeRepeatsDelta,
         out float gpuDecodeMs,
         out float pingMinRttMs)
+        => TryTakeFeedback(out supersededDelta, out gapDelta, out rttMs, out phaseErrMs, out fecRepairedDelta,
+            out maxBurstLoss, out clientRepeatsDelta, out rxSpanMaxMs, out pktGapMaxMs,
+            out decodeRepeatsDelta, out gpuDecodeMs, out pingMinRttMs, out _, out _);
+
+    public bool TryTakeFeedback(
+        out uint supersededDelta,
+        out uint gapDelta,
+        out float rttMs,
+        out float phaseErrMs,
+        out uint fecRepairedDelta,
+        out ushort maxBurstLoss,
+        out uint clientRepeatsDelta,
+        out float rxSpanMaxMs,
+        out float pktGapMaxMs,
+        out uint decodeRepeatsDelta,
+        out float gpuDecodeMs,
+        out float pingMinRttMs,
+        out float gpuDrawMs,
+        out float waitPeriodRatio)
     {
         lock (SyncRoot)
         {
@@ -614,6 +645,8 @@ public sealed class TrackingReceiver
                 decodeRepeatsDelta = 0;
                 gpuDecodeMs = 0f;
                 pingMinRttMs = 0f;
+                gpuDrawMs = 0f;
+                waitPeriodRatio = 1.0f;
                 return false;
             }
             supersededDelta = _fbSuperseded;
@@ -623,6 +656,8 @@ public sealed class TrackingReceiver
             clientRepeatsDelta = _fbClientRepeats;
             decodeRepeatsDelta = _fbDecodeRepeats;
             gpuDecodeMs = _fbGpuDecodeMs;
+            gpuDrawMs = _fbGpuDrawMs;
+            waitPeriodRatio = _fbWaitPeriodRatio > 0f ? _fbWaitPeriodRatio : 1.0f;
             pingMinRttMs = _fbPingMinRttMs;
             rxSpanMaxMs = _fbRxSpanMax;
             pktGapMaxMs = _fbPktGapMax;
@@ -635,6 +670,8 @@ public sealed class TrackingReceiver
             _fbClientRepeats = 0;
             _fbDecodeRepeats = 0;
             _fbGpuDecodeMs = 0f;
+            _fbGpuDrawMs = 0f;
+            _fbWaitPeriodRatio = 0f;
             _fbPingMinRttMs = 0f;
             _fbRxSpanMax = 0f;
             _fbPktGapMax = 0f;

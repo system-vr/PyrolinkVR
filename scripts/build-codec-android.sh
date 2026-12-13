@@ -59,6 +59,14 @@ if [ ! -f "$granite/third_party/khronos/vulkan-headers/CMakeLists.txt" ]; then
     fetch_tarball 'KhronosGroup/Vulkan-Headers' "$VULKAN_HEADERS_SHA" "$granite/third_party/khronos/vulkan-headers"
 fi
 
+granite_patch="$repo/codec/granite-ycocg.patch"
+if [ -f "$granite_patch" ] && [ -f "$granite/video/scaler.hpp" ] && ! grep -q 'set_ycocg' "$granite/video/scaler.hpp"; then
+    log 'Applying granite-ycocg.patch'
+    git -C "$granite" init -q
+    git -C "$granite" apply --unsafe-paths --whitespace=nowarn "$granite_patch" \
+        || die "failed to apply $granite_patch"
+fi
+
 rm -rf "$stage"
 mkdir -p "$stage"
 cp -a "$repo/codec/vendor/." "$stage/"
