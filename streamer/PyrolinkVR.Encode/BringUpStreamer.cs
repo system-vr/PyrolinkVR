@@ -2997,6 +2997,10 @@ public sealed class BringUpStreamer : IDisposable
                         $"focus resized -> {desiredFocusW}x{desiredFocusH} (x2, {chromaLabel}) for {effectiveFocusSplit.FocusSectionX:0.00}x{effectiveFocusSplit.FocusSectionY:0.00} @ {effectiveFocusSplit.EffectiveFocusMultiplier:0.00}x{srcNote} focusBpp={estFocusBpp:0.00}",
                         forceRecreate: focusChromaChanged);
                     _activeFocusEncoderChroma = desiredFocusChroma;
+                    lock (_settingsLock)
+                    {
+                        _clientGpuGovernor.NotifyResize(Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
+                    }
                 }
                 var effectivePeriphSplit = split;
                 var dynScaled = false;
@@ -3033,6 +3037,10 @@ public sealed class BringUpStreamer : IDisposable
                             $"periph resized -> {desiredPeriphW}x{desiredPeriphH} (x2) @ {effectivePeriphSplit.PeripheralScale:0.00}x" +
                             (dynScaled ? $" (dynamic @ {baseMbpsSnapshot:0} Mbps)" : string.Empty));
                         Volatile.Write(ref _periphCapUtilEma, 1.0f);
+                        lock (_settingsLock)
+                        {
+                            _clientGpuGovernor.NotifyResize(Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
+                        }
                     }
                 }
                 var periphW = _foveatedEncoders[0].Width;
@@ -3960,7 +3968,7 @@ public sealed class BringUpStreamer : IDisposable
                 _paceScale = StreamerScheduling.DefaultPaceScale;
                 _paceScaleFloor = StreamerScheduling.MinPaceFloor;
                 _wmmQosProber.Reset();
-                _clientGpuGovernor.Reset();
+                _clientGpuGovernor.Reset(Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
                 _clientGpuOverloaded = false;
                 _latestGpuDrawMs = 0.0;
                 _latestWaitPeriodRatio = 1.0;

@@ -415,10 +415,11 @@ public class MotionBitrateTests
     public void ClientGpuGovernor_StepsDownAfterSustainedOverloadAndLatchesFailed444Pixels()
     {
         var gov = new StreamerScheduling.ClientGpuGovernor();
+        gov.Reset(nowSec: 0.0);
         const long hiFocusPx = 1920L * 1920L;
         const long loFocusPx = 1280L * 1280L;
 
-        // 1.4 s of overload does not trigger yet.
+        // 1.4 s of overload (past 8.0 s startup grace) does not trigger yet.
         Assert.False(gov.Step(nowSec: 10.0, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 2.5, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
         Assert.False(gov.Step(nowSec: 11.4, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 2.5, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
         // Crossing 1.5 s triggers overload and latches hiFocusPx.
@@ -505,24 +506,25 @@ public class MotionBitrateTests
     public void ClientGpuGovernor_StepsDownFocusMultiplierWhenAlready420()
     {
         var gov = new StreamerScheduling.ClientGpuGovernor();
+        gov.Reset(nowSec: 0.0);
         const long hugeFocusPx = 3660L * 3634L;
 
-        // Already on 4:2:0 with FocusMultiplier = 1.45 -> sustained overload steps FocusMultiplier proportionally in 1 step.
-        gov.Step(nowSec: 1.0, emaGpuDecodeMs: 8.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.5, framePeriodMs: 12.5,
+        // Already on 4:2:0 with FocusMultiplier = 1.45 -> sustained overload (past startup grace) steps FocusMultiplier proportionally in 1 step.
+        gov.Step(nowSec: 10.0, emaGpuDecodeMs: 8.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.5, framePeriodMs: 12.5,
             focusPixels: hugeFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.45, requestedFocusMultiplier: 1.45);
-        gov.Step(nowSec: 2.6, emaGpuDecodeMs: 8.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.5, framePeriodMs: 12.5,
+        gov.Step(nowSec: 11.6, emaGpuDecodeMs: 8.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.5, framePeriodMs: 12.5,
             focusPixels: hugeFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.45, requestedFocusMultiplier: 1.45);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.StepDownFocusMultiplier, gov.LastAction);
         Assert.True(gov.FocusMultiplierCap <= 1.05, $"Expected proportional jump <= 1.05x, got {gov.FocusMultiplierCap:0.00}x");
         Assert.False(gov.Overloaded);
 
-        // Cooldown: overload at t=4.0s (< 3.0s since t=2.6s) must NOT trigger another step-down.
-        gov.Step(nowSec: 4.0, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.4, framePeriodMs: 12.5,
+        // Cooldown: overload at t=13.0s (< 3.0s since t=11.6s) must NOT trigger another step-down.
+        gov.Step(nowSec: 13.0, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.4, framePeriodMs: 12.5,
             focusPixels: 1800L * 1800L, focusCurrently444: false, currentFocusMultiplier: 0.60, requestedFocusMultiplier: 1.45);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.None, gov.LastAction);
 
         // Still overloaded at 0.60x floor after cooldown -> escalates peripheral scale.
-        gov.Step(nowSec: 5.7, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.4, framePeriodMs: 12.5,
+        gov.Step(nowSec: 14.7, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.4, framePeriodMs: 12.5,
             focusPixels: 1800L * 1800L, focusCurrently444: false, currentFocusMultiplier: 0.60, requestedFocusMultiplier: 1.45);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.EscalatePeripheral, gov.LastAction);
         Assert.True(gov.PeriphEscalationActive);
@@ -682,23 +684,67 @@ public class MotionBitrateTests
     public void ClientGpuGovernor_JumpsDirectlyToKnownHealthyBudgetOn2xOverload()
     {
         var gov = new StreamerScheduling.ClientGpuGovernor();
+        gov.Reset(nowSec: 0.0);
         const long healthyPx = 2062L * 2046L;
         const long overloadedPx = 3840L * 3552L;
 
-        // Sustain 1.00x cleanly for > 4.0 s so LastHealthyFocusPixels is learned.
-        gov.Step(nowSec: 1.0, emaGpuDecodeMs: 4.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5,
+        // Sustain 1.00x cleanly for > 4.0 s (past 8.0 s startup grace) so LastHealthyFocusPixels is learned.
+        gov.Step(nowSec: 10.0, emaGpuDecodeMs: 4.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5,
             focusPixels: healthyPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
-        gov.Step(nowSec: 5.5, emaGpuDecodeMs: 4.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5,
+        gov.Step(nowSec: 14.5, emaGpuDecodeMs: 4.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5,
             focusPixels: healthyPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
         Assert.Equal(healthyPx, gov.LastHealthyFocusPixels);
 
         // User drags to 2.00x and overloads -> jumps directly down near 1.00x-1.10x in 1 step.
-        gov.Step(nowSec: 6.0, emaGpuDecodeMs: 9.6, emaGpuDrawMs: 5.3, waitPeriodRatio: 1.59, framePeriodMs: 12.5,
+        gov.Step(nowSec: 15.0, emaGpuDecodeMs: 9.6, emaGpuDrawMs: 5.3, waitPeriodRatio: 1.59, framePeriodMs: 12.5,
             focusPixels: overloadedPx, focusCurrently444: false, currentFocusMultiplier: 2.00, requestedFocusMultiplier: 2.00);
-        gov.Step(nowSec: 7.6, emaGpuDecodeMs: 9.6, emaGpuDrawMs: 5.3, waitPeriodRatio: 1.59, framePeriodMs: 12.5,
+        gov.Step(nowSec: 16.6, emaGpuDecodeMs: 9.6, emaGpuDrawMs: 5.3, waitPeriodRatio: 1.59, framePeriodMs: 12.5,
             focusPixels: overloadedPx, focusCurrently444: false, currentFocusMultiplier: 2.00, requestedFocusMultiplier: 2.00);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.StepDownFocusMultiplier, gov.LastAction);
         Assert.InRange(gov.FocusMultiplierCap, 0.95, 1.15);
+    }
+
+    [Fact]
+    public void ClientGpuGovernor_IgnoresStartupAndPostResizeGraceSpikesAndRecoversFaster()
+    {
+        var gov = new StreamerScheduling.ClientGpuGovernor();
+        gov.Reset(nowSec: 0.0);
+        const long focusPx = 800L * 800L;
+        const long reducedFocusPx = 480L * 480L;
+
+        // Startup grace (8.0 s): severe wait=2.91x spike at t=2.0 s..6.0 s must NOT trigger step-down.
+        gov.Step(nowSec: 2.0, emaGpuDecodeMs: 2.0, emaGpuDrawMs: 2.2, waitPeriodRatio: 2.91, framePeriodMs: 13.9,
+            focusPixels: focusPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
+        gov.Step(nowSec: 6.0, emaGpuDecodeMs: 2.0, emaGpuDrawMs: 2.2, waitPeriodRatio: 2.91, framePeriodMs: 13.9,
+            focusPixels: focusPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.None, gov.LastAction);
+        Assert.True(double.IsPositiveInfinity(gov.FocusMultiplierCap));
+
+        // Post-resize grace (3.0 s): NotifyResize(10.0) suppresses transient wait=2.4x spikes through t=12.9 s.
+        gov.NotifyResize(nowSec: 10.0);
+        gov.Step(nowSec: 10.5, emaGpuDecodeMs: 2.0, emaGpuDrawMs: 2.2, waitPeriodRatio: 2.40, framePeriodMs: 13.9,
+            focusPixels: focusPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
+        gov.Step(nowSec: 12.8, emaGpuDecodeMs: 2.0, emaGpuDrawMs: 2.2, waitPeriodRatio: 2.40, framePeriodMs: 13.9,
+            focusPixels: focusPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.None, gov.LastAction);
+        Assert.True(double.IsPositiveInfinity(gov.FocusMultiplierCap));
+
+        // Sustained real overload after grace steps FocusMultiplier down.
+        gov.Step(nowSec: 14.0, emaGpuDecodeMs: 9.0, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.60, framePeriodMs: 13.9,
+            focusPixels: focusPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
+        gov.Step(nowSec: 15.6, emaGpuDecodeMs: 9.0, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.60, framePeriodMs: 13.9,
+            focusPixels: focusPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.StepDownFocusMultiplier, gov.LastAction);
+        var steppedCap = gov.FocusMultiplierCap;
+        Assert.True(steppedCap < 1.00);
+
+        // Faster healthy-headroom recovery: dec+draw = 4.2 ms (< 50% of 13.9 ms) & wait=1.00x restores +0.10 after 5.0 s.
+        gov.Step(nowSec: 16.0, emaGpuDecodeMs: 2.0, emaGpuDrawMs: 2.2, waitPeriodRatio: 1.00, framePeriodMs: 13.9,
+            focusPixels: reducedFocusPx, focusCurrently444: false, currentFocusMultiplier: steppedCap, requestedFocusMultiplier: 1.00);
+        gov.Step(nowSec: 21.1, emaGpuDecodeMs: 2.0, emaGpuDrawMs: 2.2, waitPeriodRatio: 1.00, framePeriodMs: 13.9,
+            focusPixels: reducedFocusPx, focusCurrently444: false, currentFocusMultiplier: steppedCap, requestedFocusMultiplier: 1.00);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.RestoreFocusMultiplier, gov.LastAction);
+        Assert.True(gov.FocusMultiplierCap > steppedCap);
     }
 
     [Fact]

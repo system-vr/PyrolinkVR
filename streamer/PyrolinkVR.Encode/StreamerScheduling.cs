@@ -866,6 +866,12 @@ public static class StreamerScheduling
 
     public struct ClientGpuGovernor
     {
+        public const double StartupGraceSec = 8.0;
+        public const double PostResizeGraceSec = 3.0;
+        public const double FocusRestoreCleanHoldSec = 5.0;
+
+        private bool _sessionStarted;
+        private double _graceUntilSec;
         private double _overloadStartSec;
         private double _cleanStartSec;
         private long _failed444FocusPixels;
@@ -885,6 +891,8 @@ public static class StreamerScheduling
 
         public void Reset()
         {
+            _sessionStarted = false;
+            _graceUntilSec = 0.0;
             _overloadStartSec = 0.0;
             _cleanStartSec = 0.0;
             _failed444FocusPixels = long.MaxValue;
@@ -897,6 +905,27 @@ public static class StreamerScheduling
             Overloaded = false;
             PeriphEscalationActive = false;
             LastAction = ClientGpuGovernorAction.None;
+        }
+
+        public void Reset(double nowSec)
+        {
+            Reset();
+            if (double.IsFinite(nowSec))
+            {
+                _sessionStarted = true;
+                _graceUntilSec = nowSec + StartupGraceSec;
+            }
+        }
+
+        public void NotifyResize(double nowSec)
+        {
+            if (!double.IsFinite(nowSec))
+                return;
+            _overloadStartSec = 0.0;
+            _cleanStartSec = 0.0;
+            var until = nowSec + PostResizeGraceSec;
+            if (until > _graceUntilSec)
+                _graceUntilSec = until;
         }
 
         public void ResetFocusMultiplierCap()
@@ -923,6 +952,17 @@ public static class StreamerScheduling
             LastAction = ClientGpuGovernorAction.None;
             if (framePeriodMs <= 0.0 || !double.IsFinite(nowSec))
                 return Overloaded;
+
+            if (!_sessionStarted)
+            {
+                _sessionStarted = true;
+                _graceUntilSec = nowSec + StartupGraceSec;
+            }
+            if (nowSec < _graceUntilSec)
+            {
+                _overloadStartSec = 0.0;
+                return Overloaded;
+            }
 
             var dec = (double.IsFinite(emaGpuDecodeMs) && emaGpuDecodeMs > 0.0) ? emaGpuDecodeMs : 0.0;
             var draw = (double.IsFinite(emaGpuDrawMs) && emaGpuDrawMs > 0.0) ? emaGpuDrawMs : 0.0;
@@ -1028,17 +1068,24 @@ public static class StreamerScheduling
             else
             {
                 _overloadStartSec = 0.0;
+                var failed420Limit = _failed420FocusPixels > 0 ? _failed420FocusPixels : long.MaxValue;
+                var failed444Limit = _failed444FocusPixels > 0 ? _failed444FocusPixels : long.MaxValue;
+                var canRestoreFocus = !PeriphEscalationActive &&
+                                      _focusMultiplierCap > 0.0 &&
+                                      _focusMultiplierCap < requestedFocusMultiplier - 1e-3 &&
+                                      (focusPixels <= 0 || focusPixels < failed420Limit);
                 var hasActiveStepDown = PeriphEscalationActive ||
                                         (_focusMultiplierCap > 0.0 && _focusMultiplierCap < requestedFocusMultiplier - 1e-3) ||
                                         Overloaded;
-                if (hasActiveStepDown && isCleanNow)
+                var isFocusRestoreCleanNow = (totalFrac < 0.50) && (ratio <= 1.05);
+                var cleanEnough = canRestoreFocus ? isFocusRestoreCleanNow : isCleanNow;
+                var requiredCleanHoldSec = canRestoreFocus ? FocusRestoreCleanHoldSec : 8.0;
+                if (hasActiveStepDown && cleanEnough)
                 {
                     if (_cleanStartSec <= 0.0) _cleanStartSec = nowSec;
-                    if (nowSec - _cleanStartSec >= 8.0)
+                    if (nowSec - _cleanStartSec >= requiredCleanHoldSec)
                     {
                         _cleanStartSec = 0.0;
-                        var failed420Limit = _failed420FocusPixels > 0 ? _failed420FocusPixels : long.MaxValue;
-                        var failed444Limit = _failed444FocusPixels > 0 ? _failed444FocusPixels : long.MaxValue;
                         if (PeriphEscalationActive)
                         {
                             PeriphEscalationActive = false;

@@ -269,6 +269,7 @@ private:
     bool CreatePlanes(std::string& error);
     bool CreateViewPlanes(int slot, int view, uint32_t vw, uint32_t vh, VkImageUsageFlags usage, std::string& error);
     void DestroyViewPlanes(int slot, int view);
+    void ClearDecodePlanesNeutral(int start_view, int view_count);
     void UpdateEyeDescriptors(int slot, int eye);
     bool CreateDirectFdm(std::string& error);
     void UpdateDirectFdmIfNeeded(VkCommandBuffer cmd, uint32_t eye, bool all_half_density = false);

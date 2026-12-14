@@ -4,6 +4,18 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.108
+
+Quest Pro `XR_FB_space_warp` crash fix, `YCoCg` neutral-black decode-plane initialization, `ClientGpuGovernor` startup/post-resize grace windows, and Smooth-mode mid-session resize black-blink elimination.
+
+- **Quest Pro `XR_FB_space_warp` Crash Fix (`xr_session.cpp`):**
+  - Reset `proj_views_[i].next = nullptr` before populating projection views and immediately after `xrEndFrame()` returns so stack-local `XrCompositionLayerSpaceWarpInfoFB` never leaves a dangling pointer or creates a `pNext` self-cycle on subsequent SpaceWarp frames.
+- **Full-Frame Blue Flash & Mid-Session Resize Black-Blink Fixes (`presenter.cpp`, `decode_worker.cpp`):**
+  - Added `VK_IMAGE_USAGE_TRANSFER_DST_BIT` and `ClearDecodePlanesNeutral()` to clear newly allocated decode planes to neutral black (`Y = 0.0`, `Co/Cg = 0.5`) in `VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL`, preventing unwritten `YCoCg` planes from decoding as solid blue.
+  - Added an RAII `ResizeBarrierGuard` in `DecodeWorker` to hold `resize_requested_` through the first post-resize decode and mailbox publish, while flushing stale pre-resize `queue_` entries and resetting `prime_hold_pending_` and `starved_single_streak_` so Smooth (`buf=1`) mode never renders or repeats a wiped slot.
+- **`ClientGpuGovernor` Startup & Post-Resize Grace Windows (`StreamerScheduling.cs`, `BringUpStreamer.cs`):**
+  - Added an `8.0 s` startup grace window and a `3.0 s` post-resize grace window (`NotifyResize`) so transient `waitPeriodRatio` spikes during session startup or foveated resizes do not collapse Focus resolution, plus faster `5.0 s` healthy-headroom Focus recovery.
+
 ## 0.107
 
 Steam Frame Vulkan crash fix & automated CI validation, DecodeWorker thread confinement, eye-tracking/foveated quality & latency optimizations, swapchain guard-band fix, and non-blocking version mismatch warning.

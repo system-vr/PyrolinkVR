@@ -518,26 +518,55 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             consume_cv_.notify_all();
         };
 
+        struct ResizeBarrierGuard {
+            std::mutex*              mu        = nullptr;
+            std::condition_variable* cv        = nullptr;
+            std::atomic<bool>*       requested = nullptr;
+            bool*                    acked     = nullptr;
+            bool                     active    = false;
+
+            void Arm(std::mutex& m, std::condition_variable& c, std::atomic<bool>& req, bool& ack) {
+                mu        = &m;
+                cv        = &c;
+                requested = &req;
+                acked     = &ack;
+                active    = true;
+            }
+
+            void Release() {
+                if (!active) return;
+                {
+                    std::lock_guard<std::mutex> lk(*mu);
+                    requested->store(false, std::memory_order_release);
+                    *acked = false;
+                }
+                cv->notify_all();
+                active = false;
+            }
+
+            ~ResizeBarrierGuard() { Release(); }
+        } resize_guard;
+
         uint16_t pw = 0, ph = 0, fw = 0, fh = 0;
         bool focus_444 = false;
         if (ops_.needs_foveated_resize && ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444)) {
             if (!RequestResizeAndWait()) { clear_in_flight(); break; }
+            resize_guard.Arm(mu_, cv_, resize_requested_, resize_acked_);
             const bool ok = ops_.resize_foveated_views && ops_.resize_foveated_views(pw, ph, fw, fh, focus_444);
-            {
+            if (ok) {
                 std::lock_guard<std::mutex> lk(mu_);
-                resize_requested_.store(false, std::memory_order_release);
-                resize_acked_ = false;
-                if (ok) {
-                    next_wait_draw_seq_ = 0;
-                    wait_draw_seq = 0;
-                }
+                next_wait_draw_seq_ = 0;
+                wait_draw_seq = 0;
+                queue_count_ = 0;
+                prime_hold_pending_ = false;
+                starved_single_streak_ = 0;
             }
-            cv_.notify_all();
             pre_focus_frame = UINT32_MAX;
             pre_periph0_frame = UINT32_MAX;
             pre_focus_slot = -1;
             overlapped_periph_only = false;
             if (!ok) {
+                resize_guard.Release();
                 clear_in_flight();
                 failed_count_.fetch_add(1, std::memory_order_relaxed);
                 if (ops_.on_decode_failed) ops_.on_decode_failed(frame_index);
@@ -650,6 +679,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             }
             consume_cv_.notify_all();
         }
+        resize_guard.Release();
     }
 
     // Always tear down worker-owned resources (decoders_ + codec_device_) on this exact

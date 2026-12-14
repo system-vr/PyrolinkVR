@@ -1937,6 +1937,7 @@ bool XrSessionManager::EndFrame(bool rendered) {
             sub_images_[i].imageArrayIndex = 0;
 
             proj_views_[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+            proj_views_[i].next = nullptr;
             // The pose the image was RENDERED for, when the caller knows it. Submitting the
             // live pose instead applies the head's motion twice -- once baked into the image
             // by SteamVR, once by the layer -- which pushes the eyes apart. The runtime
@@ -2078,6 +2079,9 @@ bool XrSessionManager::EndFrame(bool rendered) {
             end_info.layerCount = 1u;
             r = xrEndFrame(session_, &end_info);
         }
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+        proj_views_[i].next = nullptr;
     }
     frame_open_ = false;
         // Consumed: the next frame must supply its own rendered pose or fall back to the live

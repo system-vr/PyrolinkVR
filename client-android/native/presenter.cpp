@@ -119,6 +119,9 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     if (vkCreateCommandPool(device_, &pci, nullptr, &cmd_pool_) != VK_SUCCESS) {
         error = "presenter: vkCreateCommandPool failed"; return false;
     }
+    // Clear freshly allocated decode planes to neutral black (Y=0.0, chroma=0.5) so
+    // an unwritten YCoCg/YCbCr plane never flashes solid blue (Co=0, Cg=0 -> B=1.0).
+    ClearDecodePlanesNeutral(0, view_count_);
     VkCommandBufferAllocateInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbi.commandPool = cmd_pool_;
     cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -307,6 +310,7 @@ void Presenter::ReadDecodeTimestamps(int dslot) {
 bool Presenter::CreatePlanes(std::string& error) {
     view_count_ = (layout_ == Layout::Foveated) ? 4 : 1;
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
         (fragment_path_ ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT);
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -431,6 +435,117 @@ void Presenter::DestroyViewPlanes(int s, int v) {
     view_buffers_[s][v] = {};
 }
 
+void Presenter::ClearDecodePlanesNeutral(int start_view, int view_count) {
+    if (device_ == VK_NULL_HANDLE || queue_ == VK_NULL_HANDLE || cmd_pool_ == VK_NULL_HANDLE) return;
+    const int begin_v = std::max(0, start_view);
+    const int end_v = std::min(view_count_, begin_v + std::max(0, view_count));
+    if (begin_v >= end_v) return;
+
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = cmd_pool_;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device_, &ai, &cmd) != VK_SUCCESS) {
+        CLOG("presenter: ClearDecodePlanesNeutral alloc failed");
+        return;
+    }
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+        vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
+        return;
+    }
+
+    std::vector<VkImageMemoryBarrier> to_dst;
+    std::vector<VkImageMemoryBarrier> to_read;
+    to_dst.reserve(size_t(kPlaneSlots) * size_t(end_v - begin_v) * 3);
+    to_read.reserve(size_t(kPlaneSlots) * size_t(end_v - begin_v) * 3);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    for (int s = 0; s < kPlaneSlots; ++s) {
+        for (int v = begin_v; v < end_v; ++v) {
+            for (int i = 0; i < 3; ++i) {
+                VkImage img = view_planes_[s][v][i].image;
+                if (img == VK_NULL_HANDLE) continue;
+                VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                b.srcAccessMask = 0;
+                b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = img;
+                b.subresourceRange = range;
+                to_dst.push_back(b);
+
+                VkImageMemoryBarrier r{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                r.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                r.newLayout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+                r.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                r.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                r.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                r.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                r.image = img;
+                r.subresourceRange = range;
+                to_read.push_back(r);
+            }
+        }
+    }
+
+    if (!to_dst.empty()) {
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr,
+                             static_cast<uint32_t>(to_dst.size()), to_dst.data());
+
+        VkClearColorValue luma_black{};
+        luma_black.float32[0] = 0.0f;
+        luma_black.float32[1] = 0.0f;
+        luma_black.float32[2] = 0.0f;
+        luma_black.float32[3] = 0.0f;
+
+        VkClearColorValue chroma_neutral{};
+        chroma_neutral.float32[0] = 0.5f;
+        chroma_neutral.float32[1] = 0.5f;
+        chroma_neutral.float32[2] = 0.0f;
+        chroma_neutral.float32[3] = 0.0f;
+
+        for (int s = 0; s < kPlaneSlots; ++s) {
+            for (int v = begin_v; v < end_v; ++v) {
+                for (int i = 0; i < 3; ++i) {
+                    VkImage img = view_planes_[s][v][i].image;
+                    if (img == VK_NULL_HANDLE) continue;
+                    const VkClearColorValue& val = (i == 0) ? luma_black : chroma_neutral;
+                    vkCmdClearColorImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val, 1, &range);
+                }
+            }
+        }
+
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr,
+                             static_cast<uint32_t>(to_read.size()), to_read.data());
+    }
+
+    if (vkEndCommandBuffer(cmd) == VK_SUCCESS) {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        std::lock_guard<std::mutex> qlk(queue_mutex_);
+        if (vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS) {
+            vkQueueWaitIdle(queue_);
+            for (int s = 0; s < kPlaneSlots; ++s) {
+                plane_layout_[s] = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+            }
+        }
+    }
+    vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
+}
+
 bool Presenter::ResizeFoveatedViews(int start_view, uint32_t width, uint32_t height, bool force_recreate) {
     if (layout_ != Layout::Foveated || (start_view != 0 && start_view != 2) || width < 2 || height < 2) {
         return false;
@@ -448,6 +563,7 @@ bool Presenter::ResizeFoveatedViews(int start_view, uint32_t width, uint32_t hei
     }
 
     const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
         (fragment_path_ ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT);
     cur_w = width;
     cur_h = height;
@@ -461,8 +577,8 @@ bool Presenter::ResizeFoveatedViews(int start_view, uint32_t width, uint32_t hei
             }
         }
     }
+    ClearDecodePlanesNeutral(start_view, 2);
     for (int s = 0; s < kPlaneSlots; s++) {
-        plane_layout_[s] = VK_IMAGE_LAYOUT_UNDEFINED;
         for (int eye = 0; eye < 2; eye++) {
             UpdateEyeDescriptors(s, eye);
         }
