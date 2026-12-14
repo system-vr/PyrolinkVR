@@ -55,6 +55,7 @@ public class AutoStartTests
 /// read different pairing keys and profiles from the tray app and look like a second
 /// installation. <see cref="AppPaths.OverrideRoot"/> is how a host points both at one place.
 /// </summary>
+[Collection("Console")]
 public class AppPathsTests
 {
     [Fact]

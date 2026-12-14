@@ -3,6 +3,7 @@ using Xunit;
 
 namespace PyrolinkVR.Platform.Tests;
 
+[Collection("Console")]
 public sealed class ShutdownSignalTests
 {
     // A unique name per test: the event is machine-wide, so a fixed name would let one test

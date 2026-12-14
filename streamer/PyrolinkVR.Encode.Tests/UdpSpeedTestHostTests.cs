@@ -254,19 +254,37 @@ public sealed class UdpSpeedTestHostTests
 
         // 3. Drain packets briefly and verify we receive SPD2 data and ZERO SPDE error replies.
         int spd2Count = 0;
-        var deadline = Environment.TickCount64 + 350;
-        while (Environment.TickCount64 < deadline)
+        long startDeadline = Environment.TickCount64 + 3000;
+        long drainDeadline = startDeadline;
+        while (Environment.TickCount64 < drainDeadline)
         {
-            if (!client.Client.Poll(50_000, SelectMode.SelectRead))
+            int remainMs = (int)Math.Clamp(drainDeadline - Environment.TickCount64, 1, 100);
+            using var rxCts = new CancellationTokenSource(remainMs);
+            UdpReceiveResult result;
+            try
+            {
+                result = await client.ReceiveAsync(rxCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
                 continue;
-            var result = await client.ReceiveAsync();
+            }
+
             var buf = result.Buffer;
-            if (buf.Length == 5 && buf[0] == (byte)'S' && buf[1] == (byte)'P' && buf[2] == (byte)'D' && buf[3] == (byte)'E')
+            if (buf.Length == 5 &&
+                buf[0] == (byte)'S' && buf[1] == (byte)'P' &&
+                buf[2] == (byte)'D' && buf[3] == (byte)'E')
             {
                 Assert.Fail($"Unexpected SPDE error reply (reason={buf[4]}) on duplicate-nonce retry.");
             }
-            if (buf.Length >= 4 && buf[0] == (byte)'S' && buf[1] == (byte)'P' && buf[2] == (byte)'D' && buf[3] == (byte)'2')
+            if (buf.Length >= 4 &&
+                buf[0] == (byte)'S' && buf[1] == (byte)'P' &&
+                buf[2] == (byte)'D' && buf[3] == (byte)'2')
             {
+                if (spd2Count == 0)
+                {
+                    drainDeadline = Math.Min(startDeadline, Environment.TickCount64 + 200);
+                }
                 spd2Count++;
             }
         }
@@ -350,23 +368,25 @@ public sealed class UdpSpeedTestHostTests
     [Fact]
     public async Task BringUpHandshakeHost_DispatchesTcpSpeedTestWithoutBlockingStandby()
     {
-        // Pick a port where both UDP and TCP bind cleanly outside Windows/WSL excluded port ranges.
+        // Pick a random port where both UDP and TCP bind cleanly outside Windows/WSL/Hyper-V
+        // 100-port excluded ranges (sequential TcpListener(0) probes can all land in one UDP-excluded block).
         BringUpHandshakeHost? host = null;
-        for (int attempt = 0; attempt < 20 && host is null; attempt++)
+        for (int attempt = 0; attempt < 64 && host is null; attempt++)
         {
-            int candidate;
-            using (var probe = new TcpListener(IPAddress.Loopback, 0))
-            {
-                probe.Start();
-                candidate = ((IPEndPoint)probe.LocalEndpoint).Port;
-            }
+            int candidate = Random.Shared.Next(20_000, 60_000);
             try
             {
+                using (var udpProbe = new UdpClient(new IPEndPoint(IPAddress.Loopback, candidate)))
+                using (var tcpProbe = new TcpListener(IPAddress.Loopback, candidate))
+                {
+                    tcpProbe.Start();
+                }
+
                 host = BringUpHandshakeHost.Create(IPAddress.Loopback, port: candidate);
             }
             catch (SocketException)
             {
-                // Port was in a UDP-excluded range; retry with another ephemeral port.
+                // Port was in use or in a Windows TCP/UDP excluded range; retry with another random port.
             }
         }
         Assert.NotNull(host);

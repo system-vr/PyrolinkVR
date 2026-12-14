@@ -356,7 +356,13 @@ public sealed class UdpSpeedTestHost : IDisposable
 
         log?.Invoke($"  speed-test  starting stepped UDP download flood to {target} ({durationMs} ms, up to {maxMbps} Mbps)");
         var ct = newCts.Token;
-        var task = Task.Run(() => RunFlood(target, nonce, durationMs, maxMbps, payloadBytes, newCts, log, ct));
+        // RunFlood is a synchronous pacing/spin-wait loop that runs for up to 15 s;
+        // give it a dedicated thread so it never starves or gets starved by the shared ThreadPool.
+        var task = Task.Factory.StartNew(
+            () => RunFlood(target, nonce, durationMs, maxMbps, payloadBytes, newCts, log, ct),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default);
         lock (_gate) _activeTask = task;
     }
 
