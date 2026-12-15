@@ -32,6 +32,10 @@ bool AudioCapturer::Start() {
     ring_.assign(kRingFrames * kChannels, 0);
     write_pos_.store(0, std::memory_order_relaxed);
     read_pos_.store(0, std::memory_order_relaxed);
+    needs_restart_.store(false, std::memory_order_relaxed);
+    overflows_.store(0, std::memory_order_relaxed);
+    actual_sample_rate_ = static_cast<uint32_t>(kSampleRate);
+    actual_channels_ = static_cast<uint32_t>(kChannels);
 
     pa_sample_spec ss{};
     ss.format = PA_SAMPLE_S16LE;
@@ -60,6 +64,7 @@ bool AudioCapturer::Start() {
             int rerr = 0;
             if (pa_simple_read(st->pa, buf.data(), buf.size() * sizeof(int16_t), &rerr) < 0) {
                 CLOG("audio mic: pa_simple_read failed: %s", pa_strerror(rerr));
+                needs_restart_.store(true, std::memory_order_release);
                 break;
             }
             PushSamples(buf.data(), kChunkFrames);
@@ -91,6 +96,9 @@ void AudioCapturer::PushSamples(const int16_t* samples, size_t frame_count) {
     size_t w = write_pos_.load(std::memory_order_relaxed);
     const size_t r = read_pos_.load(std::memory_order_acquire);
     const size_t free_frames = (w - r < kRingFrames) ? (kRingFrames - (w - r)) : 0;
+    if (frame_count > free_frames) {
+        overflows_.fetch_add(1, std::memory_order_relaxed);
+    }
     const size_t take = std::min(frame_count, free_frames);
     for (size_t i = 0; i < take; ++i) {
         ring_[(w + i) & kRingMask] = samples[i];
@@ -111,8 +119,23 @@ size_t AudioCapturer::PopFrames(int16_t* dst, size_t max_frames) {
     return take;
 }
 
+bool AudioCapturer::PopExactChunk(int16_t* dst, size_t frames) {
+    if (!dst || frames == 0 || !running_.load(std::memory_order_acquire)) return false;
+    const size_t r = read_pos_.load(std::memory_order_relaxed);
+    const size_t w = write_pos_.load(std::memory_order_acquire);
+    if (w - r < frames) return false;
+    for (size_t i = 0; i < frames; ++i) {
+        dst[i] = ring_[(r + i) & kRingMask];
+    }
+    read_pos_.store(r + frames, std::memory_order_release);
+    return true;
+}
+
 int AudioCapturer::Callback(AAudioStreamStruct*, void*, void*, int32_t) {
     return 0;
+}
+
+void AudioCapturer::ErrorCallback(AAudioStreamStruct*, void*, int32_t) {
 }
 
 } // namespace pyrolinkvr
