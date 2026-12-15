@@ -65,7 +65,8 @@ void LogXrResult(const char* what, XrResult r) {
 // caller can discard poses recorded in the old space.
 bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& ready,
                 bool& focused, uint64_t& space_generation, float* current_refresh_hz_out = nullptr,
-                bool* interaction_profile_changed_out = nullptr) {
+                bool* interaction_profile_changed_out = nullptr,
+                int* perf_thermal_change_out = nullptr) {
     while (true) {
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
         XrResult r = xrPollEvent(instance, &event);
@@ -140,6 +141,18 @@ bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& rea
                 dr->toDisplayRefreshRate >= 59.0f &&
                 dr->toDisplayRefreshRate <= 145.0f) {
                 *current_refresh_hz_out = dr->toDisplayRefreshRate;
+            }
+        } else if (event.type == XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT) {
+            auto* pe = reinterpret_cast<XrEventDataPerfSettingsEXT*>(&event);
+            CLOG("XR_EXT_performance_settings notification: domain=%d subDomain=%d from=%d to=%d",
+                 (int)pe->domain, (int)pe->subDomain, (int)pe->fromLevel, (int)pe->toLevel);
+            if (perf_thermal_change_out) {
+                if (pe->toLevel == XR_PERF_SETTINGS_NOTIF_LEVEL_WARNING_EXT ||
+                    pe->toLevel == XR_PERF_SETTINGS_NOTIF_LEVEL_IMPAIRED_EXT) {
+                    *perf_thermal_change_out = 1;
+                } else if (pe->toLevel == XR_PERF_SETTINGS_NOTIF_LEVEL_NORMAL_EXT) {
+                    *perf_thermal_change_out = -1;
+                }
             }
         }
     }
@@ -887,12 +900,11 @@ bool XrSessionManager::InitSession(std::string& error) {
     }
 
     if (has_perf_settings_) {
-        PFN_xrPerfSettingsSetPerformanceLevelEXT set_perf = nullptr;
         if (xrGetInstanceProcAddr(instance_, "xrPerfSettingsSetPerformanceLevelEXT",
-                                  reinterpret_cast<PFN_xrVoidFunction*>(&set_perf)) == XR_SUCCESS && set_perf) {
-            set_perf(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
-            set_perf(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
-            CLOG("XR_EXT_performance_settings: CPU SUSTAINED_HIGH, GPU BOOST");
+                                  reinterpret_cast<PFN_xrVoidFunction*>(&perf_settings_set_level_)) == XR_SUCCESS &&
+            perf_settings_set_level_) {
+            thermal_gpu_stepped_down_ = false;
+            UpdatePerformanceLevels(true);
         }
     }
 #ifdef __ANDROID__
@@ -1363,16 +1375,48 @@ void XrSessionManager::SyncActions() {
     }
 }
 
+void XrSessionManager::UpdatePerformanceLevels(bool focused) {
+    perf_level_focused_ = focused;
+    if (!perf_settings_set_level_ || session_ == XR_NULL_HANDLE) {
+        return;
+    }
+    const XrPerfSettingsLevelEXT cpu_level =
+        focused ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT
+                : XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    const XrPerfSettingsLevelEXT gpu_level =
+        !focused ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT
+                 : (thermal_gpu_stepped_down_ ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT
+                                              : XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
+    perf_settings_set_level_(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, cpu_level);
+    perf_settings_set_level_(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, gpu_level);
+    CLOG("XR perf levels updated: focused=%d thermal_stepdown=%d cpu=%d gpu=%d",
+         focused ? 1 : 0, thermal_gpu_stepped_down_ ? 1 : 0,
+         static_cast<int>(cpu_level), static_cast<int>(gpu_level));
+}
+
 bool XrSessionManager::WaitForFrame(bool& should_render) {
     should_render = false;
     if (frame_open_) return false;  // a previous frame was not ended
 
     const int64_t wait_start = NowNs();
 
+    const bool was_focused = session_focused_;
+    int perf_thermal_change = 0;
     if (!PumpEvents(instance_, session_, running_, session_ready_, session_focused_, space_generation_,
-                    &current_refresh_hz_, &interaction_profile_dirty_)) {
+                    &current_refresh_hz_, &interaction_profile_dirty_, &perf_thermal_change)) {
         if (!logged_pump_fail_) { CLOG("WaitForFrame: PumpEvents reported session lost"); logged_pump_fail_ = true; }
         return false;
+    }
+    bool perf_dirty = (session_focused_ != was_focused);
+    if (perf_thermal_change > 0 && !thermal_gpu_stepped_down_) {
+        thermal_gpu_stepped_down_ = true;
+        perf_dirty = true;
+    } else if (perf_thermal_change < 0 && thermal_gpu_stepped_down_) {
+        thermal_gpu_stepped_down_ = false;
+        perf_dirty = true;
+    }
+    if (perf_dirty) {
+        UpdatePerformanceLevels(session_focused_);
     }
     if (!running_ || !session_ready_) {
         if (!logged_not_running_) {

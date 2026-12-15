@@ -134,6 +134,12 @@ foreach ($f in $driverFiles) {
     if (-not (Test-Path $src)) { Fail "missing driver file: $src`n       Build the driver first." }
     Copy-Item $src (Join-Path $driverTo $f.To) -Force
 }
+$handModelsFrom = Join-Path $driverFrom 'resources\rendermodels'
+if (Test-Path $handModelsFrom) {
+    $handModelsTo = Join-Path $driverTo 'resources\rendermodels'
+    New-Item -ItemType Directory -Force -Path $handModelsTo | Out-Null
+    Copy-Item (Join-Path $handModelsFrom '*') $handModelsTo -Recurse -Force
+}
 Write-Host '  vrdriver\pyrolinkvr (driver + OpenXR layer)'
 
 # The registration scripts ship with the payload so the installer can call the same tested

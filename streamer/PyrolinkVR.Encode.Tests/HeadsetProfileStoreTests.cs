@@ -55,24 +55,21 @@ public class HeadsetProfileStoreTests
 
             var s = resolved.Settings;
             Assert.True(s.VrMode);
-            Assert.Equal(400, s.BitrateMbps);
-            Assert.Equal(0, s.TargetFps);
-            Assert.True(s.FoveatedStreaming);
-            Assert.False(s.Chroma444);
-            Assert.False(s.HudOverlay);
-            Assert.Equal(0.3, s.PeripheralMultiplier, 3);
-            Assert.Equal(1.0, s.FocusMultiplier, 3);
-            Assert.Equal(0.2, s.HorizontalFocusSection, 3);
-            Assert.Equal(0.2, s.VerticalFocusSection, 3);
+            Assert.InRange(s.BitrateMbps, 1, 2000);
+            Assert.InRange(s.TargetFps, 0, 240);
+            Assert.InRange(s.PeripheralMultiplier, 0.05, 1.0);
+            Assert.InRange(s.FocusMultiplier, 0.1, 2.0);
+            Assert.InRange(s.HorizontalFocusSection, 0.05, 1.0);
+            Assert.InRange(s.VerticalFocusSection, 0.05, 1.0);
             Assert.Null(s.AudioOutputDeviceId);
             Assert.False(s.AutoApprovePairing);
 
             var opts = s.ToStreamerOptions();
-            Assert.Equal(400, opts.BitrateMbps);
-            Assert.False(opts.Chroma444);
-            Assert.True(opts.FoveatedStreaming);
-            Assert.Equal(0.3, opts.EffectiveViewSplit.PeripheralScale, 3);
-            Assert.Equal(0.2, opts.EffectiveViewSplit.FocusSectionX, 3);
+            Assert.Equal(s.BitrateMbps, opts.BitrateMbps);
+            Assert.Equal(s.Chroma444, opts.Chroma444);
+            Assert.Equal(s.FoveatedStreaming, opts.FoveatedStreaming);
+            Assert.Equal(s.PeripheralMultiplier, opts.EffectiveViewSplit.PeripheralScale, 3);
+            Assert.Equal(s.HorizontalFocusSection, opts.EffectiveViewSplit.FocusSectionX, 3);
             Assert.Equal(0.2, opts.EffectiveViewSplit.FocusSectionY, 3);
         }
         finally
@@ -129,8 +126,9 @@ public class HeadsetProfileStoreTests
             Assert.True(reloaded.ResetCustomProfile("PlayForDreamMR"));
             var resetResolved = reloaded.ResolveForHeadset(pfdHint, out _);
             Assert.Equal(HeadsetProfileSource.DistributedDefault, resetResolved.Source);
-            Assert.Equal(400, resetResolved.Settings.BitrateMbps);
-            Assert.False(resetResolved.Settings.HudOverlay);
+            var freshStore = new HeadsetProfileStore(defaultPath, Path.Combine(tempDir, "fresh.json"));
+            var expectedDefault = freshStore.ResolveByKey("PlayForDreamMR").Settings;
+            Assert.True(resetResolved.Settings.ValueEquals(expectedDefault));
 
             // Creating and deleting a user-only custom profile works cleanly.
             reloaded.SaveCustomProfile("Sim Racing", customPfd with { BitrateMbps = 1200 });

@@ -4,6 +4,24 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.109
+
+Headset microphone uplink overhaul (loss recovery, jitter buffer, PLC, gain + level meter), Hand & Finger Tracking, SteamVR driver session-lock gating & Steam Link coexistence, `vrcompositor` target-height clamping, and peripheral decode / focus-resize stability fixes.
+
+- **Headset Microphone Uplink Overhaul (`audio_capturer.cpp`, `client_engine.cpp`, `MicJitterBuffer.cs`, `WasapiAudioRenderer.cs`, `MainWindow.axaml`):**
+  - Switched Android AAudio input to `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION` with `AAudioStreamBuilder_setErrorCallback`, automatic stream restart on disconnect or OpenXR focus regain (`0 -> 1`), a 2-second cadence watchdog, exact 480-frame (10 ms) chunking, and redundant previous-block transmission (`kAudioFlagRedundant`).
+  - Added `MicJitterBuffer` (30 ms prefill, sequence deduplication, `-3 dB/step` decaying PLC, `-12..+24 dB` gain with soft-knee `tanh` limiter, and peak dBFS telemetry), `MmcssScope.Enter("Pro Audio")`, zero-drop WASAPI writes, exact virtual-mic endpoint opening (`OpenRenderDeviceExact`), and a **Mic Gain** slider + live **Mic Level** meter in the Streamer UI.
+  - Fixed `TrackingReceiver.ReceiveClassified()` so valid `Channel.Audio` packets no longer increment `TrackingDatagramsRejected`.
+- **SteamVR Driver Coexistence & Live Disconnect (`DriverSessionLock.cs`, `HostSessionService.cs`, `driver_pyrolinkvr.cpp`, `VrPosePublisher.cs`):**
+  - Added OS-managed `DriverSessionLock` (`Local\PyrolinkVR.DriverActive` on Windows; `flock` on Linux) held only during active VR sessions, and aborted `Provider::Init()` if `PLVR-0001` is rejected by SteamVR—preventing phantom devices and controller hijacking when using Steam Link.
+  - Added `kPoseFlagDisconnected` + 1.5 s pose-staleness watchdog so HMD/controllers report `deviceIsConnected = false` and release standby immediately when streaming stops.
+- **Hand & Finger Tracking (`hand_tracker_device.h`, `void_hand_renderer_d3d11.h`, `gltf_hand_mesh.h`):**
+  - Enabled **Hand Tracking** (`Off`, `Controller Fingers Only`, and `Hands + Controllers (Auto)`) in the Streamer UI and SteamVR driver, using SteamVR's built-in `vr_glove` GPU-skinned PBR models (with procedural fallback) in the SteamVR void.
+- **Display, Clamping & Stability Fixes (`OpticsCacheSync.cs`, `direct_mode.cpp`, `client_engine.cpp`, `BringUpStreamer.cs`):**
+  - Passed actual `reqHeight` in `client_request.txt` so `DirectMode` clamps `vrcompositor` 1.5× oversizing to `reqHeight` (leaving Auto mode unclamped), and added optional `fovPaddingPct` over-render padding in `Hmd::GetProjectionRaw()`.
+  - Tightened partial peripheral decode thresholds (`>= 75%` contiguous prefix, `num_pristine_bands = 2`) and widened `opaque_core_uv` by a 32×32 iDWT workgroup guard band to eliminate rare bottom-of-view black-block flashes.
+  - Added a 4-pixel deadband to focus auto-resize in `BringUpStreamer` and removed invalid `VendorSpecificEvent(103)` log spam in `hmd_device.h`.
+
 ## 0.108
 
 Quest Pro `XR_FB_space_warp` crash fix, `YCoCg` neutral-black decode-plane initialization, `ClientGpuGovernor` startup/post-resize grace windows, and Smooth-mode mid-session resize black-blink elimination.

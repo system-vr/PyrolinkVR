@@ -34,8 +34,10 @@ public sealed unsafe class WasapiAudioRenderer : IAudioRenderer
         public ushort cbSize;
     }
 
+    private const long WasapiBufferHns = 1_000_000; // 100 ms shared-mode buffer
+
     private readonly string? _deviceId;
-    private readonly ConcurrentQueue<byte[]> _queue = new();
+    private readonly MicJitterBuffer _jitter = new();
     private readonly Thread _thread;
     private volatile bool _stop;
     private bool _disposed;
@@ -94,42 +96,26 @@ public sealed unsafe class WasapiAudioRenderer : IAudioRenderer
     /// <summary>Enqueues one Channel::Audio packet ([sampleRate u32, channels u16, flags u16, pcm16...]).</summary>
     public void PushPacket(ReadOnlySpan<byte> audioPacket)
     {
-        if (_disposed || audioPacket.Length <= 8) return;
-        var sr = BinaryPrimitives.ReadUInt32LittleEndian(audioPacket[..4]);
-        var ch = BinaryPrimitives.ReadUInt16LittleEndian(audioPacket.Slice(4, 2));
-        if (sr != SampleRate || (ch != 1 && ch != 2)) return;
-
-        var pcm = audioPacket[8..];
-        if (ch == 2 && pcm.Length >= 4)
-        {
-            // Downmix stereo to mono cleanly if an endpoint ever sends 2ch.
-            int frames = pcm.Length / 4;
-            var mono = new byte[frames * 2];
-            for (int i = 0; i < frames; i++)
-            {
-                int l = BinaryPrimitives.ReadInt16LittleEndian(pcm.Slice(i * 4, 2));
-                int r = BinaryPrimitives.ReadInt16LittleEndian(pcm.Slice(i * 4 + 2, 2));
-                BinaryPrimitives.WriteInt16LittleEndian(mono.AsSpan(i * 2, 2), (short)((l + r) / 2));
-            }
-            EnqueueBounded(mono);
-        }
-        else if (pcm.Length >= 2)
-        {
-            EnqueueBounded(pcm.ToArray());
-        }
+        if (_disposed) return;
+        _jitter.PushPacket(audioPacket);
     }
 
-    private void EnqueueBounded(byte[] pcmBytes)
+    public void PushPacket(uint sequence, ReadOnlySpan<byte> audioPacket)
     {
-        while (_queue.Count >= 16)
-            _queue.TryDequeue(out _);
-        _queue.Enqueue(pcmBytes);
+        if (_disposed) return;
+        _jitter.PushPacket(sequence, audioPacket);
     }
+
+    public void SetGainDb(float gainDb) => _jitter.SetGainDb(gainDb);
+
+    public MicAudioStats GetStats() => _jitter.GetStats();
 
     private void RenderLoop()
     {
         var initHr = CoInitializeEx(nint.Zero, 0);
         var didInit = initHr >= 0;
+        using var mmcss = MmcssScope.Enter("Pro Audio");
+        var processed = new short[MicJitterBuffer.ChunkFrames];
         try
         {
             while (!_stop)
@@ -151,18 +137,33 @@ public sealed unsafe class WasapiAudioRenderer : IAudioRenderer
 
                     while (!_stop)
                     {
-                        if (!_queue.TryDequeue(out var chunk))
+                        if (GetCurrentPadding(obj.AudioClient, out var padding) < 0) break;
+                        var avail = bufferFrames > padding ? bufferFrames - padding : 0u;
+                        if (avail < MicJitterBuffer.ChunkFrames)
                         {
-                            Thread.Sleep(2);
+                            // Never dequeue or drop packets when WASAPI is full; wait 1 ms for room.
+                            Thread.Sleep(1);
                             continue;
                         }
 
-                        var frames = (uint)(chunk.Length / BlockAlign);
+                        bool isBufferLow = padding < MicJitterBuffer.ChunkFrames;
+                        if (!_jitter.TryDequeuePlayChunk(isBufferLow, out var chunk, out _) || chunk is null || chunk.Length == 0)
+                        {
+                            Thread.Sleep(1);
+                            continue;
+                        }
+
+                        uint frames = (uint)chunk.Length;
+                        if (frames > avail)
+                        {
+                            frames = avail;
+                        }
                         if (frames == 0) continue;
 
-                        if (GetCurrentPadding(obj.AudioClient, out var padding) < 0) break;
-                        var avail = bufferFrames > padding ? bufferFrames - padding : 0u;
-                        if (avail < frames) continue;
+                        if (processed.Length < frames)
+                            processed = new short[frames];
+
+                        _jitter.ApplyGainAndSoftLimit(chunk.AsSpan(0, (int)frames), processed.AsSpan(0, (int)frames));
 
                         var hrGet = GetBuffer(obj.RenderClient, frames, out var pDst);
                         if (hrGet == AUDCLNT_E_DEVICE_INVALIDATED) break;
@@ -170,8 +171,9 @@ public sealed unsafe class WasapiAudioRenderer : IAudioRenderer
 
                         try
                         {
-                            fixed (byte* pSrc = chunk)
-                                Buffer.MemoryCopy(pSrc, (void*)pDst, avail * BlockAlign, chunk.Length);
+                            int byteCount = (int)frames * BlockAlign;
+                            fixed (short* pSrc = processed)
+                                Buffer.MemoryCopy(pSrc, (void*)pDst, avail * BlockAlign, byteCount);
                         }
                         finally
                         {
@@ -216,10 +218,10 @@ public sealed unsafe class WasapiAudioRenderer : IAudioRenderer
         nint device = nint.Zero, audioClient = nint.Zero, renderClient = nint.Zero;
         try
         {
-            device = WasapiAudioDevices.OpenRenderDeviceOrDefault(enumerator, deviceId);
+            device = WasapiAudioDevices.OpenRenderDeviceExact(enumerator, deviceId);
             if (device == nint.Zero)
             {
-                reason = "Target render endpoint not found";
+                reason = $"Target virtual mic endpoint not found ({deviceId})";
                 ReleaseCom(enumerator);
                 return default;
             }
@@ -243,7 +245,7 @@ public sealed unsafe class WasapiAudioRenderer : IAudioRenderer
                 cbSize = 0,
             };
             const uint streamFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            var hrInit = InitializeAudioClient(audioClient, AUDCLNT_SHAREMODE_SHARED, streamFlags, 400_000, 0, &fmt, nint.Zero);
+            var hrInit = InitializeAudioClient(audioClient, AUDCLNT_SHAREMODE_SHARED, streamFlags, WasapiBufferHns, 0, &fmt, nint.Zero);
             if (hrInit < 0)
             {
                 reason = $"IAudioClient::Initialize(render) failed (0x{hrInit:X8})";

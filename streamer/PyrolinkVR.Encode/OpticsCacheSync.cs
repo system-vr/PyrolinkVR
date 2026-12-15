@@ -214,7 +214,7 @@ public static class OpticsCacheSync
         var summaryParts = new List<string>();
 
         var reqPath = Path.Combine(stateDir, RequestFileName);
-        int oldH = 0, oldHz = 0;
+        int oldH = 0, oldHz = 0, oldFullH = 0;
         bool parsed = false;
         if (File.Exists(reqPath))
         {
@@ -223,6 +223,8 @@ public static class OpticsCacheSync
                 int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldH) &&
                 int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldHz))
             {
+                if (parts.Length < 3 || !int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out oldFullH))
+                    oldFullH = 0;
                 parsed = true;
             }
         }
@@ -238,9 +240,9 @@ public static class OpticsCacheSync
                 driverBaseHeight = Math.Clamp((int)Math.Round(reqHeight / linearScale), 480, 5600);
             }
 
-            if (!parsed || oldH != driverBaseHeight || oldHz != reqHz)
+            if (!parsed || oldH != driverBaseHeight || oldHz != reqHz || oldFullH != reqHeight)
             {
-                File.WriteAllText(reqPath, $"{driverBaseHeight} {reqHz}\n");
+                File.WriteAllText(reqPath, $"{driverBaseHeight} {reqHz} {reqHeight}\n");
                 requestChanged = true;
                 summaryParts.Add(
                     Math.Abs(areaScale - 1.0) > 0.01
@@ -250,9 +252,9 @@ public static class OpticsCacheSync
                         : $"req={driverBaseHeight}p@{reqHz}Hz");
             }
         }
-        else if (File.Exists(reqPath) && (!parsed || oldH != 0 || oldHz != 0))
+        else if (File.Exists(reqPath) && (!parsed || oldH != 0 || oldHz != 0 || oldFullH != 0))
         {
-            File.WriteAllText(reqPath, "0 0\n");
+            File.WriteAllText(reqPath, "0 0 0\n");
             requestChanged = true;
             summaryParts.Add("req=0x@0Hz");
         }

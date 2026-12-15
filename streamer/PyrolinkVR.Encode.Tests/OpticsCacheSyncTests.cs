@@ -43,7 +43,7 @@ public sealed class OpticsCacheSyncTests : IDisposable
         var res = OpticsCacheSync.SyncFiles(_stateDir, null, 5120, 90, null, _steamConfigDir);
 
         Assert.True(res.RequestWritten);
-        Assert.Equal("5120 90\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
+        Assert.Equal("5120 90 5120\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
     }
 
     [Fact]
@@ -62,7 +62,7 @@ public sealed class OpticsCacheSyncTests : IDisposable
 
         Assert.True(res.RequestWritten);
         // 5120 / sqrt(2.25) = 5120 / 1.5 = 3413.33 -> 3413
-        Assert.Equal("3413 0\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
+        Assert.Equal("3413 0 5120\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
     }
 
     [Fact]
@@ -81,7 +81,7 @@ public sealed class OpticsCacheSyncTests : IDisposable
 
         Assert.True(res.RequestWritten);
         // 5120 / sqrt(2.5) = 3238.17 -> 3238
-        Assert.Equal("3238 90\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
+        Assert.Equal("3238 90 5120\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
     }
 
     [Fact]
@@ -100,7 +100,7 @@ public sealed class OpticsCacheSyncTests : IDisposable
         var reset = OpticsCacheSync.SyncFiles(_stateDir, null, 0, 0, null, _steamConfigDir);
 
         Assert.True(reset.RequestWritten);
-        Assert.Equal("0 0\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
+        Assert.Equal("0 0 0\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
 
         // Second Auto call is idempotent
         var resetAgain = OpticsCacheSync.SyncFiles(_stateDir, null, 0, 0, null, _steamConfigDir);
@@ -126,7 +126,7 @@ public sealed class OpticsCacheSyncTests : IDisposable
         var res = OpticsCacheSync.SyncFiles(_stateDir, null, 5120, 0, null, _steamConfigDir);
         Assert.True(res.RequestWritten);
         // 5120 / 1.5 = 3413.33 -> 3413
-        Assert.Equal("3413 0\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
+        Assert.Equal("3413 0 5120\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
     }
 
     [Fact]
@@ -153,10 +153,10 @@ public sealed class OpticsCacheSyncTests : IDisposable
 
         var r1 = OpticsCacheSync.SyncFiles(_stateDir, null, 5120, 90, null, _steamConfigDir);
         Assert.True(r1.RequestWritten);
-        Assert.Equal("3238 90\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
+        Assert.Equal("3238 90 5120\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
 
         var r2 = OpticsCacheSync.SyncFiles(_stateDir, null, 5120, 0, null, _steamConfigDir);
         Assert.True(r2.RequestWritten);
-        Assert.Equal("3238 0\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
+        Assert.Equal("3238 0 5120\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
     }
 }

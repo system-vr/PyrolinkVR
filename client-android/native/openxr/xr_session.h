@@ -180,6 +180,7 @@ public:
         bool EndFrame(bool rendered);
 
     bool IsRunning() const { return running_; }
+    bool session_focused() const { return session_focused_; }
     void SetHandTrackingMode(HandTrackingMode mode) { trackers_.SetHandTrackingMode(mode); }
     HandTrackingMode hand_tracking_mode() const { return trackers_.hand_tracking_mode(); }
     bool has_hand_tracking_packet() const { return has_hand_tracking_packet_; }
@@ -329,6 +330,10 @@ private:
     XrSpace view_space_ = XR_NULL_HANDLE;
     bool has_local_floor_ = false;
     bool has_perf_settings_ = false;
+    PFN_xrPerfSettingsSetPerformanceLevelEXT perf_settings_set_level_ = nullptr;
+    bool perf_level_focused_ = true;
+    bool thermal_gpu_stepped_down_ = false;
+    void UpdatePerformanceLevels(bool focused);
     bool has_thread_settings_ = false;
     bool has_layer_settings_ = false;
     bool has_display_refresh_rate_ = false;

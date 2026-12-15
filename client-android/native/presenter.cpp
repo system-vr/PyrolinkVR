@@ -853,7 +853,7 @@ bool Presenter::CreatePipeline(std::string& error) {
     VkPushConstantRange push_range{};
     push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     push_range.offset = 0;
-    push_range.size = sizeof(float) * 28;
+    push_range.size = sizeof(float) * 29;
 
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 1;
@@ -1212,6 +1212,7 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         float basis_ry[4];
         float mono_eye_dist[4];
         float mono_inv_half[4];
+        float dim_factor;
     } region{};
     region.periph_offset[0] = uv_offset_x;
     region.periph_offset[1] = 0.0f;
@@ -1251,10 +1252,12 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
     }
     region.basis_c[3] = k_periph;
     region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
+    region.dim_factor = dim_factor_;
     region.mono_inv_half[0] = 1.0f / mono_w;
     region.mono_inv_half[1] = 1.0f / mono_h;
     region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
     region.mono_inv_half[3] = k_base;
+    region.dim_factor = dim_factor_;
 
     // Expand VkViewport to (pad_w, pad_h) so Vulkan's NDC clip volume does not clip the
     // 8-pixel guard band before rasterization, and compensate push-constant UVs so every
@@ -1503,6 +1506,7 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
         float basis_ry[4];
         float mono_eye_dist[4];
         float mono_inv_half[4];
+        float dim_factor;
     } region{};
     region.periph_scale[0] = 1.0f;
     region.periph_scale[1] = 1.0f;
@@ -1513,6 +1517,7 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
     region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
     region.mono_inv_half[3] = luma_sharpen_.load(std::memory_order_relaxed) ? 0.22f : 0.0f;
     region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
+    region.dim_factor = dim_factor_;
     vkCmdPushConstants(cmd, pipeline_layout_,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(region), &region);

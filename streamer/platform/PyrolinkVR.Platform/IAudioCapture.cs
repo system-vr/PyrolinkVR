@@ -107,4 +107,15 @@ public interface IAudioRenderer : IDisposable
     /// Queues one packet. Silently drops it when the backend's buffer is full.
     /// </summary>
     void PushPacket(ReadOnlySpan<byte> audioPacket);
+
+    /// <summary>
+    /// Queues one sequence-numbered audio packet for jitter buffering, deduplication, and PLC.
+    /// </summary>
+    void PushPacket(uint sequence, ReadOnlySpan<byte> audioPacket) => PushPacket(audioPacket);
+
+    /// <summary>Sets linear microphone gain in decibels (-12 dB to +24 dB).</summary>
+    void SetGainDb(float gainDb) { }
+
+    /// <summary>Returns live microphone uplink statistics and smoothed peak level.</summary>
+    MicAudioStats GetStats() => new(0, 0, 0, 0, -96.0f);
 }

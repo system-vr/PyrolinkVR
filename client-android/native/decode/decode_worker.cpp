@@ -41,6 +41,7 @@ bool DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_s
         resize_acked_ = false;
     }
     resize_requested_.store(false, std::memory_order_release);
+    paused_.store(false, std::memory_order_release);
     failed_count_.store(0, std::memory_order_relaxed);
     mailbox_overwritten_.store(0, std::memory_order_relaxed);
 
@@ -76,6 +77,7 @@ void DecodeWorker::Stop() {
         resize_acked_ = false;
     }
     resize_requested_.store(false, std::memory_order_release);
+    paused_.store(false, std::memory_order_release);
     if (presenter_) {
         presenter_->AbortDrawWaits();
     }
@@ -326,6 +328,20 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             ready_notify_pending_ = false;
             target_slot = PickFreeSlotLocked();
             wait_draw_seq = presenter_ ? presenter_->LastDrawSeqForSlot(target_slot) : next_wait_draw_seq_;
+        }
+
+        if (paused_.load(std::memory_order_acquire)) {
+            // Drain incoming encoded frames without running 4-view GPU compute decode
+            // while the OS menu is open; the render thread continues re-presenting the
+            // last decoded slot for smooth head tracking behind the system overlay.
+            pre_focus_frame = UINT32_MAX;
+            pre_periph0_frame = UINT32_MAX;
+            pre_focus_slot = -1;
+            uint32_t drop_frame = UINT32_MAX;
+            ReadyMeta drop_meta{};
+            bool drop_skipped = false;
+            ops_.pick_ready_frame(50.0, UINT32_MAX, drop_frame, drop_meta, drop_skipped);
+            continue;
         }
 
         uint32_t frame_index = UINT32_MAX;

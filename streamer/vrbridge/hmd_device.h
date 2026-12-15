@@ -221,11 +221,18 @@ public:
 
     vr::DriverPose_t GetPose() override {
         vr::DriverPose_t pose = {};
+        pose.qWorldFromDriverRotation.w = 1;
+        pose.qDriverFromHeadRotation.w = 1;
+        if (!pose_->hmd_connected.load(std::memory_order_acquire)) {
+            pose.deviceIsConnected = false;
+            pose.poseIsValid = false;
+            pose.result = vr::TrackingResult_Uninitialized;
+            pose.qRotation.w = 1;
+            return pose;
+        }
         pose.poseIsValid = true;
         pose.result = vr::TrackingResult_Running_OK;
         pose.deviceIsConnected = true;
-        pose.qWorldFromDriverRotation.w = 1;
-        pose.qDriverFromHeadRotation.w = 1;
         {
             std::lock_guard<std::mutex> lock(pose_->mutex);
             pose.qRotation = pose_->orientation;
@@ -309,36 +316,45 @@ public:
         *height = h;
     }
 
+    void set_fov_padding_pct(float pct) {
+        pct = std::clamp(pct, 0.0f, 15.0f);
+        fov_padding_scale_.store(1.0f + (pct * 0.01f), std::memory_order_relaxed);
+    }
+
     void GetProjectionRaw(vr::EVREye eye, float* left, float* right, float* top, float* bottom) override {
-        std::lock_guard<std::mutex> lock(pose_->mutex);
-        const int e = eye == vr::Eye_Right ? 1 : 0;
-        if (pose_->reproj[e].active) {
-            *left = pose_->reproj[e].par_tan[0];
-            *right = pose_->reproj[e].par_tan[1];
-            *top = pose_->reproj[e].par_tan[3];
-            *bottom = pose_->reproj[e].par_tan[2];
-            return;
+        float l = 0.0f, r = 0.0f, t = 0.0f, b = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(pose_->mutex);
+            const int e = eye == vr::Eye_Right ? 1 : 0;
+            if (pose_->reproj[e].active) {
+                l = pose_->reproj[e].par_tan[0];
+                r = pose_->reproj[e].par_tan[1];
+                t = pose_->reproj[e].par_tan[3];
+                b = pose_->reproj[e].par_tan[2];
+            } else if (pose_->have_fov) {
+                const float* fov = (eye == vr::Eye_Right && pose_->fov2[1] != 0.0f) ? pose_->fov2 : pose_->fov;
+                l = std::tan(fov[0]);
+                r = std::tan(fov[1]);
+                t = std::tan(fov[3]);
+                b = std::tan(fov[2]);
+            } else if (cached_fov_valid_) {
+                const float* fov = (eye == vr::Eye_Right && cached_fov2_valid_) ? cached_fov2_ : cached_fov_;
+                l = std::tan(fov[0]);
+                r = std::tan(fov[1]);
+                t = std::tan(fov[3]);
+                b = std::tan(fov[2]);
+            } else {
+                l = -config_.fov_tan * fallback_aspect();
+                r = config_.fov_tan * fallback_aspect();
+                t = -config_.fov_tan;
+                b = config_.fov_tan;
+            }
         }
-        if (pose_->have_fov) {
-            const float* fov = (eye == vr::Eye_Right && pose_->fov2[1] != 0.0f) ? pose_->fov2 : pose_->fov;
-            *left = std::tan(fov[0]);
-            *right = std::tan(fov[1]);
-            *top = std::tan(fov[3]);
-            *bottom = std::tan(fov[2]);
-            return;
-        }
-        if (cached_fov_valid_) {
-            const float* fov = (eye == vr::Eye_Right && cached_fov2_valid_) ? cached_fov2_ : cached_fov_;
-            *left = std::tan(fov[0]);
-            *right = std::tan(fov[1]);
-            *top = std::tan(fov[3]);
-            *bottom = std::tan(fov[2]);
-            return;
-        }
-        *left = -config_.fov_tan * fallback_aspect();
-        *right = config_.fov_tan * fallback_aspect();
-        *top = -config_.fov_tan;
-        *bottom = config_.fov_tan;
+        const float pad = fov_padding_scale_.load(std::memory_order_relaxed);
+        *left = l * pad;
+        *right = r * pad;
+        *top = t * pad;
+        *bottom = b * pad;
     }
 
     vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye, float u, float v) override {
@@ -364,10 +380,6 @@ public:
     void wake_from_standby() {
         set_worn(false);
         set_worn(true);
-        if (object_id_ != vr::k_unTrackedDeviceIndexInvalid) {
-            vr::VRServerDriverHost()->VendorSpecificEvent(
-                object_id_, vr::VREvent_TrackedDeviceUserInteractionStarted, {}, 0.0);
-        }
     }
 
     void set_direct_mode(DirectMode* direct_mode) { direct_mode_ = direct_mode; }
@@ -491,6 +503,7 @@ private:
     bool cached_fov_valid_ = false;
     bool cached_fov2_valid_ = false;
     double cached_ipd_ = 0.0;
+    std::atomic<float> fov_padding_scale_{1.0f};
     float cached_refresh_hz_ = 0.0f;
     vr::HmdQuaternion_t cached_eye_rel_rot_[2] = {{1, 0, 0, 0}, {1, 0, 0, 0}};
     bool cached_eye_rot_valid_ = false;

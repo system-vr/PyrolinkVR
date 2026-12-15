@@ -11,6 +11,7 @@
 
 #include "pyrowave.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -240,6 +241,7 @@ public:
     }
     bool hud_visible() const { return hud_visible_.load(std::memory_order_relaxed); }
     void SetWhiteFade(float fade) { white_fade_ = fade; }
+    void SetDimFactor(float factor) { dim_factor_ = std::clamp(factor, 0.0f, 1.0f); }
     void UpdateHudText(const char* text);
     void UpdateHudWarningBanner(const char* text);
     void UpdateHud(const HudStats& stats);
@@ -381,6 +383,7 @@ private:
     int hud_upload_slot_ = -1;
     void WaitForHudStagingIdle();
     float white_fade_ = 0.0f;
+    float dim_factor_ = 1.0f;
     // Per-eye countdown of frames to wipe unused outer swapchain strips [pad_w..width) / [pad_h..height)
     // to opaque black via vkCmdClearAttachments (covers startup FlashIn + mid-session shrinks).
     uint32_t outer_clear_frames_[2] = {4u, 4u};

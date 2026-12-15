@@ -15,6 +15,7 @@ public sealed class LiveTuningTracker
     public double LastSentFocusY { get; private set; }
     public string? LastSentAudioOutputId { get; private set; }
     public string? LastSentMicTargetId { get; private set; }
+    public int LastSentMicGainDb { get; private set; } = 0;
     public int LastSentHapticsPercent { get; private set; } = 100;
     public HandTrackingMode LastSentHandTrackingMode { get; private set; } = HandTrackingMode.Off;
 
@@ -27,6 +28,7 @@ public sealed class LiveTuningTracker
         LastSentFocusY = Math.Round(settings.VerticalFocusSection, 2);
         LastSentAudioOutputId = NormalizeId(settings.AudioOutputDeviceId);
         LastSentMicTargetId = NormalizeId(settings.MicTargetDeviceId);
+        LastSentMicGainDb = Math.Clamp(settings.MicGainDb, -12, 24);
         LastSentHapticsPercent = Math.Clamp(settings.HapticsStrengthPercent, 0, 200);
         LastSentHandTrackingMode = HeadsetProfileSettings.SanitizeHandTrackingMode(settings.HandTrackingMode);
     }
@@ -119,6 +121,19 @@ public sealed class LiveTuningTracker
         }
         LastSentMicTargetId = normalized;
         command = $"mic-sink {normalized ?? "none"}";
+        return true;
+    }
+
+    public bool TryCreateMicGainCommand(double sliderValue, out string command)
+    {
+        var clamped = Math.Clamp((int)Math.Round(sliderValue), -12, 24);
+        if (clamped == LastSentMicGainDb)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentMicGainDb = clamped;
+        command = $"micgain {clamped}";
         return true;
     }
 

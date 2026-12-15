@@ -320,6 +320,9 @@ void ClientEngine::ResetStreamSessionState() {
     oldest_pose_id_ = 0;
     newest_pose_id_ = 0;
     displayed_pose_id_ = 0;
+    has_last_matched_pose_ = false;
+    unfocused_dim_factor_ = 1.0f;
+    last_dim_update_ns_ = 0;
     logged_pose_match_ = false;
     pose_matches_ = 0;
     pose_fallbacks_ = 0;
@@ -1220,6 +1223,13 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     LogSetStage("RunConnectSession:AudioCapturerStart");
     CLOG("stage: AudioCapturer::Start");
     LogFlush();
+    mic_has_prev_ = false;
+    mic_prev_focused_ = xr_.session_focused();
+    mic_tx_seq_ = 1;
+    mic_frame_index_ = 0;
+    mic_packets_sent_ = 0;
+    mic_watchdog_window_start_ns_ = 0;
+    mic_watchdog_window_pkts_ = 0;
     if (!mic_.Start()) {
         CLOG("audio mic: AudioCapturer::Start failed; continuing stream without microphone uplink");
     }
@@ -1665,7 +1675,10 @@ bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
             if (sl.view_copied[v] || sl.views[v].IsComplete()) continue;
             const uint16_t total = sl.views[v].FragmentCount();
             const uint16_t prefix = sl.views[v].ContiguousPrefixCount();
-            const uint16_t min_prefix = std::max<uint16_t>(2, uint16_t((uint32_t(total) * 35u + 99u) / 100u));
+            // Require >= 75% contiguous prefix so bottom-row coarse LL4/level-3 32x32 blocks
+            // are present before attempting a partial peripheral decode; otherwise let the
+            // presenter cleanly repeat the last complete frame for 1 vsync.
+            const uint16_t min_prefix = std::max<uint16_t>(2, uint16_t((uint32_t(total) * 75u + 99u) / 100u));
             if (total < 2 || prefix < min_prefix ||
                 sl.views[v].ContiguousPrefixBytes() <= size_t(kFoveatedViewHeaderSize + 16)) {
                 periph_ok = false;
@@ -1799,10 +1812,11 @@ void ClientEngine::ReceiveLoop() {
 #elif defined(__ANDROID__)
     // 1. Prefer OpenXR XR_KHR_android_thread_settings realtime elevation.
     bool rx_elevated = xr_.RegisterRealtimeThread((uint32_t)gettid());
-    // 2. Also elevate via Android Process.setThreadPriority(THREAD_PRIORITY_URGENT_AUDIO = -19),
-    //    which Android's cgroup/ActivityManager permits for foreground VR apps even when raw setpriority fails.
-    if (SetAndroidThreadPriorityViaJni(application_vm_, -19)) {
-        CLOG("rx: elevated via android.os.Process.setThreadPriority(-19)");
+    // 2. Also elevate via Android Process.setThreadPriority(THREAD_PRIORITY_VIDEO = -10)
+    //    instead of THREAD_PRIORITY_URGENT_AUDIO (-19) so high-bitrate RX decryption does
+    //    not starve Android camera/SLAM/binder threads when the native OS menu opens.
+    if (SetAndroidThreadPriorityViaJni(application_vm_, -10)) {
+        CLOG("rx: elevated via android.os.Process.setThreadPriority(-10)");
         rx_elevated = true;
     }
     if (!rx_elevated) {
@@ -2668,12 +2682,20 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
             if (have_rect && rect[2] > 0.12f && rect[3] > 0.12f) {
                 const float periph_texel_u = 1.0f / std::max(float(periph_w_) * rect[2], 1.0f);
                 const float periph_texel_v = 1.0f / std::max(float(periph_h_) * rect[3], 1.0f);
-                const float inset_u = rect[2] * std::max(0.06f, 4.0f * periph_texel_u);
-                const float inset_v = rect[3] * std::max(0.06f, 4.0f * periph_texel_v);
-                pyrowave_decoder_set_opaque_core_uv(
-                    decoders_[v],
-                    rect[0] + inset_u, rect[1] + inset_v,
-                    rect[0] + rect[2] - inset_u, rect[1] + rect[3] - inset_v);
+                const float wg_pad_u = 32.0f / float(periph_w_);
+                const float wg_pad_v = 32.0f / float(periph_h_);
+                const float inset_u = rect[2] * std::max(0.06f, 4.0f * periph_texel_u) + wg_pad_u;
+                const float inset_v = rect[3] * std::max(0.06f, 4.0f * periph_texel_v) + wg_pad_v;
+                const float core_u0 = rect[0] + inset_u;
+                const float core_u1 = rect[0] + rect[2] - inset_u;
+                const float core_v0 = rect[1] + inset_v;
+                const float core_v1 = rect[1] + rect[3] - inset_v;
+                if (core_u1 > core_u0 && core_v1 > core_v0) {
+                    pyrowave_decoder_set_opaque_core_uv(
+                        decoders_[v], core_u0, core_v0, core_u1, core_v1);
+                } else {
+                    pyrowave_decoder_set_opaque_core_uv(decoders_[v], 0.0f, 0.0f, 0.0f, 0.0f);
+                }
             } else {
                 pyrowave_decoder_set_opaque_core_uv(decoders_[v], 0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -2689,7 +2711,7 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
         const bool is_ready = partial_periph
             ? pyrowave_decoder_decode_is_ready_with_sideband(
                   decoders_[v], /*allow_partial_frame=*/true,
-                  /*num_pristine_bands=*/0, /*minimum_packet_ratio=*/0.02f, nullptr, 0)
+                  /*num_pristine_bands=*/2, /*minimum_packet_ratio=*/0.75f, nullptr, 0)
             : (partial_focus
                 ? pyrowave_decoder_decode_is_ready_with_sideband(
                       decoders_[v], /*allow_partial_frame=*/true,
@@ -3269,16 +3291,44 @@ void ClientEngine::FlushPendingHaptics() {
 }
 
 void ClientEngine::FlushMicAudio() {
-    if (!HasSessionTransport() || !video_peer_known_.load() || !mic_.is_running()) return;
-    int16_t pcm[AudioCapturer::kChunkFrames];
-    for (int iter = 0; iter < 4; ++iter) {
-        const size_t n = mic_.PopFrames(pcm, AudioCapturer::kChunkFrames);
-        if (n == 0) break;
+    if (!HasSessionTransport() || !video_peer_known_.load()) return;
+
+    const bool focused = xr_.session_focused();
+    const bool focus_regained = focused && !mic_prev_focused_;
+    mic_prev_focused_ = focused;
+    if (!focused) {
+        mic_watchdog_window_start_ns_ = 0;
+        mic_watchdog_window_pkts_ = 0;
+    }
+
+    if (focus_regained && mic_.is_running()) {
+        CLOG("audio mic: OpenXR focus regained; restarting AAudio input stream");
+        mic_.Stop();
+        mic_has_prev_ = false;
+        mic_watchdog_window_start_ns_ = 0;
+        mic_watchdog_window_pkts_ = 0;
+        if (!mic_.Start()) {
+            CLOG("audio mic: failed to restart AAudio input stream after focus regain");
+            return;
+        }
+    }
+
+    if (mic_.ConsumeRestartRequest()) {
+        CLOG("audio mic: restarting disconnected AAudio input stream");
+        mic_.Stop();
+        mic_has_prev_ = false;
+        if (!mic_.Start()) {
+            CLOG("audio mic: failed to restart AAudio input stream");
+            return;
+        }
+    }
+    if (!mic_.is_running()) return;
+
+    auto send_chunk = [&](uint32_t chunk_seq, uint16_t flags, const int16_t* samples, size_t n) {
         const size_t plain_len = 8 + n * sizeof(int16_t);
         uint8_t plain[8 + AudioCapturer::kChunkFrames * sizeof(int16_t)];
-        const uint32_t sr = AudioCapturer::kSampleRate;
+        const uint32_t sr = mic_.ActualSampleRate();
         const uint16_t ch = AudioCapturer::kChannels;
-        const uint16_t flags = 0x0001u;
         plain[0] = uint8_t(sr);
         plain[1] = uint8_t(sr >> 8);
         plain[2] = uint8_t(sr >> 16);
@@ -3287,19 +3337,70 @@ void ClientEngine::FlushMicAudio() {
         plain[5] = uint8_t(ch >> 8);
         plain[6] = uint8_t(flags);
         plain[7] = uint8_t(flags >> 8);
-        std::memcpy(plain + 8, pcm, n * sizeof(int16_t));
+        std::memcpy(plain + 8, samples, n * sizeof(int16_t));
 
         DatagramHeader hdr{};
         hdr.version = kProtocolVersion;
         hdr.channel = Channel::Audio;
         hdr.flags = 0;
         hdr.session_id = kSessionId;
+        // Every transmitted datagram must use a strictly unique sequence for AEAD nonce + replay protection.
         hdr.sequence = mic_tx_seq_++;
-        hdr.frame_index = mic_frame_index_++;
+        hdr.frame_index = chunk_seq;
         uint8_t dgram[kDatagramHeaderSize + sizeof(plain) + kTagSize];
         hdr.WriteTo(dgram);
         ProtectDatagram(keys_, hdr, plain, plain_len, dgram + kDatagramHeaderSize);
         SendSessionDatagram(dgram, kDatagramHeaderSize + plain_len + kTagSize);
+    };
+
+    int16_t pcm[AudioCapturer::kChunkFrames];
+    for (int iter = 0; iter < 4; ++iter) {
+        if (!mic_.PopExactChunk(pcm, AudioCapturer::kChunkFrames)) {
+            break;
+        }
+        const uint32_t chunk_seq = mic_frame_index_++;
+        send_chunk(chunk_seq, kAudioFlagPcm16, pcm, AudioCapturer::kChunkFrames);
+        ++mic_packets_sent_;
+
+        // Send a redundant copy of the previous 10 ms block to recover isolated UDP drops.
+        if (mic_has_prev_) {
+            send_chunk(mic_prev_frame_index_, kAudioFlagPcm16 | kAudioFlagRedundant,
+                       mic_prev_pcm_, AudioCapturer::kChunkFrames);
+        }
+
+        std::memcpy(mic_prev_pcm_, pcm, sizeof(pcm));
+        mic_prev_frame_index_ = chunk_seq;
+        mic_has_prev_ = true;
+
+        if ((mic_packets_sent_ % 500) == 0) {
+            CLOG("mic tx=%llu ovf=%llu sr=%u",
+                 static_cast<unsigned long long>(mic_packets_sent_),
+                 static_cast<unsigned long long>(mic_.OverflowCount()),
+                 mic_.ActualSampleRate());
+        }
+    }
+
+    const int64_t now_ns = NowNs();
+    if (mic_watchdog_window_start_ns_ == 0) {
+        mic_watchdog_window_start_ns_ = now_ns;
+        mic_watchdog_window_pkts_ = mic_packets_sent_;
+    } else if (now_ns - mic_watchdog_window_start_ns_ >= 2'000'000'000LL) {
+        const uint64_t delta_pkts = mic_packets_sent_ - mic_watchdog_window_pkts_;
+        const double elapsed_s = static_cast<double>(now_ns - mic_watchdog_window_start_ns_) * 1e-9;
+        const double pkt_rate = static_cast<double>(delta_pkts) / elapsed_s;
+        mic_watchdog_window_start_ns_ = now_ns;
+        mic_watchdog_window_pkts_ = mic_packets_sent_;
+        if (focused && pkt_rate < 80.0) {
+            CLOG("audio mic: capture cadence degraded (%.1f pkt/s < 80.0 pkt/s); restarting AAudio input",
+                 pkt_rate);
+            mic_.Stop();
+            mic_has_prev_ = false;
+            mic_watchdog_window_start_ns_ = 0;
+            mic_watchdog_window_pkts_ = 0;
+            if (!mic_.Start()) {
+                CLOG("audio mic: failed to restart AAudio input after cadence drop");
+            }
+        }
     }
 }
 
@@ -3665,7 +3766,8 @@ void ClientEngine::RunPreDecodeWindow(int required_views) {
     for (int i = 0; i < 4; ++i) {
         sleep_until(last_wake_ms_ + interval_ms * kMidFracs[i]);
         const double now_m = NowMs();
-        if (now_m >= last_wake_ms_ + interval_ms * (kMidFracs[i] - 0.04) && now_m <= pre_cutoff + 0.3) {
+        if (xr_.session_focused() &&
+            now_m >= last_wake_ms_ + interval_ms * (kMidFracs[i] - 0.04) && now_m <= pre_cutoff + 0.3) {
             MaybeSendMidPose();
         }
         if (i == 1 && hud_.IsActive(now_m)) {
@@ -3687,7 +3789,9 @@ void ClientEngine::SendSessionPingsAndFeedback() {
     // Send 10 Hz link feedback on Channel::Feedback so PC ABR & Adaptive FEC react within one RTT.
     const double fb_now = NowMs();
     const double nom_period_ms = 1000.0 / std::max(30.0, double(xr_.refresh_hz()));
-    const float wait_ratio = (xr_.wait_ms() > 0.0 && nom_period_ms > 0.0)
+    const bool in_unfocused_or_refocus_grace =
+        !xr_.session_focused() || (NowNs() < refocus_wait_grace_until_ns_);
+    const float wait_ratio = (!in_unfocused_or_refocus_grace && xr_.wait_ms() > 0.0 && nom_period_ms > 0.0)
         ? float(std::clamp(xr_.wait_ms() / nom_period_ms, 0.5, 3.0))
         : 1.0f;
     feedback_.MaybeSend(fb_now, sock_, peer_, keys_, xr_.refresh_hz(),
@@ -3834,13 +3938,14 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     // of the assembler mid-flight (which caused peripheral flashing, split-pose misalignment,
     // and 1/3-vsync beat judder).
     const bool is_reproj_hold_vsync = (reproj_active_ && have_decoded_frame_ && reproj_repeat_streak_ == 0);
+    const bool decode_paused_hold = decode_worker_.IsPaused() && have_decoded_frame_;
     const bool allow_partial_deadline = (layout_ == kLayoutFoveated && have_decoded_frame_ && !reproj_active_);
     const double partial_budget_ms = (allow_partial_deadline && grace_wait_ms > 2.2)
         ? std::clamp(spare_ms * 0.25, 1.2, wait_period_ms * 0.20)
         : 0.0;
     const double primary_grace_ms = std::max(0.0, grace_wait_ms - partial_budget_ms);
     bool consumed = false;
-    if (is_reproj_hold_vsync) {
+    if (is_reproj_hold_vsync || decode_paused_hold) {
         planned_hold = true;
     } else {
         consumed = decode_worker_.TryConsume(df, presenter_, primary_grace_ms,
@@ -4410,6 +4515,7 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
         oldest_pose_id_ = 0;
         newest_pose_id_ = 0;
         displayed_pose_id_ = 0;
+        has_last_matched_pose_ = false;
         periph_pose_id_ = 0;
         consec_focus_only_.store(0, std::memory_order_relaxed);
         CLOG("tracking space moved; pose history cleared (%llu)",
@@ -4421,10 +4527,20 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
     // that motion a second time on top of the motion already baked into the image. The runtime
     // reprojects from the rendered pose to the display time itself.
     if (displayed_pose_id_ != 0) {
+        const RenderedPose* matched_pose = nullptr;
         const RenderedPose& found = pose_ring_[displayed_pose_id_ % kPoseRingSize];
         if (found.pose_id == displayed_pose_id_) {
+            last_matched_pose_ = found;
+            has_last_matched_pose_ = true;
+            matched_pose = &last_matched_pose_;
+        } else if (has_last_matched_pose_ && last_matched_pose_.pose_id == displayed_pose_id_) {
+            // Pose was evicted from the 256-slot ring while paused or stalled;
+            // keep submitting the cached pose so OpenXR ATW stays world-locked.
+            matched_pose = &last_matched_pose_;
+        }
+        if (matched_pose != nullptr) {
             pose_matches_++;
-            xr_.SetLayerPose(found.views, found.fov);
+            xr_.SetLayerPose(matched_pose->views, matched_pose->fov);
             if (periph_pose_id_ != 0 && periph_pose_id_ != displayed_pose_id_) {
                 const RenderedPose& pfound = pose_ring_[periph_pose_id_ % kPoseRingSize];
                 if (pfound.pose_id == periph_pose_id_) {
@@ -4439,7 +4555,7 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
                 // The actual per-eye poses handed to the runtime. If these are symmetric
                 // about the head and the image still will not fuse, the fault is downstream
                 // of the layer; if they are not, it is here. Logged once, not per frame.
-                const auto& v = found.views;
+                const auto& v = matched_pose->views;
                 CLOG("present: layer eye0 pos(%.4f,%.4f,%.4f) eye1 pos(%.4f,%.4f,%.4f)",
                      v[0].position.x, v[0].position.y, v[0].position.z,
                      v[1].position.x, v[1].position.y, v[1].position.z);
@@ -4891,6 +5007,38 @@ bool ClientEngine::StreamOnce() {
         ServicePendingLogRequest();
     }
     SendSessionPingsAndFeedback();
+
+    constexpr float kUnfocusedDimTarget = 0.18f;
+    constexpr float kDimRampSeconds = 0.15f;
+    const int64_t dim_now_ns = NowNs();
+    const float dim_dt_sec = (last_dim_update_ns_ > 0)
+        ? std::clamp(static_cast<float>(dim_now_ns - last_dim_update_ns_) * 1e-9f, 0.0f, 0.1f)
+        : 0.0f;
+    last_dim_update_ns_ = dim_now_ns;
+    const float target_dim = xr_.session_focused() ? 1.0f : kUnfocusedDimTarget;
+    if (unfocused_dim_factor_ != target_dim) {
+        const float max_step = (kDimRampSeconds > 0.0f) ? (dim_dt_sec / kDimRampSeconds) : 1.0f;
+        if (unfocused_dim_factor_ < target_dim) {
+            unfocused_dim_factor_ = std::min(target_dim, unfocused_dim_factor_ + max_step);
+        } else {
+            unfocused_dim_factor_ = std::max(target_dim, unfocused_dim_factor_ - max_step);
+        }
+    }
+    presenter_.SetDimFactor(unfocused_dim_factor_);
+
+    constexpr int64_t kRefocusWaitGraceNs = 2'000'000'000LL;
+    if (!xr_.session_focused()) {
+        refocus_wait_grace_until_ns_ = NowNs() + kRefocusWaitGraceNs;
+    }
+
+    const bool pause_decode = !xr_.session_focused() || !should_render;
+    if (decode_worker_.IsPaused() != pause_decode) {
+        decode_worker_.SetPaused(pause_decode);
+        CLOG("DecodeWorker %s (focused=%d shouldRender=%d)",
+             pause_decode ? "paused" : "resumed",
+             xr_.session_focused() ? 1 : 0,
+             should_render ? 1 : 0);
+    }
 
     if (!should_render) {
         static bool logged_no_render = false;

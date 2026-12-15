@@ -120,6 +120,20 @@ public static unsafe class WasapiAudioDevices
         return nint.Zero;
     }
 
+    /// <summary>
+    /// Opens ONLY the exact requested render endpoint without falling back to the PC's
+    /// default playback speakers. Used for virtual microphone sinks so a failed endpoint
+    /// never silently routes the user's voice to desktop/TV speakers.
+    /// </summary>
+    internal static nint OpenRenderDeviceExact(nint enumerator, string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+            return nint.Zero;
+        if (GetDevice(enumerator, deviceId, out var specific) >= 0 && specific != nint.Zero)
+            return specific;
+        return nint.Zero;
+    }
+
     private static string? ReadDeviceId(nint device)
     {
         var fn = (delegate* unmanaged[Stdcall]<nint, out nint, int>)(*(nint**)device)[5];

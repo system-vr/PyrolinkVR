@@ -39,6 +39,8 @@ public sealed record HeadsetProfileSettings
     public double VerticalFocusSection { get; init; } = 0.35;
     public string? AudioOutputDeviceId { get; init; }
     public string? MicTargetDeviceId { get; init; }
+    /// <summary>Headset microphone uplink gain in dB (-12 to +24 dB, default 0 dB).</summary>
+    public int MicGainDb { get; init; } = 0;
 
     /// <summary>
     /// Controller haptics strength multiplier in percent (0 = Off, 100 = 1.0x default, 200 = 2.0x boost).
@@ -94,6 +96,7 @@ public sealed record HeadsetProfileSettings
             EnableAudio: true,
             AudioOutputDeviceId: AudioOutputDeviceId,
             MicTargetDeviceId: MicTargetDeviceId,
+            MicGainDb: Math.Clamp(MicGainDb, -12, 24),
             ShowHudOverlay: VrMode && HudOverlay,
             CompositorFilter: CompositorFilter,
             ClientLumaSharpen: ClientLumaSharpen,
@@ -122,6 +125,7 @@ public sealed record HeadsetProfileSettings
         Math.Abs(VerticalFocusSection - other.VerticalFocusSection) < 1e-4 &&
         string.Equals(AudioOutputDeviceId, other.AudioOutputDeviceId, StringComparison.Ordinal) &&
         string.Equals(MicTargetDeviceId, other.MicTargetDeviceId, StringComparison.Ordinal) &&
+        Math.Clamp(MicGainDb, -12, 24) == Math.Clamp(other.MicGainDb, -12, 24) &&
         Math.Clamp(HapticsStrengthPercent, 0, 200) == Math.Clamp(other.HapticsStrengthPercent, 0, 200) &&
         SanitizeHandTrackingMode(HandTrackingMode) == SanitizeHandTrackingMode(other.HandTrackingMode) &&
         AutoApprovePairing == other.AutoApprovePairing;

@@ -98,6 +98,7 @@ public sealed class VrPosePublisher : IVrPosePublisher
 
     private const uint FlagFovValid = 1u << 0;
     private const uint FlagVelocityValid = 1u << 1;
+    public const uint PoseFlagDisconnected = 1u << 3;
     private const uint FlagDebugLog = 1u << 2;
 
     private MemoryMappedFile? _mapping;
@@ -416,9 +417,29 @@ public sealed class VrPosePublisher : IVrPosePublisher
         return true;
     }
 
+    /// <summary>
+    /// Writes a final seqlock frame with PoseFlagDisconnected and inactive controllers,
+    /// then signals PoseReady so the SteamVR driver immediately marks devices disconnected.
+    /// </summary>
+    public void PublishDisconnected()
+    {
+        if (_disposed || _view is null) return;
+        _sequence += 1;
+        _view.Write(OffsetSequence, _sequence);
+        Thread.MemoryBarrier();
+        _view.Write(OffsetFlags, PoseFlagDisconnected);
+        _view.Write(HeadSize + CtrlFlags, 0u);
+        _view.Write(HeadSize + ControllerSize + CtrlFlags, 0u);
+        Thread.MemoryBarrier();
+        _sequence += 1;
+        _view.Write(OffsetSequence, _sequence);
+        _readyEvent?.Set();
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
+        PublishDisconnected();
         _disposed = true;
         _readyEvent?.Dispose();
         _readyEvent = null;

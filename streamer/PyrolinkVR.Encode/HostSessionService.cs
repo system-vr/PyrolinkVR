@@ -510,6 +510,13 @@ public sealed class HostSessionService : IDisposable
         t?.GetAwaiter().GetResult();
     }
 
+    public MicAudioStats GetMicStats()
+    {
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        return s?.GetMicStats() ?? new MicAudioStats(0, 0, 0, 0, -96.0f);
+    }
+
     public bool ApplyLiveCommand(string? command, out string? summary)
     {
         if (!string.IsNullOrWhiteSpace(command))
@@ -590,6 +597,40 @@ public sealed class HostSessionService : IDisposable
     {
         _activeDiscovery?.DeclineDevice(deviceId);
         _pendingIdn1Requests.TryRemove(Convert.ToBase64String(deviceId), out _);
+    }
+
+    private static bool SyncHandTrackingConfig(string stateDir, HandTrackingMode mode, Action<string>? log)
+    {
+        var sanitized = HeadsetProfileSettings.SanitizeHandTrackingMode(mode);
+        var desired = ((int)sanitized).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var cfgPath = Path.Combine(stateDir, "hand_tracking.cfg");
+
+        string? previous = null;
+        try
+        {
+            if (File.Exists(cfgPath))
+                previous = File.ReadAllText(cfgPath).Trim();
+        }
+        catch
+        {
+            // Treat unreadable file as changed so we rewrite cleanly.
+        }
+
+        if (string.Equals(previous, desired, StringComparison.Ordinal))
+            return false;
+
+        try
+        {
+            Directory.CreateDirectory(stateDir);
+            AtomicFileHelper.WriteAllTextAtomic(cfgPath, desired);
+            log?.Invoke($"  hand-track  synced hand_tracking.cfg: {previous ?? "<none>"} -> {desired} ({sanitized})");
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"  hand-track  failed to write hand_tracking.cfg: {ex.Message}");
+        }
+
+        return previous is not null;
     }
 
     private void PublishStatus(HostSessionStatus status)
@@ -718,12 +759,16 @@ public sealed class HostSessionService : IDisposable
                 byte layout;
                 var split = options.EffectiveViewSplit;
                 ScreenCaptureSelection? preOpenedDesktop = null;
+                using var driverSessionLock = options.Source == FrameSource.Vr
+                    ? DriverSessionLock.Acquire()
+                    : null;
 
                 if (options.Source == FrameSource.Vr)
                 {
                     layout = options.FoveatedStreaming ? BringUpHandshake.LayoutFoveated : BringUpHandshake.LayoutSideBySide;
 
                     var syncResult = OpticsCacheSync.SyncFiles(stateDir, clientOptics, reqHeight, reqHz, clientDevice);
+                    var handModeChanged = SyncHandTrackingConfig(stateDir, options.HandTrackingMode, EmitLog);
                     if (reqHeight > 0 || reqHz > 0)
                     {
                         var svScale = OpticsCacheSync.ReadSteamVrAreaSupersampleScale(null);
@@ -771,7 +816,7 @@ public sealed class HostSessionService : IDisposable
 
                     var vrProbe = ScreenCaptureFactory.TryCreateVr(out var vrProbeReason);
                     // Ask to restart SteamVR whenever headset optics, device profile, or render resolution/Hz changed.
-                    if (vrProbe is not null && (syncResult.OpticsWritten || syncResult.DeviceWritten || syncResult.RequestWritten))
+                    if (vrProbe is not null && (syncResult.OpticsWritten || syncResult.DeviceWritten || syncResult.RequestWritten || handModeChanged))
                     {
                         var reason = $"SteamVR is running with a stale optics/display cache ({syncResult.Summary}).";
                         var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;

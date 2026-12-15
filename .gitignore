@@ -9,6 +9,7 @@ TestResults/
 
 # MSVC intermediates and conformance harness output
 *.obj
+!streamer/vrbridge/pkg/pyrolinkvr/resources/rendermodels/**/*.obj
 *.ilk
 *.pdb
 *.exe

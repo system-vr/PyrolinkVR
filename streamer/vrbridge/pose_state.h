@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hand_tracking_channel.h"
 #include "vr_math.h"
 
 #include <atomic>
@@ -41,6 +42,17 @@ struct PoseState {
     std::atomic<uint64_t> latest_recv_us{0};
     // Set by HandTrackerDevice when optical bare-hand tracking has taken over a side (0=L, 1=R).
     std::atomic<bool> bare_hand_active[2]{{false}, {false}};
+    std::atomic<bool> hmd_connected{false};
+
+    // Live 26-joint world-space hand snapshots published by HandTrackerDevice for the
+    // DirectMode SteamVR void hand renderer (0 = left, 1 = right).
+    struct VoidHandSnapshot {
+        bool active = false;
+        float pinch = 0.0f;
+        pyrolinkvr::PackedHandJoint joints[pyrolinkvr::kHandJointCount]{};
+    };
+    std::mutex void_hand_mutex;
+    VoidHandSnapshot void_hands[2]{};
 
     struct PoseEntry {
         vr::HmdQuaternion_t rot{1, 0, 0, 0};

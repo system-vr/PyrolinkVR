@@ -247,10 +247,12 @@ public:
         // pressed), disconnect the physical controller device so SteamVR immediately yields
         // hand assignment to PLVR-HAND-L/R (priority -1).
         const bool ctrl_touched = s.active && (s.buttons != 0 || s.trigger > 0.05f || s.grip > 0.05f);
-        if (!ctrl_touched && pose_->bare_hand_active[right_ ? 1 : 0].load(std::memory_order_acquire)) {
+        if (!pose_->hmd_connected.load(std::memory_order_acquire) ||
+            (!ctrl_touched && pose_->bare_hand_active[right_ ? 1 : 0].load(std::memory_order_acquire))) {
             p.deviceIsConnected = false;
             p.poseIsValid = false;
             p.result = vr::TrackingResult_Uninitialized;
+            p.qRotation.w = 1;
             return p;
         }
 
@@ -569,6 +571,11 @@ private:
 
     static Quat q_conj(Quat q) { return {q.w, -q.x, -q.y, -q.z}; }
 
+    static Quat q_norm(Quat q) {
+        const float n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+        return n > 1e-6f ? Quat{q.w / n, q.x / n, q.y / n, q.z / n} : Quat{1.0f, 0.0f, 0.0f, 0.0f};
+    }
+
     static Vec3 q_rot(Quat q, Vec3 v) {
         const Quat p{0.0f, v.x, v.y, v.z};
         const Quat r = q_mul(q_mul(q, p), q_conj(q));
@@ -639,7 +646,13 @@ private:
     //   Left : M_L maps (x,y,z) -> (-z,-y,-x) => q_M_L = (0, -s, 0, +s) => conj(q_M_L) = (0, +s, 0, -s)
     // Multiplying wrist orientation on the right by openvr_wrist_fix(is_right) guarantees
     // bones[1] * bones[2..25] reconstructs the exact OpenXR world joint positions.
-    static Quat openvr_wrist_fix(bool is_right) {
+    static Quat openvr_wrist_basis(bool is_right) {
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        return is_right ? Quat{0.0f, -kInvSqrt2, +kInvSqrt2, 0.0f}
+                        : Quat{0.0f, +kInvSqrt2, +kInvSqrt2, 0.0f};
+    }
+
+    static Quat openvr_finger_basis(bool is_right) {
         constexpr float kInvSqrt2 = 0.7071067811865475f;
         if (is_right) {
             return {kInvSqrt2, 0.0f, -kInvSqrt2, 0.0f};
@@ -648,8 +661,9 @@ private:
     }
 
     bool is_hand_tracking_enabled_at_startup() {
-        // Disabled for release stability: always use SteamVR's native oculus_touch skeleton.
-        return false;
+        // Only register a custom controller skeleton in ControllerFingers mode (1).
+        // In Hands + Controllers (Auto) mode (2), keep SteamVR's native oculus_touch controller hands.
+        return load_hand_tracking_mode_config() == 1;
     }
 
     // Official Valve 31-bone OpenVR hand rest skeleton (from vr_glove_{left,right}_skeleton.glb),
@@ -847,9 +861,12 @@ private:
             }
 
             // Bone 1 (Wrist): express OpenXR wrist directly in /pose/raw controller space, then
-            // apply conj(q_M) so child bones converted by to_openvr_finger_bone() reconstruct the
-            // exact OpenXR world joint positions.
-            const Quat wrist_fix = openvr_wrist_fix(right_);
+            // Valve's OpenVR skeleton uses two distinct local coordinate bases:
+            //   - eBone_Wrist (bones[1]): +Z distal, +Y radial (toward thumb), +X dorsal(L)/palmar(R).
+            //   - Finger bones (bones[2..25]): +X(L)/-X(R) distal, +Z curl axis.
+            const Quat q_wrist_basis = openvr_wrist_basis(right_);
+            const Quat q_wrist_basis_inv = q_conj(q_wrist_basis);
+            const Quat q_finger_basis = openvr_finger_basis(right_);
             const Quat dev_q = has_last_dev_pose_ ? last_dev_q_ : xr_q[1];
             const Vec3 dev_p = has_last_dev_pose_ ? last_dev_p_ : xr_p[1];
             const Quat dev_inv = q_conj(dev_q);
@@ -858,7 +875,7 @@ private:
                 (hand_state.joints[1].flags & pyrolinkvr::kJointPositionValid) != 0) {
                 const Vec3 rel_pos = q_rot(dev_inv, {xr_p[1].x - dev_p.x, xr_p[1].y - dev_p.y, xr_p[1].z - dev_p.z});
                 const Quat rel_q = q_mul(dev_inv, xr_q[1]);
-                const Quat ovr_wrist_q = q_mul(rel_q, wrist_fix);
+                const Quat ovr_wrist_q = q_mul(rel_q, q_wrist_basis);
                 skeleton_bones_[1].orientation = {ovr_wrist_q.w, ovr_wrist_q.x, ovr_wrist_q.y, ovr_wrist_q.z};
                 skeleton_bones_[1].position = {rel_pos.x, rel_pos.y, rel_pos.z, 1.0f};
             }
@@ -873,8 +890,9 @@ private:
                 21, 22, 23, 24, 25,
             };
             for (int b = 2; b < 26; ++b) {
+                const int parent_b = kSteamVrParentBone[b];
                 const int xr_j = kXrForSteamVr[b];
-                const int xr_p_idx = kXrForSteamVr[kSteamVrParentBone[b]];
+                const int xr_p_idx = kXrForSteamVr[parent_b];
                 if (xr_j < 0 || xr_p_idx < 0) continue;
                 if ((hand_state.joints[xr_j].flags & pyrolinkvr::kJointOrientationValid) == 0 ||
                     (hand_state.joints[xr_p_idx].flags & pyrolinkvr::kJointOrientationValid) == 0) {
@@ -882,12 +900,27 @@ private:
                 }
                 const Quat q_p_inv = q_conj(xr_q[xr_p_idx]);
                 const Quat q_rel = q_mul(q_p_inv, xr_q[xr_j]);
-                const Vec3 p_rel = q_rot(q_p_inv, {
-                    xr_p[xr_j].x - xr_p[xr_p_idx].x,
-                    xr_p[xr_j].y - xr_p[xr_p_idx].y,
-                    xr_p[xr_j].z - xr_p[xr_p_idx].z,
-                });
-                skeleton_bones_[b] = to_openvr_finger_bone(q_rel, p_rel, right_);
+                // Preserve Valve rest bone positions (skeleton_bones_[b].position) and keep the
+                // 4 rigid palm metacarpals (6, 11, 16, 21) at Valve's canonical rest fan-out
+                // orientation so the palm keeps its full 7.50 cm anatomical width & dorsal arch.
+                if (parent_b == 1) {
+                    if (b == 2) {
+                        const Quat rel_q_ovr = q_mul(q_mul(q_wrist_basis_inv, q_rel), q_finger_basis);
+                        skeleton_bones_[b].orientation = {rel_q_ovr.w, rel_q_ovr.x, rel_q_ovr.y, rel_q_ovr.z};
+                    }
+                } else if (parent_b == 6 || parent_b == 11 || parent_b == 16 || parent_b == 21) {
+                    if ((hand_state.joints[1].flags & pyrolinkvr::kJointOrientationValid) != 0) {
+                        const Quat rel_wrist_q = q_mul(q_conj(xr_q[1]), xr_q[xr_j]);
+                        const Quat target_in_wrist_ovr = q_mul(q_mul(q_wrist_basis_inv, rel_wrist_q), q_finger_basis);
+                        const auto& mr = skeleton_bones_[parent_b].orientation;
+                        const Quat q_meta_rest_ovr{mr.w, mr.x, mr.y, mr.z};
+                        const Quat rel_q_ovr = q_norm(q_mul(q_conj(q_meta_rest_ovr), target_in_wrist_ovr));
+                        skeleton_bones_[b].orientation = {rel_q_ovr.w, rel_q_ovr.x, rel_q_ovr.y, rel_q_ovr.z};
+                    }
+                } else {
+                    const vr::VRBoneTransform_t fb = to_openvr_finger_bone(q_rel, {0.0f, 0.0f, 0.0f}, right_);
+                    skeleton_bones_[b].orientation = fb.orientation;
+                }
             }
 
             // Bones 26..30 (Aux distal): compose exact root-relative transforms from bones 0..25.

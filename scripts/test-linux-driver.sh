@@ -45,7 +45,7 @@ if [ -z "${VK_ICD_FILENAMES:-}" ] && ! ls /dev/dri/renderD* >/dev/null 2>&1; the
 fi
 
 echo "== Phase 1: Native Vulkan OpenVR driver harness ($driver_so)"
-"$bin" "$driver_so"
+PYROLINKVR_FORCE_DRIVER_ACTIVE=1 "$bin" "$driver_so"
 
 echo "== Phase 2: Live .NET VrFrameCapture + SCM_RIGHTS zero-copy + Vulkan OPAQUE_FD import check"
 dotnet build "$repo/streamer/platform/PyrolinkVR.Platform.Tests/PyrolinkVR.Platform.Tests.csproj" --no-restore >/dev/null 2>&1 || \
@@ -54,7 +54,7 @@ dotnet build "$repo/streamer/PyrolinkVR.Encode.Tests/PyrolinkVR.Encode.Tests.csp
     dotnet build "$repo/streamer/PyrolinkVR.Encode.Tests/PyrolinkVR.Encode.Tests.csproj" >/dev/null
 ready="/tmp/pvr-driver-ready"
 rm -f "$ready"
-"$bin" "$driver_so" --serve-frames 300 --ready-file "$ready" > /tmp/pvr-driver-serve.log 2>&1 &
+PYROLINKVR_FORCE_DRIVER_ACTIVE=1 "$bin" "$driver_so" --serve-frames 300 --ready-file "$ready" > /tmp/pvr-driver-serve.log 2>&1 &
 HARNESS_PID=$!
 cleanup() {
     set +e

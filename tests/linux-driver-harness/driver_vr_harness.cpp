@@ -788,6 +788,12 @@ int main(int argc, char** argv) {
     MockIPC ipc(&vk);
     MockDriverContext ctx(&host, &settings, &props, &dlog, &dmgr, &res, &input, &ipc);
 
+    // Allow the standalone Vulkan driver harness to initialize driver_pyrolinkvr.so
+    // without requiring the C# streamer to hold /dev/shm/pyrolinkvr_driver_active.lock.
+    if (std::getenv("PYROLINKVR_FORCE_DRIVER_ACTIVE") == nullptr) {
+        ::setenv("PYROLINKVR_FORCE_DRIVER_ACTIVE", "1", 0);
+    }
+
     if (provider->Init(&ctx) != vr::VRInitError_None || host.hmd == nullptr) {
         std::fprintf(stderr, "Provider::Init failed\n");
         return 14;

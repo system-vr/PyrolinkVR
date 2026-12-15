@@ -62,6 +62,7 @@ constexpr const char* kPoseChannelEventName = "Local\\PyrolinkVR.PoseReady";
 constexpr uint32_t kPoseFlagFovValid = 1u << 0;
 constexpr uint32_t kPoseFlagVelocityValid = 1u << 1;
 constexpr uint32_t kPoseFlagDebugLog = 1u << 2;
+constexpr uint32_t kPoseFlagDisconnected = 1u << 3;
 
 // Field offsets, shared with the C# writer so neither side hand-counts bytes.
 constexpr uint32_t kPoseOffsetId = 8;

@@ -37,6 +37,10 @@ public:
     void PostPresent(const Throttling_t*) override {}
     void GetFrameTiming(vr::DriverDirectMode_FrameTiming* timing) override;
 
+    void set_max_eye_height(uint32_t max_h) {
+        max_eye_height_.store(max_h, std::memory_order_relaxed);
+    }
+
     void start_publish_thread();
     void stop_publish_thread();
 
@@ -57,6 +61,7 @@ public:
     }
 
 private:
+    std::atomic<uint32_t> max_eye_height_{0};
     struct VkSwapSet {
         uint32_t pid = 0;
         vr::SharedTextureHandle_t handles[3] = {};

@@ -351,6 +351,21 @@
                 <TextBlock Classes="FieldLabel" Text="Headset Mic Sink" />
                 <ComboBox x:Name="MicTargetCombo" Grid.Column="2" Classes="StretchCombo" />
               </Grid>
+              <StackPanel x:Name="MicGainRow" Classes="SettingRow" Margin="0,2,0,0"
+                          ToolTip.Tip="Headset microphone gain in dB (-12 dB to +24 dB) with soft-knee limiter. Applies live.">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Mic Gain" FontSize="12" Foreground="#DCE2EC" />
+                  <TextBlock x:Name="MicGainLabel" Grid.Column="1" Text="0 dB" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                </Grid>
+                <Slider x:Name="MicGainSlider" Minimum="-12" Maximum="24" Value="0" TickFrequency="1" IsSnapToTickEnabled="True"
+                        ValueChanged="OnSliderChanged" />
+                <Grid ColumnDefinitions="*,8,54" Margin="0,2,0,0">
+                  <ProgressBar x:Name="MicLevelBar" Minimum="-60" Maximum="0" Value="-60" Height="6"
+                               Foreground="#22D3EE" Background="#0F1C2A" VerticalAlignment="Center" />
+                  <TextBlock x:Name="MicLevelLabel" Grid.Column="2" Text="-- dB" FontSize="11"
+                             Foreground="#8AA0B8" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                </Grid>
+              </StackPanel>
               <Border Height="1" Background="#13293D" Margin="0,4,0,2" />
               <TextBlock Classes="SectionTitle" Text="// CONTROLLER INPUT" Margin="0,0,0,2" />
               <StackPanel x:Name="HapticsRow" Classes="SettingRow" Margin="0,2,0,0"
@@ -363,7 +378,6 @@
                         ValueChanged="OnSliderChanged" />
               </StackPanel>
               <Grid x:Name="HandTrackingRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0"
-                    IsVisible="False" IsEnabled="False"
                     ToolTip.Tip="Off: disabled (zero overhead). Controller Fingers Only: native capacitive fingers + OpenXR controller-hand passthrough. Hands + Controllers (Auto): automatic bare-hand tracker when controllers are set down (requires SteamVR restart to toggle).">
                 <TextBlock Classes="FieldLabel" Text="Hand Tracking" />
                 <ComboBox x:Name="HandTrackingCombo" Grid.Column="2" Classes="StretchCombo"

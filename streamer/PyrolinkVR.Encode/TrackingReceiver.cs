@@ -5,6 +5,17 @@ using PyrolinkVR.Transport;
 
 namespace PyrolinkVR.Encode;
 
+public enum TrackingReceiveResult
+{
+    Rejected = 0,
+    Tracking = 1,
+    Audio = 2,
+    Ping = 3,
+    Control = 4,
+    Feedback = 5,
+    ControlApplied = 6,
+}
+
 /// <summary>
 /// Receives the headset's tracking uplink and keeps the latest sample per source.
 /// </summary>
@@ -254,24 +265,41 @@ public sealed class TrackingReceiver
         Action<ReadOnlySpan<byte>>? onPing,
         Action<ReadOnlySpan<byte>>? onAudio = null,
         Action<ReadOnlySpan<byte>>? onClientLog = null)
+        => ReceiveClassified(
+            datagram,
+            pcRecvTimeUs,
+            onPing,
+            onAudio is null ? null : (_, payload) => onAudio(payload),
+            onClientLog) is TrackingReceiveResult.Tracking or TrackingReceiveResult.ControlApplied;
+
+    /// <summary>
+    /// Authenticates and classifies one received datagram, passing the audio chunk sequence
+    /// (<c>header.FrameIndex</c>) to <paramref name="onAudio"/> and returning a non-rejected
+    /// classification for valid Audio/Ping/Control packets so callers do not miscount them
+    /// as rejected tracking datagrams.
+    /// </summary>
+    public TrackingReceiveResult ReceiveClassified(
+        ReadOnlySpan<byte> datagram,
+        long pcRecvTimeUs,
+        Action<ReadOnlySpan<byte>>? onPing = null,
+        Action<uint, ReadOnlySpan<byte>>? onAudio = null,
+        Action<ReadOnlySpan<byte>>? onClientLog = null)
     {
         if (!_wire.TryDecode(datagram, _payload, out var header, out var payloadLength))
         {
-            // Video and control arrive on the same socket; only a tracking datagram that
-            // fails to authenticate is worth counting as a reject.
-            return false;
+            return TrackingReceiveResult.Rejected;
         }
 
         if (header.Channel == Channel.Ping)
         {
             onPing?.Invoke(_payload.AsSpan(0, payloadLength));
-            return false;
+            return TrackingReceiveResult.Ping;
         }
 
         if (header.Channel == Channel.Audio)
         {
-            onAudio?.Invoke(_payload.AsSpan(0, payloadLength));
-            return false;
+            onAudio?.Invoke(header.FrameIndex, _payload.AsSpan(0, payloadLength));
+            return TrackingReceiveResult.Audio;
         }
 
         if (header.Channel == Channel.Control)
@@ -284,7 +312,7 @@ public sealed class TrackingReceiver
                 _payload[2] == (byte)'O' && _payload[3] == (byte)'G')
             {
                 onClientLog?.Invoke(_payload.AsSpan(0, payloadLength));
-                return false;
+                return TrackingReceiveResult.Control;
             }
 
             if (payloadLength > 4 &&
@@ -307,7 +335,7 @@ public sealed class TrackingReceiver
                             dp.RuntimeName ?? string.Empty,
                             dp.InteractionProfile ?? string.Empty);
                         lock (SyncRoot) _latestDeviceProfile = dev;
-                        return true;
+                        return TrackingReceiveResult.ControlApplied;
                     }
                     if (msg.PayloadType == ControlPayload.BatteryStatus)
                     {
@@ -324,7 +352,7 @@ public sealed class TrackingReceiver
                             _latestBatteryStatus = snap;
                             _batteryStatusSeq++;
                         }
-                        return true;
+                        return TrackingReceiveResult.ControlApplied;
                     }
                 }
                 catch
@@ -332,7 +360,7 @@ public sealed class TrackingReceiver
                     lock (SyncRoot) _rejected++;
                 }
             }
-            return false;
+            return TrackingReceiveResult.Control;
         }
 
         if (header.Channel == Channel.Feedback)
@@ -410,9 +438,9 @@ public sealed class TrackingReceiver
                     _hasFeedback = true;
                 }
             }
-            return false;
+            return TrackingReceiveResult.Feedback;
         }
-        if (header.Channel != Channel.Tracking) return false;
+        if (header.Channel != Channel.Tracking) return TrackingReceiveResult.Rejected;
 
         // Coalesced PoseFrame + 360-byte PLFE bundle ('PLTK') halving uplink Wi-Fi TXOPs.
         ReadOnlySpan<byte> posePayload;
@@ -423,7 +451,7 @@ public sealed class TrackingReceiver
             if (poseLen == 0 || 6 + poseLen + 360 > payloadLength)
             {
                 lock (SyncRoot) _rejected++;
-                return false;
+                return TrackingReceiveResult.Rejected;
             }
             TryApplyFaceEye(_payload.AsSpan(6 + poseLen, 360), pcRecvTimeUs, countReceived: false);
             posePayload = _payload.AsSpan(6, poseLen);
@@ -432,7 +460,9 @@ public sealed class TrackingReceiver
                  System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(0, 4)) == 0x45464C50u)
         {
             // Standalone 360-byte Face & Eye packet ('PLFE') from legacy/fallback clients.
-            return TryApplyFaceEye(_payload.AsSpan(0, 360), pcRecvTimeUs, countReceived: true);
+            return TryApplyFaceEye(_payload.AsSpan(0, 360), pcRecvTimeUs, countReceived: true)
+                ? TrackingReceiveResult.Tracking
+                : TrackingReceiveResult.Rejected;
         }
         else if (payloadLength >= 1176 &&
                  System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(0, 4)) == 0x54484C50u)
@@ -441,14 +471,14 @@ public sealed class TrackingReceiver
             var handler = Volatile.Read(ref _handTrackingHandler);
             handler?.Invoke(_payload.AsSpan(0, 1176));
             lock (SyncRoot) _received++;
-            return true;
+            return TrackingReceiveResult.Tracking;
         }
         else
         {
             if (payloadLength <= 0)
             {
                 lock (SyncRoot) _rejected++;
-                return false;
+                return TrackingReceiveResult.Rejected;
             }
             posePayload = _payload.AsSpan(0, payloadLength);
         }
@@ -457,7 +487,7 @@ public sealed class TrackingReceiver
         if (!TryParseCore(posePayload, pcRecvTimeUs, _parsedSamples, _parsedControllers, _parsedSeen, scratch))
         {
             lock (SyncRoot) _rejected++;
-            return false;
+            return TrackingReceiveResult.Rejected;
         }
 
         var applied = false;
@@ -505,7 +535,7 @@ public sealed class TrackingReceiver
 
             if (applied) _received++; else _rejected++;
         }
-        return applied;
+        return applied ? TrackingReceiveResult.Tracking : TrackingReceiveResult.Rejected;
     }
 
     private bool TryApplyFaceEye(ReadOnlySpan<byte> p, long pcRecvTimeUs, bool countReceived)

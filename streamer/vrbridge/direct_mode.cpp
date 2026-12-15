@@ -1,3 +1,4 @@
+#define PYROLINKVR_GLTF_IMPLEMENTATION
 #include "direct_mode.h"
 #include "vr_log.h"
 
@@ -16,7 +17,11 @@ DirectMode::DirectMode(ID3D11Device* device, ID3D11DeviceContext* context, const
                        ID3D11Texture2D** staging)
     : device_(device), context_(context), config_(config), pose_(pose),
       publisher_(publisher), blitter_(blitter), targets_(targets), views_(views),
-      staging_(staging) {}
+      staging_(staging) {
+    if (device_ != nullptr) {
+        void_hand_renderer_.init(device_);
+    }
+}
 
 void DirectMode::ensure_targets(uint32_t eye_width, uint32_t eye_height) {
     if (eye_width < 64 || eye_height < 64) return;
@@ -38,6 +43,22 @@ void DirectMode::ensure_targets(uint32_t eye_width, uint32_t eye_height) {
             ? config_.publish_scale : 1.0f;
     uint32_t pub_eye_width = (uint32_t)(eye_width * publish_scale) & ~3u;
     uint32_t pub_eye_height = (uint32_t)(eye_height * publish_scale) & ~1u;
+
+    const uint32_t cap_h = max_eye_height_.load(std::memory_order_relaxed);
+    if (cap_h >= 256u && pub_eye_height > cap_h) {
+        const double scale = static_cast<double>(cap_h) / static_cast<double>(pub_eye_height);
+        pub_eye_height = cap_h & ~15u;
+        pub_eye_width = static_cast<uint32_t>(std::lround(pub_eye_width * scale)) & ~15u;
+        if (pub_eye_width < 256u) pub_eye_width = 256u;
+        if (pub_eye_height < 256u) pub_eye_height = 256u;
+        std::ostringstream clamp_msg;
+        clamp_msg << "direct_mode: clamping vrcompositor eye " << eye_width << "x" << eye_height
+                  << " -> publish " << pub_eye_width << "x" << pub_eye_height
+                  << " (canvas " << (pub_eye_width * 2u) << "x" << pub_eye_height
+                  << ", cap=" << cap_h << ")";
+        log(clamp_msg.str());
+    }
+
     if (pub_eye_width < 64) pub_eye_width = 64;
     if (pub_eye_height < 64) pub_eye_height = 64;
 
@@ -393,11 +414,39 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
                      << " -> target half " << int(eye_width) << "x" << eye_height_;
                 log(text.str());
             }
-            blitter_->blit(device_, context_, eye_texture, sub.bounds,
+            vr::VRTextureBounds_t bounds = sub.bounds;
+            if (bounds.uMin == 0.0f && bounds.uMax == 0.0f &&
+                bounds.vMin == 0.0f && bounds.vMax == 0.0f) {
+                bounds = {0.0f, 0.0f, 1.0f, 1.0f};
+            } else {
+                bounds.uMin = std::clamp(bounds.uMin, 0.0f, 1.0f);
+                bounds.uMax = std::clamp(bounds.uMax, 0.0f, 1.0f);
+                bounds.vMin = std::clamp(bounds.vMin, 0.0f, 1.0f);
+                bounds.vMax = std::clamp(bounds.vMax, 0.0f, 1.0f);
+            }
+            blitter_->blit(device_, context_, eye_texture, bounds,
                            views_[target_index_], eye == 0 ? 0.0f : eye_width, 0.0f,
                            eye_width, float(eye_height_),
                            layer > 0, &reproj[eye]);
             if (layer == 0) drawn++;
+        }
+    }
+    bool drew_void_hands = false;
+    const bool in_steamvr_void = (compositor_pid_ != 0) && (l0_pid == compositor_pid_);
+    if (drawn > 0 && in_steamvr_void && pose_ != nullptr &&
+        (pose_->bare_hand_active[0].load(std::memory_order_acquire) ||
+         pose_->bare_hand_active[1].load(std::memory_order_acquire))) {
+        const vr::HmdMatrix34_t void_hmd_pose[2] = {
+            submitted_layers_[0][0].mHmdPose,
+            submitted_layers_[0][1].mHmdPose,
+        };
+        drew_void_hands = void_hand_renderer_.render(
+            device_, context_, views_[target_index_],
+            eye_width_, eye_height_, void_hmd_pose, *pose_, reproj,
+            config_.fov_tan, config_.ipd);
+        if (drew_void_hands && !logged_void_hands_) {
+            logged_void_hands_ = true;
+            log("Present: rendered live articulating void hands");
         }
     }
     if (drawn == 0) {
@@ -424,7 +473,8 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
     // Tier-1 deterministic duplicate detection across all active layers (0 .. layers - 1):
     // every layer must match the previous published frame's pose, texture handles, and UV bounds.
     const int dup_layers = std::min(layers, kMaxSubmittedLayers);
-    bool is_dup = has_prev_pub_ &&
+    bool is_dup = !drew_void_hands &&
+                  has_prev_pub_ &&
                   dup_layers > 0 &&
                   dup_layers == prev_pub_layers_ &&
                   frame_pose_id_ != 0 &&
@@ -571,6 +621,7 @@ void DirectMode::stop_publish_thread() {
     publish_cv_.notify_all();
     if (publish_thread_.joinable()) publish_thread_.join();
     release_zero_copy();
+    void_hand_renderer_.release();
 }
 
 void DirectMode::release_zero_copy() {

@@ -2,6 +2,7 @@
 
 #include "blitter_d3d11.h"
 #include "pose_state.h"
+#include "void_hand_renderer_d3d11.h"
 #include "vr_config.h"
 
 #include <atomic>
@@ -37,6 +38,10 @@ public:
     void set_post_present_wait(std::function<void()> wait_fn) {
         std::lock_guard<std::mutex> lock(post_present_mutex_);
         post_present_wait_ = std::move(wait_fn);
+    }
+
+    void set_max_eye_height(uint32_t max_h) {
+        max_eye_height_.store(max_h, std::memory_order_relaxed);
     }
 
     void start_publish_thread();
@@ -87,11 +92,13 @@ private:
     PoseState* pose_;
     FramePublisher* publisher_;
     Blitter* blitter_;
+    VoidHandRenderer void_hand_renderer_;
     ID3D11Texture2D** targets_;
     ID3D11RenderTargetView** views_;
     ID3D11Texture2D** staging_;
     uint32_t eye_width_ = 0, eye_height_ = 0;
     uint32_t rendered_eye_width_ = 0, rendered_eye_height_ = 0;
+    std::atomic<uint32_t> max_eye_height_{0};
     uint32_t last_scene_pid_ = 0;
     uint32_t compositor_pid_ = 0;
     uint32_t latched_game_pid_ = 0;
@@ -119,6 +126,7 @@ private:
     bool last_l1_opaque_ = false;
     bool logged_missing_eye_ = false;
     bool logged_no_eyes_ = false;
+    bool logged_void_hands_ = false;
     bool logged_pose_match_ = false;
     static constexpr int kMaxSubmittedLayers = 16;
     struct PublishedLayerIdentity {

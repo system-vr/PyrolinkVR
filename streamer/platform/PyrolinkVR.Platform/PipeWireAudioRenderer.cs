@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace PyrolinkVR.Platform;
 
@@ -30,9 +31,7 @@ public sealed class PipeWireAudioRenderer : IAudioRenderer
     private readonly string _target;
     private readonly string _pwCatPath;
     private readonly Thread _thread;
-    private readonly object _queueLock = new();
-    private readonly Queue<byte[]> _queue = new();
-    private int _queuedBytes;
+    private readonly MicJitterBuffer _jitter = new();
     private volatile bool _stop;
     private bool _disposed;
 
@@ -102,21 +101,19 @@ public sealed class PipeWireAudioRenderer : IAudioRenderer
     /// </remarks>
     public void PushPacket(ReadOnlySpan<byte> audioPacket)
     {
-        if (_disposed || audioPacket.Length <= AudioFormat.HeaderSize) return;
-
-        var pcm = audioPacket[AudioFormat.HeaderSize..].ToArray();
-
-        lock (_queueLock)
-        {
-            _queue.Enqueue(pcm);
-            _queuedBytes += pcm.Length;
-
-            while (_queuedBytes > MaxQueuedBytes && _queue.Count > 1)
-            {
-                _queuedBytes -= _queue.Dequeue().Length;
-            }
-        }
+        if (_disposed) return;
+        _jitter.PushPacket(audioPacket);
     }
+
+    public void PushPacket(uint sequence, ReadOnlySpan<byte> audioPacket)
+    {
+        if (_disposed) return;
+        _jitter.PushPacket(sequence, audioPacket);
+    }
+
+    public void SetGainDb(float gainDb) => _jitter.SetGainDb(gainDb);
+
+    public MicAudioStats GetStats() => _jitter.GetStats();
 
     private void RenderLoop()
     {
@@ -132,16 +129,20 @@ public sealed class PipeWireAudioRenderer : IAudioRenderer
             try
             {
                 var stdin = process.StandardInput.BaseStream;
+                var processed = new short[MicJitterBuffer.ChunkFrames];
                 while (!_stop)
                 {
-                    var chunk = Dequeue();
-                    if (chunk is null)
+                    if (!_jitter.TryDequeuePlayChunk(isBufferLow: false, out var chunk, out _) ||
+                        chunk is null || chunk.Length == 0)
                     {
-                        Thread.Sleep(5);
+                        Thread.Sleep(2);
                         continue;
                     }
 
-                    stdin.Write(chunk, 0, chunk.Length);
+                    if (processed.Length < chunk.Length)
+                        processed = new short[chunk.Length];
+                    _jitter.ApplyGainAndSoftLimit(chunk, processed.AsSpan(0, chunk.Length));
+                    stdin.Write(MemoryMarshal.AsBytes(processed.AsSpan(0, chunk.Length)));
                     stdin.Flush();
                 }
             }
@@ -155,17 +156,6 @@ public sealed class PipeWireAudioRenderer : IAudioRenderer
             }
 
             if (!_stop) Thread.Sleep(250);
-        }
-    }
-
-    private byte[]? Dequeue()
-    {
-        lock (_queueLock)
-        {
-            if (_queue.Count == 0) return null;
-            var chunk = _queue.Dequeue();
-            _queuedBytes -= chunk.Length;
-            return chunk;
         }
     }
 

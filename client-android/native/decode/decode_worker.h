@@ -94,6 +94,18 @@ public:
     // Enables or pauses decode activity (render thread wakes the worker once ready to stream).
     void SetDecodeEnabled(bool enabled);
 
+    // Temporarily pause GPU compute decoding (e.g. while the OS system menu is open
+    // in XR_SESSION_STATE_VISIBLE) without tearing down Vulkan planes or decoders.
+    void SetPaused(bool paused) {
+        const bool prev = paused_.exchange(paused, std::memory_order_acq_rel);
+        if (prev && !paused) {
+            cv_.notify_all();
+        }
+    }
+    bool IsPaused() const {
+        return paused_.load(std::memory_order_acquire);
+    }
+
     // Sets bounded decoded FIFO depth (1 = single-slot min latency, 2 = 1-frame jitter buffer).
     void SetTargetQueueDepth(int depth, bool prime_if_expanded = true);
 
@@ -152,6 +164,7 @@ private:
     uint64_t next_wait_draw_seq_ = 0;
 
     std::atomic<bool> resize_requested_{false};
+    std::atomic<bool> paused_{false};
     bool resize_acked_ = false;
     std::atomic<uint64_t> failed_count_{0};
     std::atomic<uint64_t> mailbox_overwritten_{0};

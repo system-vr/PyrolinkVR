@@ -454,9 +454,18 @@ private:
     float vortex_yaw_inv_[4]{0.0f, 0.0f, 0.0f, 1.0f};
     XrSessionManager xr_;
     AudioPlayer audio_;
+    static constexpr uint16_t kAudioFlagPcm16 = 0x0001u;
+    static constexpr uint16_t kAudioFlagRedundant = 0x0002u;
     AudioCapturer mic_;
     uint32_t mic_tx_seq_ = 1;
     uint32_t mic_frame_index_ = 0;
+    int16_t mic_prev_pcm_[AudioCapturer::kChunkFrames]{};
+    uint32_t mic_prev_frame_index_ = 0;
+    bool mic_has_prev_ = false;
+    bool mic_prev_focused_ = false;
+    uint64_t mic_packets_sent_ = 0;
+    int64_t mic_watchdog_window_start_ns_ = 0;
+    uint64_t mic_watchdog_window_pkts_ = 0;
 
     // Tracking uplink: the PC cannot render the correct view without the head pose, and
     // SteamVR cannot extrapolate to the photon time without the velocities.
@@ -491,6 +500,8 @@ private:
     };
     static constexpr size_t kPoseRingSize = 256;
     RenderedPose pose_ring_[kPoseRingSize]{};
+    bool has_last_matched_pose_ = false;
+    RenderedPose last_matched_pose_{};
     size_t pose_history_count_ = 0;
     uint64_t oldest_pose_id_ = 0;
     uint64_t newest_pose_id_ = 0;
@@ -635,6 +646,9 @@ private:
     FeedbackSender feedback_;
     SpeedTestWorker speed_test_;
     DecodeWorker decode_worker_;
+    int64_t refocus_wait_grace_until_ns_ = 0;
+    float unfocused_dim_factor_ = 1.0f;
+    int64_t last_dim_update_ns_ = 0;
 
     void* application_vm_ = nullptr;
     void* application_activity_ = nullptr;

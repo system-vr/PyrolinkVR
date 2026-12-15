@@ -60,6 +60,7 @@ public readonly record struct StreamerOptions(
     bool EnableAudio = false,
     string? AudioOutputDeviceId = null,
     string? MicTargetDeviceId = null,
+    int MicGainDb = 0,
     bool ShowHudOverlay = false,
     StreamerLogLevel LogLevel = StreamerLogLevel.Info,
     bool CompositorFilter = true,
@@ -408,6 +409,8 @@ public sealed class BringUpStreamer : IDisposable
     private readonly object _audioLock = new();
     private IAudioCapture? _audioCapture;
     private IAudioRenderer? _micRenderer;
+    private int _micGainDb;
+    private long _lastMicLogMs;
     private readonly Thread? _trackingThread;
     private volatile bool _stopTracking;
 
@@ -560,11 +563,31 @@ public sealed class BringUpStreamer : IDisposable
                 return true;
             }
             _micRenderer = AudioBackendFactory.TryStartRenderer(out var micReason, normalized);
+            if (_micRenderer is not null)
+                _micRenderer.SetGainDb(_micGainDb);
             summary = _micRenderer is not null
-                ? $"live        mic_sink -> {_micRenderer.Description}"
+                ? $"live        mic_sink -> {_micRenderer.Description} (gain {_micGainDb:+#;-#;0} dB)"
                 : $"live        mic_sink disabled ({micReason})";
             return _micRenderer is not null;
         }
+    }
+
+    public bool SetMicGainDb(int gainDb, out string summary)
+    {
+        var clamped = Math.Clamp(gainDb, -12, 24);
+        lock (_audioLock)
+        {
+            _micGainDb = clamped;
+            _micRenderer?.SetGainDb(clamped);
+        }
+        summary = $"live        mic_gain -> {clamped:+#;-#;0} dB";
+        return true;
+    }
+
+    public MicAudioStats GetMicStats()
+    {
+        lock (_audioLock)
+            return _micRenderer?.GetStats() ?? new MicAudioStats(0, 0, 0, 0, -96.0f);
     }
 
     public StreamerLogLevel LogLevel => _logLevel;
@@ -867,6 +890,9 @@ public sealed class BringUpStreamer : IDisposable
                 return SetAudioOutputDevice(command.Trim()[(parts[0].Length)..].Trim(), out summary);
             case "mic-sink":
                 return SetMicTargetDevice(command.Trim()[(parts[0].Length)..].Trim(), out summary);
+            case "micgain" when parts.Length >= 2
+                                 && int.TryParse(parts[1], System.Globalization.NumberStyles.Integer, inv, out var micGainDb):
+                return SetMicGainDb(micGainDb, out summary);
             case "motion" when parts[1].Equals("on", StringComparison.OrdinalIgnoreCase)
                                || parts[1].Equals("off", StringComparison.OrdinalIgnoreCase):
                 lock (_settingsLock)
@@ -1143,12 +1169,12 @@ public sealed class BringUpStreamer : IDisposable
     private void ProcessTrackingDatagramLocked(int received)
     {
         TrackingDatagramsSeen++;
-        if (!_tracking.Receive(
+        if (_tracking.ReceiveClassified(
                 _trackingBuffer.AsSpan(0, received),
                 NowUs(),
                 onPing: EchoPing,
                 onAudio: HandleClientAudio,
-                onClientLog: p => HandleClientLogChunk(p)))
+                onClientLog: p => HandleClientLogChunk(p)) == TrackingReceiveResult.Rejected)
         {
             TrackingDatagramsRejected++;
         }
@@ -1690,12 +1716,12 @@ public sealed class BringUpStreamer : IDisposable
                     lock (_trackingPumpLock)
                     {
                         TrackingDatagramsSeen++;
-                        if (!_tracking.Receive(
+                        if (_tracking.ReceiveClassified(
                                 _trackingLoopBuffer.AsSpan(0, received),
                                 NowUs(),
                                 onPing: EchoPing,
                                 onAudio: HandleClientAudio,
-                                onClientLog: p => HandleClientLogChunk(p)))
+                                onClientLog: p => HandleClientLogChunk(p)) == TrackingReceiveResult.Rejected)
                         {
                             TrackingDatagramsRejected++;
                         }
@@ -1961,20 +1987,42 @@ public sealed class BringUpStreamer : IDisposable
                 ? $"  audio       {AudioFormat.SampleRate} Hz stereo PCM16 via {_audioCapture.Description}"
                 : $"  audio       disabled ({audioReason})");
 
+            _micGainDb = Math.Clamp(options.MicGainDb, -12, 24);
             if (!string.IsNullOrWhiteSpace(options.MicTargetDeviceId))
             {
                 _micRenderer = AudioBackendFactory.TryStartRenderer(out var micReason, options.MicTargetDeviceId);
+                _micRenderer?.SetGainDb(_micGainDb);
                 Console.WriteLine(_micRenderer is not null
-                    ? $"  microphone  headset mic -> {_micRenderer.Description}"
+                    ? $"  microphone  headset mic -> {_micRenderer.Description} (gain {_micGainDb:+#;-#;0} dB)"
                     : $"  microphone  disabled ({micReason})");
             }
         }
     }
 
-    private void HandleClientAudio(ReadOnlySpan<byte> audioPacket)
+    private void HandleClientAudio(uint chunkSeq, ReadOnlySpan<byte> audioPacket)
     {
+        MicAudioStats? logStats = null;
         lock (_audioLock)
-            _micRenderer?.PushPacket(audioPacket);
+        {
+            if (_micRenderer is null) return;
+            _micRenderer.PushPacket(chunkSeq, audioPacket);
+            long nowMs = Environment.TickCount64;
+            if (_lastMicLogMs == 0)
+            {
+                _lastMicLogMs = nowMs;
+            }
+            else if (nowMs - _lastMicLogMs >= 5000)
+            {
+                _lastMicLogMs = nowMs;
+                logStats = _micRenderer.GetStats();
+            }
+        }
+        if (logStats is { } st)
+        {
+            Console.WriteLine(string.Create(
+                System.Globalization.CultureInfo.InvariantCulture,
+                $"  mic         rx={st.UniqueRx} dup={st.RedundantRecovered} lost={st.PlcFrames} underrun={st.Underruns} peak={st.PeakDbfs:F1} dBFS"));
+        }
     }
 
     private void SendAudioChunk(ReadOnlySpan<byte> audioPacket)
@@ -2979,7 +3027,10 @@ public sealed class BringUpStreamer : IDisposable
                 var focusChromaChanged = desiredFocusChroma != _activeFocusEncoderChroma;
                 var resizeDebounceReady = Volatile.Read(ref _pendingResizeApplyTick) == 0 ||
                                           Stopwatch.GetTimestamp() >= Volatile.Read(ref _pendingResizeApplyTick);
-                var focusDimChanged = desiredFocusW != _foveatedEncoders[2].Width || desiredFocusH != _foveatedEncoders[2].Height;
+                const int FocusResizeDeadbandPx = 4;
+                var focusDimChanged =
+                    Math.Abs(desiredFocusW - _foveatedEncoders[2].Width) > FocusResizeDeadbandPx ||
+                    Math.Abs(desiredFocusH - _foveatedEncoders[2].Height) > FocusResizeDeadbandPx;
                 if (focusChromaChanged || (focusDimChanged && resizeDebounceReady))
                 {
                     if (focusDimChanged) Volatile.Write(ref _pendingResizeApplyTick, 0L);

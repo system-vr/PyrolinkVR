@@ -4,9 +4,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <windows.h>
 #include "blitter_d3d11.h"
 #include "direct_mode.h"
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include "blitter_vk.h"
 #include "direct_mode_vk.h"
 #endif
@@ -34,6 +39,42 @@ using namespace pyrolinkvr::bridge;
 
 namespace {
 
+bool is_driver_session_active() {
+    if (const char* force = std::getenv("PYROLINKVR_FORCE_DRIVER_ACTIVE")) {
+        if (force[0] == '1' || force[0] == 't' || force[0] == 'T') {
+            return true;
+        }
+    }
+#ifdef _WIN32
+    HANDLE h = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\PyrolinkVR.DriverActive");
+    if (!h) {
+        return false;
+    }
+    const DWORD wait_res = WaitForSingleObject(h, 0);
+    CloseHandle(h);
+    return wait_res == WAIT_OBJECT_0;
+#else
+    std::string path;
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && xdg[0] != '\0') {
+        path = std::string(xdg) + "/pyrolinkvr_driver_active.lock";
+    } else {
+        path = "/dev/shm/pyrolinkvr_driver_active.lock";
+    }
+    const int fd = ::open(path.c_str(), O_RDWR);
+    if (fd < 0) {
+        return false;
+    }
+    bool active = false;
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        active = (errno == EWOULDBLOCK || errno == EAGAIN);
+    } else {
+        ::flock(fd, LOCK_UN);
+    }
+    ::close(fd);
+    return active;
+#endif
+}
+
 const char* const kInterfaceVersions[] = {
     IServerTrackedDeviceProvider_Version,
     IVRDisplayComponent_Version,
@@ -45,6 +86,10 @@ class Provider : public IServerTrackedDeviceProvider {
 public:
     EVRInitError Init(IVRDriverContext* context) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
+        if (!is_driver_session_active()) {
+            log("Streamer VR session lock not active; deferring HMD registration");
+            return VRInitError_Init_HmdNotFound;
+        }
         config_ = load_config(join_path(module_directory(), "pyrolinkvr.cfg"));
         const DeviceProfileHint profile_hint = load_device_profile_hint();
         const auto driver_roots = discover_openvr_driver_roots();
@@ -89,8 +134,54 @@ public:
         direct_mode_ = new DirectMode(&blitter_, config_, &pose_, &publisher_);
 #endif
         hmd_->set_direct_mode(direct_mode_);
+        {
+            uint32_t max_eye_h = 0;
+            float fov_pad_pct = 0.0f;
+            if (VRSettings()) {
+                EVRSettingsError err = VRSettingsError_None;
+                const int32_t v = VRSettings()->GetInt32("driver_pyrolinkvr", "maxEyeHeight", &err);
+                if (err == VRSettingsError_None && v > 0) max_eye_h = static_cast<uint32_t>(v);
+                err = VRSettingsError_None;
+                const float p = VRSettings()->GetFloat("driver_pyrolinkvr", "fovPaddingPct", &err);
+                if (err == VRSettingsError_None && p > 0.0f) fov_pad_pct = p;
+            }
+            if (const char* env_h = std::getenv("PYROLINKVR_MAX_EYE_HEIGHT"); env_h && env_h[0] != '\0') {
+                const int v = std::atoi(env_h);
+                if (v > 0) max_eye_h = static_cast<uint32_t>(v);
+            }
+            if (const char* env_p = std::getenv("PYROLINKVR_FOV_PADDING_PCT"); env_p && env_p[0] != '\0') {
+                const float p = static_cast<float>(std::atof(env_p));
+                if (p > 0.0f) fov_pad_pct = p;
+            }
+            // Only auto-clamp when the client requested an explicit target height (reqHeight > 0).
+            // In Auto mode (requested_height == 0), leave cap at 0 (unclamped) so we never clamp to 1920p.
+            if (max_eye_h == 0 && config_.requested_height >= 256u) {
+                max_eye_h = config_.requested_height;
+            }
+            if (max_eye_h >= 256u) {
+                direct_mode_->set_max_eye_height(max_eye_h);
+            }
+            if (fov_pad_pct > 0.0f) {
+                hmd_->set_fov_padding_pct(fov_pad_pct);
+                log("FOV over-render padding enabled: +" + std::to_string(fov_pad_pct) + "%");
+            }
+        }
+        if (!VRServerDriverHost()->TrackedDeviceAdded("PLVR-0001", TrackedDeviceClass_HMD, hmd_)) {
+            log("HMD device PLVR-0001 was rejected by SteamVR (e.g. another HMD/forcedDriver is active); "
+                "aborting controller and hand-tracker registration");
+            delete direct_mode_;
+            direct_mode_ = nullptr;
+            delete hmd_;
+            hmd_ = nullptr;
+            close_pose_channel();
+            blitter_.release();
+#ifdef _WIN32
+            if (context_) { context_->Release(); context_ = nullptr; }
+            if (device_)  { device_->Release();  device_ = nullptr; }
+#endif
+            return VRInitError_Init_HmdNotFound;
+        }
         direct_mode_->start_publish_thread();
-        VRServerDriverHost()->TrackedDeviceAdded("PLVR-0001", TrackedDeviceClass_HMD, hmd_);
         hmd_->push_cached_eye_to_head();
 
         for (int i = 0; i < 2; i++) {
@@ -102,7 +193,8 @@ public:
         // Register separate low-priority (-1) optical hand trackers ONLY in Hands + Controllers
         // (Auto) mode. Physical oculus_touch controllers stay on SteamVR's native calibrated
         // skeleton at priority 0.
-        if (load_hand_tracking_mode_config() == 2) {
+        const int hand_mode = load_hand_tracking_mode_config();
+        if (hand_mode == 2) {
             for (int i = 0; i < 2; i++) {
                 hand_trackers_[i] = new HandTrackerDevice(i == 1, &pose_);
                 VRServerDriverHost()->TrackedDeviceAdded(i == 1 ? "PLVR-HAND-R" : "PLVR-HAND-L",
@@ -122,7 +214,8 @@ public:
             "' icons: hmd=" + std::to_string(specs.hmd_icons.count()) +
             " L=" + std::to_string(specs.ctrl_left_icons.count()) +
             " R=" + std::to_string(specs.ctrl_right_icons.count()) +
-            " roots=" + std::to_string(driver_roots.size()) + ")");
+            " roots=" + std::to_string(driver_roots.size()) +
+            " hand_mode=" + std::to_string(hand_mode) + ")");
         return VRInitError_None;
     }
 
@@ -212,7 +305,9 @@ public:
         }
     }
 
-    bool ShouldBlockStandbyMode() override { return true; }
+    bool ShouldBlockStandbyMode() override {
+        return pose_.hmd_connected.load(std::memory_order_relaxed);
+    }
     void EnterStandby() override { in_standby_.store(true); log("SteamVR asked for standby"); }
     void LeaveStandby() override { in_standby_.store(false); log("SteamVR left standby"); }
 
@@ -254,9 +349,13 @@ private:
             pose_base_ + pyrolinkvr::kPoseOffsetSequence);
         if ((before & 1) != 0) return false;
 
+        const uint32_t pre_flags = *reinterpret_cast<const volatile uint32_t*>(
+            pose_base_ + pyrolinkvr::kPoseOffsetFlags);
         const uint64_t id = *reinterpret_cast<const volatile uint64_t*>(
             pose_base_ + pyrolinkvr::kPoseOffsetId);
-        if (id == 0 || id == last_pose_read_) return false;
+        const bool is_disconnect = (pre_flags & pyrolinkvr::kPoseFlagDisconnected) != 0;
+        if (!is_disconnect && (id == 0 || id == last_pose_read_)) return false;
+        if (is_disconnect && before == last_seq_read_) return false;
 
         float position[3], orientation[4], linear[3], angular[3], fov[4], fov2[4];
         std::memcpy(position, pose_base_ + pyrolinkvr::kPoseOffsetPosition, sizeof(position));
@@ -267,6 +366,8 @@ private:
         std::memcpy(fov2, pose_base_ + pyrolinkvr::kPoseOffsetFov2, sizeof(fov2));
         const uint32_t flags = *reinterpret_cast<const volatile uint32_t*>(
             pose_base_ + pyrolinkvr::kPoseOffsetFlags);
+        latest_head_flags_ = flags;
+        last_seq_read_ = before;
 
         ControllerState hands[2];
         for (int i = 0; i < 2; i++) {
@@ -782,9 +883,25 @@ private:
         uint64_t prev_session_pose_id = 0;
         bool projection_published = false;
         bool sent_initial_pose = false;
+        auto last_pose_rx = std::chrono::steady_clock::now();
         while (running_) {
             const bool got = read_pose(&id);
+            const auto now = std::chrono::steady_clock::now();
             if (got) {
+                if ((latest_head_flags_ & pyrolinkvr::kPoseFlagDisconnected) != 0) {
+                    pose_.hmd_connected.store(false, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lock(pose_.mutex);
+                        pose_.left.active = false;
+                        pose_.right.active = false;
+                    }
+                    if (hmd_ != nullptr) hmd_->set_worn(false);
+                    push_poses_to_steamvr();
+                    sent_initial_pose = true;
+                    continue;
+                }
+                last_pose_rx = now;
+                pose_.hmd_connected.store(true, std::memory_order_release);
                 const bool restarted = (prev_session_pose_id != 0 && id < prev_session_pose_id) ||
                                        (id == 1 && prev_session_pose_id != 1);
                 prev_session_pose_id = id;
@@ -848,6 +965,18 @@ private:
                 publish_display();
                 projection_published = true;
             }
+            if (pose_.hmd_connected.load(std::memory_order_relaxed) &&
+                (now - last_pose_rx) > std::chrono::milliseconds(1500)) {
+                pose_.hmd_connected.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(pose_.mutex);
+                    pose_.left.active = false;
+                    pose_.right.active = false;
+                }
+                if (hmd_ != nullptr) hmd_->set_worn(false);
+                push_poses_to_steamvr();
+                sent_initial_pose = true;
+            }
             if (got || !sent_initial_pose) {
                 push_poses_to_steamvr();
                 sent_initial_pose = true;
@@ -860,6 +989,8 @@ private:
         }
     }
 
+    uint32_t latest_head_flags_ = 0;
+    uint64_t last_seq_read_ = 0;
     Config config_;
 #ifdef _WIN32
     ID3D11Device* device_ = nullptr;

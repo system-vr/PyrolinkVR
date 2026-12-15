@@ -95,6 +95,11 @@ public sealed partial class MainWindow : Window
         _session.PairRequested += req => Dispatcher.UIThread.Post(() => ShowPairingRequest(req));
         _session.ConfirmSteamVrRestart = ConfirmSteamVrRestart;
 
+        var micMeterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        micMeterTimer.Tick += (_, _) => UpdateMicLevelMeter();
+        micMeterTimer.Start();
+        Closed += (_, _) => micMeterTimer.Stop();
+
         PopulateAudioAndGameChoices();
         RefreshProfileCombo(AutoProfileSelectionKey);
         ApplyProfileSettingsToUi(_profiles.ResolveByKey(HeadsetProfileStore.DefaultKey), keepSelection: true);
@@ -346,7 +351,11 @@ public sealed partial class MainWindow : Window
                 ? _liveTuning.TryCreateMicTargetCommand(id, out var cmd)
                 : _liveTuning.TryCreateAudioOutputCommand(id, out cmd);
             if (matched)
-                _session.ApplyLiveCommand(cmd, out _);
+            {
+                _session.ApplyLiveCommand(cmd, out var summary);
+                if (!string.IsNullOrWhiteSpace(summary))
+                    AppendLog(summary);
+            }
         }
 
         FoveatedStreamingToggle.IsCheckedChanged += (_, _) => Refresh();
@@ -425,9 +434,27 @@ public sealed partial class MainWindow : Window
             if (_liveTuning.TryCreateHapticsCommand(HapticsSlider.Value, out var cmd))
                 _session.ApplyLiveCommand(cmd, out _);
         }
+        else if (ReferenceEquals(sender, MicGainSlider) && MicGainRow.IsEnabled)
+        {
+            if (_liveTuning.TryCreateMicGainCommand(MicGainSlider.Value, out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
     }
 
-    private HandTrackingMode SelectedHandTrackingMode() => HandTrackingMode.Off;
+    private HandTrackingMode SelectedHandTrackingMode() => (HandTrackingCombo?.SelectedIndex ?? 0) switch
+    {
+        1 => HandTrackingMode.ControllerFingers,
+        2 => HandTrackingMode.HandsAndControllers,
+        _ => HandTrackingMode.Off,
+    };
+
+    private static int HandTrackingModeToIndex(HandTrackingMode mode) =>
+        HeadsetProfileSettings.SanitizeHandTrackingMode(mode) switch
+        {
+            HandTrackingMode.ControllerFingers => 1,
+            HandTrackingMode.HandsAndControllers => 2,
+            _ => 0,
+        };
 
     private void OnHandTrackingModeChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -648,7 +675,33 @@ public sealed partial class MainWindow : Window
         FocusYLabel.Text = FocusYSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
         if (HapticsLabel is not null)
             HapticsLabel.Text = FormatHapticsLabel((int)Math.Round(HapticsSlider.Value));
+        if (MicGainLabel is not null)
+        {
+            var g = (int)Math.Round(MicGainSlider.Value);
+            MicGainLabel.Text = $"{g:+#;-#;0} dB";
+        }
         UpdateFoveatedResolutionBadge();
+    }
+
+    private void UpdateMicLevelMeter()
+    {
+        if (MicLevelBar is null || MicLevelLabel is null) return;
+        if (!_session.IsRunning)
+        {
+            MicLevelBar.Value = -60;
+            MicLevelLabel.Text = "-- dB";
+            return;
+        }
+        var stats = _session.GetMicStats();
+        if (stats.UniqueRx == 0 && stats.RedundantRecovered == 0)
+        {
+            MicLevelBar.Value = -60;
+            MicLevelLabel.Text = "-- dB";
+            return;
+        }
+        var dbfs = Math.Clamp(stats.PeakDbfs, -60.0f, 0.0f);
+        MicLevelBar.Value = dbfs;
+        MicLevelLabel.Text = $"{dbfs:F0} dB";
     }
 
     private void UpdateFoveatedResolutionBadge()
@@ -1292,6 +1345,7 @@ public sealed partial class MainWindow : Window
         FocusYRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         AudioOutputRow.IsEnabled = canLiveTune;
         MicTargetRow.IsEnabled = canLiveTune;
+        MicGainRow.IsEnabled = canLiveTune;
         HapticsRow.IsEnabled = canLiveTune;
         HandTrackingRow.IsEnabled = editableSettings;
         AutoApproveRow.IsEnabled = editableSettings;
@@ -1482,9 +1536,10 @@ public sealed partial class MainWindow : Window
             FocusMultSlider.Value = Math.Clamp(s.FocusMultiplier, FocusMultSlider.Minimum, FocusMultSlider.Maximum);
             FocusXSlider.Value = Math.Clamp(s.HorizontalFocusSection, FocusXSlider.Minimum, FocusXSlider.Maximum);
             FocusYSlider.Value = Math.Clamp(s.VerticalFocusSection, FocusYSlider.Minimum, FocusYSlider.Maximum);
+            MicGainSlider.Value = Math.Clamp(s.MicGainDb, MicGainSlider.Minimum, MicGainSlider.Maximum);
             HapticsSlider.Value = Math.Clamp(s.HapticsStrengthPercent, HapticsSlider.Minimum, HapticsSlider.Maximum);
-            HandTrackingCombo.SelectedIndex = 0;
-            WriteHandTrackingDriverConfig(HandTrackingMode.Off);
+            var sanitizedHandMode = HeadsetProfileSettings.SanitizeHandTrackingMode(s.HandTrackingMode);
+            HandTrackingCombo.SelectedIndex = HandTrackingModeToIndex(sanitizedHandMode);
             AutoApproveToggle.IsChecked = s.AutoApprovePairing;
 
             if (AudioOutputCombo.ItemsSource is List<ComboChoice> outs)
@@ -1539,7 +1594,12 @@ public sealed partial class MainWindow : Window
         if (_liveTuning.TryCreateAudioOutputCommand(next.AudioOutputDeviceId, out var audioOutCmd))
             _session.ApplyLiveCommand(audioOutCmd, out _);
         if (_liveTuning.TryCreateMicTargetCommand(next.MicTargetDeviceId, out var micCmd))
-            _session.ApplyLiveCommand(micCmd, out _);
+        {
+            _session.ApplyLiveCommand(micCmd, out var micSummary);
+            if (!string.IsNullOrWhiteSpace(micSummary)) AppendLog(micSummary);
+        }
+        if (_liveTuning.TryCreateMicGainCommand(next.MicGainDb, out var micGainCmd))
+            _session.ApplyLiveCommand(micGainCmd, out _);
         if (_liveTuning.TryCreateHapticsCommand(next.HapticsStrengthPercent, out var hapticsCmd))
             _session.ApplyLiveCommand(hapticsCmd, out _);
         if (_liveTuning.TryCreateHandTrackingCommand(next.HandTrackingMode, out var handCmd))
@@ -1642,6 +1702,7 @@ public sealed partial class MainWindow : Window
         VerticalFocusSection = Math.Round(FocusYSlider.Value, 2),
         AudioOutputDeviceId = (AudioOutputCombo.SelectedItem as ComboChoice)?.Id,
         MicTargetDeviceId = (MicTargetCombo.SelectedItem as ComboChoice)?.Id,
+        MicGainDb = (int)Math.Round(MicGainSlider.Value),
         HapticsStrengthPercent = (int)Math.Round(HapticsSlider.Value),
         HandTrackingMode = SelectedHandTrackingMode(),
         AutoApprovePairing = AutoApproveToggle.IsChecked == true,

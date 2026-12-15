@@ -71,6 +71,7 @@ layout(push_constant) uniform Region {
     vec4 basis_ry;
     vec4 mono_eye_dist;
     vec4 mono_inv_half;
+    float dim_factor;
 } region;
 
 mediump float sample_sharpened_y(mediump sampler2D tex, vec2 uv, mediump float k) {
@@ -123,6 +124,7 @@ mediump vec4 apply_white_fade(mediump vec3 linear_rgb) {
     if (wf > 0.001) {
         linear_rgb = mix(linear_rgb, vec3(1.0), clamp(wf, 0.0, 1.0));
     }
+    linear_rgb *= region.dim_factor;
     // True triangular-PDF interleaved-gradient dither (~0.5 LSB in darks, zero SFU sqrt) breaks up 8-bit OLED banding.
     float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 9.0), vec2(0.06711056, 0.00583715))));

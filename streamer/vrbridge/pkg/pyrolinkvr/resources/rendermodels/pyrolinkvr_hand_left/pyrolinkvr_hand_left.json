@@ -1,0 +1,59 @@
+{
+  "components": {
+    "base": {
+      "component_local": {
+        "origin": [0.0, 0.0, 0.0],
+        "rotate_xyz": [0.0, 0.0, 0.0]
+      }
+    },
+    "body": {
+      "filename": "pyrolinkvr_hand_empty.obj",
+      "component_local": {
+        "origin": [0.0, 0.0, 0.0],
+        "rotate_xyz": [0.0, 0.0, 0.0]
+      }
+    },
+    "grip": {
+      "component_local": {
+        "origin": [0.007, -0.00182941, 0.101948],
+        "rotate_xyz": [20.6, 0.0, 0.0]
+      }
+    },
+    "handgrip": {
+      "component_local": {
+        "origin": [0.007, -0.00182941, 0.101948],
+        "rotate_xyz": [20.6, 0.0, 0.0]
+      }
+    },
+    "openxr_grip": {
+      "component_local": {
+        "origin": [0.007, -0.00182941, 0.101948],
+        "rotate_xyz": [20.6, 0.0, 0.0]
+      }
+    },
+    "openxr_aim": {
+      "component_local": {
+        "origin": [0.0, 0.0, -0.04],
+        "rotate_xyz": [0.0, 0.0, 0.0]
+      }
+    },
+    "openxr_pinch": {
+      "component_local": {
+        "origin": [0.0, 0.0, -0.04],
+        "rotate_xyz": [0.0, 0.0, 0.0]
+      }
+    },
+    "openxr_poke": {
+      "component_local": {
+        "origin": [0.0, 0.0, -0.06],
+        "rotate_xyz": [0.0, 0.0, 0.0]
+      }
+    },
+    "tip": {
+      "component_local": {
+        "origin": [0.0, 0.0, -0.04],
+        "rotate_xyz": [0.0, 0.0, 0.0]
+      }
+    }
+  }
+}

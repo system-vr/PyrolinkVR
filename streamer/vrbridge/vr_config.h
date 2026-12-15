@@ -15,6 +15,7 @@ namespace pyrolinkvr::bridge {
 struct Config {
     int width = 3840;       // full side-by-side canvas (both eyes)
     int height = 1920;
+    uint32_t requested_height = 0; // Actual client requested eye height (0 = Auto / no clamp)
     int fps = 90;
     float ipd = 0.063f;
     float fov_tan = 1.0f;
@@ -368,7 +369,7 @@ inline Config load_config(const std::string& path) {
         }
     }
     std::ifstream req(appdata_pyro_path("client_request.txt"));
-    int req_h = 0, req_hz = 0;
+    int req_h = 0, req_hz = 0, req_full_h = 0;
     if (req >> req_h >> req_hz) {
         if (req_h >= 480 && req_h <= 5600) {
             config.height = req_h;
@@ -376,6 +377,11 @@ inline Config load_config(const std::string& path) {
         }
         if (req_hz >= 24 && req_hz <= 200) {
             config.fps = req_hz;
+        }
+        if ((req >> req_full_h) && req_full_h >= 480 && req_full_h <= 8192) {
+            config.requested_height = static_cast<uint32_t>(req_full_h);
+        } else {
+            config.requested_height = 0;
         }
     }
     config.width &= ~3;
