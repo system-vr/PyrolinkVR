@@ -17,8 +17,11 @@ constexpr uint16_t kHandTrackingVersion = 1;
 constexpr uint32_t kHandJointCount      = 26;          // XR_HAND_JOINT_COUNT_EXT
 
 constexpr const char* kHandTrackingChannelName = "Local\\PyrolinkVR.HandTracking";
-constexpr uint32_t kHandTrackingWireSize = 1176;
+constexpr uint32_t kHandTrackingWireSize = 1224;
 constexpr uint32_t kHandTrackingShmSize  = 2048;
+
+constexpr uint8_t kHandAimFlagValid         = 1u << 0; // XR_HAND_TRACKING_AIM_VALID_BIT_FB
+constexpr uint8_t kHandAimFlagIndexPinching = 1u << 1; // XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB
 
 enum class HandTrackingMode : uint8_t {
     Off                 = 0,
@@ -51,7 +54,18 @@ struct PackedHandState {
     uint8_t         flags;                  // 1 B — HandDataSourceFlags
     uint8_t         reserved[3];            // 3 B
     PackedHandJoint joints[kHandJointCount];// 572 B
-};                                          // 576 B per hand
+    // Optional XR_FB_hand_tracking_aim payload (24 bytes):
+    float           aim_px;                 // 4 B
+    float           aim_py;                 // 4 B
+    float           aim_pz;                 // 4 B
+    int16_t         aim_qx;                 // 2 B
+    int16_t         aim_qy;                 // 2 B
+    int16_t         aim_qz;                 // 2 B
+    int16_t         aim_qw;                 // 2 B
+    uint8_t         aim_flags;              // 1 B
+    uint8_t         aim_pinch_index;        // 1 B
+    uint16_t        aim_reserved;           // 2 B
+};                                          // 600 B per hand
 
 struct HandTrackingPacket {
     uint32_t        magic;        // 'PLHT'
@@ -61,9 +75,9 @@ struct HandTrackingPacket {
     uint64_t        timestamp_ns;
     uint32_t        sequence;
     uint32_t        pad;
-    PackedHandState left;         // 576 B
-    PackedHandState right;        // 576 B
-};                                // Total: 1,176 bytes (fits in 1 UDP datagram)
+    PackedHandState left;         // 600 B
+    PackedHandState right;        // 600 B
+};                                // Total: 1,224 bytes (fits in 1 UDP datagram)
 
 struct HandTrackingSharedMemory {
     uint64_t           sequence;      // Odd while writer is updating, even when stable
@@ -75,8 +89,8 @@ struct HandTrackingSharedMemory {
 #pragma pack(pop)
 
 static_assert(sizeof(PackedHandJoint) == 22, "PackedHandJoint size mismatch");
-static_assert(sizeof(PackedHandState) == 576, "PackedHandState size mismatch");
-static_assert(sizeof(HandTrackingPacket) == kHandTrackingWireSize, "HandTrackingPacket must be 1176 bytes");
+static_assert(sizeof(PackedHandState) == 600, "PackedHandState size mismatch");
+static_assert(sizeof(HandTrackingPacket) == kHandTrackingWireSize, "HandTrackingPacket must be 1224 bytes");
 static_assert(sizeof(HandTrackingSharedMemory) <= kHandTrackingShmSize, "HandTrackingSharedMemory must fit in 2048 bytes");
 
 } // namespace pyrolinkvr

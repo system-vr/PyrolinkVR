@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <sstream>
 #include <string>
 
 namespace pyrolinkvr::bridge {
@@ -374,6 +375,150 @@ inline double compute_pose_latch_lead_us(double new_poses_ready_ms, double comp_
     }
     const double target_us = (-earliest_ms) * 1000.0 + 400.0;
     return (std::min)(max_lead_us, (std::max)(kMinLeadUs, target_us));
+}
+
+struct PoseComponentLocal {
+    bool present = false;
+    float origin[3] = {0.0f, 0.0f, 0.0f};
+    float rotation[4] = {1.0f, 0.0f, 0.0f, 0.0f}; // w, x, y, z
+};
+
+struct ControllerPoseManifest {
+    PoseComponentLocal grip;
+    PoseComponentLocal handgrip;
+    PoseComponentLocal openxr_grip;
+    PoseComponentLocal openxr_aim;
+    PoseComponentLocal openxr_handmodel;
+    PoseComponentLocal openxr_pinch;
+    PoseComponentLocal openxr_poke;
+    PoseComponentLocal tip;
+
+    PoseComponentLocal ResolveAnatomicalAnchor() const {
+        if (openxr_handmodel.present) {
+            return openxr_handmodel;
+        }
+        if (openxr_aim.present) {
+            PoseComponentLocal anchor = openxr_aim;
+            if (openxr_grip.present) {
+                anchor.origin[0] = openxr_grip.origin[0];
+                anchor.origin[1] = openxr_grip.origin[1];
+                anchor.origin[2] = openxr_grip.origin[2];
+            }
+            return anchor;
+        }
+        if (openxr_grip.present) {
+            return openxr_grip;
+        }
+        PoseComponentLocal identity;
+        identity.present = true;
+        return identity;
+    }
+
+    const char* ResolveAnatomicalAnchorName() const {
+        if (openxr_handmodel.present) return "openxr_handmodel";
+        if (openxr_aim.present)       return "openxr_aim";
+        if (openxr_grip.present)      return "openxr_grip";
+        return "identity";
+    }
+};
+
+// SteamVR render-model rotate_xyz (degrees) -> Quat (w,x,y,z): Rz(z) * Ry(y) * Rx(x)
+inline void SteamVrRotateXyzDegToQuat(float rx_deg, float ry_deg, float rz_deg, float out_q[4]) {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float hx = 0.5f * rx_deg * kDegToRad;
+    const float hy = 0.5f * ry_deg * kDegToRad;
+    const float hz = 0.5f * rz_deg * kDegToRad;
+    const float cx = std::cos(hx), sx = std::sin(hx);
+    const float cy = std::cos(hy), sy = std::sin(hy);
+    const float cz = std::cos(hz), sz = std::sin(hz);
+    // Rz(z) * Ry(y) * Rx(x)
+    const float w = cz * cy * cx + sz * sy * sx;
+    const float x = cz * cy * sx - sz * sy * cx;
+    const float y = cz * sy * cx + sz * cy * sx;
+    const float z = sz * cy * cx - cz * sy * sx;
+    const float n = std::sqrt(w * w + x * x + y * y + z * z);
+    if (n > 1e-6f) {
+        out_q[0] = w / n; out_q[1] = x / n; out_q[2] = y / n; out_q[3] = z / n;
+    } else {
+        out_q[0] = 1.0f; out_q[1] = 0.0f; out_q[2] = 0.0f; out_q[3] = 0.0f;
+    }
+}
+
+inline bool ParseJsonVec3(const std::string& block, const char* key, float out[3]) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = block.find(needle);
+    if (pos == std::string::npos) return false;
+    pos = block.find('[', pos + needle.size());
+    if (pos == std::string::npos) return false;
+    const size_t end = block.find(']', pos);
+    if (end == std::string::npos) return false;
+    std::string inner = block.substr(pos + 1, end - pos - 1);
+    for (char& c : inner) {
+        if (c == ',') c = ' ';
+    }
+    std::istringstream iss(inner);
+    return static_cast<bool>(iss >> out[0] >> out[1] >> out[2]);
+}
+
+inline bool ExtractJsonObjectBlock(const std::string& json, const char* comp_name, std::string& out_block) {
+    const std::string needle = std::string("\"") + comp_name + "\"";
+    const size_t pos = json.find(needle);
+    if (pos == std::string::npos) return false;
+    const size_t brace = json.find('{', pos + needle.size());
+    if (brace == std::string::npos) return false;
+    int depth = 0;
+    for (size_t i = brace; i < json.size(); ++i) {
+        if (json[i] == '{') ++depth;
+        else if (json[i] == '}') {
+            if (--depth == 0) {
+                out_block = json.substr(brace, i - brace + 1);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+inline bool ParseControllerPoseManifestJson(const std::string& json, ControllerPoseManifest& out) {
+    out = ControllerPoseManifest{};
+    std::string components_block;
+    if (!ExtractJsonObjectBlock(json, "components", components_block)) return false;
+
+    auto parse_comp = [&](const char* name, PoseComponentLocal& dst) {
+        std::string comp_block;
+        if (!ExtractJsonObjectBlock(components_block, name, comp_block)) return;
+        std::string local_block;
+        if (!ExtractJsonObjectBlock(comp_block, "component_local", local_block)) return;
+        float orig[3] = {0.0f, 0.0f, 0.0f};
+        float rot[3]  = {0.0f, 0.0f, 0.0f};
+        const bool has_orig = ParseJsonVec3(local_block, "origin", orig);
+        const bool has_rot  = ParseJsonVec3(local_block, "rotate_xyz", rot);
+        if (has_orig || has_rot) {
+            dst.present = true;
+            dst.origin[0] = orig[0]; dst.origin[1] = orig[1]; dst.origin[2] = orig[2];
+            SteamVrRotateXyzDegToQuat(rot[0], rot[1], rot[2], dst.rotation);
+        }
+    };
+
+    parse_comp("grip",             out.grip);
+    parse_comp("handgrip",         out.handgrip);
+    parse_comp("openxr_grip",      out.openxr_grip);
+    parse_comp("openxr_aim",       out.openxr_aim);
+    parse_comp("openxr_handmodel", out.openxr_handmodel);
+    parse_comp("openxr_pinch",     out.openxr_pinch);
+    parse_comp("openxr_poke",      out.openxr_poke);
+    parse_comp("tip",              out.tip);
+
+    return out.openxr_handmodel.present || out.openxr_aim.present ||
+           out.openxr_grip.present || out.handgrip.present || out.grip.present;
+}
+
+inline bool LoadControllerPoseManifestFile(const std::string& path, ControllerPoseManifest& out) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) return false;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return ParseControllerPoseManifestJson(oss.str(), out);
 }
 
 } // namespace pyrolinkvr::bridge

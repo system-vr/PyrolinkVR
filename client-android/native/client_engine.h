@@ -498,7 +498,7 @@ private:
         XrPosef views[2]{};
         XrFovf fov[2]{};
     };
-    static constexpr size_t kPoseRingSize = 256;
+    static constexpr size_t kPoseRingSize = 512;
     RenderedPose pose_ring_[kPoseRingSize]{};
     bool has_last_matched_pose_ = false;
     RenderedPose last_matched_pose_{};

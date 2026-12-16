@@ -862,6 +862,26 @@ public class PacedUdpSenderTests
     }
 
     [Fact]
+    public void ResolveEffectiveGameMs_FullRateFrameGen_DoesNotInflateWithPoseToSubMs()
+    {
+        // Frame-generation mod (e.g. DLSS-G / optical flow) buffers 2-3 frames (high poseToSubMs)
+        // while still delivering 1 unique frame per vsync (isFullRatePresents = true).
+        // Must trust driverGameGpuMs so downstream half-rate / SpaceWarp hysteresis does not trigger.
+        Assert.Equal(1.2, StreamerScheduling.ResolveEffectiveGameMs(
+            hasDriverGameGpuMs: true, driverGameGpuMs: 1.2, poseToSubMs: 52.0, periodMs: 12.5,
+            isFullRatePresents: true), 3);
+    }
+
+    [Fact]
+    public void ResolveEffectiveGameMs_RealAerStall_StillUsesPoseToSubMs()
+    {
+        // Real AER / DX12 hook stall (isFullRatePresents = false) still falls back to poseToSubMs.
+        Assert.Equal(52.0, StreamerScheduling.ResolveEffectiveGameMs(
+            hasDriverGameGpuMs: true, driverGameGpuMs: 1.2, poseToSubMs: 52.0, periodMs: 12.5,
+            isFullRatePresents: false), 3);
+    }
+
+    [Fact]
     public void PacedUdpSender_UnpacedPrefix_SendsCoarsePrefixImmediatelyAndPacesTail()
     {
         var batches = new List<(int Start, int Count)>();

@@ -45,7 +45,7 @@ public sealed class VrHandTrackingTests
         pkt[6] = 2; // HandsAndControllers
         MemoryMarshal.Write(pkt.AsSpan(16, 4), 42u); // sequence
         pkt[24] = 0x03; // left hand active | optical
-        pkt[600] = 0x05; // right hand active | controller
+        pkt[624] = 0x05; // right hand active | controller
 
         publisher.PublishPacket(pkt);
         Assert.Equal(1, publisher.Published);
@@ -64,7 +64,7 @@ public sealed class VrHandTrackingTests
             var magic = view.ReadUInt32(24);
             var pktSeq = view.ReadUInt32(24 + 16);
             var leftFlags = view.ReadByte(24 + 24);
-            var rightFlags = view.ReadByte(24 + 600);
+            var rightFlags = view.ReadByte(24 + 624);
 
             Assert.True(seq > 0 && (seq & 1) == 0);
             Assert.True(ts > 0);
@@ -80,6 +80,40 @@ public sealed class VrHandTrackingTests
             Assert.Equal(0u, view.ReadUInt32(20));
             Assert.Equal(0L, view.ReadInt64(8));
             Assert.Equal(VrHandTrackingPublisher.Magic, view.ReadUInt32(24));
+        }
+    }
+
+    [Fact]
+    public void PublishPacket_unpacks_legacy_1176_byte_packet_to_1224_byte_shm()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var channel = $"Local\\PyrolinkVR.HandTracking.Legacy.{Guid.NewGuid():N}";
+        using var publisher = new VrHandTrackingPublisher(channel);
+        publisher.SetMode(2);
+
+        var legacyPkt = new byte[VrHandTrackingPublisher.LegacyWireSize];
+        MemoryMarshal.Write(legacyPkt.AsSpan(0, 4), VrHandTrackingPublisher.Magic);
+        MemoryMarshal.Write(legacyPkt.AsSpan(4, 2), VrHandTrackingPublisher.Version);
+        legacyPkt[6] = 2;
+        legacyPkt[24] = 0x03;  // left hand at legacy offset 24
+        legacyPkt[600] = 0x05; // right hand at legacy offset 600
+
+        publisher.PublishPacket(legacyPkt);
+        Assert.Equal(1, publisher.Published);
+
+        Assert.True(VrSharedMemory.TryOpenExisting(
+            channel, VrHandTrackingPublisher.ShmSize, writable: false,
+            out var mapping, out var view, out var err), err);
+        using (mapping)
+        using (view)
+        {
+            Assert.NotNull(view);
+            Assert.Equal((byte)0x03, view!.ReadByte(24 + 24));
+            Assert.Equal((byte)0x00, view.ReadByte(24 + 600)); // zeroed aim tail for left
+            Assert.Equal((byte)0x05, view.ReadByte(24 + 624)); // right hand unpacked to 624
+            Assert.Equal((byte)0x00, view.ReadByte(24 + 1200)); // zeroed aim tail for right
         }
     }
 }

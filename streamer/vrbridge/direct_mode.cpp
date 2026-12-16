@@ -283,8 +283,22 @@ void DirectMode::SubmitLayer(const SubmitLayerPerEye_t (&per_eye)[2]) {
         std::lock_guard<std::mutex> pose_lock(pose_->mutex);
         const uint64_t latest_id = pose_->id.load(std::memory_order_relaxed);
         const uint64_t matched = pose_->best_match(rendered, rendered_pos);
-        if (matched != 0) pose_matched_++; else if (latest_id != 0) pose_missed_++;
-        frame_pose_id_ = matched != 0 ? matched : latest_id;
+        if (matched != 0) {
+            pose_matched_++;
+            last_matched_pose_id_ = matched;
+            frame_pose_id_ = matched;
+        } else {
+            if (latest_id != 0) pose_missed_++;
+            // If best_match missed (e.g. extreme Frame-Gen mid-pose), prefer last_matched_pose_id_
+            // over latest_id when latest_id is >20 ms newer so ATW never jumps forward to 0-lag.
+            const uint64_t last_recv = last_matched_pose_id_ != 0 ? pose_->recv_us_for(last_matched_pose_id_) : 0;
+            const uint64_t latest_recv = pose_->latest_recv_us.load(std::memory_order_relaxed);
+            if (last_matched_pose_id_ != 0 && last_recv > 0 && latest_recv > last_recv + 20000ull) {
+                frame_pose_id_ = last_matched_pose_id_;
+            } else {
+                frame_pose_id_ = latest_id;
+            }
+        }
         submit_time_us_ = now_us();
         frame_pose_recv_us_ = pose_->recv_us_for(frame_pose_id_);
         if (frame_pose_recv_us_ > 0 && submit_time_us_ >= frame_pose_recv_us_) {
@@ -352,18 +366,6 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
     }
     if (should_log_layer_state(layers)) {
         log_submitted_layers(layers);
-    } else if (layers > 1 && (++layer_sample_tick_ % 160) == 0) {
-        const auto& l1e0 = submitted_layers_[1][0];
-        ID3D11Texture2D* t1 = shared_texture(reinterpret_cast<HANDLE>(l1e0.hTexture));
-        uint8_t px[4] = {};
-        if (sample_center_pixel(t1, l1e0.bounds, px) &&
-            ((px[3] != 0) != last_l1_opaque_ || (px[0] | px[1] | px[2] | px[3]) != 0)) {
-            last_l1_opaque_ = (px[3] != 0);
-            std::ostringstream text;
-            text << "Present L1 sample e0 center RGBA=(" << int(px[0]) << "," << int(px[1])
-                 << "," << int(px[2]) << "," << int(px[3]) << ")";
-            log(text.str());
-        }
     }
     if (layers >= 2) {
         const uint32_t l1_pid = texture_pid(reinterpret_cast<HANDLE>(submitted_layers_[1][0].hTexture));
@@ -433,6 +435,9 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
     }
     bool drew_void_hands = false;
     const bool in_steamvr_void = (compositor_pid_ != 0) && (l0_pid == compositor_pid_);
+    if (pose_) {
+        pose_->in_steamvr_void.store(l0_pid == 0 || in_steamvr_void, std::memory_order_relaxed);
+    }
     if (drawn > 0 && in_steamvr_void && pose_ != nullptr &&
         (pose_->bare_hand_active[0].load(std::memory_order_acquire) ||
          pose_->bare_hand_active[1].load(std::memory_order_acquire))) {
@@ -534,9 +539,10 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
             last_sub_to_pres_10us_.store(uint32_t((pres_us - submit_time_us_) / 10), std::memory_order_relaxed);
         }
         const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
+        const bool full_rate = full_rate_presents_.load(std::memory_order_relaxed);
         publisher_->publish_zero_copy(static_cast<uint32_t>(target_index_), ++frames_,
                                       frame_pose_id_, submit_time_us_, fval, game_gpu, is_dup,
-                                      active_game_eye_w, active_game_eye_h);
+                                      active_game_eye_w, active_game_eye_h, full_rate);
         published_++;
         target_index_ = (target_index_ + 1) % kTargets;
         return;
@@ -593,16 +599,18 @@ void DirectMode::publish_loop() {
             }
             if (!publish_running_) break;
             const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
+            const bool full_rate = full_rate_presents_.load(std::memory_order_relaxed);
             publisher_->publish_zero_copy(static_cast<uint32_t>(slot), frame, pose, submit_us, fence_val, game_gpu, is_dup,
-                                          game_eye_w, game_eye_h);
+                                          game_eye_w, game_eye_h, full_rate);
             published_++;
             continue;
         }
         if (staging_[slot] == nullptr) continue;
         context_->CopyResource(staging_[slot], targets_[slot]);
         const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
+        const bool full_rate = full_rate_presents_.load(std::memory_order_relaxed);
         publisher_->publish(context_, staging_[slot], frame, pose, submit_us, game_gpu, is_dup,
-                            game_eye_w, game_eye_h);
+                            game_eye_w, game_eye_h, full_rate);
         published_++;
     }
     fallback_busy_.store(false, std::memory_order_release);
@@ -797,7 +805,7 @@ void DirectMode::log_submitted_layers(int layers) {
                 sub.mProjection.m[0][2], sub.mProjection.m[1][2]
             };
             uint8_t px[4] = {};
-            const bool have_px = sample_center_pixel(tex, sub.bounds, px);
+            const bool have_px = (pose_ != nullptr && pose_->debug_log) && sample_center_pixel(tex, sub.bounds, px);
             text << " | e" << e << " " << d.Width << "x" << d.Height
                  << " fmt=" << static_cast<uint32_t>(d.Format) << " pid=" << pid
                  << " u[" << sub.bounds.uMin << "," << sub.bounds.uMax

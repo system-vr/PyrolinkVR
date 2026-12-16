@@ -162,6 +162,10 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, HandleTerminationSignal);
     std::signal(SIGTERM, HandleTerminationSignal);
 
+    pyrolinkvr::UnlockSteamFrameRefreshRate(120.0f);
+    pyrolinkvr::SteamOsScanGuard scan_guard;
+    scan_guard.Acquire();
+
     pyrolinkvr::LinuxSettings settings = pyrolinkvr::LoadLinuxSettings(config_dir);
     if (cli_disable_animation) settings.disable_vortex_animation = true;
     if (cli_height > 0) settings.req_height = cli_height;

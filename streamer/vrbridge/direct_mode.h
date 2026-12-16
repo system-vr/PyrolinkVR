@@ -63,6 +63,9 @@ public:
                                  std::memory_order_relaxed);
         }
     }
+    void set_full_rate_presents(bool full_rate) {
+        full_rate_presents_.store(full_rate, std::memory_order_relaxed);
+    }
     uint64_t overwritten() const {
         std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(publish_mutex_));
         return overwritten_;
@@ -122,8 +125,7 @@ private:
     LayerSig last_layer_sigs_[4][2] = {};
     double last_layer_dyaw_[4] = {};
     double last_layer_l0_dyaw_[4][2] = {};
-    uint64_t layer_sample_tick_ = 0;
-    bool last_l1_opaque_ = false;
+    // (layer_sample_tick_ / last_l1_opaque_ removed: no periodic Present() GPU readback)
     bool logged_missing_eye_ = false;
     bool logged_no_eyes_ = false;
     bool logged_void_hands_ = false;
@@ -162,6 +164,8 @@ private:
     std::atomic<uint32_t> last_pose_lag_10us_{0};
     std::atomic<uint32_t> last_pose_lag_ids_{0};
     std::atomic<uint32_t> game_gpu_10us_{UINT32_MAX};
+    std::atomic<bool> full_rate_presents_{false};
+    uint64_t last_matched_pose_id_ = 0;
     HANDLE target_handles_[kTargets] = {};
     IDXGIKeyedMutex* target_mutexes_[kTargets] = {};
     ID3D11Query* target_queries_[kTargets] = {};

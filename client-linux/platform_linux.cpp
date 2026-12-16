@@ -2,17 +2,23 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <filesystem>
 #include <fstream>
 #include <linux/wireless.h>
 #include <sstream>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace pyrolinkvr {
 namespace linux_platform {
@@ -233,4 +239,178 @@ WifiStats ReadWifiStats() {
 }
 
 } // namespace linux_platform
+
+namespace {
+
+constexpr const char* kSoftApSocketPath = "/run/softapmanager.streaming.socket";
+
+std::string GetWirelessPhyPath(const std::string& ifname) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path phy = fs::path("/sys/class/net") / ifname / "phy80211";
+    if (!fs::exists(phy, ec)) return {};
+    fs::path canon = fs::canonical(phy, ec);
+    return ec ? std::string{} : canon.string();
+}
+
+std::vector<std::string> EnumerateWirelessInterfaces(const std::string& target_phy) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> result;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator("/sys/class/net", ec)) {
+        const std::string name = entry.path().filename().string();
+        const std::string phy = GetWirelessPhyPath(name);
+        if (phy.empty()) continue;
+        if (target_phy.empty() || phy == target_phy) {
+            result.push_back(name);
+        }
+    }
+    return result;
+}
+
+std::string RunCommandCapture(const std::string& cmd) {
+    FILE* pipe = ::popen(cmd.c_str(), "r");
+    if (!pipe) return {};
+    std::string out;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+        out += buf;
+    }
+    ::pclose(pipe);
+    return out;
+}
+
+std::string ExtractJsonStringValue(const std::string& json, const std::string& key) {
+    const std::string needle = "\"" + key + "\"";
+    auto pos = json.find(needle);
+    if (pos == std::string::npos) return {};
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    auto q1 = json.find('"', pos + 1);
+    if (q1 == std::string::npos) return {};
+    auto q2 = json.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    return json.substr(q1 + 1, q2 - q1 - 1);
+}
+
+std::string FindVrCmdBinary() {
+    namespace fs = std::filesystem;
+    const char* home = std::getenv("HOME");
+    if (!home || home[0] == '\0') return {};
+
+    fs::path runtime_json = fs::path(home) / ".config/openxr/1/active_runtime.json";
+    std::ifstream f(runtime_json);
+    if (!f.is_open()) return {};
+
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string lib_path = ExtractJsonStringValue(ss.str(), "library_path");
+    if (lib_path.empty()) return {};
+
+    fs::path bin_dir = fs::path(lib_path).parent_path();
+    fs::path vrcmd = bin_dir / "vrcmd";
+    std::error_code ec;
+    if (fs::exists(vrcmd, ec)) {
+        return vrcmd.string();
+    }
+    return {};
+}
+
+} // namespace
+
+SteamOsScanGuard::~SteamOsScanGuard() {
+    Release();
+}
+
+void SteamOsScanGuard::Acquire(const std::string& /*peer_ip*/) {
+    Release();
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(kSoftApSocketPath, ec)) {
+        return;
+    }
+
+    std::vector<std::string> ifaces = EnumerateWirelessInterfaces(std::string{});
+    if (ifaces.empty()) {
+        return;
+    }
+
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::strncpy(addr.sun_path, kSoftApSocketPath, sizeof(addr.sun_path) - 1);
+
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return;
+    }
+
+    for (size_t i = 0; i < ifaces.size(); ++i) {
+        if (i > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        std::string msg = "streamon\t" + ifaces[i] + "\n";
+        ssize_t n = ::send(fd, msg.data(), msg.size(), MSG_NOSIGNAL);
+        if (n <= 0) {
+            ::close(fd);
+            return;
+        }
+    }
+
+    sock_fd_ = fd;
+}
+
+void SteamOsScanGuard::Release() {
+    if (sock_fd_ >= 0) {
+        ::close(sock_fd_);
+        sock_fd_ = -1;
+    }
+}
+
+void UnlockSteamFrameRefreshRate(float target_hz) {
+    const std::string vrcmd = FindVrCmdBinary();
+    if (vrcmd.empty()) return;
+
+    std::string app_key;
+    if (const char* steam_app_id = std::getenv("SteamAppId");
+        steam_app_id && steam_app_id[0] != '\0' && std::strcmp(steam_app_id, "0") != 0) {
+        app_key = std::string("steam.app.") + steam_app_id;
+    } else {
+        std::string apps = RunCommandCapture("\"" + vrcmd + "\" --dumpapps 2>/dev/null");
+        std::istringstream iss(apps);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (line.find("pyrolinkvr") != std::string::npos &&
+                line.find("system.generated.openxr.") != std::string::npos) {
+                auto start = line.find("system.generated.openxr.");
+                auto end = line.find_first_of(" \t\r\n\"'", start);
+                app_key = (end == std::string::npos) ? line.substr(start)
+                                                     : line.substr(start, end - start);
+                break;
+            }
+        }
+    }
+
+    if (app_key.empty()) return;
+
+    const std::string setting_key = app_key + ".preferredRefreshRate";
+    std::string current = RunCommandCapture(
+        "\"" + vrcmd + "\" --settings-float \"" + setting_key + "\" 2>/dev/null");
+    if (!current.empty()) {
+        float existing = std::strtof(current.c_str(), nullptr);
+        if (existing > 1.0f) {
+            return;
+        }
+    }
+
+    char hz_buf[32];
+    std::snprintf(hz_buf, sizeof(hz_buf), "%.1f", target_hz);
+    std::string set_cmd = "\"" + vrcmd + "\" --set-settings-float \"" +
+                          setting_key + "\" " + hz_buf + " >/dev/null 2>&1";
+    (void)std::system(set_cmd.c_str());
+}
+
 } // namespace pyrolinkvr

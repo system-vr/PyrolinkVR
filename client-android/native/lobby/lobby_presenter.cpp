@@ -183,32 +183,48 @@ int LobbyPresenter::SampleControllerRays(XrSessionManager& xr, const float p00[3
 
         bool pinch_down = false;
         if (use_bare_hand && opt_hand != nullptr) {
-            // Stable bare-hand pointer: origin at index proximal knuckle (joint 7), direction along
-            // wrist (joint 1) -> index proximal (joint 7) so pinching thumb+index does not deflect aim.
-            const auto& wrist = opt_hand->joints[1];
-            const auto& idx_prox = opt_hand->joints[7];
-            rays[h].origin[0] = idx_prox.px;
-            rays[h].origin[1] = idx_prox.py - floor_off;
-            rays[h].origin[2] = idx_prox.pz;
-            const float dx = idx_prox.px - wrist.px;
-            const float dy = idx_prox.py - wrist.py;
-            const float dz = idx_prox.pz - wrist.pz;
-            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (len > 1e-4f) {
-                rays[h].dir[0] = dx / len;
-                rays[h].dir[1] = dy / len;
-                rays[h].dir[2] = dz / len;
+            const auto& aim = xr.GetHandAimState(h);
+            if (aim.valid) {
+                rays[h].origin[0] = aim.aim_pose.position.x;
+                rays[h].origin[1] = aim.aim_pose.position.y - floor_off;
+                rays[h].origin[2] = aim.aim_pose.position.z;
+                const float q_aim[4] = {
+                    aim.aim_pose.orientation.x,
+                    aim.aim_pose.orientation.y,
+                    aim.aim_pose.orientation.z,
+                    aim.aim_pose.orientation.w
+                };
+                const float z_neg[3] = {0.0f, 0.0f, -1.0f};
+                QRot(q_aim, z_neg, rays[h].dir);
+                pinch_down = aim.index_pinching || (aim.pinch_strength_index >= 0.85f);
             } else {
-                rays[h].dir[0] = 0.0f; rays[h].dir[1] = 0.0f; rays[h].dir[2] = -1.0f;
-            }
-            // Pinch click with hysteresis: engage at < 2.5 cm, release at > 3.8 cm.
-            if ((opt_hand->joints[5].flags & kJointPositionValid) != 0 &&
-                (opt_hand->joints[10].flags & kJointPositionValid) != 0) {
-                const float px = opt_hand->joints[5].px - opt_hand->joints[10].px;
-                const float py = opt_hand->joints[5].py - opt_hand->joints[10].py;
-                const float pz = opt_hand->joints[5].pz - opt_hand->joints[10].pz;
-                const float dist = std::sqrt(px * px + py * py + pz * pz);
-                pinch_down = prev_trigger_[h] ? (dist < 0.038f) : (dist < 0.025f);
+                // Fallback for runtimes without XR_FB_hand_tracking_aim:
+                // origin at index proximal knuckle (joint 7), direction along wrist (joint 1) -> index proximal (joint 7).
+                const auto& wrist = opt_hand->joints[1];
+                const auto& idx_prox = opt_hand->joints[7];
+                rays[h].origin[0] = idx_prox.px;
+                rays[h].origin[1] = idx_prox.py - floor_off;
+                rays[h].origin[2] = idx_prox.pz;
+                const float dx = idx_prox.px - wrist.px;
+                const float dy = idx_prox.py - wrist.py;
+                const float dz = idx_prox.pz - wrist.pz;
+                const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (len > 1e-4f) {
+                    rays[h].dir[0] = dx / len;
+                    rays[h].dir[1] = dy / len;
+                    rays[h].dir[2] = dz / len;
+                } else {
+                    rays[h].dir[0] = 0.0f; rays[h].dir[1] = 0.0f; rays[h].dir[2] = -1.0f;
+                }
+                // Pinch click with hysteresis: engage at < 2.5 cm, release at > 3.8 cm.
+                if ((opt_hand->joints[5].flags & kJointPositionValid) != 0 &&
+                    (opt_hand->joints[10].flags & kJointPositionValid) != 0) {
+                    const float px = opt_hand->joints[5].px - opt_hand->joints[10].px;
+                    const float py = opt_hand->joints[5].py - opt_hand->joints[10].py;
+                    const float pz = opt_hand->joints[5].pz - opt_hand->joints[10].pz;
+                    const float dist = std::sqrt(px * px + py * py + pz * pz);
+                    pinch_down = prev_trigger_[h] ? (dist < 0.038f) : (dist < 0.025f);
+                }
             }
         } else {
             rays[h].origin[0] = hs.aim_position[0];

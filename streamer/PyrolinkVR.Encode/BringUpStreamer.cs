@@ -252,6 +252,7 @@ public sealed class BringUpStreamer : IDisposable
     private readonly RateController? _rateController;
     private double _minFeedbackRttMs;
     private double _smoothedPcWorkMs;
+    private double _smoothedPoseToSubMs;
     private double _recentMaxPcWorkMs;
     private long _pendingResizeApplyTick;
     private long _lastAbrLogTick;
@@ -1966,7 +1967,9 @@ public sealed class BringUpStreamer : IDisposable
                 if (!_loggedHandTracking)
                 {
                     _loggedHandTracking = true;
-                    Console.WriteLine($"  hand track  first 'PLHT' packet published (mode={(HandTrackingMode)packet[6]}, L=0x{packet[24]:X2}, R=0x{packet[600]:X2})");
+                    var rightFlagsOffset = packet.Length == VrHandTrackingPublisher.LegacyWireSize ? 600 : 624;
+                    var rFlags = packet.Length > rightFlagsOffset ? packet[rightFlagsOffset] : (byte)0;
+                    Console.WriteLine($"  hand track  first 'PLHT' packet published (mode={(HandTrackingMode)packet[6]}, L=0x{packet[24]:X2}, R=0x{rFlags:X2})");
                 }
             });
             if (initialHandMode != HandTrackingMode.Off)
@@ -2281,7 +2284,7 @@ public sealed class BringUpStreamer : IDisposable
                     }
                     if (poseRecvUs > 0)
                     {
-                        poseAgeCapMs = Math.Clamp((NowUs() - poseRecvUs) / 1000.0, 0.0, 500.0);
+                        poseAgeCapMs = Math.Clamp((NowUs() - poseRecvUs) / 1000.0, 0.0, 1500.0);
                         if (vrCapture.LastSubmitTimeUs > 0 && (long)vrCapture.LastSubmitTimeUs >= poseRecvUs)
                         {
                             poseToSubMs = Math.Clamp(((long)vrCapture.LastSubmitTimeUs - poseRecvUs) / 1000.0, 0.0, 500.0);
@@ -2297,8 +2300,15 @@ public sealed class BringUpStreamer : IDisposable
                     // wall time when driver frame timings are unavailable, because wall time also
                     // includes VSync and running-start queueing slack.
                     var framePeriodMs = 1000.0 / Math.Max(30, _targetFps);
+                    if (double.IsFinite(poseToSubMs) && poseToSubMs >= 0.0 && poseToSubMs < 250.0)
+                    {
+                        _smoothedPoseToSubMs = _smoothedPoseToSubMs <= 0.0
+                            ? poseToSubMs
+                            : (_smoothedPoseToSubMs * 0.85) + (poseToSubMs * 0.15);
+                    }
+                    var isFullRatePresents = vrCapture.LastIsFullRatePresents;
                     var resolvedGameMs = StreamerScheduling.ResolveEffectiveGameMs(
-                        vrCapture.LastHasGameGpuMs, vrCapture.LastGameGpuMs, poseToSubMs, framePeriodMs);
+                        vrCapture.LastHasGameGpuMs, vrCapture.LastGameGpuMs, poseToSubMs, framePeriodMs, isFullRatePresents);
                     if (resolvedGameMs > 0.0 || vrCapture.LastHasGameGpuMs)
                     {
                         gameMs = resolvedGameMs;
@@ -2314,7 +2324,7 @@ public sealed class BringUpStreamer : IDisposable
                             gameMs = _lastValidGameMs;
                         }
                     }
-                    if (gameMs > framePeriodMs * 1.5 || poseAgeCapMs > framePeriodMs * 2.0)
+                    if (gameMs > framePeriodMs * 1.5 || poseAgeCapMs > 200.0 || (!isFullRatePresents && poseAgeCapMs > framePeriodMs * 2.0))
                     {
                         Volatile.Write(ref _lastPcStallTick, Stopwatch.GetTimestamp());
                     }
@@ -3434,7 +3444,9 @@ public sealed class BringUpStreamer : IDisposable
             }
 
             MaybeSendTelemetryStat(gameMs, driverMs + handoffMs + convertMs + encodeMs, activeMbps,
-                poseAgeCapMs > 0.0 ? (poseAgeCapMs + _lastFenceWaitMs + convertMs + encodeMs) : (gameMs + driverMs + handoffMs + convertMs + encodeMs));
+                poseAgeCapMs > 0.0
+                    ? (poseAgeCapMs + _lastFenceWaitMs + convertMs + encodeMs)
+                    : ((_smoothedPoseToSubMs > gameMs ? _smoothedPoseToSubMs : gameMs) + driverMs + handoffMs + convertMs + encodeMs));
 
             _frameIndex++;
 
@@ -4009,6 +4021,7 @@ public sealed class BringUpStreamer : IDisposable
             {
                 _minFeedbackRttMs = 0;
                 _smoothedPcWorkMs = 0;
+                _smoothedPoseToSubMs = 0;
                 _recentMaxPcWorkMs = 0;
                 _abrDelayStreak = 0;
                 _abrWireBytesSum = 0;
@@ -4135,7 +4148,7 @@ public sealed class BringUpStreamer : IDisposable
 
         // Allow tracking full PC frame-production latency (including heavy DX12/OpenXR mods and
         // level-load hitches up to the 500 ms poseAge clamp) so PC stalls do not leak into Wi-Fi qDelay.
-        const double maxPcWorkMs = 500.0;
+        const double maxPcWorkMs = 1500.0;
         var totalWork = Math.Clamp(rttPcWorkMs >= 0.0 ? rttPcWorkMs : (gameMs + encodeMs), 0.0, maxPcWorkMs);
         lock (_settingsLock)
         {

@@ -55,6 +55,9 @@ public:
                                  std::memory_order_relaxed);
         }
     }
+    void set_full_rate_presents(bool full_rate) {
+        full_rate_presents_.store(full_rate, std::memory_order_relaxed);
+    }
     uint64_t overwritten() const {
         std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(publish_mutex_));
         return overwritten_;
@@ -62,6 +65,7 @@ public:
 
 private:
     std::atomic<uint32_t> max_eye_height_{0};
+    std::atomic<bool> full_rate_presents_{false};
     struct VkSwapSet {
         uint32_t pid = 0;
         vr::SharedTextureHandle_t handles[3] = {};

@@ -464,12 +464,15 @@ public sealed class TrackingReceiver
                 ? TrackingReceiveResult.Tracking
                 : TrackingReceiveResult.Rejected;
         }
-        else if (payloadLength >= 1176 &&
+        else if (payloadLength >= VrHandTrackingPublisher.LegacyWireSize &&
                  System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(0, 4)) == 0x54484C50u)
         {
-            // Standalone 1,176-byte Hand & Finger tracking packet ('PLHT').
+            // Standalone Hand & Finger tracking packet ('PLHT', 1,224 B with aimPose or 1,176 B legacy).
             var handler = Volatile.Read(ref _handTrackingHandler);
-            handler?.Invoke(_payload.AsSpan(0, 1176));
+            var len = payloadLength >= VrHandTrackingPublisher.WireSize
+                ? VrHandTrackingPublisher.WireSize
+                : VrHandTrackingPublisher.LegacyWireSize;
+            handler?.Invoke(_payload.AsSpan(0, len));
             lock (SyncRoot) _received++;
             return TrackingReceiveResult.Tracking;
         }

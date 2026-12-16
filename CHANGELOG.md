@@ -4,6 +4,20 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.110
+
+Dynamic SteamVR controller manifest inheritance for bare-hand tracking, `XR_FB_hand_tracking_aim` lobby & SteamVR dashboard pointing, VR frame-generation smoothness fixes, and jitter-buffer probe-release backoff.
+
+- **Dynamic Controller Manifest Inheritance & OpenXR/OpenVR Hand Alignment (`vr_math.h`, `hand_tracker_device.h`, `pyrolinkvr_openxr_layer.cpp`, `VrHandTrackingPublisher.cs`):**
+  - Parsed the active headset's installed SteamVR controller manifest (`oculus_quest_plus_controller_*`, `pfd_mr_controller_*`, etc.) at runtime, registered all inherited pose components (`/pose/grip`, `/pose/handgrip`, `/pose/openxr_grip`, `/pose/openxr_aim`, `/pose/openxr_handmodel`, `/pose/openxr_pinch`, `/pose/openxr_poke`, `/pose/tip`), and derived bare-hand `GetPose()` by inverting the manifest's anatomical anchor (`openxr_handmodel` → `openxr_aim` → `openxr_grip`) without hardcoded rake angles.
+  - Applied `Rz(±90°)` conversion from `XR_HAND_JOINT_PALM_EXT` to `XR_EXT_palm_pose` on `/pose/openxr_handmodel`, preserved Valve rest skeleton positions on `bones[2..25]` with live orientations, and replaced fixed-distance grip with hand-size-independent angular curl (`ComputeAngularHandGrip`).
+  - Enabled `XR_FB_hand_tracking_aim` in the Android client (`xr_session.cpp`, `xr_trackers.cpp`, `lobby_presenter.cpp`) and forwarded it through `PLHT` (`1,224 B`, backwards-compatible with `1,176 B` legacy packets) to drive `/pose/tip` in the SteamVR void & dashboard.
+  - Transformed `STAGE` hand joints into `locateInfo->baseSpace` in `Hook_xrLocateHandJointsEXT()` for `LOCAL`/`VIEW` OpenXR apps, and unlocked **Hand Tracking** in the Streamer UI during active sessions with an inline SteamVR restart banner.
+- **VR Frame-Generation Smoothness & ABR Stability (`driver_pyrolinkvr.cpp`, `direct_mode.cpp`, `StreamerScheduling.cs`, `BringUpStreamer.cs`, `client_engine.h`, `phase_math.h`):**
+  - Forwarded SteamVR full-rate present health (`kFrameFlagFullRatePresents`) to `ResolveEffectiveGameMs()` so frame-generation mods with multi-frame buffering no longer trip false half-rate SpaceWarp or permanent `_lastPcStallTick` cooldowns.
+  - Removed the periodic 2.0 s synchronous `sample_center_pixel()` D3D11 GPU readback from `DirectMode::Present()`, expanded the client pose ring (`kPoseRingSize`) from `256` to `512` (matching the PC driver's 512-pose ring with segment-interpolated `best_match()`), capped client head-pose extrapolation (`pred_ms`) to `12–25 ms`, and raised `poseAgeCapMs` / `maxPcWorkMs` from `500 ms` to `1500 ms` to prevent save-load ABR drops.
+  - Added exponential backoff (`15 s → 45 s → 120 s`) to `AdaptiveJitterController` probe releases in both `OnNewFrame()` and `OnBurstRepeat()`.
+
 ## 0.109
 
 Headset microphone uplink overhaul (loss recovery, jitter buffer, PLC, gain + level meter), Hand & Finger Tracking, SteamVR driver session-lock gating & Steam Link coexistence, `vrcompositor` target-height clamping, and peripheral decode / focus-resize stability fixes.

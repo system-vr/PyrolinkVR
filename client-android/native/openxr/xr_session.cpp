@@ -272,6 +272,10 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
                 } else if (strcmp(props[i].extensionName, XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME) == 0) {
                     tracker_caps_.has_simultaneous_hands = true;
 #endif
+#ifdef XR_FB_hand_tracking_aim
+                } else if (strcmp(props[i].extensionName, XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME) == 0) {
+                    tracker_caps_.has_hand_tracking_aim = true;
+#endif
                 }
             }
         }
@@ -338,6 +342,13 @@ bool XrSessionManager::CreateInstanceAndSystem(void* application_vm, void* appli
 #ifdef XR_META_simultaneous_hands_and_controllers
     if (tracker_caps_.has_hand_tracking && tracker_caps_.has_simultaneous_hands)
         extensions.push_back(XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME);
+#endif
+#ifdef XR_FB_hand_tracking_aim
+    if (tracker_caps_.has_hand_tracking && tracker_caps_.has_hand_tracking_aim) {
+        extensions.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+        CLOG("openxr: enabling %s for stabilized hand-tracking lobby aim",
+             XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+    }
 #endif
 
     XrInstanceCreateInfo ici{XR_TYPE_INSTANCE_CREATE_INFO};

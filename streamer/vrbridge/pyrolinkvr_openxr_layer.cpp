@@ -1183,11 +1183,39 @@ XrResult XRAPI_CALL Hook_xrLocateHandJointsEXT(
 
     XrPosef inv_base{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     bool apply_inv_base = false;
+    XrSpace stage_space = XR_NULL_HANDLE;
+    PFN_xrLocateSpace next_locate_space_fn = nullptr;
+    bool need_stage_locate = false;
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto rit = g_ref_spaces.find(locateInfo->baseSpace);
         if (rit != g_ref_spaces.end()) {
-            inv_base = InvPose(rit->second.pose);
+            if (rit->second.type != XR_REFERENCE_SPACE_TYPE_STAGE && rit->second.session != nullptr) {
+                for (const auto& kv : g_ref_spaces) {
+                    if (kv.second.session == rit->second.session && kv.second.type == XR_REFERENCE_SPACE_TYPE_STAGE) {
+                        stage_space = kv.first;
+                        auto sit = g_sessions.find(rit->second.session);
+                        if (sit != g_sessions.end() && sit->second && sit->second->inst) {
+                            next_locate_space_fn = sit->second->inst->next_locate_space;
+                        }
+                        need_stage_locate = (next_locate_space_fn != nullptr);
+                        break;
+                    }
+                }
+            }
+            if (!need_stage_locate) {
+                inv_base = InvPose(rit->second.pose);
+                apply_inv_base = true;
+            }
+        }
+    }
+    if (need_stage_locate && next_locate_space_fn) {
+        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        const XrResult lres = next_locate_space_fn(stage_space, locateInfo->baseSpace, locateInfo->time, &loc);
+        if (XR_SUCCEEDED(lres) &&
+            (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+            (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+            inv_base = loc.pose;
             apply_inv_base = true;
         }
     }

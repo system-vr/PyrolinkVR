@@ -459,12 +459,18 @@ public sealed partial class MainWindow : Window
     private void OnHandTrackingModeChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (HandTrackingCombo is null || _initializing || _applyingProfile) return;
+        var mode = SelectedHandTrackingMode();
         RefreshLatestSessionConfig();
         UpdateProfileBadge();
-        WriteHandTrackingDriverConfig(SelectedHandTrackingMode());
+        WriteHandTrackingDriverConfig(mode);
+        if (HandTrackingRestartBanner is not null)
+        {
+            var streamingActive = _session.CurrentStatus.State is HostSessionState.PreparingSteamVr or HostSessionState.Streaming;
+            HandTrackingRestartBanner.IsVisible = _session.IsRunning && streamingActive && mode == HandTrackingMode.HandsAndControllers;
+        }
         if (_session.IsRunning && HandTrackingRow.IsEnabled)
         {
-            if (_liveTuning.TryCreateHandTrackingCommand(SelectedHandTrackingMode(), out var cmd))
+            if (_liveTuning.TryCreateHandTrackingCommand(mode, out var cmd))
                 _session.ApplyLiveCommand(cmd, out _);
         }
     }
@@ -1347,7 +1353,7 @@ public sealed partial class MainWindow : Window
         MicTargetRow.IsEnabled = canLiveTune;
         MicGainRow.IsEnabled = canLiveTune;
         HapticsRow.IsEnabled = canLiveTune;
-        HandTrackingRow.IsEnabled = editableSettings;
+        HandTrackingRow.IsEnabled = !autoWaiting;
         AutoApproveRow.IsEnabled = editableSettings;
         LogLevelRow.IsEnabled = true;
 

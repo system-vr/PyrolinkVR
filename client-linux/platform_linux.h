@@ -52,4 +52,30 @@ std::string ReadDeviceModel();
 inline bool HasMicPermission() { return true; }
 
 } // namespace linux_platform
+
+/// RAII guard that connects to SteamOS's /run/softapmanager.streaming.socket and
+/// suppresses background cfg80211 Wi-Fi scans across the egress wireless interface
+/// and all sibling interfaces sharing the same phy80211 radio.
+/// Safe no-op on non-SteamOS Linux systems where the socket does not exist.
+class SteamOsScanGuard {
+public:
+    SteamOsScanGuard() = default;
+    ~SteamOsScanGuard();
+
+    SteamOsScanGuard(const SteamOsScanGuard&) = delete;
+    SteamOsScanGuard& operator=(const SteamOsScanGuard&) = delete;
+
+    void Acquire(const std::string& peer_ip = "");
+    void Release();
+    bool IsActive() const { return sock_fd_ >= 0; }
+
+private:
+    int sock_fd_ = -1;
+};
+
+/// On Steam Frame / SteamOS, checks whether SteamVR's per-app preferredRefreshRate
+/// is unset for this app; if unset, requests target_hz (default 120.0f) via `vrcmd`
+/// without overriding an explicit user setting. Safe no-op if `vrcmd` is absent.
+void UnlockSteamFrameRefreshRate(float target_hz = 120.0f);
+
 } // namespace pyrolinkvr

@@ -15,7 +15,11 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
     public const uint Magic = 0x54484C50u; // 'PLHT'
     public const ushort Version = 1;
     public const int JointCount = 26;
-    public const int WireSize = 1176;
+    public const int HeaderSize = 24;
+    public const int LegacyHandStateSize = 576;
+    public const int HandStateSize = 600;
+    public const int LegacyWireSize = HeaderSize + 2 * LegacyHandStateSize; // 1176
+    public const int WireSize = HeaderSize + 2 * HandStateSize; // 1224
     public const int ShmSize = 2048;
 
     private const int OffsetSequence = 0;
@@ -84,7 +88,7 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
 
     public unsafe void PublishPacket(ReadOnlySpan<byte> plhtPacket)
     {
-        if (_disposed || plhtPacket.Length < WireSize) return;
+        if (_disposed || plhtPacket.Length < LegacyWireSize) return;
         if (MemoryMarshal.Read<uint>(plhtPacket) != Magic) return;
         if (!EnsureMapping()) return;
 
@@ -104,9 +108,20 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
             *(long*)(ptr + OffsetTimestampQpc) = Stopwatch.GetTimestamp();
             Volatile.Write(ref *(uint*)(ptr + OffsetEnabled), _enabled);
             Volatile.Write(ref *(uint*)(ptr + OffsetHostMode), _hostMode);
-            fixed (byte* src = plhtPacket)
+            var dstSpan = new Span<byte>(ptr + OffsetPacket, WireSize);
+            if (plhtPacket.Length >= WireSize)
             {
-                Buffer.MemoryCopy(src, ptr + OffsetPacket, WireSize, WireSize);
+                plhtPacket.Slice(0, WireSize).CopyTo(dstSpan);
+            }
+            else
+            {
+                // Legacy 1,176-byte layout: [0..23] header, [24..599] left (576 B), [600..1175] right (576 B)
+                // Target 1,224-byte layout: left at 24 (600..623 zeroed), right at 624 (1200..1223 zeroed).
+                dstSpan.Clear();
+                plhtPacket.Slice(0, HeaderSize).CopyTo(dstSpan.Slice(0, HeaderSize));
+                plhtPacket.Slice(HeaderSize, LegacyHandStateSize).CopyTo(dstSpan.Slice(HeaderSize, LegacyHandStateSize));
+                plhtPacket.Slice(HeaderSize + LegacyHandStateSize, LegacyHandStateSize)
+                          .CopyTo(dstSpan.Slice(HeaderSize + HandStateSize, LegacyHandStateSize));
             }
 
             Thread.MemoryBarrier();

@@ -42,6 +42,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
     private const uint FenceSyncFlag = 0x40000000u;
     private const uint GameGpuValidFlag = 0x20000000u;
     private const uint DuplicateFlag = 0x10000000u;
+    private const uint FullRatePresentsFlag = 0x08000000u;
     private const int GameGpuShift = 8;
 
     public const string FenceHandleName = VrZeroCopy.FenceHandleName;
@@ -127,6 +128,8 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
 
     /// <summary>True when the driver flagged this frame as a deterministic single-layer duplicate re-publish.</summary>
     public bool LastIsDuplicate { get; private set; }
+    /// <summary>True when SteamVR Compositor_FrameTiming reported full-rate delivery (pres &lt;= 1, mis == 0, drop == 0).</summary>
+    public bool LastIsFullRatePresents { get; private set; }
 
     /// <summary>Active Layer-0 game eye width submitted to the driver (0 = unknown / compositor-only).</summary>
     public int LastActiveGameEyeWidth { get; private set; }
@@ -368,6 +371,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
             LastZeroCopySlot = isZeroCopy ? (int)(reserved0 & 0xFFu) : 0;
             LastFenceValue = hasFenceSync ? fenceVal : 0UL;
             LastIsDuplicate = (reserved0 & DuplicateFlag) != 0;
+            LastIsFullRatePresents = (reserved0 & FullRatePresentsFlag) != 0;
             LastActiveGameEyeWidth = gameEyeW;
             LastActiveGameEyeHeight = gameEyeH;
         return true;

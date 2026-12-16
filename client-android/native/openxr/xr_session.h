@@ -185,6 +185,9 @@ public:
     HandTrackingMode hand_tracking_mode() const { return trackers_.hand_tracking_mode(); }
     bool has_hand_tracking_packet() const { return has_hand_tracking_packet_; }
     const HandTrackingPacket& hand_tracking_packet() const { return hand_tracking_packet_; }
+    const XrTrackerManager::HandAimPoseState& GetHandAimState(int hand_index) const {
+        return trackers_.hand_aim_state(hand_index);
+    }
     bool session_lost() const { return logged_pump_fail_; }
     void RegisterWorkerThread(uint32_t tid);
     bool RegisterRealtimeThread(uint32_t tid);

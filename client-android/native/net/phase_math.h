@@ -270,6 +270,15 @@ struct AdaptiveJitterController {
     bool just_enabled = false;
     bool just_disabled = false;
     bool last_release_was_probe = false;
+    int probe_fail_streak = 0;
+    uint64_t frames_since_probe_release = 0;
+    bool probe_release_pending_verify = false;
+
+    uint64_t ProbeReleaseIntervalFrames(uint64_t base_15s_frames) const {
+        if (probe_fail_streak <= 0) return base_15s_frames;       // 15 s
+        if (probe_fail_streak == 1) return base_15s_frames * 3;   // 45 s
+        return base_15s_frames * 8;                                // 120 s
+    }
 
     void Reset() {
         target_extra_depth = 0;
@@ -282,6 +291,9 @@ struct AdaptiveJitterController {
         just_enabled = false;
         just_disabled = false;
         last_release_was_probe = false;
+        probe_fail_streak = 0;
+        frames_since_probe_release = 0;
+        probe_release_pending_verify = false;
     }
 
     void SetWarmupFrames(uint64_t frames) {
@@ -353,17 +365,35 @@ struct AdaptiveJitterController {
                 repeat_free_frames++;
             }
 
+            const uint64_t base_probe_release_frames = uint64_t(std::clamp(15.0 / (safe_period * 0.001), 720.0, 2200.0));
+            if (target_extra_depth == 0 && probe_release_pending_verify) {
+                ++frames_since_probe_release;
+                const uint64_t verify_frames = (base_probe_release_frames * 2) / 3; // ~10 s
+                if (frames_since_probe_release >= verify_frames) {
+                    probe_fail_streak = 0;
+                    probe_release_pending_verify = false;
+                    frames_since_probe_release = 0;
+                }
+            }
+
             if (target_extra_depth == 0 && release_cooldown_frames == 0 && jitter_score >= 2.0) {
                 target_extra_depth = 1;
                 just_enabled = true;
                 clean_frames = 0;
                 repeat_free_frames = 0;
+                if (probe_release_pending_verify) {
+                    if (probe_fail_streak < 2) {
+                        ++probe_fail_streak;
+                    }
+                    probe_release_pending_verify = false;
+                    frames_since_probe_release = 0;
+                }
             } else if (target_extra_depth == 1) {
                 // Release Smooth mode after ~8 s of gap-free frames with healthy decode lead,
-                // or after ~15 s of repeat-free frames with positive lead (probe release) so
-                // isolated non-repeating Wi-Fi packet gaps cannot permanently trap buf=1.
+                // or after 15 s / 45 s / 120 s (exponential backoff on failed probes) of repeat-free
+                // frames with positive lead so isolated Wi-Fi gaps cannot trap buf=1 or thrash.
                 const uint64_t release_frames = uint64_t(std::clamp(8.0 / (safe_period * 0.001), 400.0, 1200.0));
-                const uint64_t probe_release_frames = uint64_t(std::clamp(15.0 / (safe_period * 0.001), 720.0, 2200.0));
+                const uint64_t probe_release_frames = ProbeReleaseIntervalFrames(base_probe_release_frames);
                 if (clean_frames >= release_frames || repeat_free_frames >= probe_release_frames) {
                     const bool was_probe = (clean_frames < release_frames);
                     target_extra_depth = 0;
@@ -371,6 +401,14 @@ struct AdaptiveJitterController {
                     clean_frames = 0;
                     repeat_free_frames = 0;
                     last_release_was_probe = was_probe;
+                    if (was_probe) {
+                        probe_release_pending_verify = true;
+                        frames_since_probe_release = 0;
+                    } else {
+                        probe_fail_streak = 0;
+                        probe_release_pending_verify = false;
+                        frames_since_probe_release = 0;
+                    }
                     // Enforce a 2.5 s post-release cooldown on BOTH clean-link and probe releases
                     // so a single transition miss while phase lock settles never thrashes 1 -> 0 -> 1.
                     release_cooldown_frames = uint64_t(std::clamp(2.5 / (safe_period * 0.001), 60.0, 300.0));
@@ -423,6 +461,13 @@ struct AdaptiveJitterController {
             if (target_extra_depth == 0 && jitter_score >= 2.0) {
                 target_extra_depth = 1;
                 just_enabled = true;
+                if (probe_release_pending_verify) {
+                    if (probe_fail_streak < 2) {
+                        ++probe_fail_streak;
+                    }
+                    probe_release_pending_verify = false;
+                    frames_since_probe_release = 0;
+                }
             }
             return;
         }

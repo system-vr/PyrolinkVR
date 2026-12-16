@@ -196,7 +196,7 @@ public:
         const int hand_mode = load_hand_tracking_mode_config();
         if (hand_mode == 2) {
             for (int i = 0; i < 2; i++) {
-                hand_trackers_[i] = new HandTrackerDevice(i == 1, &pose_);
+                hand_trackers_[i] = new HandTrackerDevice(i == 1, &pose_, specs);
                 VRServerDriverHost()->TrackedDeviceAdded(i == 1 ? "PLVR-HAND-R" : "PLVR-HAND-L",
                                                          TrackedDeviceClass_Controller, hand_trackers_[i]);
             }
@@ -264,6 +264,11 @@ public:
                 const float app_gpu_ms = ft.m_flPreSubmitGpuMs + ft.m_flPostSubmitGpuMs;
                 const float gpu_ms = app_gpu_ms > 0.0f ? app_gpu_ms : ft.m_flCompositorRenderGpuMs;
                 direct_mode_->set_game_gpu_ms(gpu_ms);
+                const bool full_rate_presents =
+                    (ft.m_nNumFramePresents <= 1u) &&
+                    (ft.m_nNumMisPresented == 0u) &&
+                    (ft.m_nNumDroppedFrames == 0u);
+                direct_mode_->set_full_rate_presents(full_rate_presents);
                 {
                     std::lock_guard<std::mutex> lock(ft_mutex_);
                     last_ft_ = ft;

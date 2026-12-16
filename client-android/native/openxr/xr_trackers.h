@@ -18,6 +18,7 @@ struct XrTrackerCaps {
     bool has_htc_facial = false;
     bool has_hand_tracking = false;
     bool has_hand_data_source = false;
+    bool has_hand_tracking_aim = false;
     bool has_simultaneous_hands = false;
 
     bool supports_eye_gaze = false;
@@ -41,11 +42,22 @@ public:
     bool SampleEyeGazeOnly(XrSpace view_space, XrTime display_time, XrPosef& gaze_pose_out);
     void SetHandTrackingMode(HandTrackingMode mode);
     HandTrackingMode hand_tracking_mode() const { return hand_mode_; }
+    struct HandAimPoseState {
+        bool valid = false;
+        bool index_pinching = false;
+        float pinch_strength_index = 0.0f;
+        XrPosef aim_pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    };
+
     bool SampleHands(XrSpace ref_space, XrTime display_time, float floor_height_offset,
                      HandTrackingPacket& out);
+    const HandAimPoseState& hand_aim_state(int hand_index) const {
+        return hand_aim_[hand_index & 1];
+    }
     void Shutdown();
 
 private:
+    HandAimPoseState hand_aim_[2]{};
     PFN_xrCreateEyeTrackerFB create_eye_tracker_fb_ = nullptr;
     PFN_xrDestroyEyeTrackerFB destroy_eye_tracker_fb_ = nullptr;
     PFN_xrGetEyeGazesFB get_eye_gazes_fb_ = nullptr;

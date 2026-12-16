@@ -235,15 +235,25 @@ bool XrTrackerManager::SampleHands(XrSpace ref_space, XrTime display_time, float
         return static_cast<int16_t>(std::clamp(q, -32767L, 32767L));
     };
 
-    auto sample_one = [&](XrHandTrackerEXT tracker, PackedHandState& dst) {
+    hand_aim_[0] = HandAimPoseState{};
+    hand_aim_[1] = HandAimPoseState{};
+    auto sample_one = [&](XrHandTrackerEXT tracker, PackedHandState& dst, HandAimPoseState& dst_aim) {
         if (tracker == XR_NULL_HANDLE) return;
         XrHandJointLocationEXT joint_locs[XR_HAND_JOINT_COUNT_EXT]{};
         XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
         locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
         locations.jointLocations = joint_locs;
+#ifdef XR_FB_hand_tracking_aim
+        XrHandTrackingAimStateFB aim_state{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
+        if (caps_.has_hand_tracking_aim) {
+            aim_state.next = locations.next;
+            locations.next = &aim_state;
+        }
+#endif
 #ifdef XR_EXT_hand_tracking_data_source
         XrHandTrackingDataSourceStateEXT ds_state{XR_TYPE_HAND_TRACKING_DATA_SOURCE_STATE_EXT};
         if (caps_.has_hand_data_source) {
+            ds_state.next = locations.next;
             locations.next = &ds_state;
         }
 #endif
@@ -254,6 +264,32 @@ bool XrTrackerManager::SampleHands(XrSpace ref_space, XrTime display_time, float
             locations.isActive != XR_TRUE) {
             return;
         }
+#ifdef XR_FB_hand_tracking_aim
+        if (caps_.has_hand_tracking_aim &&
+            (aim_state.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) != 0) {
+            dst_aim.valid = true;
+            dst_aim.aim_pose = aim_state.aimPose;
+            dst_aim.index_pinching =
+                (aim_state.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0;
+            dst_aim.pinch_strength_index = aim_state.pinchStrengthIndex;
+
+            dst.aim_flags = kHandAimFlagValid;
+            if (dst_aim.index_pinching) {
+                dst.aim_flags |= kHandAimFlagIndexPinching;
+            }
+            dst.aim_px = aim_state.aimPose.position.x;
+            dst.aim_py = aim_state.aimPose.position.y + floor_height_offset;
+            dst.aim_pz = aim_state.aimPose.position.z;
+            dst.aim_qx = quantize_q(aim_state.aimPose.orientation.x);
+            dst.aim_qy = quantize_q(aim_state.aimPose.orientation.y);
+            dst.aim_qz = quantize_q(aim_state.aimPose.orientation.z);
+            dst.aim_qw = quantize_q(aim_state.aimPose.orientation.w);
+            const long pinch_u8 = std::isfinite(aim_state.pinchStrengthIndex)
+                ? std::lround(std::clamp(aim_state.pinchStrengthIndex, 0.0f, 1.0f) * 255.0f)
+                : 0L;
+            dst.aim_pinch_index = static_cast<uint8_t>(std::clamp(pinch_u8, 0L, 255L));
+        }
+#endif
 
         uint8_t hand_flags = kHandFlagActive;
 #ifdef XR_EXT_hand_tracking_data_source
@@ -294,8 +330,8 @@ bool XrTrackerManager::SampleHands(XrSpace ref_space, XrTime display_time, float
         }
     };
 
-    sample_one(left_hand_tracker_, out.left);
-    sample_one(right_hand_tracker_, out.right);
+    sample_one(left_hand_tracker_, out.left, hand_aim_[0]);
+    sample_one(right_hand_tracker_, out.right, hand_aim_[1]);
 
     const bool any_active = ((out.left.flags & kHandFlagActive) != 0) ||
                             ((out.right.flags & kHandFlagActive) != 0);

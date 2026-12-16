@@ -378,6 +378,7 @@
                         ValueChanged="OnSliderChanged" />
               </StackPanel>
               <Grid x:Name="HandTrackingRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0"
+                    ToolTip.ShowOnDisabled="True"
                     ToolTip.Tip="Off: disabled (zero overhead). Controller Fingers Only: native capacitive fingers + OpenXR controller-hand passthrough. Hands + Controllers (Auto): automatic bare-hand tracker when controllers are set down (requires SteamVR restart to toggle).">
                 <TextBlock Classes="FieldLabel" Text="Hand Tracking" />
                 <ComboBox x:Name="HandTrackingCombo" Grid.Column="2" Classes="StretchCombo"
@@ -387,6 +388,19 @@
                   <ComboBoxItem Content="Hands + Controllers (Auto)" />
                 </ComboBox>
               </Grid>
+              <Border x:Name="HandTrackingRestartBanner"
+                      IsVisible="False"
+                      Margin="0,6,0,2"
+                      Padding="10,6"
+                      CornerRadius="6"
+                      Background="#2A2210"
+                      BorderBrush="#C89B3C"
+                      BorderThickness="1">
+                <TextBlock Text="Hand Tracking driver mode changed. Restart SteamVR to register/unregister virtual hand devices."
+                           TextWrapping="Wrap"
+                           FontSize="11"
+                           Foreground="#F5D78E" />
+              </Border>
             </StackPanel>
           </Border>
 

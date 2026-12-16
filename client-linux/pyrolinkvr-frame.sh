@@ -43,4 +43,24 @@ fi
     echo "XR_RUNTIME_JSON=${XR_RUNTIME_JSON:-<default>}"
 } > "${CONSOLE_LOG}"
 
+# When launched as a Steam / non-Steam app on Steam Frame, run outside Steam's
+# process tree via systemd-run so Steam does not pop the 2D "Now Playing" overlay
+# over the OpenXR view, while preserving SteamAppId/SteamGameId for SteamVR.
+if [[ -n "${SteamAppId:-}" ]] && [[ -z "${PYROLINKVR_IN_SYSTEMD_RUN:-}" ]] && command -v systemd-run >/dev/null 2>&1; then
+    UNIT_NAME="pyrolinkvr-frame-$$"
+    exec systemd-run --user \
+        --unit="${UNIT_NAME}" \
+        --collect \
+        --wait \
+        --setenv="PYROLINKVR_IN_SYSTEMD_RUN=1" \
+        --setenv="SteamAppId=${SteamAppId}" \
+        --setenv="SteamGameId=${SteamGameId:-${SteamAppId}}" \
+        --setenv="SteamOverlayGameId=${SteamOverlayGameId:-${SteamAppId}}" \
+        --setenv="XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}" \
+        --setenv="DISPLAY=${DISPLAY:-}" \
+        --setenv="WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}" \
+        --setenv="XR_RUNTIME_JSON=${XR_RUNTIME_JSON:-}" \
+        "${BIN_PATH}" "$@" >> "${CONSOLE_LOG}" 2>&1
+fi
+
 exec "${BIN_PATH}" "$@" >> "${CONSOLE_LOG}" 2>&1

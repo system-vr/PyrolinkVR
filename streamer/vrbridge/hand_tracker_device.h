@@ -33,7 +33,8 @@ namespace pyrolinkvr::bridge {
 
 class HandTrackerDevice final : public vr::ITrackedDeviceServerDriver {
 public:
-    HandTrackerDevice(bool right, PoseState* pose) : right_(right), pose_(pose) {}
+    HandTrackerDevice(bool right, PoseState* pose, const DeviceSpecs& specs = DeviceSpecs{})
+        : right_(right), pose_(pose), specs_(specs) {}
 
     vr::EVRInitError Activate(uint32_t object_id) override {
         object_id_ = object_id;
@@ -85,6 +86,89 @@ public:
         auto boolean = [&](const char* path, vr::VRInputComponentHandle_t& handle) {
             vr::VRDriverInput()->CreateBooleanComponent(c, path, &handle);
         };
+        {
+            auto try_load_manifest = [&](const std::string& model_name) -> bool {
+                if (model_name.empty() || !vr::VRResources()) return false;
+                char full_dir[1024] = {};
+                const uint32_t len = vr::VRResources()->GetResourceFullPath(
+                    model_name.c_str(), "rendermodels", full_dir, sizeof(full_dir));
+                if (len == 0 || full_dir[0] == '\0') return false;
+                std::string base_dir(full_dir);
+                while (!base_dir.empty() && (base_dir.back() == '/' || base_dir.back() == '\\')) {
+                    base_dir.pop_back();
+                }
+                const size_t slash = base_dir.find_last_of("/\\");
+                const std::string leaf = (slash == std::string::npos) ? base_dir : base_dir.substr(slash + 1);
+                if (leaf.empty()) return false;
+                const std::string json_path = base_dir + "/" + leaf + ".json";
+                if (LoadControllerPoseManifestFile(json_path, manifest_)) {
+                    std::ostringstream mlog;
+                    mlog << "hand_tracker(" << (right_ ? "R" : "L")
+                         << "): inherited controller manifest '" << model_name << "' (" << json_path << ")";
+                    log(mlog.str());
+                    return true;
+                }
+                return false;
+            };
+
+            bool loaded = false;
+            {
+                const auto& candidates = right_ ? specs_.right_render_candidates : specs_.left_render_candidates;
+                for (const auto& cand : candidates) {
+                    if (try_load_manifest(cand)) { loaded = true; break; }
+                }
+            }
+            if (!loaded) {
+                loaded = try_load_manifest(right_ ? "oculus_quest_plus_controller_right" : "oculus_quest_plus_controller_left") ||
+                         try_load_manifest(right_ ? "oculus_quest2_controller_right"     : "oculus_quest2_controller_left");
+            }
+            anchor_in_device_ = manifest_.ResolveAnatomicalAnchor();
+            anchor_name_ = manifest_.ResolveAnatomicalAnchorName();
+
+            auto register_static_pose = [&](const char* path, const PoseComponentLocal& comp,
+                                            vr::VRInputComponentHandle_t& handle) {
+                if (!comp.present) return;
+                const Quat q{comp.rotation[0], comp.rotation[1], comp.rotation[2], comp.rotation[3]};
+                const Vec3 p{comp.origin[0], comp.origin[1], comp.origin[2]};
+                const vr::HmdMatrix34_t mat = QuatPosToMatrix34(q, p);
+                const vr::EVRInputError err = vr::VRDriverInput()->CreatePoseComponent(c, path, &handle);
+                if (err == vr::VRInputError_None && handle != vr::k_ulInvalidInputComponentHandle) {
+                    vr::VRDriverInput()->UpdatePoseComponent(handle, &mat, 0.0);
+                }
+                std::ostringstream plog;
+                plog << "hand_tracker(" << (right_ ? "R" : "L") << "): CreatePoseComponent " << path
+                     << " err=" << static_cast<int>(err);
+                log(plog.str());
+            };
+
+            const PoseComponentLocal effective_grip =
+                manifest_.grip.present ? manifest_.grip : manifest_.handgrip;
+            const PoseComponentLocal effective_handmodel =
+                manifest_.openxr_handmodel.present ? manifest_.openxr_handmodel : anchor_in_device_;
+
+            register_static_pose("/pose/grip",             effective_grip,         grip_pose_handle_);
+            register_static_pose("/pose/handgrip",         manifest_.handgrip,     handgrip_pose_handle_);
+            register_static_pose("/pose/openxr_grip",      manifest_.openxr_grip,  openxr_grip_handle_);
+            register_static_pose("/pose/openxr_aim",       manifest_.openxr_aim,   openxr_aim_handle_);
+            register_static_pose("/pose/openxr_handmodel", effective_handmodel,    handmodel_pose_handle_);
+            register_static_pose("/pose/openxr_pinch",     manifest_.openxr_pinch, openxr_pinch_handle_);
+            register_static_pose("/pose/openxr_poke",      manifest_.openxr_poke,  openxr_poke_handle_);
+            register_static_pose("/pose/tip",              manifest_.tip,          tip_pose_handle_);
+
+            if (tip_pose_handle_ == vr::k_ulInvalidInputComponentHandle) {
+                vr::HmdMatrix34_t default_tip_offset{};
+                default_tip_offset.m[0][0] = 1.0f;
+                default_tip_offset.m[1][1] = 1.0f;
+                default_tip_offset.m[2][2] = 1.0f;
+                default_tip_offset.m[2][3] = -0.04f;
+                const vr::EVRInputError tip_err = vr::VRDriverInput()->CreatePoseComponent(
+                    c, "/pose/tip", &tip_pose_handle_);
+                if (tip_err == vr::VRInputError_None && tip_pose_handle_ != vr::k_ulInvalidInputComponentHandle) {
+                    vr::VRDriverInput()->UpdatePoseComponent(tip_pose_handle_, &default_tip_offset, 0.0);
+                }
+            }
+            dynamic_aim_pose_supported_ = (tip_pose_handle_ != vr::k_ulInvalidInputComponentHandle);
+        }
         auto scalar = [&](const char* path, vr::VRInputComponentHandle_t& handle) {
             vr::VRDriverInput()->CreateScalarComponent(c, path, &handle, vr::VRScalarType_Absolute,
                                                        vr::VRScalarUnits_NormalizedOneSided);
@@ -171,7 +255,7 @@ public:
         has_last_valid_hand_ = false;
         was_connected_ = false;
         hand_active_ = false;
-        has_calibrated_grip_ = false;
+        // (Tier-1 calibration removed; manifest anchor_in_device_ is used directly)
         optical_since_us_ = 0;
         last_role_switch_us_ = 0;
         haptic_ = vr::k_ulInvalidInputComponentHandle;
@@ -229,57 +313,6 @@ public:
             controller_hand = (hs.flags & pyrolinkvr::kHandFlagController) != 0;
             const auto& palm = hs.joints[0]; // XR_HAND_JOINT_PALM_EXT
 
-            // Tier-1 live auto-calibration: when holding a physical controller with simultaneous
-            // hand tracking active, measure the exact headset-native palm -> grip transform.
-            if (is_active && controller_hand && cs.active &&
-                (palm.flags & pyrolinkvr::kJointPositionValid) != 0 &&
-                (palm.flags & pyrolinkvr::kJointOrientationValid) != 0) {
-                const Vec3 palm_p = {palm.px, palm.py, palm.pz};
-                const Quat palm_q = unpack_joint_q(palm);
-                const Vec3 ctrl_p = {
-                    static_cast<float>(cs.grip_position[0]),
-                    static_cast<float>(cs.grip_position[1]),
-                    static_cast<float>(cs.grip_position[2]),
-                };
-                const Vec3 diff = {ctrl_p.x - palm_p.x, ctrl_p.y - palm_p.y, ctrl_p.z - palm_p.z};
-                const float dist_sq = diff.x * diff.x + diff.y * diff.y + diff.z * diff.z;
-                if (dist_sq < 0.01f) { // < 10 cm sanity bound
-                    const Quat palm_q_inv = q_conj(palm_q);
-                    const Quat ctrl_q = {
-                        static_cast<float>(cs.grip_orientation.w),
-                        static_cast<float>(cs.grip_orientation.x),
-                        static_cast<float>(cs.grip_orientation.y),
-                        static_cast<float>(cs.grip_orientation.z),
-                    };
-                    const Quat sample_q = q_norm(q_mul(palm_q_inv, ctrl_q));
-                    const Vec3 sample_p = q_rot(palm_q_inv, diff);
-
-                    if (!has_calibrated_grip_) {
-                        cal_q_palm_to_grip_ = sample_q;
-                        cal_p_palm_to_grip_ = sample_p;
-                        has_calibrated_grip_ = true;
-                    } else {
-                        constexpr float kAlpha = 0.05f;
-                        const float dot = cal_q_palm_to_grip_.w * sample_q.w +
-                                          cal_q_palm_to_grip_.x * sample_q.x +
-                                          cal_q_palm_to_grip_.y * sample_q.y +
-                                          cal_q_palm_to_grip_.z * sample_q.z;
-                        const float s = (dot < 0.0f) ? -1.0f : 1.0f;
-                        cal_q_palm_to_grip_ = q_norm({
-                            cal_q_palm_to_grip_.w * (1.0f - kAlpha) + (s * sample_q.w) * kAlpha,
-                            cal_q_palm_to_grip_.x * (1.0f - kAlpha) + (s * sample_q.x) * kAlpha,
-                            cal_q_palm_to_grip_.y * (1.0f - kAlpha) + (s * sample_q.y) * kAlpha,
-                            cal_q_palm_to_grip_.z * (1.0f - kAlpha) + (s * sample_q.z) * kAlpha,
-                        });
-                        cal_p_palm_to_grip_ = {
-                            cal_p_palm_to_grip_.x * (1.0f - kAlpha) + sample_p.x * kAlpha,
-                            cal_p_palm_to_grip_.y * (1.0f - kAlpha) + sample_p.y * kAlpha,
-                            cal_p_palm_to_grip_.z * (1.0f - kAlpha) + sample_p.z * kAlpha,
-                        };
-                    }
-                }
-            }
-
             // On headsets with simultaneous hands + controllers (e.g. Quest 3), cs.active can stay
             // true even after controllers are set down. Treat the hand as bare-hand whenever the
             // OpenXR data source explicitly reports optical (kHandFlagOptical) OR cs.active is false,
@@ -287,59 +320,58 @@ public:
             if (!deliberate_ctrl_input && is_active && !controller_hand && (is_optical || !cs.active) &&
                 (palm.flags & pyrolinkvr::kJointPositionValid) != 0 &&
                 (palm.flags & pyrolinkvr::kJointOrientationValid) != 0) {
-                const Quat palm_q = unpack_joint_q(palm);
-                const Vec3 palm_p = {palm.px, palm.py, palm.pz};
-
-                Quat q_palm_to_grip{};
-                Vec3 p_palm_to_grip{};
-                if (has_calibrated_grip_) {
-                    // Tier 1: exact headset-native transform learned from held controllers.
-                    q_palm_to_grip = cal_q_palm_to_grip_;
-                    p_palm_to_grip = cal_p_palm_to_grip_;
+                Quat dev_q{};
+                Vec3 dev_p{};
+                const bool use_void_aim_fallback =
+                    !dynamic_aim_pose_supported_ &&
+                    (pose_ != nullptr && pose_->in_steamvr_void.load(std::memory_order_relaxed)) &&
+                    ((hs.aim_flags & pyrolinkvr::kHandAimFlagValid) != 0);
+                if (use_void_aim_fallback) {
+                    const Quat aim_q = q_norm({
+                        static_cast<float>(hs.aim_qw) / 32767.0f,
+                        static_cast<float>(hs.aim_qx) / 32767.0f,
+                        static_cast<float>(hs.aim_qy) / 32767.0f,
+                        static_cast<float>(hs.aim_qz) / 32767.0f,
+                    });
+                    // Cancel the [0, 0, -0.04] local tip/openxr_aim offset in pyrolinkvr_hand_*.json
+                    // so SteamVR's dashboard ray starts at aimPose.position along aimPose.orientation (-Z).
+                    const Vec3 back_offset = q_rot(aim_q, {0.0f, 0.0f, 0.04f});
+                    dev_q = aim_q;
+                    dev_p = {
+                        hs.aim_px + back_offset.x,
+                        hs.aim_py + back_offset.y,
+                        hs.aim_pz + back_offset.z,
+                    };
                 } else {
-                    // Tier 2: dynamic anatomical fallback for optical-only headsets.
-                    // Shift palmarly along -Y_palm by (palm_radius + 1.5 cm) into the
-                    // curled grip center so clapping hands meet cleanly.
-                    constexpr float kHalfPi = 1.57079632679f;
-                    constexpr float kFallbackGripPitchRad = 0.7330382858f; // +42 deg
-                    const float palm_radius = (palm.radius_mm > 0)
-                        ? std::clamp(float(palm.radius_mm) * 0.001f, 0.008f, 0.025f)
-                        : 0.012f;
-                    q_palm_to_grip = q_mul(
-                        q_axis_angle(0.0f, 0.0f, 1.0f, right_ ? +kHalfPi : -kHalfPi),
-                        q_axis_angle(1.0f, 0.0f, 0.0f, kFallbackGripPitchRad));
-                    p_palm_to_grip = {0.0f, -(palm_radius + 0.015f), 0.0f};
+                    const Quat palm_q = unpack_joint_q(palm);
+                    const Vec3 palm_p = {palm.px, palm.py, palm.pz};
+
+                    // Step 1: Convert live XR_HAND_JOINT_PALM_EXT (+Y dorsal) -> XR_EXT_palm_pose (+X right, +Y thumb-up, -Z fingers)
+                    constexpr float kHalfPi = 1.5707963267948966f;
+                    const Quat q_palm_to_ext = q_axis_angle(0.0f, 0.0f, 1.0f, right_ ? +kHalfPi : -kHalfPi);
+                    const Quat palm_ext_q = q_norm(q_mul(palm_q, q_palm_to_ext));
+
+                    // Step 2: Invert the active controller manifest's anatomical anchor:
+                    //   T_device_world = T_palm_ext_world * inv(T_anchor_device)
+                    const Quat anchor_q{
+                        anchor_in_device_.rotation[0],
+                        anchor_in_device_.rotation[1],
+                        anchor_in_device_.rotation[2],
+                        anchor_in_device_.rotation[3],
+                    };
+                    const Vec3 anchor_p{
+                        anchor_in_device_.origin[0],
+                        anchor_in_device_.origin[1],
+                        anchor_in_device_.origin[2],
+                    };
+                    dev_q = q_norm(q_mul(palm_ext_q, q_conj(anchor_q)));
+                    const Vec3 anchor_world_offset = q_rot(dev_q, anchor_p);
+                    dev_p = {
+                        palm_p.x - anchor_world_offset.x,
+                        palm_p.y - anchor_world_offset.y,
+                        palm_p.z - anchor_world_offset.z,
+                    };
                 }
-
-                const Quat grip_q = q_mul(palm_q, q_palm_to_grip);
-                const Vec3 world_off = q_rot(palm_q, p_palm_to_grip);
-                const Vec3 grip_p = {
-                    palm_p.x + world_off.x,
-                    palm_p.y + world_off.y,
-                    palm_p.z + world_off.z,
-                };
-
-                ControllerState synth_grip{};
-                synth_grip.grip_orientation = {grip_q.w, grip_q.x, grip_q.y, grip_q.z};
-                synth_grip.grip_position[0] = static_cast<double>(grip_p.x);
-                synth_grip.grip_position[1] = static_cast<double>(grip_p.y);
-                synth_grip.grip_position[2] = static_cast<double>(grip_p.z);
-
-                double dev_pos_d[3] = {};
-                vr::HmdQuaternion_t dev_rot_d{};
-                grip_to_device(synth_grip, grip_transform_, dev_pos_d, dev_rot_d);
-
-                const Quat dev_q = {
-                    static_cast<float>(dev_rot_d.w),
-                    static_cast<float>(dev_rot_d.x),
-                    static_cast<float>(dev_rot_d.y),
-                    static_cast<float>(dev_rot_d.z),
-                };
-                const Vec3 dev_p = {
-                    static_cast<float>(dev_pos_d[0]),
-                    static_cast<float>(dev_pos_d[1]),
-                    static_cast<float>(dev_pos_d[2]),
-                };
 
                 last_dev_q_ = dev_q;
                 last_dev_p_ = dev_p;
@@ -411,7 +443,10 @@ public:
             was_connected_ = connected;
             std::ostringstream text;
             text << "hand tracker " << (right_ ? "right" : "left")
-                 << (connected ? ": CONNECTED (bare hand takeover)" : ": DISCONNECTED (controller active)");
+                 << (connected ? ": CONNECTED (bare hand takeover" : ": DISCONNECTED (controller active)");
+            if (connected) {
+                text << ", anchor=" << anchor_name_ << ")";
+            }
             if (connected) {
                 const vr::HmdQuaternion_t dq{last_dev_q_.w, last_dev_q_.x, last_dev_q_.y, last_dev_q_.z};
                 text << " palm(" << last_palm_p_.x << "," << last_palm_p_.y << "," << last_palm_p_.z
@@ -516,26 +551,11 @@ public:
             }
             const Quat q_p_inv = q_conj(xr_q[xr_p_idx]);
             const Quat q_rel = q_mul(q_p_inv, xr_q[xr_j]);
-            // Preserve Valve rest bone positions (bones[b].position from kValveHandRestLeft/Right),
-            // and keep the 4 rigid palm metacarpals (6, 11, 16, 21) at Valve's canonical rest
-            // fan-out orientation so the palm keeps its full 7.50 cm anatomical width & dorsal arch.
+            // Dynamically convert all 26 OpenXR joint orientations (including metacarpals 2, 6, 11, 16, 21)
+            // while preserving Valve's rest skeleton positions on bones[2..25] so skinned meshes keep natural proportions.
             if (parent_b == 1) {
-                if (b == 2) {
-                    const Quat rel_q_ovr = q_mul(q_mul(q_wrist_basis_inv, q_rel), q_finger_basis);
-                    bones[b].orientation = {rel_q_ovr.w, rel_q_ovr.x, rel_q_ovr.y, rel_q_ovr.z};
-                }
-            } else if (parent_b == 6 || parent_b == 11 || parent_b == 16 || parent_b == 21) {
-                // Compute proximal finger orientation directly from OpenXR wrist -> proximal,
-                // compensated by Valve's fixed rest metacarpal orientation so closed fingers
-                // touch cleanly across all OpenXR runtimes (Play For Dream MR, Quest 3, etc.).
-                if ((hand_state.joints[1].flags & pyrolinkvr::kJointOrientationValid) != 0) {
-                    const Quat rel_wrist_q = q_mul(q_conj(xr_q[1]), xr_q[xr_j]);
-                    const Quat target_in_wrist_ovr = q_mul(q_mul(q_wrist_basis_inv, rel_wrist_q), q_finger_basis);
-                    const auto& mr = bones[parent_b].orientation;
-                    const Quat q_meta_rest_ovr{mr.w, mr.x, mr.y, mr.z};
-                    const Quat rel_q_ovr = q_norm(q_mul(q_conj(q_meta_rest_ovr), target_in_wrist_ovr));
-                    bones[b].orientation = {rel_q_ovr.w, rel_q_ovr.x, rel_q_ovr.y, rel_q_ovr.z};
-                }
+                const Quat rel_q_ovr = q_mul(q_mul(q_wrist_basis_inv, q_rel), q_finger_basis);
+                bones[b].orientation = {rel_q_ovr.w, rel_q_ovr.x, rel_q_ovr.y, rel_q_ovr.z};
             } else {
                 const vr::VRBoneTransform_t fb = to_openvr_finger_bone(q_rel, {0.0f, 0.0f, 0.0f}, right_);
                 bones[b].orientation = fb.orientation;
@@ -543,6 +563,25 @@ public:
         }
 
         populate_aux_tip_bones(bones);
+        {
+            constexpr int kAuxTipXr[5] = {5, 10, 15, 20, 25};
+            constexpr int kAuxDistalXr[5] = {4, 9, 14, 19, 24};
+            for (int i = 0; i < 5; ++i) {
+                const int b = 26 + i;
+                if ((hand_state.joints[kAuxTipXr[i]].flags & pyrolinkvr::kJointPositionValid) != 0 &&
+                    (hand_state.joints[kAuxDistalXr[i]].flags & pyrolinkvr::kJointOrientationValid) != 0) {
+                    const Vec3 tip_rel = q_rot(dev_inv, {
+                        xr_p[kAuxTipXr[i]].x - dev_p.x,
+                        xr_p[kAuxTipXr[i]].y - dev_p.y,
+                        xr_p[kAuxTipXr[i]].z - dev_p.z,
+                    });
+                    const Quat dist_ovr_q = q_mul(xr_q[kAuxDistalXr[i]], q_finger_basis);
+                    const Quat tip_q = q_norm(q_mul(dev_inv, dist_ovr_q));
+                    bones[b].orientation = {tip_q.w, tip_q.x, tip_q.y, tip_q.z};
+                    bones[b].position = {tip_rel.x, tip_rel.y, tip_rel.z, 1.0f};
+                }
+            }
+        }
         sanitize_skeleton_bones(bones);
 
         {
@@ -565,21 +604,79 @@ public:
             return std::sqrt(dx * dx + dy * dy + dz * dz);
         };
 
-        if ((hand_state.joints[5].flags & pyrolinkvr::kJointPositionValid) != 0 &&
+        if ((hand_state.aim_flags & pyrolinkvr::kHandAimFlagValid) != 0) {
+            const float pinch = static_cast<float>(hand_state.aim_pinch_index) / 255.0f;
+            const bool pinch_click =
+                ((hand_state.aim_flags & pyrolinkvr::kHandAimFlagIndexPinching) != 0) || (pinch >= 0.85f);
+            set_scalar(trigger_, pinch);
+            set_bool(trigger_touch_, pinch > 0.15f || pinch_click);
+            set_bool(trigger_click_, pinch_click);
+        } else if ((hand_state.joints[5].flags & pyrolinkvr::kJointPositionValid) != 0 &&
             (hand_state.joints[10].flags & pyrolinkvr::kJointPositionValid) != 0) {
             const float pinch = std::clamp((0.055f - joint_dist(5, 10)) / 0.035f, 0.0f, 1.0f);
             set_scalar(trigger_, pinch);
             set_bool(trigger_touch_, pinch > 0.15f);
             set_bool(trigger_click_, pinch > 0.85f);
         }
-        if ((hand_state.joints[0].flags & pyrolinkvr::kJointPositionValid) != 0 &&
-            (hand_state.joints[15].flags & pyrolinkvr::kJointPositionValid) != 0 &&
-            (hand_state.joints[20].flags & pyrolinkvr::kJointPositionValid) != 0) {
-            const float avg_d = 0.5f * (joint_dist(0, 15) + joint_dist(0, 20));
-            const float grip = std::clamp((0.105f - avg_d) / 0.050f, 0.0f, 1.0f);
+        {
+            const float grip = ComputeAngularHandGrip(hand_state);
             set_scalar(grip_, grip);
             set_bool(grip_touch_, grip > 0.20f);
             set_bool(grip_click_, grip > 0.80f);
+        }
+        if (dynamic_aim_pose_supported_ &&
+            (hand_state.aim_flags & pyrolinkvr::kHandAimFlagValid) != 0 &&
+            vr::VRDriverInput()) {
+            const Quat aim_q = q_norm({
+                static_cast<float>(hand_state.aim_qw) / 32767.0f,
+                static_cast<float>(hand_state.aim_qx) / 32767.0f,
+                static_cast<float>(hand_state.aim_qy) / 32767.0f,
+                static_cast<float>(hand_state.aim_qz) / 32767.0f,
+            });
+            const Vec3 aim_p{
+                hand_state.aim_px,
+                hand_state.aim_py,
+                hand_state.aim_pz,
+            };
+            const Quat dev_q_inv = q_conj(dev_q);
+            const Quat q_offset = q_norm(q_mul(dev_q_inv, aim_q));
+            const Vec3 dp{
+                aim_p.x - last_dev_p_.x,
+                aim_p.y - last_dev_p_.y,
+                aim_p.z - last_dev_p_.z,
+            };
+            const Vec3 p_offset = q_rot(dev_q_inv, dp);
+            const vr::HmdMatrix34_t aim_mat = QuatPosToMatrix34(q_offset, p_offset);
+            if (tip_pose_handle_ != vr::k_ulInvalidInputComponentHandle) {
+                vr::VRDriverInput()->UpdatePoseComponent(tip_pose_handle_, &aim_mat, 0.0);
+            }
+        }
+        if (handmodel_pose_handle_ != vr::k_ulInvalidInputComponentHandle &&
+            (hand_state.joints[0].flags & pyrolinkvr::kJointPositionValid) != 0 &&
+            (hand_state.joints[0].flags & pyrolinkvr::kJointOrientationValid) != 0 &&
+            vr::VRDriverInput()) {
+            const Quat palm_q = unpack_joint_q(hand_state.joints[0]);
+            const Vec3 palm_p{
+                hand_state.joints[0].px,
+                hand_state.joints[0].py,
+                hand_state.joints[0].pz,
+            };
+            // Convert XR_HAND_JOINT_PALM_EXT (+Y dorsal) to XR_EXT_palm_pose (+Y thumb-up, +X right):
+            // Rz(-90 deg) for left hand, Rz(+90 deg) for right hand.
+            constexpr float kInvSqrt2 = 0.70710678118654752440f;
+            const Quat q_palm_to_ext = right_
+                ? Quat{kInvSqrt2, 0.0f, 0.0f, +kInvSqrt2}
+                : Quat{kInvSqrt2, 0.0f, 0.0f, -kInvSqrt2};
+            const Quat xr_palm_ext_q = q_norm(q_mul(palm_q, q_palm_to_ext));
+            const Quat dev_q_inv = q_conj(dev_q);
+            const Quat q_hm = q_norm(q_mul(dev_q_inv, xr_palm_ext_q));
+            const Vec3 p_hm = q_rot(dev_q_inv, {
+                palm_p.x - last_dev_p_.x,
+                palm_p.y - last_dev_p_.y,
+                palm_p.z - last_dev_p_.z,
+            });
+            const vr::HmdMatrix34_t hm_mat = QuatPosToMatrix34(q_hm, p_hm);
+            vr::VRDriverInput()->UpdatePoseComponent(handmodel_pose_handle_, &hm_mat, 0.0);
         }
     }
 
@@ -628,6 +725,66 @@ private:
     vr::VRInputComponentHandle_t grip_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t haptic_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
+    DeviceSpecs specs_{};
+    ControllerPoseManifest manifest_{};
+    PoseComponentLocal anchor_in_device_{};
+    vr::VRInputComponentHandle_t grip_pose_handle_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t handgrip_pose_handle_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t openxr_grip_handle_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t openxr_aim_handle_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t handmodel_pose_handle_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t openxr_pinch_handle_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t openxr_poke_handle_ = vr::k_ulInvalidInputComponentHandle;
+    vr::VRInputComponentHandle_t tip_pose_handle_ = vr::k_ulInvalidInputComponentHandle;
+    bool dynamic_aim_pose_supported_ = false;
+
+    static float ComputeAngularHandGrip(const pyrolinkvr::PackedHandState& hs) {
+        constexpr int kFingerRoots[3] = {11, 16, 21};
+        float total_curl = 0.0f;
+        int valid_fingers = 0;
+        for (int f = 0; f < 3; ++f) {
+            const int m = kFingerRoots[f];
+            const int p = m + 1;
+            const int d = m + 2;
+            const int t = m + 3;
+            auto valid_q = [&](int idx) {
+                return (hs.joints[idx].flags & pyrolinkvr::kJointOrientationValid) != 0;
+            };
+            if (!valid_q(m) || !valid_q(p) || !valid_q(d) || !valid_q(t)) continue;
+            auto angle_between = [&](int a, int b) -> float {
+                const Quat qa = unpack_joint_q(hs.joints[a]);
+                const Quat qb = unpack_joint_q(hs.joints[b]);
+                const Vec3 fa = q_rot(qa, {0.0f, 0.0f, -1.0f});
+                const Vec3 fb = q_rot(qb, {0.0f, 0.0f, -1.0f});
+                const float dot = std::clamp(fa.x * fb.x + fa.y * fb.y + fa.z * fb.z, -1.0f, 1.0f);
+                return std::acos(dot);
+            };
+            const float finger_rad = angle_between(m, p) + angle_between(p, d) + angle_between(d, t);
+            total_curl += std::clamp((finger_rad - 0.55f) / 2.60f, 0.0f, 1.0f);
+            ++valid_fingers;
+        }
+        return (valid_fingers > 0) ? (total_curl / static_cast<float>(valid_fingers)) : 0.0f;
+    }
+
+    static vr::HmdMatrix34_t QuatPosToMatrix34(const Quat& q, const Vec3& p) {
+        const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+        const float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+        const float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+        vr::HmdMatrix34_t m{};
+        m.m[0][0] = 1.0f - 2.0f * (yy + zz);
+        m.m[0][1] = 2.0f * (xy - wz);
+        m.m[0][2] = 2.0f * (xz + wy);
+        m.m[0][3] = p.x;
+        m.m[1][0] = 2.0f * (xy + wz);
+        m.m[1][1] = 1.0f - 2.0f * (xx + zz);
+        m.m[1][2] = 2.0f * (yz - wx);
+        m.m[1][3] = p.y;
+        m.m[2][0] = 2.0f * (xz - wy);
+        m.m[2][1] = 2.0f * (yz + wx);
+        m.m[2][2] = 1.0f - 2.0f * (xx + yy);
+        m.m[2][3] = p.z;
+        return m;
+    }
 
     SharedMemoryRegion hand_shm_;
     const pyrolinkvr::HandTrackingSharedMemory* hand_view_ = nullptr;
@@ -651,7 +808,7 @@ private:
     GripTransform grip_transform_{};
     // Tier-1 live runtime calibration learned whenever controller-assisted hand tracking
     // and physical controller grip pose are both valid (headset-agnostic).
-    bool has_calibrated_grip_ = false;
+    const char* anchor_name_ = "identity";
     Quat cal_q_palm_to_grip_{1.0f, 0.0f, 0.0f, 0.0f};
     Vec3 cal_p_palm_to_grip_{0.0f, 0.0f, 0.0f};
     bool logged_first_flush_ = false;

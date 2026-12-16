@@ -1492,12 +1492,19 @@ public static class StreamerScheduling
         bool hasDriverGameGpuMs,
         double driverGameGpuMs,
         double poseToSubMs,
-        double periodMs)
+        double periodMs,
+        bool isFullRatePresents = false)
     {
         var safePeriod = periodMs > 0.0 ? periodMs : 12.5;
         if (hasDriverGameGpuMs && double.IsFinite(driverGameGpuMs) && driverGameGpuMs >= 0.0)
         {
-            if (double.IsFinite(poseToSubMs) &&
+            // Frame Generation (e.g. DLSS-FG / OFXR-Bridge / Cyberpunk VR) buffers 2-3 frames
+            // asynchronously, producing poseToSubMs of 35-65 ms while driverGameGpuMs is 0.2-2.2 ms
+            // on generated frames. When SteamVR reports healthy full-rate delivery (pres<=1, mis=0,
+            // drop=0), that poseToSubMs is pipeline latency rather than a GPU stall, so never feed it
+            // into HalfRateCadenceController.
+            if (!isFullRatePresents &&
+                double.IsFinite(poseToSubMs) &&
                 poseToSubMs > safePeriod * 1.6 &&
                 driverGameGpuMs < safePeriod * 0.45)
             {

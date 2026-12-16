@@ -43,7 +43,8 @@ public:
     void publish_bgra(const uint8_t* src, uint32_t src_row_pitch,
                       uint64_t frame_index, uint64_t pose_id, uint64_t submit_time_us = 0,
                       uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false,
-                      uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0) {
+                      uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0,
+                      bool full_rate_presents = false) {
         uint8_t* base = mapping_.data();
         if (base == nullptr || src == nullptr) return;
 
@@ -88,6 +89,9 @@ public:
 
         memory_barrier();
         uint32_t flags = is_duplicate ? pyrolinkvr::kFrameFlagDuplicate : 0u;
+        if (full_rate_presents) {
+            flags |= pyrolinkvr::kFrameFlagFullRatePresents;
+        }
         if (game_gpu_10us != UINT32_MAX) {
             const uint32_t clamped = (std::min)(game_gpu_10us, 0xFFFFu);
             flags |= pyrolinkvr::kFrameFlagGameGpuValid | (clamped << pyrolinkvr::kFrameGameGpuShift);
@@ -100,7 +104,8 @@ public:
     void publish_zero_copy(uint32_t slot, uint64_t frame_index, uint64_t pose_id,
                            uint64_t submit_time_us = 0, uint64_t fence_value = 0,
                            uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false,
-                           uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0) {
+                           uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0,
+                           bool full_rate_presents = false) {
         uint8_t* base = mapping_.data();
         if (base == nullptr) return;
         auto* header = reinterpret_cast<pyrolinkvr::FrameChannelHeader*>(base);
@@ -112,6 +117,9 @@ public:
         uint32_t flags = pyrolinkvr::kFrameFlagZeroCopy | (slot & pyrolinkvr::kFrameTargetMask);
         if (is_duplicate) {
             flags |= pyrolinkvr::kFrameFlagDuplicate;
+        }
+        if (full_rate_presents) {
+            flags |= pyrolinkvr::kFrameFlagFullRatePresents;
         }
         if (fence_value != 0) {
             flags |= pyrolinkvr::kFrameFlagFenceSync;
@@ -144,13 +152,14 @@ public:
     void publish(D3DContext* context, D3DTexture* staging,
                  uint64_t frame_index, uint64_t pose_id, uint64_t submit_time_us = 0,
                  uint32_t game_gpu_10us = UINT32_MAX, bool is_duplicate = false,
-                 uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0) {
+                 uint32_t active_game_eye_w = 0, uint32_t active_game_eye_h = 0,
+                 bool full_rate_presents = false) {
         if (mapping_.data() == nullptr || context == nullptr || staging == nullptr) return;
         D3D11_MAPPED_SUBRESOURCE mapped = {};
         if (FAILED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) return;
         publish_bgra(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch,
                      frame_index, pose_id, submit_time_us, game_gpu_10us, is_duplicate,
-                     active_game_eye_w, active_game_eye_h);
+                     active_game_eye_w, active_game_eye_h, full_rate_presents);
         context->Unmap(staging, 0);
     }
 #endif

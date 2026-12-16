@@ -3015,7 +3015,14 @@ void ClientEngine::SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_
         ? (std::floor(((s_cur - natural_wake_slack_ms_) / frame_ms) + 0.28) * frame_ms)
         : 0.0;
     const double lead_margin_ms = std::clamp(frame_ms * 0.55, 4.5, 9.0);
-    const double pred_ms = std::clamp(smoothed_rtt_ms_ - excess_slack_ms - lead_margin_ms, 0.0, 75.0);
+    // Do not extrapolate head rotation across multi-frame Frame-Gen render queues (35-65 ms).
+    // Bound prediction by true network + codec latency (ping_min_rtt_ms + 1.25 frame periods),
+    // capped at 25.0 ms so rotational ATW stays crisp without overshoot/snap-back.
+    const double ping_min = ping_min_rtt_ms_.load(std::memory_order_relaxed);
+    const double transport_budget_ms =
+        (ping_min > 0.5 && ping_min < 100.0) ? (ping_min + frame_ms * 1.25) : 25.0;
+    const double max_pred_ms = std::clamp(transport_budget_ms, 12.0, 25.0);
+    const double pred_ms = std::clamp(smoothed_rtt_ms_ - excess_slack_ms - lead_margin_ms, 0.0, max_pred_ms);
     pred_sum_ms_ += pred_ms;
     if (pred_ms > pred_max_ms_) pred_max_ms_ = pred_ms;
     pred_count_++;

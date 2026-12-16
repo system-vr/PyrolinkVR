@@ -37,6 +37,7 @@ struct PoseState {
     float phase_err_ms = 0.0f;
     uint32_t phase_seq = 0;
     bool debug_log = false;
+    std::atomic<bool> in_steamvr_void{true};
     std::atomic<bool> scene_changed{false};
     std::atomic<uint64_t> last_vsync_us{0};
     std::atomic<uint64_t> latest_recv_us{0};
@@ -70,7 +71,7 @@ struct PoseState {
         for (int i = 0; i < 3; ++i) e.pos[i] = p[i];
         e.recv_us = recv_us;
         history[pose_id] = e;
-        while (history.size() > 256) history.erase(history.begin());
+        while (history.size() > 512) history.erase(history.begin());
     }
 
     uint64_t recv_us_for(uint64_t pose_id) const {
@@ -98,7 +99,49 @@ struct PoseState {
                 if (best_distance < 1e-4) break;
             }
         }
-        return best_distance < 0.05 ? best : 0;
+        if (best_distance < 0.05 && best != 0) return best;
+
+        // Frame Generation (e.g. DLSS-FG / Cyberpunk VR / OFXR-Bridge) synthesizes intermediate
+        // poses halfway between two real frames. Check adjacent segments in history and accept
+        // the closer endpoint within a widened 0.18 tolerance before falling back to latest_id.
+        if (history.size() >= 2) {
+            auto prev = history.rbegin();
+            auto cur = std::next(prev);
+            for (; cur != history.rend(); ++prev, ++cur) {
+                const auto& a = prev->second;
+                const auto& b = cur->second;
+                // Align b's quaternion hemisphere to a.
+                const double dot_ab = a.rot.w * b.rot.w + a.rot.x * b.rot.x +
+                                      a.rot.y * b.rot.y + a.rot.z * b.rot.z;
+                const double sgn = dot_ab < 0.0 ? -1.0 : 1.0;
+                const vr::HmdQuaternion_t mid_q{
+                    0.5 * (a.rot.w + sgn * b.rot.w),
+                    0.5 * (a.rot.x + sgn * b.rot.x),
+                    0.5 * (a.rot.y + sgn * b.rot.y),
+                    0.5 * (a.rot.z + sgn * b.rot.z),
+                };
+                const double mn = std::sqrt(mid_q.w * mid_q.w + mid_q.x * mid_q.x +
+                                            mid_q.y * mid_q.y + mid_q.z * mid_q.z);
+                if (mn > 1e-6) {
+                    const vr::HmdQuaternion_t nq{mid_q.w / mn, mid_q.x / mn, mid_q.y / mn, mid_q.z / mn};
+                    const double d_pos = std::abs(nq.w - rotation.w) + std::abs(nq.x - rotation.x) +
+                                         std::abs(nq.y - rotation.y) + std::abs(nq.z - rotation.z);
+                    const double d_neg = std::abs(nq.w + rotation.w) + std::abs(nq.x + rotation.x) +
+                                         std::abs(nq.y + rotation.y) + std::abs(nq.z + rotation.z);
+                    const double q_dist = std::min(d_pos, d_neg);
+                    const double p_dist = 0.25 * (
+                        std::abs(0.5 * (a.pos[0] + b.pos[0]) - p[0]) +
+                        std::abs(0.5 * (a.pos[1] + b.pos[1]) - p[1]) +
+                        std::abs(0.5 * (a.pos[2] + b.pos[2]) - p[2]));
+                    const double distance = q_dist + p_dist;
+                    if (distance < best_distance) {
+                        best_distance = distance;
+                        best = prev->first;
+                    }
+                }
+            }
+        }
+        return (best_distance <= 0.18 && best != 0) ? best : 0;
     }
 };
 
