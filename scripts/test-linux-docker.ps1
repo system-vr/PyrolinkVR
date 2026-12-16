@@ -20,8 +20,8 @@ function Invoke-DockerBash([string]$Image, [string]$Script) {
 
 try {
     if (-not $SkipAbiBuild) {
-        Write-Host "== Building Linux driver & OpenXR layer in ubuntu:20.04 (glibc 2.31 ABI) ==" -ForegroundColor Cyan
-        Invoke-DockerBash 'ubuntu:20.04' @'
+        Write-Host "== Building Linux driver & OpenXR layer in public.ecr.aws/ubuntu/ubuntu:20.04 (glibc 2.31 ABI) ==" -ForegroundColor Cyan
+        Invoke-DockerBash 'public.ecr.aws/ubuntu/ubuntu:20.04' @'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq

@@ -156,7 +156,7 @@ jobs:
 
       - name: Build SteamVR Linux driver (glibc 2.31 compatible)
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work ubuntu:20.04 bash -lc '
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work public.ecr.aws/ubuntu/ubuntu:20.04 bash -lc '
             export DEBIAN_FRONTEND=noninteractive &&
             apt-get update -qq &&
             apt-get install -y -qq g++ libvulkan-dev >/dev/null &&
