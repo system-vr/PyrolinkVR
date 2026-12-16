@@ -4,6 +4,17 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.111
+
+Resting-hand phantom pinch fix for `XR_FB_hand_tracking_aim` headsets and live-tunable SteamVR Void Hand Color presets with visual swatch selector.
+
+- **Resting-Hand Phantom Pinch Fix (`hand_tracking_channel.h`, `xr_trackers.cpp`, `hand_tracker_device.h`):**
+  - Added `kHandAimFlagSupported` (`1u << 2`) to `PackedHandState::aim_flags` so the SteamVR driver distinguishes between a lowered/resting hand on `XR_FB_hand_tracking_aim` headsets (`supported=1, valid=0`) and headsets without `XR_FB_hand_tracking_aim` (`supported=0`), preventing relaxed fingers from firing SteamVR's `Switch Laser Hand` binding.
+  - Added `ComputeHandTriggerInput()` and explicitly cleared stale trigger values when tip joints are invalid.
+- **SteamVR Void Hand Color Presets & Swatch Selector (`void_hand_renderer_d3d11.h`, `VrHandTrackingPublisher.cs`, `HeadsetProfileStore.cs`, `LiveTuningTracker.cs`, `MainWindow.axaml`):**
+  - Added 9 curated PBR presets (`ClassicWhite`, `StealthCarbon` default, `CyberpunkCyan`, `AmberGold`, `Crimson`, `Emerald`, `LightSkin`, `MediumSkin`, `DeepSkin`) driven live at offset `1248` in `Local\PyrolinkVR.HandTracking` with balanced 3-point studio lighting and Fresnel rim.
+  - Added a **Void Hand Color** swatch `ComboBox` in the Streamer UI with per-profile persistence and deduplicated `voidhandcolor` live commands.
+
 ## 0.110
 
 Dynamic SteamVR controller manifest inheritance for bare-hand tracking, `XR_FB_hand_tracking_aim` lobby & SteamVR dashboard pointing, VR frame-generation smoothness fixes, and jitter-buffer probe-release backoff.

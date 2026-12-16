@@ -18,6 +18,7 @@ public sealed class LiveTuningTracker
     public int LastSentMicGainDb { get; private set; } = 0;
     public int LastSentHapticsPercent { get; private set; } = 100;
     public HandTrackingMode LastSentHandTrackingMode { get; private set; } = HandTrackingMode.Off;
+    public PyrolinkVR.Platform.VoidHandColor LastSentVoidHandColor { get; private set; } = PyrolinkVR.Platform.VoidHandColor.StealthCarbon;
 
     public void Reset(HeadsetProfileSettings settings)
     {
@@ -31,6 +32,7 @@ public sealed class LiveTuningTracker
         LastSentMicGainDb = Math.Clamp(settings.MicGainDb, -12, 24);
         LastSentHapticsPercent = Math.Clamp(settings.HapticsStrengthPercent, 0, 200);
         LastSentHandTrackingMode = HeadsetProfileSettings.SanitizeHandTrackingMode(settings.HandTrackingMode);
+        LastSentVoidHandColor = HeadsetProfileSettings.SanitizeVoidHandColor(settings.VoidHandColor);
     }
 
     public bool TryCreateBitrateCommand(double sliderValue, out string command)
@@ -165,6 +167,22 @@ public sealed class LiveTuningTracker
             HandTrackingMode.HandsAndControllers => "handtracking hands",
             _ => "handtracking off",
         };
+        return true;
+    }
+
+    public static string CreateVoidHandColorCommand(PyrolinkVR.Platform.VoidHandColor color) =>
+        $"voidhandcolor {HeadsetProfileSettings.SanitizeVoidHandColor(color)}";
+
+    public bool TryCreateVoidHandColorCommand(PyrolinkVR.Platform.VoidHandColor color, out string command)
+    {
+        var sanitized = HeadsetProfileSettings.SanitizeVoidHandColor(color);
+        if (sanitized == LastSentVoidHandColor)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentVoidHandColor = sanitized;
+        command = $"voidhandcolor {sanitized}";
         return true;
     }
 

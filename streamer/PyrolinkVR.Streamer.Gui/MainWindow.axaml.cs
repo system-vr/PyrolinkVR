@@ -83,6 +83,11 @@ public sealed partial class MainWindow : Window
         _ownsSession = ownsSession;
         _initializing = true;
         InitializeComponent();
+        if (VoidHandColorCombo is not null)
+        {
+            VoidHandColorCombo.ItemsSource = VoidHandColorItems;
+            VoidHandColorCombo.SelectedIndex = 1; // StealthCarbon
+        }
         var ver = Assembly.GetExecutingAssembly().GetName().Version;
         if (ver is not null)
             VersionBadgeText.Text = $"LINK v{ver.Major}.{ver.Minor:00}";
@@ -455,6 +460,33 @@ public sealed partial class MainWindow : Window
             HandTrackingMode.HandsAndControllers => 2,
             _ => 0,
         };
+
+    private sealed record VoidHandColorItem(VoidHandColor Value, string Name, Avalonia.Media.IBrush SwatchBrush);
+
+    private static readonly VoidHandColorItem[] VoidHandColorItems =
+    {
+        new(VoidHandColor.ClassicWhite,  "Classic White",  Avalonia.Media.SolidColorBrush.Parse("#E2E6EC")),
+        new(VoidHandColor.StealthCarbon, "Stealth Carbon", Avalonia.Media.SolidColorBrush.Parse("#2B3038")),
+        new(VoidHandColor.CyberpunkCyan, "Cyberpunk Cyan", Avalonia.Media.SolidColorBrush.Parse("#1FB8D8")),
+        new(VoidHandColor.AmberGold,     "Amber Gold",     Avalonia.Media.SolidColorBrush.Parse("#D9942A")),
+        new(VoidHandColor.Crimson,       "Crimson",        Avalonia.Media.SolidColorBrush.Parse("#C4252B")),
+        new(VoidHandColor.Emerald,       "Emerald",        Avalonia.Media.SolidColorBrush.Parse("#1FA35C")),
+        new(VoidHandColor.LightSkin,     "Light Skin",     Avalonia.Media.SolidColorBrush.Parse("#E0B49B")),
+        new(VoidHandColor.MediumSkin,    "Medium Skin",    Avalonia.Media.SolidColorBrush.Parse("#B07B5B")),
+        new(VoidHandColor.DeepSkin,      "Deep Skin",      Avalonia.Media.SolidColorBrush.Parse("#6B422E")),
+    };
+
+    private void OnVoidHandColorChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (VoidHandColorCombo is null || _initializing || _applyingProfile) return;
+        if (VoidHandColorCombo.SelectedItem is not VoidHandColorItem item) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (_session.IsRunning && _liveTuning.TryCreateVoidHandColorCommand(item.Value, out var cmd))
+        {
+            _session.ApplyLiveCommand(cmd, out _);
+        }
+    }
 
     private void OnHandTrackingModeChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -1354,6 +1386,8 @@ public sealed partial class MainWindow : Window
         MicGainRow.IsEnabled = canLiveTune;
         HapticsRow.IsEnabled = canLiveTune;
         HandTrackingRow.IsEnabled = !autoWaiting;
+        if (VoidHandColorRow is not null)
+            VoidHandColorRow.IsEnabled = !autoWaiting;
         AutoApproveRow.IsEnabled = editableSettings;
         LogLevelRow.IsEnabled = true;
 
@@ -1546,6 +1580,12 @@ public sealed partial class MainWindow : Window
             HapticsSlider.Value = Math.Clamp(s.HapticsStrengthPercent, HapticsSlider.Minimum, HapticsSlider.Maximum);
             var sanitizedHandMode = HeadsetProfileSettings.SanitizeHandTrackingMode(s.HandTrackingMode);
             HandTrackingCombo.SelectedIndex = HandTrackingModeToIndex(sanitizedHandMode);
+            if (VoidHandColorCombo is not null)
+            {
+                var targetColor = HeadsetProfileSettings.SanitizeVoidHandColor(s.VoidHandColor);
+                var colorIdx = Array.FindIndex(VoidHandColorItems, item => item.Value == targetColor);
+                VoidHandColorCombo.SelectedIndex = colorIdx >= 0 ? colorIdx : 1;
+            }
             AutoApproveToggle.IsChecked = s.AutoApprovePairing;
 
             if (AudioOutputCombo.ItemsSource is List<ComboChoice> outs)
@@ -1610,6 +1650,8 @@ public sealed partial class MainWindow : Window
             _session.ApplyLiveCommand(hapticsCmd, out _);
         if (_liveTuning.TryCreateHandTrackingCommand(next.HandTrackingMode, out var handCmd))
             _session.ApplyLiveCommand(handCmd, out _);
+        if (_liveTuning.TryCreateVoidHandColorCommand(next.VoidHandColor, out var colorCmd))
+            _session.ApplyLiveCommand(colorCmd, out _);
 
         if (previous.HudOverlay != next.HudOverlay)
             _session.SetHudOverlay(next.HudOverlay, out _);
@@ -1711,6 +1753,7 @@ public sealed partial class MainWindow : Window
         MicGainDb = (int)Math.Round(MicGainSlider.Value),
         HapticsStrengthPercent = (int)Math.Round(HapticsSlider.Value),
         HandTrackingMode = SelectedHandTrackingMode(),
+        VoidHandColor = (VoidHandColorCombo?.SelectedItem as VoidHandColorItem)?.Value ?? VoidHandColor.StealthCarbon,
         AutoApprovePairing = AutoApproveToggle.IsChecked == true,
     };
 }

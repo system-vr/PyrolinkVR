@@ -22,6 +22,7 @@ constexpr uint32_t kHandTrackingShmSize  = 2048;
 
 constexpr uint8_t kHandAimFlagValid         = 1u << 0; // XR_HAND_TRACKING_AIM_VALID_BIT_FB
 constexpr uint8_t kHandAimFlagIndexPinching = 1u << 1; // XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB
+constexpr uint8_t kHandAimFlagSupported     = 1u << 2; // Runtime supports XR_FB_hand_tracking_aim
 
 enum class HandTrackingMode : uint8_t {
     Off                 = 0,
@@ -79,18 +80,33 @@ struct HandTrackingPacket {
     PackedHandState right;        // 600 B
 };                                // Total: 1,224 bytes (fits in 1 UDP datagram)
 
+enum class VoidHandColor : uint32_t {
+    ClassicWhite  = 0,
+    StealthCarbon = 1,
+    CyberpunkCyan = 2,
+    AmberGold     = 3,
+    Crimson       = 4,
+    Emerald       = 5,
+    LightSkin     = 6,
+    MediumSkin    = 7,
+    DeepSkin      = 8,
+    Count         = 9,
+};
+
 struct HandTrackingSharedMemory {
     uint64_t           sequence;      // Odd while writer is updating, even when stable
     int64_t            timestamp_qpc; // Stopwatch.GetTimestamp() / QPC / CLOCK_MONOTONIC
     uint32_t           enabled;       // 1 when host mode != Off, 0 when disabled
     uint32_t           host_mode;     // HandTrackingMode requested by host
     HandTrackingPacket packet;
+    uint32_t           void_hand_color; // offset 1248 (VoidHandColor enum value)
 };
 #pragma pack(pop)
 
 static_assert(sizeof(PackedHandJoint) == 22, "PackedHandJoint size mismatch");
 static_assert(sizeof(PackedHandState) == 600, "PackedHandState size mismatch");
 static_assert(sizeof(HandTrackingPacket) == kHandTrackingWireSize, "HandTrackingPacket must be 1224 bytes");
+static_assert(offsetof(HandTrackingSharedMemory, void_hand_color) == 1248, "void_hand_color must sit at byte offset 1248");
 static_assert(sizeof(HandTrackingSharedMemory) <= kHandTrackingShmSize, "HandTrackingSharedMemory must fit in 2048 bytes");
 
 } // namespace pyrolinkvr

@@ -51,11 +51,15 @@ public sealed record HeadsetProfileSettings
     /// Opt-in headset hand &amp; finger tracking passthrough mode (default: Off).
     /// </summary>
     public HandTrackingMode HandTrackingMode { get; init; } = HandTrackingMode.Off;
+    public VoidHandColor VoidHandColor { get; init; } = VoidHandColor.StealthCarbon;
 
     public static HandTrackingMode SanitizeHandTrackingMode(HandTrackingMode mode) =>
         mode is HandTrackingMode.Off or HandTrackingMode.ControllerFingers or HandTrackingMode.HandsAndControllers
             ? mode
             : HandTrackingMode.Off;
+
+    public static VoidHandColor SanitizeVoidHandColor(VoidHandColor color) =>
+        Enum.IsDefined(typeof(VoidHandColor), color) ? color : VoidHandColor.StealthCarbon;
 
     /// <summary>
     /// Whether a headset that asks to pair is accepted without asking the user.
@@ -104,7 +108,8 @@ public sealed record HeadsetProfileSettings
             DynamicPeripheralScale: DynamicPeripheralScale,
             SmoothJitterBuffer: SmoothJitterBuffer,
             HapticsStrengthPercent: Math.Clamp(HapticsStrengthPercent, 0, 200),
-            HandTrackingMode: SanitizeHandTrackingMode(HandTrackingMode));
+            HandTrackingMode: SanitizeHandTrackingMode(HandTrackingMode),
+            VoidHandColor: SanitizeVoidHandColor(VoidHandColor));
     }
 
     public bool ValueEquals(HeadsetProfileSettings other) =>
@@ -128,6 +133,7 @@ public sealed record HeadsetProfileSettings
         Math.Clamp(MicGainDb, -12, 24) == Math.Clamp(other.MicGainDb, -12, 24) &&
         Math.Clamp(HapticsStrengthPercent, 0, 200) == Math.Clamp(other.HapticsStrengthPercent, 0, 200) &&
         SanitizeHandTrackingMode(HandTrackingMode) == SanitizeHandTrackingMode(other.HandTrackingMode) &&
+        SanitizeVoidHandColor(VoidHandColor) == SanitizeVoidHandColor(other.VoidHandColor) &&
         AutoApprovePairing == other.AutoApprovePairing;
 }
 

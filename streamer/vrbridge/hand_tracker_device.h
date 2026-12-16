@@ -604,20 +604,15 @@ public:
             return std::sqrt(dx * dx + dy * dy + dz * dz);
         };
 
-        if ((hand_state.aim_flags & pyrolinkvr::kHandAimFlagValid) != 0) {
-            const float pinch = static_cast<float>(hand_state.aim_pinch_index) / 255.0f;
-            const bool pinch_click =
-                ((hand_state.aim_flags & pyrolinkvr::kHandAimFlagIndexPinching) != 0) || (pinch >= 0.85f);
-            set_scalar(trigger_, pinch);
-            set_bool(trigger_touch_, pinch > 0.15f || pinch_click);
-            set_bool(trigger_click_, pinch_click);
-        } else if ((hand_state.joints[5].flags & pyrolinkvr::kJointPositionValid) != 0 &&
-            (hand_state.joints[10].flags & pyrolinkvr::kJointPositionValid) != 0) {
-            const float pinch = std::clamp((0.055f - joint_dist(5, 10)) / 0.035f, 0.0f, 1.0f);
-            set_scalar(trigger_, pinch);
-            set_bool(trigger_touch_, pinch > 0.15f);
-            set_bool(trigger_click_, pinch > 0.85f);
-        }
+        const bool tips_valid =
+            (hand_state.joints[5].flags & pyrolinkvr::kJointPositionValid) != 0 &&
+            (hand_state.joints[10].flags & pyrolinkvr::kJointPositionValid) != 0;
+        const float tip_dist = tips_valid ? joint_dist(5, 10) : 1.0f;
+        const HandTriggerInput trig = ComputeHandTriggerInput(
+            hand_state.aim_flags, hand_state.aim_pinch_index, tips_valid, tip_dist);
+        set_scalar(trigger_, trig.value);
+        set_bool(trigger_touch_, trig.touch);
+        set_bool(trigger_click_, trig.click);
         {
             const float grip = ComputeAngularHandGrip(hand_state);
             set_scalar(grip_, grip);
@@ -737,6 +732,41 @@ private:
     vr::VRInputComponentHandle_t openxr_poke_handle_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t tip_pose_handle_ = vr::k_ulInvalidInputComponentHandle;
     bool dynamic_aim_pose_supported_ = false;
+
+    struct HandTriggerInput {
+        float value = 0.0f;
+        bool touch = false;
+        bool click = false;
+    };
+
+    static HandTriggerInput ComputeHandTriggerInput(
+        uint8_t aim_flags,
+        uint8_t aim_pinch_index,
+        bool tip_joints_valid,
+        float thumb_index_tip_dist_m) {
+        HandTriggerInput out{};
+        const bool aim_supported = (aim_flags & pyrolinkvr::kHandAimFlagSupported) != 0;
+        const bool aim_valid     = (aim_flags & pyrolinkvr::kHandAimFlagValid) != 0;
+
+        if (aim_valid) {
+            out.value = static_cast<float>(aim_pinch_index) / 255.0f;
+            out.touch = out.value > 0.10f;
+            out.click = ((aim_flags & pyrolinkvr::kHandAimFlagIndexPinching) != 0) || (out.value >= 0.85f);
+            return out;
+        }
+        if (aim_supported) {
+            // Runtime supports XR_FB_hand_tracking_aim, but hand is lowered/outside aim cone.
+            // Never fall back to raw fingertip distance (prevents resting-hand phantom clicks).
+            return out;
+        }
+        if (tip_joints_valid) {
+            const float norm = (0.055f - thumb_index_tip_dist_m) / 0.035f;
+            out.value = std::clamp(norm, 0.0f, 1.0f);
+            out.touch = out.value > 0.15f;
+            out.click = out.value >= 0.80f;
+        }
+        return out;
+    }
 
     static float ComputeAngularHandGrip(const pyrolinkvr::PackedHandState& hs) {
         constexpr int kFingerRoots[3] = {11, 16, 21};
@@ -1005,12 +1035,16 @@ private:
             const int64_t ts = hand_view_->timestamp_qpc;
             const uint32_t en = hand_view_->enabled;
             const uint32_t mode = hand_view_->host_mode;
+            const uint32_t hand_color = hand_view_->void_hand_color;
             pyrolinkvr::HandTrackingPacket pkt = hand_view_->packet;
             memory_barrier();
             const uint64_t s2 = hand_view_->sequence;
             if (s1 != s2) {
                 std::this_thread::yield();
                 continue;
+            }
+            if (pose_) {
+                pose_->void_hand_color.store(hand_color, std::memory_order_relaxed);
             }
 
             cached_shm_seq_ = s1;

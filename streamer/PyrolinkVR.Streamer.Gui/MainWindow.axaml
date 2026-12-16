@@ -401,6 +401,25 @@
                            FontSize="11"
                            Foreground="#F5D78E" />
               </Border>
+              <Grid x:Name="VoidHandColorRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0"
+                    ToolTip.ShowOnDisabled="True"
+                    ToolTip.Tip="Color &amp; material preset for the SteamVR void hands. Applies live with no SteamVR restart.">
+                <TextBlock Classes="FieldLabel" Text="Void Hand Color" />
+                <ComboBox x:Name="VoidHandColorCombo" Grid.Column="2" Classes="StretchCombo"
+                          SelectionChanged="OnVoidHandColorChanged">
+                  <ComboBox.ItemTemplate>
+                    <DataTemplate>
+                      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Border Width="14" Height="14" CornerRadius="7"
+                                Background="{Binding SwatchBrush}"
+                                BorderBrush="#66FFFFFF" BorderThickness="1"
+                                VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </ComboBox.ItemTemplate>
+                </ComboBox>
+              </Grid>
             </StackPanel>
           </Border>
 

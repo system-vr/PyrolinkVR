@@ -38,6 +38,7 @@ struct PoseState {
     uint32_t phase_seq = 0;
     bool debug_log = false;
     std::atomic<bool> in_steamvr_void{true};
+    std::atomic<uint32_t> void_hand_color{1}; // Default: StealthCarbon
     std::atomic<bool> scene_changed{false};
     std::atomic<uint64_t> last_vsync_us{0};
     std::atomic<uint64_t> latest_recv_us{0};

@@ -127,8 +127,11 @@ public interface IVrHandTrackingPublisher : IDisposable
     /// <summary>Updates the host-requested hand tracking mode (0=Off, 1=ControllerFingers, 2=HandsAndControllers).</summary>
     void SetMode(byte mode);
 
-    /// <summary>Publishes a complete 1,176-byte <c>'PLHT'</c> wire packet.</summary>
+    /// <summary>Publishes a complete <c>'PLHT'</c> wire packet.</summary>
     void PublishPacket(ReadOnlySpan<byte> plhtPacket);
+
+    /// <summary>Updates the SteamVR void hand color preset.</summary>
+    void SetVoidHandColor(VoidHandColor color) { }
 }
 
 /// <summary>

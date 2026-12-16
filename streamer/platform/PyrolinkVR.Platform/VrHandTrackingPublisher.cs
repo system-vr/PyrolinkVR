@@ -4,6 +4,19 @@ using System.Runtime.InteropServices;
 
 namespace PyrolinkVR.Platform;
 
+public enum VoidHandColor : uint
+{
+    ClassicWhite = 0,
+    StealthCarbon = 1,
+    CyberpunkCyan = 2,
+    AmberGold = 3,
+    Crimson = 4,
+    Emerald = 5,
+    LightSkin = 6,
+    MediumSkin = 7,
+    DeepSkin = 8,
+}
+
 /// <summary>
 /// Publishes headset 26-joint hand &amp; finger tracking packets (<c>'PLHT'</c>) to
 /// <c>Local\PyrolinkVR.HandTracking</c> (POSIX <c>/PyrolinkVR.HandTracking</c> on Linux)
@@ -20,7 +33,10 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
     public const int HandStateSize = 600;
     public const int LegacyWireSize = HeaderSize + 2 * LegacyHandStateSize; // 1176
     public const int WireSize = HeaderSize + 2 * HandStateSize; // 1224
+    public const int VoidHandColorOffset = 24 + WireSize; // 1248
     public const int ShmSize = 2048;
+
+    private uint _voidHandColor = (uint)VoidHandColor.StealthCarbon;
 
     private const int OffsetSequence = 0;
     private const int OffsetTimestampQpc = 8;
@@ -64,6 +80,8 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
             var seqStart = ++_sequence;
             if ((seqStart & 1) == 0) seqStart = ++_sequence;
             Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), seqStart);
+            *(uint*)(ptr + VoidHandColorOffset) = Volatile.Read(ref _voidHandColor);
+
             Thread.MemoryBarrier();
 
             Volatile.Write(ref *(uint*)(ptr + OffsetEnabled), _enabled);
@@ -72,6 +90,8 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
             {
                 *(long*)(ptr + OffsetTimestampQpc) = 0;
             }
+
+            *(uint*)(ptr + VoidHandColorOffset) = Volatile.Read(ref _voidHandColor);
 
             Thread.MemoryBarrier();
             _sequence = seqStart + 1;
@@ -85,6 +105,36 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
     }
 
     public void SetEnabled(bool enabled) => SetMode(enabled ? (byte)2 : (byte)0);
+
+    public unsafe void SetVoidHandColor(VoidHandColor color)
+    {
+        var value = (uint)color;
+        Volatile.Write(ref _voidHandColor, value);
+        if (_disposed || !EnsureMapping()) return;
+
+        var view = _view;
+        if (view is null) return;
+
+        byte* ptr = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+        try
+        {
+            if (ptr is null) return;
+            var seqStart = ++_sequence;
+            if ((seqStart & 1) == 0) seqStart = ++_sequence;
+            Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), seqStart);
+            Thread.MemoryBarrier();
+            *(uint*)(ptr + VoidHandColorOffset) = value;
+            Thread.MemoryBarrier();
+            _sequence = seqStart + 1;
+            Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), _sequence);
+        }
+        finally
+        {
+            if (ptr is not null)
+                view.SafeMemoryMappedViewHandle.ReleasePointer();
+        }
+    }
 
     public unsafe void PublishPacket(ReadOnlySpan<byte> plhtPacket)
     {
@@ -103,6 +153,8 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
             var seqStart = ++_sequence;
             if ((seqStart & 1) == 0) seqStart = ++_sequence;
             Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), seqStart);
+            *(uint*)(ptr + VoidHandColorOffset) = Volatile.Read(ref _voidHandColor);
+
             Thread.MemoryBarrier();
 
             *(long*)(ptr + OffsetTimestampQpc) = Stopwatch.GetTimestamp();
@@ -123,6 +175,8 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
                 plhtPacket.Slice(HeaderSize + LegacyHandStateSize, LegacyHandStateSize)
                           .CopyTo(dstSpan.Slice(HeaderSize + HandStateSize, LegacyHandStateSize));
             }
+
+            *(uint*)(ptr + VoidHandColorOffset) = Volatile.Read(ref _voidHandColor);
 
             Thread.MemoryBarrier();
             _sequence = seqStart + 1;

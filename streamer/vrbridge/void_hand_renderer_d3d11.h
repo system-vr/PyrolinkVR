@@ -28,6 +28,29 @@ namespace pyrolinkvr::bridge {
 //   - Right hand (side 1): Cyberpunk robotic prosthetic with faceted gunmetal phalanx armor,
 //                          brushed gold mechanical hinges & knuckle bridge, carbon palm chassis,
 //                          wrist piston struts, and amber/cyan emissive accents.
+struct VoidHandColorPreset {
+    float albedo_tint[3];
+    float metallic;
+    float roughness;
+    float sss_strength;
+    float cyber_accent[4];
+};
+
+inline const VoidHandColorPreset& GetVoidHandColorPreset(uint32_t color_id) {
+    static constexpr VoidHandColorPreset kPresets[9] = {
+        { {0.72f, 0.74f, 0.78f}, 0.05f, 0.74f, 0.00f, {0.25f, 0.85f, 1.00f, 0.06f} }, // 0: ClassicWhite
+        { {0.07f, 0.08f, 0.10f}, 0.32f, 0.48f, 0.00f, {0.15f, 0.85f, 1.00f, 0.18f} }, // 1: StealthCarbon (default)
+        { {0.06f, 0.36f, 0.50f}, 0.45f, 0.36f, 0.00f, {0.10f, 0.90f, 1.00f, 0.28f} }, // 2: CyberpunkCyan
+        { {0.56f, 0.32f, 0.07f}, 0.75f, 0.32f, 0.00f, {1.00f, 0.68f, 0.16f, 0.16f} }, // 3: AmberGold
+        { {0.42f, 0.05f, 0.06f}, 0.30f, 0.42f, 0.00f, {1.00f, 0.28f, 0.15f, 0.16f} }, // 4: Crimson
+        { {0.05f, 0.34f, 0.16f}, 0.28f, 0.44f, 0.00f, {0.22f, 0.95f, 0.52f, 0.16f} }, // 5: Emerald
+        { {0.58f, 0.35f, 0.25f}, 0.00f, 0.68f, 0.70f, {1.00f, 0.80f, 0.65f, 0.04f} }, // 6: LightSkin
+        { {0.32f, 0.17f, 0.10f}, 0.00f, 0.65f, 0.70f, {0.95f, 0.70f, 0.52f, 0.04f} }, // 7: MediumSkin
+        { {0.12f, 0.06f, 0.04f}, 0.00f, 0.62f, 0.70f, {0.85f, 0.58f, 0.42f, 0.04f} }, // 8: DeepSkin
+    };
+    return kPresets[(color_id < 9u) ? color_id : 1u];
+}
+
 class VoidHandRenderer {
 public:
     bool init(ID3D11Device* device) {
@@ -358,22 +381,21 @@ float4 ps_color(VsOut i) : SV_TARGET {
                     scc.eye_pos_world[1] = eye_world.m[1][3];
                     scc.eye_pos_world[2] = eye_world.m[2][3];
                     scc.eye_pos_world[3] = 1.0f;
+                    const uint32_t color_id = pose_state.void_hand_color.load(std::memory_order_relaxed);
+                    const VoidHandColorPreset& preset = GetVoidHandColorPreset(color_id);
                     if (glb_is_custom_[s]) {
                         scc.material_tint[0] = 1.0f; scc.material_tint[1] = 1.0f;
                         scc.material_tint[2] = 1.0f; scc.material_tint[3] = 0.0f;
-                    } else if (s == 0) {
-                        // Fallback SteamVR left glove: warm organic skin tone + SSS.
-                        scc.material_tint[0] = 1.10f; scc.material_tint[1] = 0.82f;
-                        scc.material_tint[2] = 0.70f; scc.material_tint[3] = 1.0f;
                     } else {
-                        // Fallback SteamVR right glove: dark gunmetal robotic tint.
-                        scc.material_tint[0] = 0.48f; scc.material_tint[1] = 0.52f;
-                        scc.material_tint[2] = 0.58f; scc.material_tint[3] = 0.0f;
+                        scc.material_tint[0] = preset.albedo_tint[0];
+                        scc.material_tint[1] = preset.albedo_tint[1];
+                        scc.material_tint[2] = preset.albedo_tint[2];
+                        scc.material_tint[3] = preset.sss_strength;
                     }
-                    scc.cyber_accent[0] = (s == 0) ? 0.25f : 1.00f;
-                    scc.cyber_accent[1] = (s == 0) ? 0.92f : 0.58f;
-                    scc.cyber_accent[2] = (s == 0) ? 1.00f : 0.18f;
-                    scc.cyber_accent[3] = hands[s].pinch;
+                    scc.cyber_accent[0] = preset.cyber_accent[0];
+                    scc.cyber_accent[1] = preset.cyber_accent[1];
+                    scc.cyber_accent[2] = preset.cyber_accent[2];
+                    scc.cyber_accent[3] = (std::max)(preset.cyber_accent[3], hands[s].pinch);
 
                     D3D11_MAPPED_SUBRESOURCE cb_map = {};
                     if (SUCCEEDED(context->Map(skinned_cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &cb_map))) {
@@ -395,9 +417,15 @@ float4 ps_color(VsOut i) : SV_TARGET {
 
                         MaterialConstants mc{};
                         for (int k = 0; k < 4; ++k) mc.base_color_factor[k] = mat.base_color_factor[k];
-                        mc.pbr_factors[0] = mat.metallic_factor;
-                        mc.pbr_factors[1] = mat.roughness_factor;
-                        mc.pbr_factors[2] = (std::max)(mat.sss_strength, scc.material_tint[3]);
+                        if (!glb_is_custom_[s]) {
+                            mc.pbr_factors[0] = preset.metallic;
+                            mc.pbr_factors[1] = preset.roughness;
+                            mc.pbr_factors[2] = preset.sss_strength;
+                        } else {
+                            mc.pbr_factors[0] = mat.metallic_factor;
+                            mc.pbr_factors[1] = mat.roughness_factor;
+                            mc.pbr_factors[2] = (std::max)(mat.sss_strength, scc.material_tint[3]);
+                        }
                         mc.pbr_factors[3] = hands[s].pinch;
                         mc.emissive_factor[0] = mat.emissive_factor[0];
                         mc.emissive_factor[1] = mat.emissive_factor[1];
@@ -594,9 +622,9 @@ float4 ps_pbr(VsSkinnedOut i) : SV_TARGET {
     float3 L1 = normalize(float3(0.32, 0.88, 0.35));
     float3 L2 = normalize(float3(-0.68, 0.18, -0.52));
     float3 L3 = normalize(float3(0.15, -0.45, -0.88));
-    float3 C1 = float3(1.35, 1.30, 1.24);
-    float3 C2 = float3(0.34, 0.62, 0.88);
-    float3 C3 = float3(0.55, 0.46, 0.38);
+    float3 C1 = float3(0.85, 0.82, 0.79);
+    float3 C2 = float3(0.20, 0.36, 0.52);
+    float3 C3 = float3(0.32, 0.27, 0.22);
 
     float sss = saturate(pbr_factors.z);
     float wrap = sss * 0.42;

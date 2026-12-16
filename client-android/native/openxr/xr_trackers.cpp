@@ -265,6 +265,9 @@ bool XrTrackerManager::SampleHands(XrSpace ref_space, XrTime display_time, float
             return;
         }
 #ifdef XR_FB_hand_tracking_aim
+        if (caps_.has_hand_tracking_aim) {
+            dst.aim_flags = kHandAimFlagSupported;
+        }
         if (caps_.has_hand_tracking_aim &&
             (aim_state.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) != 0) {
             dst_aim.valid = true;
@@ -273,7 +276,7 @@ bool XrTrackerManager::SampleHands(XrSpace ref_space, XrTime display_time, float
                 (aim_state.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0;
             dst_aim.pinch_strength_index = aim_state.pinchStrengthIndex;
 
-            dst.aim_flags = kHandAimFlagValid;
+            dst.aim_flags |= kHandAimFlagValid;
             if (dst_aim.index_pinching) {
                 dst.aim_flags |= kHandAimFlagIndexPinching;
             }

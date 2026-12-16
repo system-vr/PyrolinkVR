@@ -71,7 +71,8 @@ public readonly record struct StreamerOptions(
     MotionReprojectionMode MotionReprojectionMode = MotionReprojectionMode.Auto,
     ReprojectionBackend ReprojectionBackend = ReprojectionBackend.Auto,
     int HapticsStrengthPercent = 100,
-    HandTrackingMode HandTrackingMode = HandTrackingMode.Off)
+    HandTrackingMode HandTrackingMode = HandTrackingMode.Off,
+    VoidHandColor VoidHandColor = VoidHandColor.StealthCarbon)
 {
     public ViewSplitSettings EffectiveViewSplit => (ViewSplit ?? ViewSplitSettings.Default).Clamped();
     /// <summary>
@@ -386,6 +387,12 @@ public sealed class BringUpStreamer : IDisposable
     private double _diagPktGapMaxMs;
     private readonly IVrFaceEyePublisher? _faceEyePublisher;
     private readonly IVrHandTrackingPublisher? _handTrackingPublisher;
+
+    public void SetVoidHandColor(VoidHandColor color)
+    {
+        if (_handTrackingPublisher is VrHandTrackingPublisher pub)
+            pub.SetVoidHandColor(color);
+    }
     private readonly OscFaceEyeSender? _oscSender;
     private ulong _lastPublishedFaceEyePoseId;
     private ulong _lastPublishedGazeOnlyPoseId;
@@ -989,6 +996,18 @@ public sealed class BringUpStreamer : IDisposable
                 SendHandTrackingControl(parsedHandMode);
                 summary = $"live        hand tracking -> {parsedHandMode}";
                 return true;
+            case "voidhandcolor":
+            {
+                if (parts.Length < 2 || !Enum.TryParse<VoidHandColor>(parts[1], ignoreCase: true, out var parsedColor))
+                {
+                    summary = "live        usage: voidhandcolor <ClassicWhite|StealthCarbon|CyberpunkCyan|AmberGold|Crimson|Emerald|LightSkin|MediumSkin|DeepSkin>";
+                    return false;
+                }
+                var sanitized = HeadsetProfileSettings.SanitizeVoidHandColor(parsedColor);
+                _handTrackingPublisher?.SetVoidHandColor(sanitized);
+                summary = $"live        void hand color -> {sanitized} ({(uint)sanitized})";
+                return true;
+            }
             default:
                 return false;
         }
@@ -1959,6 +1978,7 @@ public sealed class BringUpStreamer : IDisposable
             _faceEyePublisher = VrPublisherFactory.CreateFaceEye();
             _handTrackingPublisher = VrPublisherFactory.CreateHandTracking();
             _handTrackingPublisher?.SetMode((byte)initialHandMode);
+            _handTrackingPublisher?.SetVoidHandColor(HeadsetProfileSettings.SanitizeVoidHandColor(options.VoidHandColor));
             _tracking.SetHandTrackingHandler(packet =>
             {
                 if (Volatile.Read(ref _handTrackingModeInt) == (int)HandTrackingMode.Off)
