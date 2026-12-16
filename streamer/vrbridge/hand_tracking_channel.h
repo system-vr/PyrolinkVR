@@ -8,6 +8,7 @@
 //       followed by HandTrackingPacket.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace pyrolinkvr {

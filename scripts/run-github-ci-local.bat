@@ -85,7 +85,7 @@ echo   2. Schema Freshness      ^(doc/vendor/workflow checks + flatc + git diff^
 echo   3. Linux CI ^(Docker^)     ^(scripts\test-linux-docker.ps1^)
 echo   4. Android APK ^(Local^)   ^(scripts\build-client.ps1 + VERSION check^)
 echo   5. Steam Frame ^(Docker^)  ^(scripts\build-frame-docker.ps1, SteamRT4 arm64^)
-echo   6. Full Direct Suite     ^(Schema + Windows + Linux Docker + Android^)
+echo   6. Full Direct Suite     ^(Schema + Windows + Linux Docker + Android + Steam Frame ARM64^)
 echo.
 echo   --- VIA `act` ^(EXACT WORKFLOW YAML EXECUTION^) ---
 echo   7. Windows CI via act    ^(ci.yml: schema-freshness + tests, -self-hosted^)
@@ -181,23 +181,27 @@ goto :cleanup
 
 :run_all_direct
 echo.
-echo == [1/4] Direct Schema Freshness ...
+echo == [1/5] Direct Schema Freshness ...
 call :step_schema_direct || goto :cleanup
 
 echo.
-echo == [2/4] Direct Windows CI Gate ...
+echo == [2/5] Direct Windows CI Gate ...
 call :step_windows_direct || goto :cleanup
 
 echo.
-echo == [3/4] Direct Linux CI ^(Docker^)...
+echo == [3/5] Direct Linux CI ^(Docker^)...
 call :step_linux_direct || goto :cleanup
 
 echo.
-echo == [4/4] Direct Android APK Build ...
+echo == [4/5] Direct Android APK Build ...
 call :step_android_direct || goto :cleanup
 
 echo.
-echo [PASS] Full Direct CI Suite ^(schema + windows + linux + android^) passed!
+echo == [5/5] Direct Steam Frame ARM64 ^(Docker^)...
+call :step_steamframe_direct || goto :cleanup
+
+echo.
+echo [PASS] Full Direct CI Suite ^(schema + windows + linux + android + steamframe^) passed!
 goto :cleanup
 
 :: --- Direct step subroutines ---
@@ -205,7 +209,7 @@ goto :cleanup
 :step_windows_direct
 echo.
 echo == [Direct Windows] Running scripts\ci-local.ps1 ...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%REPO_ROOT%\scripts\ci-local.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%REPO_ROOT%\scripts\ci-local.ps1" -RebuildConformance
 if errorlevel 1 (
     set "EXIT_CODE=%ERRORLEVEL%"
     echo [FAIL] scripts\ci-local.ps1 failed with exit code !EXIT_CODE!.

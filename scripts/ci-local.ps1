@@ -87,10 +87,30 @@ try {
 
     Invoke-Step "Ensure C++ conformance harness & native codec" {
         $conformanceExe = Join-Path $repoRoot "protocol\cpp\conformance\out\conformance.exe"
-        if ($RebuildConformance -or -not (Test-Path $conformanceExe)) {
+        $conformanceInputs = @(
+            (Join-Path $repoRoot "protocol\cpp\conformance\conformance_main.cpp"),
+            (Join-Path $repoRoot "protocol\cpp\conformance\generated\pyrolinkvr_generated.h"),
+            (Join-Path $repoRoot "client-android\native\tracking\tracking_uplink.cpp"),
+            (Join-Path $repoRoot "client-android\native\tracking\tracking_uplink.h"),
+            (Join-Path $repoRoot "streamer\vrbridge\hand_tracking_channel.h")
+        )
+        $conformanceStale = -not (Test-Path $conformanceExe)
+        if (-not $conformanceStale) {
+            $exeTime = (Get-Item $conformanceExe).LastWriteTimeUtc
+            $newestInput = (
+                $conformanceInputs |
+                Where-Object { Test-Path $_ } |
+                ForEach-Object { (Get-Item $_).LastWriteTimeUtc } |
+                Measure-Object -Maximum
+            ).Maximum
+            if ($newestInput -gt $exeTime) {
+                $conformanceStale = $true
+            }
+        }
+        if ($RebuildConformance -or $conformanceStale) {
             & "$PSScriptRoot\build-conformance.ps1"
         } else {
-            Write-Host "   conformance.exe already built (use -RebuildConformance to force)"
+            Write-Host "   conformance.exe is up to date (use -RebuildConformance to force)"
         }
 
         $codecDll = Join-Path $repoRoot "codec\build\stage\pyrowave\out-ninja\libpyrowave-shared-0.dll"
