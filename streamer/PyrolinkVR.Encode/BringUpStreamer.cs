@@ -3047,6 +3047,10 @@ public sealed class BringUpStreamer : IDisposable
                     runtimeMaxFocusH: runtimeMaxFocusH);
                 var desiredFocusW = updatedFocusStatus.EffectiveFocusW;
                 var desiredFocusH = updatedFocusStatus.EffectiveFocusH;
+                if (cropW > desiredFocusW && (cropW - desiredFocusW) <= 64)
+                    cropW = desiredFocusW;
+                if (cropH > desiredFocusH && (cropH - desiredFocusH) <= 64)
+                    cropH = desiredFocusH;
                 effectiveFocusSplit = split with { FocusMultiplier = updatedFocusStatus.EffectiveMultiplier };
                 lock (_settingsLock) _latestFocusStatus = updatedFocusStatus;
                 PyrowaveChromaSubsampling requestedFocusChroma;
@@ -3535,7 +3539,7 @@ public sealed class BringUpStreamer : IDisposable
             // Conservative visually-lossless RDO ceiling (bucket 36 -> dD/dR <= 2^-12) + gentle level-0
             // HF dead-zone to drop imperceptible TAA/dither noise without softening real edges.
             encoder.SetEfficiencyTuning(
-                minRdoBucket: 36,
+                minRdoBucket: 20,
                 level0HfDeadzone: 0.22f,
                 periphHfOuterScale: 1.0f,
                 periphChromaOuterScale: 1.0f);

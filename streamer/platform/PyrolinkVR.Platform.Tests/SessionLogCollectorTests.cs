@@ -533,4 +533,74 @@ public sealed class SessionLogCollectorTests : IDisposable
         Assert.True(File.Exists(prevPath));
         Assert.Contains("abandoned fault trace", File.ReadAllText(prevPath));
     }
+
+    [Fact]
+    public void EndSession_PersistsHealthReportAndLiveFindingsInSessionJsonAndManifest()
+    {
+        WriteStreamerLog(
+            ConsoleLog.SessionStartMarker("s1"),
+            "  headset     Play For Dream MR",
+            "  video       at 80 Hz, cap 550 Mbps");
+        var collector = NewCollector(new SessionLogCollectorOptions { Redact = false });
+        collector.BeginSession("s1");
+
+        var liveFindings = new[]
+        {
+            new SessionHealthFinding(
+                "NET_ABR_CONGESTION",
+                HealthSeverity.Warning,
+                HealthCategory.Network,
+                "Wi-Fi congestion",
+                "ABR dropped to 280 Mbps",
+                "Lower bitrate or check 6 GHz channel")
+        };
+
+        var bundle = collector.EndSession(
+            clientLogText: "gpu: decode 1.10  draw 4.20 ms | new frames 1200, repeats 2, dropped 0\ncadence: rtt mean 18.5 max 24.0 ms\n",
+            liveHealthFindings: liveFindings);
+
+        Assert.NotNull(bundle);
+        Assert.NotNull(bundle!.Health);
+        Assert.Equal(HealthSeverity.Warning, bundle.Health!.Overall);
+        Assert.Contains(bundle.Health.Findings, f => f.Code == "NET_ABR_CONGESTION");
+        Assert.Equal("Play For Dream MR", bundle.Health.Summary?.HeadsetName);
+
+        var sessionJson = File.ReadAllText(Path.Combine(bundle.Directory, SessionLogCollector.SessionJsonFileName));
+        Assert.Contains("\"health\"", sessionJson);
+        Assert.Contains("NET_ABR_CONGESTION", sessionJson);
+
+        var manifest = File.ReadAllText(Path.Combine(bundle.Directory, SessionLogCollector.ManifestFileName));
+        Assert.Contains("Health:", manifest);
+
+        var listed = collector.ListBundles();
+        var reloaded = Assert.Single(listed);
+        Assert.NotNull(reloaded.Health);
+        Assert.Equal(HealthSeverity.Warning, reloaded.Health!.Overall);
+        Assert.Contains(reloaded.Health.Findings, f => f.Code == "NET_ABR_CONGESTION");
+    }
+
+    [Fact]
+    public void CaptureSnapshot_ForwardsLiveHealthFindingsToPersistedHealthReport()
+    {
+        WriteStreamerLog(ConsoleLog.SessionStartMarker("s1"), "  headset     Quest 3");
+        var collector = NewCollector(new SessionLogCollectorOptions { Redact = false });
+        collector.BeginSession("s1");
+
+        var liveFindings = new[]
+        {
+            new SessionHealthFinding(
+                "ENC_OVER_BUDGET",
+                HealthSeverity.Warning,
+                HealthCategory.HostGpu,
+                "Encoder slow",
+                "Encode took 9.5 ms",
+                "Lower focus resolution")
+        };
+
+        var snapshot = collector.CaptureSnapshot(liveHealthFindings: liveFindings);
+
+        Assert.NotNull(snapshot);
+        Assert.NotNull(snapshot!.Health);
+        Assert.Contains(snapshot.Health!.Findings, f => f.Code == "ENC_OVER_BUDGET");
+    }
 }

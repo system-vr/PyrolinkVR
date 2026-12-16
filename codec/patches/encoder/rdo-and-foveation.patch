@@ -288,9 +288,9 @@ index fcaeb32..6308f6d 100644
 +	// Upstream's 96 dpi @ 1 m monitor model (32.6 cpd) discounted level-0 detail up to 10x-75x.
 +	// Apply the VR headset model for real VR view heights (>= 480 px); tiny test crops keep 32.64 cpd.
 +	static const float cpd_override = [] { const char *v = getenv("PYROWAVE_CPD_NYQUIST"); return v ? float(atof(v)) : 0.0f; }();
-+	const float panel_scale = std::max(1.0f, float(height) / 2208.0f);
++	// Foveated focus views keep constant PPD regardless of crop height: cap at 8 cpd (no panel_scale penalty).
 +	const float cpd_nyquist = cpd_override > 0.0f ? cpd_override
-+	                        : (height >= 480 ? 0.5f * float(height) / 99.0f * panel_scale
++	                        : (height >= 480 ? std::min(8.0f, 0.5f * float(height) / 99.0f)
 +	                                         : 0.34f * 1.0f * 96.0f);
  
  	float cpd = std::sqrt(horiz_midpoint * horiz_midpoint + vert_midpoint * vert_midpoint) *

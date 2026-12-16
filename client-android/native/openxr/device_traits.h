@@ -31,6 +31,8 @@ struct DeviceTraits {
     std::vector<std::string> interaction_profiles;
 };
 
+bool IsSteamFrameModelString(const std::string& model);
+
 DeviceTraits DetectDeviceTraits(
     const std::string& manufacturer,
     const std::string& model,

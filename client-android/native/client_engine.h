@@ -543,6 +543,7 @@ private:
     double smoothed_rtt_ms_ = 45.0;
     double last_wake_ms_ = 0.0;
     double prev_wake_ms_ = 0.0;
+    double last_wait_period_ms_ = 0.0;
     int64_t last_wake_ns_ = 0;
     std::atomic<double> display_deadline_ms_{0.0};
     std::atomic<double> decode_cost_ema_ms_{3.5};

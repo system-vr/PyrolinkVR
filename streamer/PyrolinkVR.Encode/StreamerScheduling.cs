@@ -969,7 +969,7 @@ public static class StreamerScheduling
             var totalFrac = (dec + draw) / framePeriodMs;
             var ratio = (double.IsFinite(waitPeriodRatio) && waitPeriodRatio > 0.0) ? waitPeriodRatio : 1.0;
 
-            var isOverloadedNow = (totalFrac > 0.58) || (dec > framePeriodMs * 0.42) || (ratio > 1.15);
+            var isOverloadedNow = (totalFrac > 0.75) || (dec > framePeriodMs * 0.42) || (ratio > 1.15);
             var isCleanNow = (totalFrac <= 0.42) && (dec <= framePeriodMs * 0.32) && (ratio <= 1.05);
             var isHealthyForBudget = (totalFrac <= 0.72) && (ratio <= 1.05);
 
@@ -1000,7 +1000,7 @@ public static class StreamerScheduling
             {
                 _cleanStartSec = 0.0;
                 if (_overloadStartSec <= 0.0) _overloadStartSec = nowSec;
-                if (nowSec - _overloadStartSec >= 1.5)
+                if (nowSec - _overloadStartSec >= 2.5)
                 {
                     _overloadStartSec = 0.0;
                     if (focusCurrently444 && !Overloaded)
@@ -1077,7 +1077,7 @@ public static class StreamerScheduling
                 var hasActiveStepDown = PeriphEscalationActive ||
                                         (_focusMultiplierCap > 0.0 && _focusMultiplierCap < requestedFocusMultiplier - 1e-3) ||
                                         Overloaded;
-                var isFocusRestoreCleanNow = (totalFrac < 0.50) && (ratio <= 1.05);
+                var isFocusRestoreCleanNow = (totalFrac <= 0.62) && (ratio <= 1.08);
                 var cleanEnough = canRestoreFocus ? isFocusRestoreCleanNow : isCleanNow;
                 var requiredCleanHoldSec = canRestoreFocus ? FocusRestoreCleanHoldSec : 8.0;
                 if (hasActiveStepDown && cleanEnough)

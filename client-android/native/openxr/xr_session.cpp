@@ -656,6 +656,9 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     const bool has_sync2_ext = has_dev_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     const bool has_subgroup_ext = has_dev_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     const bool dev_has_fdm_ext = has_dev_ext(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+#if defined(__linux__) && !defined(__ANDROID__)
+    const bool has_global_priority_ext = has_dev_ext(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+#endif
 
     // Query supported features using a spec-compliant pNext chain for Vulkan 1.1 vs 1.2/1.3.
     VkPhysicalDeviceFeatures2 supported_features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -846,6 +849,19 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     vk_queue_info_.queueCount = 1;
     vk_queue_info_.pQueuePriorities = &vk_queue_priority_;
 
+    bool requested_high_priority = false;
+#if defined(__linux__) && !defined(__ANDROID__)
+    VkDeviceQueueGlobalPriorityCreateInfoKHR global_prio_info{
+        VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+    if (has_global_priority_ext) {
+        global_prio_info.pNext = vk_queue_info_.pNext;
+        global_prio_info.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+        vk_queue_info_.pNext = &global_prio_info;
+        add_dev_ext(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+        requested_high_priority = true;
+    }
+#endif
+
     vk_device_info_ = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     vk_device_info_.pNext = &vk_features2_;
     vk_device_info_.queueCreateInfoCount = 1;
@@ -868,6 +884,26 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     vdci.vulkanPhysicalDevice = physical_;
     vdci.vulkanCreateInfo = &vk_device_info_;
     r = create_vk_device_(instance_, &vdci, &device_, &vr);
+#if defined(__linux__) && !defined(__ANDROID__)
+    if ((r != XR_SUCCESS || vr != VK_SUCCESS) && requested_high_priority) {
+        CLOG("xr: VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR refused (xr=%s vk=%d); retrying with default priority",
+             XrResultString(r), static_cast<int>(vr));
+        vk_queue_info_.pNext = global_prio_info.pNext;
+        if (!vk_device_extensions_.empty() &&
+            strcmp(vk_device_extensions_.back(), VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) {
+            vk_device_extensions_.pop_back();
+        }
+        vk_device_info_.enabledExtensionCount = (uint32_t)vk_device_extensions_.size();
+        vk_device_info_.ppEnabledExtensionNames = vk_device_extensions_.empty() ? nullptr : vk_device_extensions_.data();
+        device_ = VK_NULL_HANDLE;
+        vr = VK_SUCCESS;
+        r = create_vk_device_(instance_, &vdci, &device_, &vr);
+    } else if (r == XR_SUCCESS && vr == VK_SUCCESS && requested_high_priority) {
+        CLOG("xr: Vulkan device created with VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR");
+    }
+    vk_queue_info_.pNext = global_prio_info.pNext;
+#endif
+    (void)requested_high_priority;
     if (r != XR_SUCCESS || vr != VK_SUCCESS) {
         error = "CreateVulkanDeviceKHR failed: xr=" + std::string(XrResultString(r)) + " vk=" + std::to_string((int)vr);
         CLOG("%s", error.c_str()); return false;

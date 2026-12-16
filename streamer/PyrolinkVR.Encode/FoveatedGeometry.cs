@@ -265,16 +265,13 @@ public static class FoveatedGeometry
         long focusPx = (long)Math.Max(1, focusW) * Math.Max(1, focusH);
 
         // 1. Peripheral shimmer-free comfort floor (capped at 42% of per-eye budget):
-        int periphFloorBytes = ((int)Math.Clamp(
-            Math.Ceiling((periphPx * periphNominalBpp) / 8.0),
-            MinViewCapBytes,
-            perEyeBudgetBytes * 0.42)) & ~3;
-        if (periphFloorBytes < MinViewCapBytes) periphFloorBytes = MinViewCapBytes;
+        int periphFloorBytes = ComputePeriphFloorBytes(perEyeBudgetBytes, periphPx, periphNominalBpp);
 
-        // 2. Focus pre-surplus priority target (capped at maxFocusShare = 78% to protect periphery):
+        // 2. Pixel-aware Focus ceiling (shared with the ABR-trim path in ComputeFoveatedCapsFocusFirst).
         double effMaxShare = Math.Clamp(maxFocusShare, 0.50, 0.78);
         long focusTargetBytes = (long)Math.Ceiling((focusPx * focusHighAcuityBpp) / 8.0);
-        int maxFocusBytes = Math.Max(MinViewCapBytes, ((int)Math.Floor(perEyeBudgetBytes * effMaxShare)) & ~3);
+        int maxFocusBytes = ComputeMaxFocusBytes(
+            perEyeBudgetBytes, periphFloorBytes, MinViewCapBytes, focusW, focusH, periphW, periphH, effMaxShare);
 
         int availableForFocus = Math.Min(maxFocusBytes, Math.Max(MinViewCapBytes, (perEyeBudgetBytes - periphFloorBytes) & ~3));
         int focusCapBytes;
@@ -303,6 +300,56 @@ public static class FoveatedGeometry
         }
 
         return (periphCapBytes, focusCapBytes);
+    }
+
+    private static int ComputePeriphFloorBytes(int perEyeBudgetBytes, long periphPx, double periphNominalBpp)
+    {
+        const int MinViewCapBytes = 4096;
+        int floorBytes = ((int)Math.Clamp(
+            Math.Ceiling((periphPx * periphNominalBpp) / 8.0),
+            MinViewCapBytes,
+            perEyeBudgetBytes * 0.42)) & ~3;
+        return Math.Max(MinViewCapBytes, floorBytes);
+    }
+
+    /// <summary>
+    /// Pixel-aware Focus byte ceiling. Focus may claim up to 92% of the per-eye budget when the
+    /// legacy share (default 78%) would leave it under 2.50 bpp, while the periphery keeps at least
+    /// 0.42 bpp (or its comfort floor). Shared by the steady-state and ABR-trim allocation paths.
+    /// </summary>
+    private static int ComputeMaxFocusBytes(
+        int perEyeBudgetBytes,
+        int periphFloorBytes,
+        int minFocusBytes,
+        int focusWidth,
+        int focusHeight,
+        int periphWidth,
+        int periphHeight,
+        double legacyShare = 0.78)
+    {
+        const double PeriphGenerousBpp = 0.42;
+        const double MaxFocusShareHardCeiling = 0.92;
+
+        long periphPixels = (long)Math.Max(1, periphWidth) * Math.Max(1, periphHeight);
+        long focusPixels = (long)Math.Max(1, focusWidth) * Math.Max(1, focusHeight);
+
+        int periphGenerousBytes = ((int)Math.Ceiling(periphPixels * PeriphGenerousBpp / 8.0)) & ~3;
+        int minPeriphShareBytes = Math.Max(
+            periphFloorBytes,
+            ((int)Math.Ceiling(perEyeBudgetBytes * (1.0 - MaxFocusShareHardCeiling))) & ~3);
+        int targetPeriphBytes = Math.Clamp(
+            periphGenerousBytes,
+            minPeriphShareBytes,
+            Math.Max(minPeriphShareBytes, perEyeBudgetBytes - minFocusBytes));
+
+        int legacyFocusBytes = Math.Max(minFocusBytes, ((int)Math.Floor(perEyeBudgetBytes * legacyShare)) & ~3);
+        double legacyFocusBpp = (legacyFocusBytes * 8.0) / focusPixels;
+
+        return legacyFocusBpp >= 2.50
+            ? legacyFocusBytes
+            : Math.Min(
+                ((int)Math.Floor(perEyeBudgetBytes * MaxFocusShareHardCeiling)) & ~3,
+                Math.Max(legacyFocusBytes, (perEyeBudgetBytes - targetPeriphBytes) & ~3));
     }
 
     /// <summary>
@@ -337,7 +384,10 @@ public static class FoveatedGeometry
             Math.Max(8192, configuredBudgetBytes / 2), periphW, periphH, focusW, focusH);
         var (priorityPeriph, priorityFocus) = ComputeFoveatedCapsFocusPriority(
             perEyeBudget, periphW, periphH, focusW, focusH);
-        var maxFocusBytes = Math.Max(4096, ((int)Math.Floor(perEyeBudget * 0.78)) & ~3);
+        long abrPeriphPx = (long)Math.Max(1, periphW) * Math.Max(1, periphH);
+        int abrPeriphFloor = ComputePeriphFloorBytes(perEyeBudget, abrPeriphPx, 0.29);
+        var maxFocusBytes = Math.Max(4096, ComputeMaxFocusBytes(
+            perEyeBudget, abrPeriphFloor, 4096, focusW, focusH, periphW, periphH));
         var maxFocusLeavingPeriphFloor = Math.Max(4096, (perEyeBudget - 4096) & ~3);
         var targetFocus = Math.Max(priorityFocus, Math.Min(nomFocusCap, maxFocusBytes));
         var focusCap = Math.Clamp(targetFocus, 4096, Math.Min(maxFocusBytes, maxFocusLeavingPeriphFloor)) & ~3;
@@ -352,11 +402,18 @@ public static class FoveatedGeometry
     public static (float Radius, float EdgeWeight) ComputeDynamicFocusRoi(
         double focusSectionX, double focusSectionY, bool liveGaze)
     {
+        if (!liveGaze)
+        {
+            // Without live eye tracking the user looks across the whole focus box;
+            // keep RDO weighting uniform so the outer half of wide focus tiles stays crisp.
+            return (1.0f, 1.0f);
+        }
+
         float meanSection = (float)(0.5 * (focusSectionX + focusSectionY));
         float sectionRatio = Math.Clamp(meanSection / 0.22f, 1.0f, 2.2f);
         float baseEdge = liveGaze ? 0.50f : 0.55f;
-        float radius = Math.Clamp(0.68f / MathF.Sqrt(sectionRatio), 0.35f, 0.68f);
-        float edgeWeight = Math.Clamp(baseEdge / sectionRatio, 0.22f, baseEdge);
+        float radius = Math.Clamp(0.68f / MathF.Sqrt(sectionRatio), 0.62f, 0.80f);
+        float edgeWeight = Math.Clamp(baseEdge / sectionRatio, 0.55f, 1.00f);
         return (radius, edgeWeight);
     }
 

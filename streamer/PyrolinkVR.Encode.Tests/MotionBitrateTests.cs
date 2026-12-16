@@ -420,10 +420,10 @@ public class MotionBitrateTests
         const long loFocusPx = 1280L * 1280L;
 
         // 1.4 s of overload (past 8.0 s startup grace) does not trigger yet.
-        Assert.False(gov.Step(nowSec: 10.0, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 2.5, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
-        Assert.False(gov.Step(nowSec: 11.4, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 2.5, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
-        // Crossing 1.5 s triggers overload and latches hiFocusPx.
-        Assert.True(gov.Step(nowSec: 11.6, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 2.5, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
+        Assert.False(gov.Step(nowSec: 10.0, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
+        Assert.False(gov.Step(nowSec: 11.4, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
+        // Crossing 2.5 s triggers overload and latches hiFocusPx.
+        Assert.True(gov.Step(nowSec: 12.6, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
         Assert.Equal(hiFocusPx, gov.Failed444FocusPixels);
 
         // Even after 10 s of clean headroom at the SAME hiFocusPx, governor stays latched (no 13s stutter loop).
@@ -512,7 +512,7 @@ public class MotionBitrateTests
         // Already on 4:2:0 with FocusMultiplier = 1.45 -> sustained overload (past startup grace) steps FocusMultiplier proportionally in 1 step.
         gov.Step(nowSec: 10.0, emaGpuDecodeMs: 8.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.5, framePeriodMs: 12.5,
             focusPixels: hugeFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.45, requestedFocusMultiplier: 1.45);
-        gov.Step(nowSec: 11.6, emaGpuDecodeMs: 8.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.5, framePeriodMs: 12.5,
+        gov.Step(nowSec: 12.6, emaGpuDecodeMs: 8.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.5, framePeriodMs: 12.5,
             focusPixels: hugeFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.45, requestedFocusMultiplier: 1.45);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.StepDownFocusMultiplier, gov.LastAction);
         Assert.True(gov.FocusMultiplierCap <= 1.05, $"Expected proportional jump <= 1.05x, got {gov.FocusMultiplierCap:0.00}x");
@@ -524,7 +524,7 @@ public class MotionBitrateTests
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.None, gov.LastAction);
 
         // Still overloaded at 0.60x floor after cooldown -> escalates peripheral scale.
-        gov.Step(nowSec: 14.7, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.4, framePeriodMs: 12.5,
+        gov.Step(nowSec: 15.7, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.4, framePeriodMs: 12.5,
             focusPixels: 1800L * 1800L, focusCurrently444: false, currentFocusMultiplier: 0.60, requestedFocusMultiplier: 1.45);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.EscalatePeripheral, gov.LastAction);
         Assert.True(gov.PeriphEscalationActive);
@@ -698,7 +698,7 @@ public class MotionBitrateTests
         // User drags to 2.00x and overloads -> jumps directly down near 1.00x-1.10x in 1 step.
         gov.Step(nowSec: 15.0, emaGpuDecodeMs: 9.6, emaGpuDrawMs: 5.3, waitPeriodRatio: 1.59, framePeriodMs: 12.5,
             focusPixels: overloadedPx, focusCurrently444: false, currentFocusMultiplier: 2.00, requestedFocusMultiplier: 2.00);
-        gov.Step(nowSec: 16.6, emaGpuDecodeMs: 9.6, emaGpuDrawMs: 5.3, waitPeriodRatio: 1.59, framePeriodMs: 12.5,
+        gov.Step(nowSec: 17.6, emaGpuDecodeMs: 9.6, emaGpuDrawMs: 5.3, waitPeriodRatio: 1.59, framePeriodMs: 12.5,
             focusPixels: overloadedPx, focusCurrently444: false, currentFocusMultiplier: 2.00, requestedFocusMultiplier: 2.00);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.StepDownFocusMultiplier, gov.LastAction);
         Assert.InRange(gov.FocusMultiplierCap, 0.95, 1.15);
@@ -732,7 +732,7 @@ public class MotionBitrateTests
         // Sustained real overload after grace steps FocusMultiplier down.
         gov.Step(nowSec: 14.0, emaGpuDecodeMs: 9.0, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.60, framePeriodMs: 13.9,
             focusPixels: focusPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
-        gov.Step(nowSec: 15.6, emaGpuDecodeMs: 9.0, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.60, framePeriodMs: 13.9,
+        gov.Step(nowSec: 16.6, emaGpuDecodeMs: 9.0, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.60, framePeriodMs: 13.9,
             focusPixels: focusPx, focusCurrently444: false, currentFocusMultiplier: 1.00, requestedFocusMultiplier: 1.00);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.StepDownFocusMultiplier, gov.LastAction);
         var steppedCap = gov.FocusMultiplierCap;
@@ -794,9 +794,9 @@ public class MotionBitrateTests
         var (rSmall, eSmall) = FoveatedGeometry.ComputeDynamicFocusRoi(0.20, 0.20, liveGaze: true);
         var (rWide, eWide) = FoveatedGeometry.ComputeDynamicFocusRoi(0.40, 0.40, liveGaze: true);
         Assert.Equal(0.68f, rSmall, 2);
-        Assert.Equal(0.50f, eSmall, 2);
-        Assert.InRange(rWide, 0.45f, 0.55f);
-        Assert.InRange(eWide, 0.24f, 0.30f);
+        Assert.Equal(0.55f, eSmall, 2);
+        Assert.InRange(rWide, 0.62f, 0.80f);
+        Assert.InRange(eWide, 0.55f, 1.00f);
     }
 
     [Fact]
@@ -814,5 +814,34 @@ public class MotionBitrateTests
             currentScale: 0.15, desiredScale: 0.15, userMaxScale: 0.15, dtSec: 0.1,
             ref hold, ref cooldown);
         Assert.Equal(0.15, updated, 2);
+    }
+
+    [Fact]
+    public void ComputeDynamicFocusRoi_ReturnsUniformWhenNoLiveGaze()
+    {
+        var (r, e) = FoveatedGeometry.ComputeDynamicFocusRoi(0.55, 0.75, liveGaze: false);
+        Assert.Equal(1.0f, r, 3);
+        Assert.Equal(1.0f, e, 3);
+    }
+
+    [Fact]
+    public void ComputeFoveatedCapsFocusFirst_AbrBranchGrantsUpTo92PercentForLargeFocus()
+    {
+        // Play For Dream MR-like large focus (1990x2688) + small periphery (666x720)
+        // under an ABR dip (frameBudgetBytes < configuredBudgetBytes): Focus must NOT
+        // be capped at the old 0.78 ceiling when legacy focus bpp is below 2.50.
+        int configuredBudgetBytes = 750_000;
+        int abrBudgetBytes = 500_000;
+        int perEyeBudget = abrBudgetBytes / 2;
+        var (periphBytes, focusBytes) = FoveatedGeometry.ComputeFoveatedCapsFocusFirst(
+            frameBudgetBytes: abrBudgetBytes,
+            configuredBudgetBytes: configuredBudgetBytes,
+            periphW: 666, periphH: 720,
+            focusW: 1990, focusH: 2688);
+
+        double focusShare = (double)focusBytes / perEyeBudget;
+        Assert.True(focusShare > 0.78, $"Expected focus share > 0.78 under ABR, got {focusShare:F3}");
+        Assert.True(focusShare <= 0.921, $"Expected focus share <= 0.92 hard ceiling, got {focusShare:F3}");
+        Assert.InRange(periphBytes + focusBytes, perEyeBudget - 8, perEyeBudget);
     }
 }

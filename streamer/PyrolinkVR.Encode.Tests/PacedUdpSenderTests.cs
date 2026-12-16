@@ -136,8 +136,8 @@ public class PacedUdpSenderTests
     {
         // PFDM MR 450 Mbps @ 80 Hz with 10% FEC headroom: 632,812 B/frame across 1036x960 + 1728x1600.
         var (periphCap, focusCap) = FoveatedGeometry.ComputeFoveatedCaps(632_812, 1036, 960, 1728, 1600);
-        Assert.InRange(periphCap, 65_000, 80_000);
-        Assert.InRange(focusCap, 235_000, 260_000);
+        Assert.InRange(periphCap, 45_000, 80_000);
+        Assert.InRange(focusCap, 235_000, 275_000);
         Assert.True(2L * (periphCap + focusCap) <= 632_812);
     }
 

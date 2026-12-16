@@ -175,7 +175,10 @@ public sealed class HostSessionService : IDisposable
         if (collector.ActiveSessionId is null) return null;
 
         var (text, note) = CaptureClientLog(SnapshotClientLogTimeout);
-        var bundle = collector.CaptureSnapshot(clientLogText: text, clientLogNote: note);
+        var bundle = collector.CaptureSnapshot(
+            clientLogText: text,
+            clientLogNote: note,
+            liveHealthFindings: _health.GetSessionHistoryFindings());
         if (bundle is not null)
             EmitLog($"  logs        snapshot {bundle.Directory}");
         return bundle;
@@ -271,7 +274,7 @@ public sealed class HostSessionService : IDisposable
             // BringUpStreamer has not been disposed, so BYE has not gone out and the client
             // is still reading the control channel.
             var (text, note) = CaptureClientLog(FinalClientLogTimeout);
-            var bundle = collector.EndSession(clientLogText: text, clientLogNote: note);
+            var bundle = collector.EndSession(clientLogText: text, clientLogNote: note, liveHealthFindings: _health.GetSessionHistoryFindings());
             if (bundle is not null)
                 EmitLog($"  logs        session bundle {bundle.Directory}");
         }
@@ -426,6 +429,16 @@ public sealed class HostSessionService : IDisposable
             EmitLog($"  log level   {level}");
         }
     }
+
+    private readonly LiveSessionHealthMonitor _health = new();
+
+    public SessionHealthReport CurrentHealth => _health.Current;
+    public event Action<SessionHealthReport>? HealthChanged
+    {
+        add => _health.HealthChanged += value;
+        remove => _health.HealthChanged -= value;
+    }
+    public void DismissHealthFinding(string code) => _health.DismissFinding(code);
 
     public event Action<HostSessionStatus>? StatusChanged;
     public event Action<HostTelemetrySnapshot>? TelemetryUpdated;
@@ -801,7 +814,11 @@ public sealed class HostSessionService : IDisposable
                     if (!string.IsNullOrWhiteSpace(regResult.Note))
                         EmitLog($"  {regResult.Note}");
 
+                    _health.ResetForNewSession();
                     var oxrLayers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
+                    var conflicts = oxrLayers.Where(l => l.IsKnownConflict).Select(l => Path.GetFileName(l.ManifestPath)).ToArray();
+                    if (conflicts.Length > 0)
+                        _health.ReportConflictingOpenXrLayers(conflicts);
                     if (oxrLayers.Count > 0)
                     {
                         EmitLog($"  openxr      {oxrLayers.Count} enabled implicit API layer(s):");
@@ -1445,8 +1462,8 @@ public sealed class HostSessionService : IDisposable
                     var captureStalled = (noFrame - lastNoFrame) > 0 && frames == lastFrames;
                     EmitLog(string.Create(
                         System.Globalization.CultureInfo.InvariantCulture,
-                        $"  watchdog    headset silent for {silenceSeconds:0.1} s " +
-                        $"(lastVrFrameAge={lastVrFrameAgeSec:0.1} s, maxFrameGapMs={maxFrameGapMs:0.0}, " +
+                        $"  watchdog    headset silent for {silenceSeconds:F1} s " +
+                        $"(lastVrFrameAge={lastVrFrameAgeSec:F1} s, maxFrameGapMs={maxFrameGapMs:F1}, " +
                         $"framesSent={frames}, captureStalled={captureStalled}); " +
                         $"returning to standby (SteamVR stays running)."));
                     break;
@@ -1577,6 +1594,18 @@ public sealed class HostSessionService : IDisposable
                     batSnap?.HeadsetPercent ?? (byte)255,
                     batSnap?.HeadsetCharging ?? false,
                     streamer.LatestFocusStatus));
+
+                var framePeriodMs = fps > 10.0 ? 1000.0 / fps : 11.1;
+                _health.OnTelemetryTick(new LiveHealthSample(
+                    FramePeriodMs: framePeriodMs,
+                    ConfiguredMbps: streamer.ConfiguredBitrateMbps,
+                    ActiveAbrMbps: streamer.ActiveBitrateMbps,
+                    GameMs: gMs,
+                    EncodeMs: encMs,
+                    RejectedFragmentsDelta: rejected,
+                    FecGroupSize: fbDiag.FecGroupSize,
+                    IsIdle: idle,
+                    SceneChanged: false));
 
                 lastReport = now;
                 lastFrames = frames;

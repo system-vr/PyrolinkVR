@@ -1105,7 +1105,22 @@ static void test_gaze_sanitization_and_steam_frame_traits() {
     CHECK(sf_cv.prefer_valve_frame_controller);
     CHECK(sf_cv.swapchain_floor_w == 2160 && sf_cv.swapchain_floor_h == 2160);
 
-    // 9. Capacitive touch bits are distinct from click bits.
+    // 9. IsSteamFrameModelString handles Valve/Deckard and shipping SM8650 4slam 2et device-tree strings.
+    CHECK(IsSteamFrameModelString("Valve Deckard"));
+    CHECK(IsSteamFrameModelString("Steam Frame"));
+    CHECK(IsSteamFrameModelString("SM8650 MP rev1 4slam 2et"));
+    CHECK(IsSteamFrameModelString(std::string("SM8650 MP rev1 4slam 2et\0ignored", 32)));
+    CHECK(!IsSteamFrameModelString("SM8650 QRD"));
+    CHECK(!IsSteamFrameModelString("Meta Quest 3"));
+    CHECK(!IsSteamFrameModelString(""));
+
+    const DeviceTraits sf_dt = DetectDeviceTraits("", "SM8650 MP rev1 4slam 2et", "", "", "", "");
+    CHECK(sf_dt.controller_family == "SteamFrame");
+    CHECK(!sf_dt.allow_focus_layer);
+    CHECK(sf_dt.prefer_ext_eye_gaze);
+    CHECK(sf_dt.prefer_valve_frame_controller);
+
+    // 10. Capacitive touch bits are distinct from click bits.
     CHECK((kPrimaryTouch & kPrimaryClick) == 0);
     CHECK((kSecondaryTouch & kSecondaryClick) == 0);
     CHECK(kPrimaryTouch != kSecondaryTouch);

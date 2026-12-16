@@ -29,8 +29,26 @@ internal sealed record GameChoice(int AppId, string Label)
 /// <summary>One row in the session bundle list on the Logs tab.</summary>
 internal sealed record BundleRow(SessionLogBundle Bundle, string KindGlyph, string DisplayName, string SizeText)
 {
+    public Avalonia.Media.IBrush HealthDotBrush => Bundle.Health?.Overall switch
+    {
+        HealthSeverity.Critical => Avalonia.Media.SolidColorBrush.Parse("#EF4444"),
+        HealthSeverity.Warning => Avalonia.Media.SolidColorBrush.Parse("#F59E0B"),
+        HealthSeverity.Info => Avalonia.Media.SolidColorBrush.Parse("#38BDF8"),
+        HealthSeverity.Ok => Avalonia.Media.SolidColorBrush.Parse("#22C55E"),
+        _ => Avalonia.Media.SolidColorBrush.Parse("#64748B"),
+    };
+
+    public string HealthDigest => Bundle.Health is null
+        ? string.Empty
+        : (Bundle.Health.Summary?.ToCompactDigest(Bundle.Health.Overall, Bundle.Health.Findings.Count)
+           ?? (Bundle.Health.Findings.Count == 0 ? "Smooth" : $"{Bundle.Health.Findings.Count} issue(s)"));
+
+    public string HealthTooltip => Bundle.Health?.ToManifestSummary() ?? "No health data";
+
     public override string ToString() => DisplayName;
 }
+
+internal sealed record BundleFindingLineVm(string Text, Avalonia.Media.IBrush Foreground);
 
 public sealed partial class MainWindow : Window
 {
@@ -83,6 +101,7 @@ public sealed partial class MainWindow : Window
         _ownsSession = ownsSession;
         _initializing = true;
         InitializeComponent();
+        _session.HealthChanged += report => Avalonia.Threading.Dispatcher.UIThread.Post(() => ApplyHealthReport(report));
         if (VoidHandColorCombo is not null)
         {
             VoidHandColorCombo.ItemsSource = VoidHandColorItems;
@@ -475,6 +494,84 @@ public sealed partial class MainWindow : Window
         new(VoidHandColor.MediumSkin,    "Medium Skin",    Avalonia.Media.SolidColorBrush.Parse("#B07B5B")),
         new(VoidHandColor.DeepSkin,      "Deep Skin",      Avalonia.Media.SolidColorBrush.Parse("#6B422E")),
     };
+
+    private sealed record HealthFindingRowVm(
+        string Code,
+        string Title,
+        string Detail,
+        string? Recommendation,
+        bool HasRecommendation,
+        string? ActionId,
+        string? ActionLabel,
+        bool HasAction,
+        Avalonia.Media.IBrush AccentBrush);
+
+    private void OnHealthPillClick(object? sender, RoutedEventArgs e)
+    {
+        if (HealthDrawer is not null)
+            HealthDrawer.IsVisible = !HealthDrawer.IsVisible;
+    }
+
+    private void OnHealthDismissClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string code })
+            _session.DismissHealthFinding(code);
+    }
+
+    private void OnHealthActionClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string actionId }) return;
+        if (actionId == "lower_bitrate_15pct" && MbpsSlider is not null)
+        {
+            MbpsSlider.Value = Math.Max(MbpsSlider.Minimum, Math.Round(MbpsSlider.Value * 0.85));
+        }
+        else if (actionId == "open_logs_tab")
+        {
+            if (HealthDrawer is not null) HealthDrawer.IsVisible = false;
+            SelectTab("logs");
+        }
+    }
+
+    private void ApplyHealthReport(SessionHealthReport report)
+    {
+        if (HealthPillDot is not null)
+        {
+            HealthPillDot.Fill = report.Overall switch
+            {
+                HealthSeverity.Critical => Avalonia.Media.SolidColorBrush.Parse("#EF4444"),
+                HealthSeverity.Warning => Avalonia.Media.SolidColorBrush.Parse("#F59E0B"),
+                HealthSeverity.Info => Avalonia.Media.SolidColorBrush.Parse("#38BDF8"),
+                _ => Avalonia.Media.SolidColorBrush.Parse("#22C55E"),
+            };
+        }
+        if (HealthPillText is not null)
+        {
+            HealthPillText.Text = report.Findings.Count == 0
+                ? "Health: OK"
+                : $"Health: {report.Findings.Count} {report.Overall}";
+        }
+        if (HealthDrawerEmptyText is not null)
+            HealthDrawerEmptyText.IsVisible = report.Findings.Count == 0;
+        if (HealthFindingsList is not null)
+        {
+            HealthFindingsList.ItemsSource = report.Findings.Select(f => new HealthFindingRowVm(
+                f.Code,
+                f.Title,
+                f.Detail,
+                f.Recommendation,
+                !string.IsNullOrWhiteSpace(f.Recommendation),
+                f.ActionId,
+                f.ActionLabel,
+                !string.IsNullOrWhiteSpace(f.ActionId) && !string.IsNullOrWhiteSpace(f.ActionLabel),
+                f.Severity switch
+                {
+                    HealthSeverity.Critical => Avalonia.Media.SolidColorBrush.Parse("#EF4444"),
+                    HealthSeverity.Warning => Avalonia.Media.SolidColorBrush.Parse("#F59E0B"),
+                    HealthSeverity.Info => Avalonia.Media.SolidColorBrush.Parse("#38BDF8"),
+                    _ => Avalonia.Media.SolidColorBrush.Parse("#22C55E"),
+                })).ToArray();
+        }
+    }
 
     private void OnVoidHandColorChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -1172,6 +1269,7 @@ public sealed partial class MainWindow : Window
             SessionBundleList.SelectedItem = rows[0];
 
         UpdateBundleButtons();
+        UpdateSelectedBundleHealth(SelectedBundle);
     }
 
     private static string DirectorySizeText(string directory)
@@ -1200,8 +1298,92 @@ public sealed partial class MainWindow : Window
         SnapshotLogsButton.IsEnabled = _session.IsRunning;
     }
 
-    private void OnSessionBundleSelectionChanged(object? sender, SelectionChangedEventArgs e) =>
+    private void OnSessionBundleSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
         UpdateBundleButtons();
+        UpdateSelectedBundleHealth(SelectedBundle);
+    }
+
+    private static Avalonia.Media.IBrush GetHealthBrush(HealthSeverity severity) => severity switch
+    {
+        HealthSeverity.Critical => Avalonia.Media.SolidColorBrush.Parse("#EF4444"),
+        HealthSeverity.Warning => Avalonia.Media.SolidColorBrush.Parse("#F59E0B"),
+        HealthSeverity.Info => Avalonia.Media.SolidColorBrush.Parse("#38BDF8"),
+        _ => Avalonia.Media.SolidColorBrush.Parse("#22C55E"),
+    };
+
+    private void UpdateSelectedBundleHealth(SessionLogBundle? bundle)
+    {
+        if (SelectedBundleHealthCard is null) return;
+        if (bundle is null)
+        {
+            SelectedBundleHealthCard.IsVisible = false;
+            return;
+        }
+
+        if (bundle.Health is not null)
+        {
+            RenderSelectedBundleHealth(bundle, bundle.Health);
+            return;
+        }
+
+        // Legacy bundle written before persisted session.json health summaries: analyze on demand.
+        SelectedBundleHealthCard.IsVisible = true;
+        SelectedBundleHealthDot.Fill = Avalonia.Media.SolidColorBrush.Parse("#64748B");
+        SelectedBundleHealthHeader.Text = Path.GetFileName(bundle.Directory);
+        SelectedBundleHealthStatus.Text = "Analyzing...";
+        SelectedBundleHealthStatus.Foreground = Avalonia.Media.SolidColorBrush.Parse("#94A3B8");
+        SelectedBundleMetricsLine.IsVisible = false;
+        SelectedBundleFindingsList.ItemsSource = Array.Empty<BundleFindingLineVm>();
+
+        var dir = bundle.Directory;
+        var target = bundle;
+        _ = Task.Run(() => SessionBundleHealthAnalyzer.AnalyzeDirectory(dir)).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully) return;
+            var analyzed = t.Result;
+            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            {
+                if (string.Equals(SelectedBundle?.Directory, dir, StringComparison.OrdinalIgnoreCase))
+                    RenderSelectedBundleHealth(target, analyzed);
+            });
+        }, TaskScheduler.Default);
+    }
+
+    private void RenderSelectedBundleHealth(SessionLogBundle bundle, SessionHealthReport report)
+    {
+        SelectedBundleHealthCard.IsVisible = true;
+        var overallBrush = GetHealthBrush(report.Overall);
+        SelectedBundleHealthDot.Fill = overallBrush;
+
+        var headset = !string.IsNullOrWhiteSpace(report.Summary?.HeadsetName)
+            ? report.Summary.HeadsetName
+            : Path.GetFileName(bundle.Directory);
+        SelectedBundleHealthHeader.Text = report.Summary is { RefreshHz: > 0 } summary
+            ? $"{headset} ({summary.RefreshHz} Hz)"
+            : headset;
+        SelectedBundleHealthStatus.Text = report.Findings.Count == 0
+            ? "Smooth"
+            : $"{report.Overall} ({report.Findings.Count})";
+        SelectedBundleHealthStatus.Foreground = overallBrush;
+
+        var metricsLine = report.Summary?.ToMetricsLine() ?? string.Empty;
+        SelectedBundleMetricsLine.Text = metricsLine;
+        SelectedBundleMetricsLine.IsVisible = !string.IsNullOrWhiteSpace(metricsLine);
+
+        SelectedBundleFindingsList.ItemsSource = report.Findings.Count == 0
+            ? new[]
+            {
+                new BundleFindingLineVm(
+                    "No issues detected in this session.",
+                    Avalonia.Media.SolidColorBrush.Parse("#22C55E"))
+            }
+            : report.Findings.Select(f => new BundleFindingLineVm(
+                string.IsNullOrWhiteSpace(f.Recommendation)
+                    ? $"[{f.Severity}] {f.Title}: {f.Detail}"
+                    : $"[{f.Severity}] {f.Title}: {f.Detail} — {f.Recommendation}",
+                GetHealthBrush(f.Severity))).ToArray();
+    }
 
     private async void OnCaptureSnapshotClick(object? sender, RoutedEventArgs e)
     {

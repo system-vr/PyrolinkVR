@@ -357,6 +357,7 @@ void ClientEngine::ResetStreamSessionState() {
     slack_rem_sum_ms_ = 0.0;
     slack_count_ = 0;
     prev_wake_ms_ = 0.0;
+    last_wait_period_ms_ = 0.0;
     pose_rtt_min_ms_ = 1e9;
     lead_min_ms_ = 1e9;
     lead_max_ms_ = -1e9;
@@ -3798,8 +3799,12 @@ void ClientEngine::SendSessionPingsAndFeedback() {
     const double nom_period_ms = 1000.0 / std::max(30.0, double(xr_.refresh_hz()));
     const bool in_unfocused_or_refocus_grace =
         !xr_.session_focused() || (NowNs() < refocus_wait_grace_until_ns_);
-    const float wait_ratio = (!in_unfocused_or_refocus_grace && xr_.wait_ms() > 0.0 && nom_period_ms > 0.0)
-        ? float(std::clamp(xr_.wait_ms() / nom_period_ms, 0.5, 3.0))
+    const double measured_period_ms =
+        (last_wait_period_ms_ > 0.0 && last_wait_period_ms_ < nom_period_ms * 4.0)
+            ? last_wait_period_ms_
+            : nom_period_ms;
+    const float wait_ratio = (!in_unfocused_or_refocus_grace && measured_period_ms > 0.0 && nom_period_ms > 0.0)
+        ? float(std::clamp(measured_period_ms / nom_period_ms, 0.5, 4.0))
         : 1.0f;
     feedback_.MaybeSend(fb_now, sock_, peer_, keys_, xr_.refresh_hz(),
                         (uint32_t)last_sent_pose_id_,
@@ -4979,6 +4984,7 @@ bool ClientEngine::StreamOnce() {
         // Pause timing while the OpenXR session is stopped/idle so resuming later starts cleanly.
         last_wake_ms_ = 0.0;
         prev_wake_ms_ = 0.0;
+    last_wait_period_ms_ = 0.0;
         last_wake_ns_ = 0;
         display_deadline_ms_.store(0.0, std::memory_order_relaxed);
         if (xr_.session_lost()) return false;
@@ -4990,6 +4996,7 @@ bool ClientEngine::StreamOnce() {
     const double wait_wake_ms = NowMs();
     if (prev_wake_ms_ > 0.0) {
         const double wp = wait_wake_ms - prev_wake_ms_;
+        if (wp > 0.0 && wp < 250.0) last_wait_period_ms_ = wp;
         if (wp < wait_period_min_ms_) wait_period_min_ms_ = wp;
         if (wp > wait_period_max_ms_) wait_period_max_ms_ = wp;
     }

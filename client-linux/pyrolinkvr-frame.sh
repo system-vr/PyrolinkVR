@@ -21,11 +21,27 @@ unset LD_LIBRARY_PATH
 unset MESA_GL_VERSION_OVERRIDE
 unset MESA_GLSL_VERSION_OVERRIDE
 
+# Prevent SteamOS from injecting a Vulkan FDM layer over PyrolinkVR's composited eye image
+export DISABLE_VULKAN_FDM_INJECTION_LAYER="${DISABLE_VULKAN_FDM_INJECTION_LAYER:-1}"
+
+# Disable implicit SteamOS layers that cap reported VRAM to 4 GiB or add shader-recording overhead
+PYRO_DISABLED_LAYERS="VK_LAYER_MESA_vram_report_limit,VK_LAYER_VALVE_steam_fossilize_32,VK_LAYER_VALVE_steam_fossilize_64"
+if [[ -n "${VK_LOADER_LAYERS_DISABLE:-}" ]]; then
+    export VK_LOADER_LAYERS_DISABLE="${VK_LOADER_LAYERS_DISABLE},${PYRO_DISABLED_LAYERS}"
+else
+    export VK_LOADER_LAYERS_DISABLE="${PYRO_DISABLED_LAYERS}"
+fi
+
 # Fallback OpenXR runtime manifest on Steam Frame if user config is absent
 if [[ -z "${XR_RUNTIME_JSON:-}" && ! -f "${HOME}/.config/openxr/1/active_runtime.json" ]]; then
-    if [[ -f "/opt/steamvr/steamxr_linuxarm64.json" ]]; then
-        export XR_RUNTIME_JSON="/opt/steamvr/steamxr_linuxarm64.json"
-    fi
+    for candidate in \
+        "/opt/steamvr/steamxr_linuxarm64.json" \
+        "${HOME}/.local/share/Steam/steamapps/common/SteamVR/steamxr_linuxarm64.json"; do
+        if [[ -f "${candidate}" ]]; then
+            export XR_RUNTIME_JSON="${candidate}"
+            break
+        fi
+    done
 fi
 
 # Rotate and capture stdout/stderr (Vulkan loader, Granite, SteamVR client, abort messages)
@@ -60,6 +76,8 @@ if [[ -n "${SteamAppId:-}" ]] && [[ -z "${PYROLINKVR_IN_SYSTEMD_RUN:-}" ]] && co
         --setenv="DISPLAY=${DISPLAY:-}" \
         --setenv="WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}" \
         --setenv="XR_RUNTIME_JSON=${XR_RUNTIME_JSON:-}" \
+        --setenv="DISABLE_VULKAN_FDM_INJECTION_LAYER=${DISABLE_VULKAN_FDM_INJECTION_LAYER}" \
+        --setenv="VK_LOADER_LAYERS_DISABLE=${VK_LOADER_LAYERS_DISABLE}" \
         "${BIN_PATH}" "$@" >> "${CONSOLE_LOG}" 2>&1
 fi
 

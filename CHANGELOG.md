@@ -4,6 +4,22 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.112
+
+Automated session health diagnostics & bundle health UI, wide-Focus sharpness and encoder CSF fixes, and Steam Frame Vulkan priority / SteamOS layer compatibility improvements.
+
+- **Automated Session Health Diagnostics & Bundle Health UI (`LiveSessionHealthMonitor.cs`, `SessionBundleHealthAnalyzer.cs`, `SessionHealthModels.cs`, `SessionLogCollector.cs`, `MainWindow.axaml`, `MainWindow.axaml.cs`):**
+  - Added live 1 Hz session health monitoring (`LiveSessionHealthMonitor`) with a top-bar **Health** status pill and expandable findings drawer, plus `SessionBundleHealthAnalyzer` to evaluate `streamer.log`, `pyrolinkvr-client.log.txt`, and `vrserver.txt` on session end and snapshot capture.
+  - Persisted `"health"` reports (overall severity, findings, and `SessionSummaryMetrics`) into `session.json` and `manifest.txt`, and added a side-by-side **Selected Bundle Health** summary card and compact digest column in the **Streamer Logs** tab (with on-demand analysis for legacy bundles).
+  - Fixed `ClientGpuGovernor` `waitPeriodRatio` scaling and `:F1`/`:F2` decimal formatting, and switched ABR cut counting to actual `abr <N> Mbps (` events.
+- **Wide Focus Sharpness, Encoder CSF & Foveated Budget Fixes (`rdo-and-foveation.patch`, `FoveatedGeometry.cs`, `StreamerScheduling.cs`, `BringUpStreamer.cs`, `client_engine.cpp`):**
+  - Fixed `cpd_nyquist` in `rdo-and-foveation.patch` by removing the quadratic `panel_scale` penalty above `2208 px` and capping default `cpd_nyquist` at `min(8.0, 0.5 * height / 99.0)` so high-resolution Focus views retain full high-frequency sharpness.
+  - Extracted `ComputeMaxFocusBytes` in `FoveatedGeometry` so both steady-state and ABR-trimmed `ComputeFoveatedCapsFocusFirst` grant large Focus views up to `92%` of the per-eye budget when `legacyFocusBpp < 2.50`, and returned uniform `(1.0, 1.0)` ROI in `ComputeDynamicFocusRoi` when `liveGaze` is false.
+- **Steam Frame Compatibility & Stability (`xr_session.cpp`, `device_traits.cpp`, `pyrolinkvr-frame.sh`):**
+  - Requested `VK_KHR_global_priority` (`VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR`) during Linux OpenXR Vulkan device creation with automatic fallback to default priority if refused.
+  - Updated `pyrolinkvr-frame.sh` to disable SteamOS's implicit `DISABLE_VULKAN_FDM_INJECTION_LAYER`, `VK_LAYER_MESA_vram_report_limit`, and `VK_LAYER_VALVE_steam_fossilize*` layers (and forward them through `systemd-run --user`), plus added `~/.local/share/Steam/steamapps/common/SteamVR/steamxr_linuxarm64.json` fallback discovery.
+  - Added `IsSteamFrameModelString()` and `/proc/device-tree/model` fallback in `device_traits.cpp` to detect shipping `"SM8650 ... 4slam 2et"` firmware as `SteamFrame`.
+
 ## 0.111
 
 Resting-hand phantom pinch fix for `XR_FB_hand_tracking_aim` headsets and live-tunable SteamVR Void Hand Color presets with visual swatch selector.

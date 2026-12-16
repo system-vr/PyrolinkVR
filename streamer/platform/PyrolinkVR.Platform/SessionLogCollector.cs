@@ -43,7 +43,8 @@ public sealed record SessionLogBundle(
     DateTime? EndedUtc,
     bool IsSnapshot,
     IReadOnlyList<string> Files,
-    IReadOnlyList<string> Notes)
+    IReadOnlyList<string> Notes,
+    SessionHealthReport? Health = null)
 {
     /// <summary>The sibling archive, when one was written.</summary>
     public string? ZipPath =>
@@ -175,7 +176,7 @@ public sealed class SessionLogCollector
     /// </param>
     /// <param name="clientLogNote">Why the client log is missing, when it is.</param>
     /// <returns>The bundle, or null when no session was active.</returns>
-    public SessionLogBundle? EndSession(string? clientLogText = null, string? clientLogNote = null)
+    public SessionLogBundle? EndSession(string? clientLogText = null, string? clientLogNote = null, IReadOnlyList<SessionHealthFinding>? liveHealthFindings = null)
     {
         string id;
         DateTime startedUtc, startedLocal;
@@ -190,7 +191,7 @@ public sealed class SessionLogCollector
 
         ConsoleLog.MarkSessionEnd(id);
         var endedUtc = DateTime.UtcNow;
-        var bundle = WriteBundle(id, id, startedUtc, startedLocal, endedUtc, isSnapshot: false, clientLogText, clientLogNote);
+        var bundle = WriteBundle(id, id, startedUtc, startedLocal, endedUtc, isSnapshot: false, clientLogText, clientLogNote, liveHealthFindings);
         CapturePreviousStreamerLog(id);
         return bundle;
     }
@@ -224,7 +225,7 @@ public sealed class SessionLogCollector
     /// wrong right now. The snapshot gets its own folder so the final bundle is still
     /// written when the session ends, and the two do not overwrite each other.
     /// </remarks>
-    public SessionLogBundle? CaptureSnapshot(string? clientLogText = null, string? clientLogNote = null)
+    public SessionLogBundle? CaptureSnapshot(string? clientLogText = null, string? clientLogNote = null, IReadOnlyList<SessionHealthFinding>? liveHealthFindings = null)
     {
         string id;
         DateTime startedUtc, startedLocal;
@@ -238,7 +239,7 @@ public sealed class SessionLogCollector
 
         var stamp = DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture);
         var snapshotId = $"{id}{SnapshotInfix}{stamp}";
-        return WriteBundle(snapshotId, id, startedUtc, startedLocal, DateTime.UtcNow, isSnapshot: true, clientLogText, clientLogNote);
+        return WriteBundle(snapshotId, id, startedUtc, startedLocal, DateTime.UtcNow, isSnapshot: true, clientLogText, clientLogNote, liveHealthFindings);
     }
 
     /// <summary>Every bundle on disk, newest first.</summary>
@@ -334,7 +335,8 @@ public sealed class SessionLogCollector
         DateTime endedUtc,
         bool isSnapshot,
         string? clientLogText,
-        string? clientLogNote)
+        string? clientLogNote,
+        IReadOnlyList<SessionHealthFinding>? liveHealthFindings = null)
     {
         var notes = new List<string>();
         var files = new List<string>();
@@ -399,13 +401,20 @@ public sealed class SessionLogCollector
             notes.Add(clientLogNote ?? $"{ClientLogFileName} not collected");
         }
 
-        var sessionJson = BuildSessionJson(bundleId, startedUtc, endedUtc, isSnapshot, files, notes);
+        // Analyze first so the verdict is persisted in BOTH session.json and manifest.txt.
+        int? durationSeconds = (int?)Math.Max(0, (endedUtc - startedUtc).TotalSeconds);
+        var health = SessionBundleHealthAnalyzer.AnalyzeDirectory(
+            dir,
+            liveHealthFindings,
+            durationSeconds: durationSeconds);
+
+        var sessionJson = BuildSessionJson(bundleId, startedUtc, endedUtc, isSnapshot, files, notes, health);
         files.Add(WriteText(dir, SessionJsonFileName, sessionJson, notes));
 
-        var manifest = BuildManifest(bundleId, startedUtc, endedUtc, isSnapshot, files, notes);
+        var manifest = BuildManifest(bundleId, startedUtc, endedUtc, isSnapshot, files, notes, health);
         files.Add(WriteText(dir, ManifestFileName, manifest, notes));
 
-        var bundle = new SessionLogBundle(dir, bundleId, startedUtc, endedUtc, isSnapshot, files, notes);
+        var bundle = new SessionLogBundle(dir, bundleId, startedUtc, endedUtc, isSnapshot, files, notes, health);
 
         if (_options.AutoZip) ZipBundle(bundle);
         Prune();
@@ -552,11 +561,13 @@ public sealed class SessionLogCollector
         DateTime endedUtc,
         bool isSnapshot,
         IReadOnlyList<string> files,
-        IReadOnlyList<string> notes)
+        IReadOnlyList<string> notes,
+        SessionHealthReport? health = null)
     {
         var oxrLayers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
         var payload = new SessionJson
         {
+            Health = health,
             SessionId = bundleId,
             StartedUtc = startedUtc.ToString("O", CultureInfo.InvariantCulture),
             EndedUtc = endedUtc.ToString("O", CultureInfo.InvariantCulture),
@@ -578,9 +589,18 @@ public sealed class SessionLogCollector
         DateTime endedUtc,
         bool isSnapshot,
         IReadOnlyList<string> files,
-        IReadOnlyList<string> notes)
+        IReadOnlyList<string> notes,
+        SessionHealthReport? health = null)
     {
         var sb = new StringBuilder();
+        if (health is not null)
+        {
+            sb.AppendLine(health.ToManifestSummary());
+            var metrics = health.Summary?.ToMetricsLine();
+            if (!string.IsNullOrWhiteSpace(metrics))
+                sb.AppendLine($"  {metrics}");
+            sb.AppendLine();
+        }
         sb.AppendLine($"PyrolinkVR session log bundle {bundleId}");
         sb.AppendLine($"  started   {startedUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}");
         sb.AppendLine($"  ended     {endedUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}");
@@ -626,7 +646,8 @@ public sealed class SessionLogCollector
                 ended,
                 json.IsSnapshot,
                 files,
-                json.Notes ?? []);
+                json.Notes ?? [],
+                json.Health);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -731,6 +752,9 @@ public sealed class SessionLogCollector
         [JsonPropertyName("openXrApiLayers")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<string>? OpenXrApiLayers { get; set; }
+        [JsonPropertyName("health")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public SessionHealthReport? Health { get; set; }
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new()

@@ -44,6 +44,8 @@ std::string ReadTrimmedFile(const char* path) {
 std::string DetectLinuxDeviceModel() {
     std::string model = ReadTrimmedFile("/sys/firmware/devicetree/base/model");
     if (!model.empty()) return model;
+    model = ReadTrimmedFile("/proc/device-tree/model");
+    if (!model.empty()) return model;
     return ReadTrimmedFile("/sys/devices/virtual/dmi/id/product_name");
 }
 
@@ -80,6 +82,25 @@ uint32_t ProbeSteamFrameDrmEyeWidth() {
 #endif
 
 } // namespace
+
+bool IsSteamFrameModelString(const std::string& model) {
+    // Strip any trailing NUL bytes from device-tree strings before matching.
+    const size_t nul = model.find('\0');
+    const std::string trimmed = nul == std::string::npos ? model : model.substr(0, nul);
+    if (ContainsCI(trimmed, "steam frame") ||
+        ContainsCI(trimmed, "steamframe") ||
+        ContainsCI(trimmed, "deckard")) {
+        return true;
+    }
+    // Shipping Steam Frame firmware can report Qualcomm board + camera topology
+    // (e.g. "SM8650 MP rev1 4slam 2et").
+    if (ContainsCI(trimmed, "sm8650") &&
+        ContainsCI(trimmed, "4slam") &&
+        ContainsCI(trimmed, "2et")) {
+        return true;
+    }
+    return false;
+}
 
 DeviceTraits DetectDeviceTraits(
     const std::string& manufacturer,
@@ -219,8 +240,7 @@ DeviceTraits DetectDeviceTraits(
     const bool is_steam_frame = ContainsCI(manufacturer, "Valve") ||
                                 ContainsCI(model, "Valve") ||
                                 ContainsCI(model, "Lepton") ||
-                                ContainsCI(model, "Steam Frame") ||
-                                ContainsCI(model, "SteamFrame") ||
+                                IsSteamFrameModelString(model) ||
                                 ContainsCI(device, "lepton") ||
                                 ContainsCI(device, "deckard") ||
                                 ContainsCI(runtime_name, "lepton") ||
