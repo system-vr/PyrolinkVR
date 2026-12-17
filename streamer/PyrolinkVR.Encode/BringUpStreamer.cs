@@ -436,6 +436,8 @@ public sealed class BringUpStreamer : IDisposable
 
     /// <summary>The frame rate currently being targeted, in Hz (the headset's, once known).</summary>
     public int TargetFps => _targetFps;
+
+    public bool IsHalfRateLocked => _halfRateController.IsHalfRateLocked;
     public int ConfiguredBitrateMbps => Volatile.Read(ref _configuredBitrateMbps);
     public ViewSplitSettings CurrentViewSplit
     {

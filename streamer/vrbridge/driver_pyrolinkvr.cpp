@@ -103,6 +103,19 @@ public:
             log("D3D11CreateDevice failed");
             return VRInitError_Init_HmdNotFound;
         }
+        {
+            IDXGIDevice* dxgi_dev = nullptr;
+            if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) &&
+                dxgi_dev != nullptr) {
+                const HRESULT prio_hr = dxgi_dev->SetGPUThreadPriority(7);
+                char buf[96];
+                std::snprintf(buf, sizeof(buf),
+                              "DirectMode: IDXGIDevice::SetGPUThreadPriority(7) -> hr=0x%08lx",
+                              static_cast<unsigned long>(prio_hr));
+                log(buf);
+                dxgi_dev->Release();
+            }
+        }
         if (!blitter_.init(device_)) return VRInitError_Init_HmdNotFound;
 
         {

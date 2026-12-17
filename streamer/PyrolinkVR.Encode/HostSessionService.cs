@@ -106,6 +106,7 @@ public sealed class HostSessionService : IDisposable
     private SessionLogCollector? _logCollector;
     private volatile StreamerLogLevel _logLevel = StreamerLogLevel.Info;
     private int _configuredMbps = 450;
+    private readonly HashSet<string> _loggedLimiterAlertCodes = new(StringComparer.Ordinal);
     private bool _hudOverlayEnabled;
     private bool _disposed;
 
@@ -815,6 +816,7 @@ public sealed class HostSessionService : IDisposable
                         EmitLog($"  {regResult.Note}");
 
                     _health.ResetForNewSession();
+                _loggedLimiterAlertCodes.Clear();
                     var oxrLayers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
                     var conflicts = oxrLayers.Where(l => l.IsKnownConflict).Select(l => Path.GetFileName(l.ManifestPath)).ToArray();
                     if (conflicts.Length > 0)
@@ -1605,7 +1607,21 @@ public sealed class HostSessionService : IDisposable
                     RejectedFragmentsDelta: rejected,
                     FecGroupSize: fbDiag.FecGroupSize,
                     IsIdle: idle,
-                    SceneChanged: false));
+                    SceneChanged: false,
+                    ActiveFps: fps,
+                    TargetFps: streamer.TargetFps,
+                    PosesPerSec: fwdCount / sinceReport,
+                    TotalFrames: frames,
+                    HalfRateActive: streamer.IsHalfRateLocked));
+
+                foreach (var f in _health.Current.Findings)
+                {
+                    if ((f.Code == "GPU_VR_CAPTURE_STALLED" || f.Code == "GPU_EXTERNAL_FRAME_LIMITER") &&
+                        _loggedLimiterAlertCodes.Add(f.Code))
+                    {
+                        EmitLog($"  health      [{f.Severity}] {f.Title}: {f.Recommendation}");
+                    }
+                }
 
                 lastReport = now;
                 lastFrames = frames;

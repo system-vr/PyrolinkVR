@@ -14,10 +14,31 @@ public sealed record LiveHealthSample(
     long RejectedFragmentsDelta,
     int FecGroupSize,
     bool IsIdle,
-    bool SceneChanged);
+    bool SceneChanged,
+    double ActiveFps = 0,
+    double TargetFps = 0,
+    double PosesPerSec = 0,
+    long TotalFrames = 0,
+    bool HalfRateActive = false);
 
 public sealed class LiveSessionHealthMonitor
 {
+    private const string GenericLimiterAdvice =
+        "Check for an external frame limiter (e.g. set Frame Limiter to \"None\" in Vibepollo/Apollo/Sunshine, disable RTSS/driver FPS caps, or pause concurrent desktop streaming while in VR).";
+
+    private static readonly (string ProcessName, string DisplayName, string Advice)[] KnownLimiterProcesses =
+    [
+        ("vibepollo", "Vibepollo",
+            "Disable Vibepollo's Frame Limiter (set it to \"None\"), raise the Moonlight client refresh rate above your VR headset's Hz, or pause the desktop stream while in VR."),
+        ("apollo", "Apollo",
+            "Disable Apollo's Frame Limiter (set it to \"None\"), raise the Moonlight client refresh rate above your VR headset's Hz, or pause the desktop stream while in VR."),
+        ("sunshine", "Sunshine / Vibepollo / Apollo",
+            "Disable the Frame Limiter (set it to \"None\") in Sunshine/Vibepollo/Apollo, raise the Moonlight client refresh rate above your VR headset's Hz, or pause the desktop stream while in VR."),
+        ("rtss", "RivaTuner (RTSS)",
+            "Disable the RTSS framerate limit (set to 0) or add your VR game to the RTSS exclusion list."),
+    ];
+
+    private readonly Func<IEnumerable<string>> _runningProcessNamesProvider;
     private readonly object _gate = new();
     private readonly Dictionary<string, SessionHealthFinding> _envFindings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SessionHealthFinding> _liveFindings = new(StringComparer.Ordinal);
@@ -31,9 +52,17 @@ public sealed class LiveSessionHealthMonitor
     private int _gpuCleanStreak;
     private int _lossBurstStreak;
     private int _lossCleanStreak;
+    private int _captureStallSeconds;
+    private int _externalLimiterSeconds;
+    private int _externalLimiterCleanSeconds;
 
     private string _lastSignature = string.Empty;
     private SessionHealthReport _current = SessionHealthReport.Empty();
+
+    public LiveSessionHealthMonitor(Func<IEnumerable<string>>? runningProcessNamesProvider = null)
+    {
+        _runningProcessNamesProvider = runningProcessNamesProvider ?? GetRunningProcessNamesSafe;
+    }
 
     public event Action<SessionHealthReport>? HealthChanged;
 
@@ -65,6 +94,8 @@ public sealed class LiveSessionHealthMonitor
             _abrThrottleStreak = _abrCleanStreak = 0;
             _gpuBottleneckStreak = _gpuCleanStreak = 0;
             _lossBurstStreak = _lossCleanStreak = 0;
+            _captureStallSeconds = 0;
+            _externalLimiterSeconds = _externalLimiterCleanSeconds = 0;
             RebuildAndNotifyLocked(now ?? DateTimeOffset.UtcNow);
         }
     }
@@ -144,18 +175,82 @@ public sealed class LiveSessionHealthMonitor
     {
         lock (_gate)
         {
+            var timestamp = now ?? DateTimeOffset.UtcNow;
+
             if (sample.SceneChanged)
                 _graceTicksRemaining = Math.Max(_graceTicksRemaining, 5);
+
+            // 1. True zero-FPS VR capture stall (poses flowing, 0 frames/s published).
+            bool isTrueCaptureStall = sample.IsIdle
+                && sample.ActiveFps < 1.0
+                && sample.TotalFrames > 0
+                && sample.PosesPerSec >= 50.0;
+            if (isTrueCaptureStall)
+            {
+                _captureStallSeconds++;
+                if (_captureStallSeconds >= 3)
+                {
+                    var (limiterName, advice) = DetectRunningLimiterProcess();
+                    string detail = limiterName is not null
+                        ? $"Headset poses are arriving ({sample.PosesPerSec:F0}/s) but 0 VR frames/s are being captured; {limiterName} is running."
+                        : $"Headset poses are arriving ({sample.PosesPerSec:F0}/s) but 0 VR frames/s are being captured.";
+                    var finding = new SessionHealthFinding(
+                        Code: "GPU_VR_CAPTURE_STALLED",
+                        Severity: HealthSeverity.Critical,
+                        Category: HealthCategory.HostGpu,
+                        Title: limiterName is not null ? $"VR Capture Stalled ({limiterName} Detected)" : "VR Capture Stalled (0 fps)",
+                        Detail: detail,
+                        Recommendation: advice ?? GenericLimiterAdvice);
+                    _liveFindings["GPU_VR_CAPTURE_STALLED"] = finding;
+                    _sessionHistory["GPU_VR_CAPTURE_STALLED"] = finding;
+                }
+            }
+            else
+            {
+                _captureStallSeconds = 0;
+                _liveFindings.Remove("GPU_VR_CAPTURE_STALLED");
+            }
+
+            // 2. External frame limiter (e.g. 30 Hz cap on an 80/90/120 Hz headset).
+            // Evaluated BEFORE `if (sample.IsIdle)` because <50% FPS sets IsIdle=true, and also catches
+            // caps well below half-rate (< 44% of target Hz) when Auto Half-Rate engages.
+            bool externalLimiter = sample.TargetFps >= 60.0
+                                   && sample.ActiveFps >= 1.0
+                                   && sample.EncodeMs < 4.0
+                                   && ((!sample.HalfRateActive && sample.ActiveFps < sample.TargetFps * 0.60)
+                                       || (sample.HalfRateActive && sample.ActiveFps < sample.TargetFps * 0.44));
+            UpdateHysteresis(
+                condition: externalLimiter,
+                triggerTicks: 5,
+                clearTicks: 5,
+                ref _externalLimiterSeconds,
+                ref _externalLimiterCleanSeconds,
+                code: "GPU_EXTERNAL_FRAME_LIMITER",
+                factory: () =>
+                {
+                    var (limiterName, advice) = DetectRunningLimiterProcess();
+                    return new SessionHealthFinding(
+                        Code: "GPU_EXTERNAL_FRAME_LIMITER",
+                        Severity: HealthSeverity.Warning,
+                        Category: HealthCategory.HostGpu,
+                        Title: limiterName is not null
+                            ? $"VR Framerate Capped (~{sample.ActiveFps:F0} fps vs {sample.TargetFps:F0} Hz, {limiterName})"
+                            : $"VR Framerate Capped (~{sample.ActiveFps:F0} fps vs {sample.TargetFps:F0} Hz)",
+                        Detail: $"VR is running at {sample.ActiveFps:F1} fps (target {sample.TargetFps:F0} Hz) with low encode time ({sample.EncodeMs:F1} ms), which indicates an external frame limiter.",
+                        Recommendation: advice ?? GenericLimiterAdvice);
+                });
 
             if (sample.IsIdle)
             {
                 _graceTicksRemaining = Math.Max(_graceTicksRemaining, 2);
+                RebuildAndNotifyLocked(timestamp);
                 return;
             }
 
             if (_graceTicksRemaining > 0)
             {
                 _graceTicksRemaining--;
+                RebuildAndNotifyLocked(timestamp);
                 return;
             }
 
@@ -214,8 +309,38 @@ public sealed class LiveSessionHealthMonitor
                         : "Link is holding 5:1 burst FEC protection due to ongoing Wi-Fi packet loss.",
                     Recommendation: "Check PC Ethernet link, router airtime congestion, or reduce bitrate."));
 
-            RebuildAndNotifyLocked(now ?? DateTimeOffset.UtcNow);
+            RebuildAndNotifyLocked(timestamp);
         }
+    }
+
+    private static IEnumerable<string> GetRunningProcessNamesSafe()
+    {
+        if (!OperatingSystem.IsWindows())
+            return Array.Empty<string>();
+        try
+        {
+            return System.Diagnostics.Process.GetProcesses().Select(p =>
+            {
+                try { return p.ProcessName; }
+                catch { return string.Empty; }
+                finally { p.Dispose(); }
+            }).Where(n => !string.IsNullOrEmpty(n)).ToArray();
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    private (string? DisplayName, string? Advice) DetectRunningLimiterProcess()
+    {
+        var running = new HashSet<string>(_runningProcessNamesProvider(), StringComparer.OrdinalIgnoreCase);
+        foreach (var (proc, display, advice) in KnownLimiterProcesses)
+        {
+            if (running.Contains(proc))
+                return (display, advice);
+        }
+        return (null, null);
     }
 
     private void UpdateHysteresis(

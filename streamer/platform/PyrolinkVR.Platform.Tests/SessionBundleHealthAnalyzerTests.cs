@@ -161,4 +161,27 @@ public class SessionBundleHealthAnalyzerTests
             try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void AnalyzeDirectory_DetectsAcquireSyncTimeoutsInVrServerLog()
+    {
+        var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "pyrolinkvr-acquiresync-test-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(dir);
+        try
+        {
+            System.IO.File.WriteAllLines(System.IO.Path.Combine(dir, SessionLogCollector.VrServerLogFileName), new[]
+            {
+                "DirectMode::Present: sync_texture AcquireSync failed hr=0x00000102 (timeouts=12)",
+            });
+
+            var report = SessionBundleHealthAnalyzer.AnalyzeDirectory(dir);
+
+            var finding = Assert.Single(report.Findings, f => f.Code == "GPU_VR_CAPTURE_STALLED");
+            Assert.Equal(HealthSeverity.Warning, finding.Severity);
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

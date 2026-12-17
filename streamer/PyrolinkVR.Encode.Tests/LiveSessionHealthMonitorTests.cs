@@ -60,4 +60,106 @@ public class LiveSessionHealthMonitorTests
         Assert.Single(mon.Current.Findings);
         Assert.Equal("ENV_MTU_DEGRADED", mon.Current.Findings[0].Code);
     }
+
+    [Fact]
+    public void CaptureStall_WhilePosesFlowing_RaisesCriticalWithDetectedLimiter()
+    {
+        var mon = new LiveSessionHealthMonitor(() => ["vibepollo"]);
+        mon.ResetForNewSession();
+
+        var stalled = HealthySample(isIdle: true) with { TotalFrames = 1200, PosesPerSec = 380.0 };
+        mon.OnTelemetryTick(stalled);
+        mon.OnTelemetryTick(stalled);
+        Assert.DoesNotContain(mon.Current.Findings, f => f.Code == "GPU_VR_CAPTURE_STALLED");
+
+        mon.OnTelemetryTick(stalled);
+        var finding = Assert.Single(mon.Current.Findings, f => f.Code == "GPU_VR_CAPTURE_STALLED");
+        Assert.Equal(HealthSeverity.Critical, finding.Severity);
+        Assert.Contains("Vibepollo", finding.Recommendation ?? string.Empty);
+
+        mon.OnTelemetryTick(HealthySample(isIdle: false) with { ActiveFps = 80.0, TargetFps = 80.0 });
+        Assert.DoesNotContain(mon.Current.Findings, f => f.Code == "GPU_VR_CAPTURE_STALLED");
+        Assert.Contains(mon.GetSessionHistoryFindings(), f => f.Code == "GPU_VR_CAPTURE_STALLED");
+    }
+
+    [Fact]
+    public void ExternalFrameLimiter_30FpsOn80HzWithLowEncode_RaisesWarning()
+    {
+        var mon = new LiveSessionHealthMonitor(() => ["RTSS"]);
+        mon.ResetForNewSession();
+
+        for (int i = 0; i < 5; i++)
+            mon.OnTelemetryTick(HealthySample());
+
+        // Half-rate SpaceWarp (40 fps on 80 Hz with HalfRateActive=true) must NOT trigger external limiter.
+        var halfRate = HealthySample() with { ActiveFps = 40.0, TargetFps = 80.0, EncodeMs = 1.2, HalfRateActive = true };
+        for (int i = 0; i < 6; i++)
+            mon.OnTelemetryTick(halfRate);
+        Assert.DoesNotContain(mon.Current.Findings, f => f.Code == "GPU_EXTERNAL_FRAME_LIMITER");
+
+        var capped = HealthySample() with { ActiveFps = 30.0, TargetFps = 80.0, EncodeMs = 1.2, HalfRateActive = false };
+        for (int i = 0; i < 5; i++)
+            mon.OnTelemetryTick(capped);
+
+        var finding = Assert.Single(mon.Current.Findings, f => f.Code == "GPU_EXTERNAL_FRAME_LIMITER");
+        Assert.Equal(HealthSeverity.Warning, finding.Severity);
+        Assert.Contains("RivaTuner (RTSS)", finding.Title);
+        Assert.Contains("RTSS", finding.Recommendation ?? string.Empty);
+    }
+
+    [Fact]
+    public void ExternalFrameLimiter_30FpsWithIsIdleTrueAndSunshineProcess_RaisesLimiterNotStall()
+    {
+        var mon = new LiveSessionHealthMonitor(() => ["sunshine"]);
+        mon.ResetForNewSession();
+
+        // At 30 fps on 80 Hz, HostSessionService sets IsIdle=true (noFrame=60 > frames=30).
+        // Must raise GPU_EXTERNAL_FRAME_LIMITER (not GPU_VR_CAPTURE_STALLED) and advise setting to "None".
+        var cappedIdle = HealthySample(isIdle: true) with
+        {
+            ActiveFps = 30.0,
+            TargetFps = 80.0,
+            EncodeMs = 1.2,
+            PosesPerSec = 380.0,
+            TotalFrames = 1200,
+            HalfRateActive = false,
+        };
+        for (int i = 0; i < 5; i++)
+            mon.OnTelemetryTick(cappedIdle);
+
+        Assert.DoesNotContain(mon.Current.Findings, f => f.Code == "GPU_VR_CAPTURE_STALLED");
+        var finding = Assert.Single(mon.Current.Findings, f => f.Code == "GPU_EXTERNAL_FRAME_LIMITER");
+        Assert.Equal(HealthSeverity.Warning, finding.Severity);
+        Assert.Contains("Sunshine / Vibepollo / Apollo", finding.Title);
+        Assert.Contains("None", finding.Recommendation ?? string.Empty);
+    }
+
+    [Fact]
+    public void ExternalFrameLimiter_30FpsWhenHalfRateActiveOn80Hz_RaisesWarning_While40FpsDoesNot()
+    {
+        var mon = new LiveSessionHealthMonitor(() => ["sunshine"]);
+        mon.ResetForNewSession();
+
+        for (int i = 0; i < 5; i++)
+            mon.OnTelemetryTick(HealthySample());
+
+        var halfRate40 = HealthySample() with { ActiveFps = 40.0, TargetFps = 80.0, HalfRateActive = true, EncodeMs = 1.2 };
+        for (int i = 0; i < 5; i++)
+            mon.OnTelemetryTick(halfRate40);
+        Assert.DoesNotContain(mon.Current.Findings, f => f.Code == "GPU_EXTERNAL_FRAME_LIMITER");
+
+        var cappedHalfRate30 = HealthySample(isIdle: true) with
+        {
+            ActiveFps = 30.0,
+            TargetFps = 80.0,
+            HalfRateActive = true,
+            EncodeMs = 1.2,
+            TotalFrames = 1200,
+            PosesPerSec = 380.0,
+        };
+        for (int i = 0; i < 5; i++)
+            mon.OnTelemetryTick(cappedHalfRate30);
+
+        Assert.Contains(mon.Current.Findings, f => f.Code == "GPU_EXTERNAL_FRAME_LIMITER");
+    }
 }

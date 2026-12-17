@@ -176,6 +176,8 @@ private:
     uint64_t fence_value_ = 0;
     bool fence_sync_ = false;
     bool zero_copy_ = false;
+    uint64_t acquire_sync_timeout_count_ = 0;
+    std::chrono::steady_clock::time_point last_acquire_timeout_log_{};
 };
 
 } // namespace pyrolinkvr::bridge

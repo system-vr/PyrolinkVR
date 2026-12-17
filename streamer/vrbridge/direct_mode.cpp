@@ -342,16 +342,44 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
     layers_ = 0;
     if (layers == 0 || targets_[0] == nullptr || eye_width_ == 0) return;
 
+    constexpr DWORD kAcquireSyncTimeoutMs = 100;
     ID3D11Texture2D* sync = shared_texture(reinterpret_cast<HANDLE>(sync_texture));
     IDXGIKeyedMutex* keyed = nullptr;
     if (sync != nullptr &&
         SUCCEEDED(sync->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&keyed)))) {
-        if (keyed->AcquireSync(0, 10) != S_OK) { keyed->Release(); return; }
+        const HRESULT hr_src = keyed->AcquireSync(0, kAcquireSyncTimeoutMs);
+        if (hr_src != S_OK) {
+            keyed->Release();
+            ++acquire_sync_timeout_count_;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_acquire_timeout_log_ >= std::chrono::seconds(2)) {
+                last_acquire_timeout_log_ = now;
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "DirectMode::Present: sync_texture AcquireSync failed hr=0x%08lx (timeouts=%llu)",
+                              static_cast<unsigned long>(hr_src),
+                              static_cast<unsigned long long>(acquire_sync_timeout_count_));
+                log(buf);
+            }
+            return;
+        }
     }
 
     if (zero_copy_ && target_mutexes_[target_index_] != nullptr) {
-        if (target_mutexes_[target_index_]->AcquireSync(0, 10) != S_OK) {
+        const HRESULT hr_dst = target_mutexes_[target_index_]->AcquireSync(0, kAcquireSyncTimeoutMs);
+        if (hr_dst != S_OK) {
             if (keyed != nullptr) { keyed->ReleaseSync(0); keyed->Release(); }
+            ++acquire_sync_timeout_count_;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_acquire_timeout_log_ >= std::chrono::seconds(2)) {
+                last_acquire_timeout_log_ = now;
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "DirectMode::Present: target_mutex AcquireSync failed hr=0x%08lx (timeouts=%llu)",
+                              static_cast<unsigned long>(hr_dst),
+                              static_cast<unsigned long long>(acquire_sync_timeout_count_));
+                log(buf);
+            }
             return;
         }
     }

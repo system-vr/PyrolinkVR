@@ -26,6 +26,9 @@ public static partial class SessionBundleHealthAnalyzer
     [GeneratedRegex(@"decode\s+(?<dec>\d+(?:\.\d+)?)\s*(?:ms)?[,/\s]+draw\s+(?<draw>\d+(?:\.\d+)?)\s*ms", RegexOptions.IgnoreCase)]
     private static partial Regex ClientGpuRegex();
 
+    [GeneratedRegex(@"DirectMode::Present:\s+.*AcquireSync\s+failed", RegexOptions.IgnoreCase)]
+    private static partial Regex DirectModeAcquireSyncFailedRegex();
+
     [GeneratedRegex(@"headset(?::|\s{2,})\s*(?<name>[^(\[\r\n,]+)", RegexOptions.IgnoreCase)]
     private static partial Regex StreamerHeadsetRegex();
 
@@ -260,10 +263,14 @@ public static partial class SessionBundleHealthAnalyzer
 
     public static void AnalyzeVrServerLog(IEnumerable<string> lines, Dictionary<string, SessionHealthFinding> findings)
     {
+        bool sawHandFallback = false;
+        int acquireSyncTimeouts = 0;
+
         foreach (var line in lines)
         {
-            if (HandAnchorIdentityRegex().IsMatch(line))
+            if (!sawHandFallback && HandAnchorIdentityRegex().IsMatch(line))
             {
+                sawHandFallback = true;
                 findings["TRK_HAND_MANIFEST_FALLBACK"] = new SessionHealthFinding(
                     Code: "TRK_HAND_MANIFEST_FALLBACK",
                     Severity: HealthSeverity.Warning,
@@ -271,8 +278,21 @@ public static partial class SessionBundleHealthAnalyzer
                     Title: "Hand Tracker Manifest Fallback",
                     Detail: "Bare-hand tracking fell back to anchor=identity because no controller render-model manifest was found.",
                     Recommendation: "Ensure SteamVR controller render models are installed for your headset.");
-                break;
             }
+
+            if (DirectModeAcquireSyncFailedRegex().IsMatch(line))
+                acquireSyncTimeouts++;
+        }
+
+        if (acquireSyncTimeouts > 0)
+        {
+            findings["GPU_VR_CAPTURE_STALLED"] = new SessionHealthFinding(
+                Code: "GPU_VR_CAPTURE_STALLED",
+                Severity: acquireSyncTimeouts >= 3 ? HealthSeverity.Critical : HealthSeverity.Warning,
+                Category: HealthCategory.HostGpu,
+                Title: "VR Frame Capture Timed Out (AcquireSync)",
+                Detail: "SteamVR DirectMode timed out waiting for the game GPU frame — commonly caused by an external frame limiter (e.g. Vibepollo/Moonlight, Apollo, RTSS) or heavy GPU contention.",
+                Recommendation: "Disable external frame limiters (e.g. set Frame Limiter to \"None\" in Vibepollo/Apollo/Sunshine, disable RTSS/driver FPS caps) or pause concurrent desktop streaming while in VR.");
         }
     }
 }

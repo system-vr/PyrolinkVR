@@ -4,6 +4,20 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.113
+
+External frame-limiter resilience & live detection, link-liveness video timeout tolerance, DirectMode GPU priority, and CI Public ECR image migration.
+
+- **External Frame-Limiter Resilience (`direct_mode.cpp`, `driver_pyrolinkvr.cpp`, `client_engine.cpp`):**
+  - Raised `IDXGIKeyedMutex::AcquireSync` timeout in `DirectMode::Present()` from `10 ms` to `100 ms` with rate-limited `vrserver.txt` timeout logging so 30 Hz external limiters (e.g. Vibepollo/Apollo/RTSS) no longer drop 100% of frames.
+  - Elevated the SteamVR DirectMode D3D11 device priority with `IDXGIDevice::SetGPUThreadPriority(7)`.
+  - Extended client video-only stall tolerance from `4 s` to `20 s` while audio/control packets are still arriving (`any_ago_ms < 2000 ms`), preventing reconnect loops during heavy map loads or limiter stalls.
+- **Live & Bundle Frame-Limiter Detection (`LiveSessionHealthMonitor.cs`, `HostSessionService.cs`, `BringUpStreamer.cs`, `SessionBundleHealthAnalyzer.cs`):**
+  - Added `GPU_VR_CAPTURE_STALLED` (true 0 fps stall with active poses, or `AcquireSync` timeouts in `vrserver.txt`) and `GPU_EXTERNAL_FRAME_LIMITER` (evaluating capped FPS even when `IsIdle` is true or Auto Half-Rate is active).
+  - Added on-demand process identification for `sunshine`/`vibepollo`/`apollo`/`rtss` with actionable advice to set the Frame Limiter to `"None"`.
+- **CI & Docker Build Reliability (`.github/workflows/release.yml`, `test-linux-docker.ps1`, `test-steam-frame-docker.ps1`):**
+  - Replaced bare Docker Hub `ubuntu:20.04` / `ubuntu:24.04` pulls with AWS Public ECR (`public.ecr.aws/ubuntu/ubuntu:*`) to eliminate unauthenticated Docker Hub pull failures.
+
 ## 0.112
 
 Automated session health diagnostics & bundle health UI, wide-Focus sharpness and encoder CSF fixes, and Steam Frame Vulkan priority / SteamOS layer compatibility improvements.

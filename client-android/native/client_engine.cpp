@@ -5074,10 +5074,16 @@ bool ClientEngine::StreamOnce() {
     const bool log_transfer_recent =
         pending_log_seq_.load(std::memory_order_acquire) != 0 ||
         (last_log_ms > 0.0 && (now_to - last_log_ms) < 2500.0);
-    if (last_vid > 0.0 && (now_to - last_vid) > 4000.0 && !log_transfer_recent) {
-        const double last_any = rx_last_any_ms_.load(std::memory_order_relaxed);
-        const double any_ago_ms = last_any > 0.0 ? (now_to - last_any) : -1.0;
-        CLOG("video stream timed out (>4 s); exiting session (vid_dgram=%llu rej=%llu audio=%llu ctrl=%llu comp_skip=%llu ret_skip=%llu last_wire=%u any_ago=%.0fms)",
+    const double last_any = rx_last_any_ms_.load(std::memory_order_relaxed);
+    const double any_ago_ms = last_any > 0.0 ? (now_to - last_any) : -1.0;
+    // If audio/control packets are still arriving (< 2 s ago), the PC link is alive
+    // (e.g. heavy map load or external frame limiter stall); tolerate up to 20 s of
+    // video silence instead of kicking the headset into a reconnect loop at 4 s.
+    const bool link_alive = (any_ago_ms >= 0.0 && any_ago_ms < 2000.0);
+    const double video_timeout_ms = link_alive ? 20000.0 : 4000.0;
+    if (last_vid > 0.0 && (now_to - last_vid) > video_timeout_ms && !log_transfer_recent) {
+        CLOG("video stream timed out (>%.0f s); exiting session (vid_dgram=%llu rej=%llu audio=%llu ctrl=%llu comp_skip=%llu ret_skip=%llu last_wire=%u any_ago=%.0fms)",
+             video_timeout_ms / 1000.0,
              (unsigned long long)rx_datagrams_.load(),
              (unsigned long long)rx_rejected_.load(),
              (unsigned long long)rx_audio_pkts_.load(std::memory_order_relaxed),
