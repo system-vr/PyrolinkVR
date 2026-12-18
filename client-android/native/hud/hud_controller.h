@@ -11,8 +11,15 @@ namespace pyrolinkvr {
 
 class Presenter;
 
+enum class HudTransportMode : uint8_t {
+    Wifi = 0,
+    Usb = 1,
+    Ethernet = 2,
+};
+
 // Per-frame headset/session runtime inputs used by HudController when rasterizing an update.
 struct HudRuntimeInputs {
+    HudTransportMode transport_mode = HudTransportMode::Wifi;
     double first_frame_ms = -1.0;
     uint64_t window_decoded = 0;
     uint64_t window_presented = 0;
@@ -54,6 +61,19 @@ public:
     // Flips HUD visibility from local controller input (both thumbsticks clicked).
     void ToggleLocal(Presenter& presenter);
 
+    // Fills a 6-byte HUDS packet if a local toggle needs to be sent (or resent for UDP reliability).
+    bool PollOutgoingHudStatePacket(uint64_t now_ms, uint8_t out_pkt[6]);
+
+    // Pure helper for encoding a 6-byte HUDS packet.
+    static void EncodeHudStatePacket(bool visible, uint8_t seq, uint8_t out_pkt[6]) {
+        out_pkt[0] = 'H';
+        out_pkt[1] = 'U';
+        out_pkt[2] = 'D';
+        out_pkt[3] = 'S';
+        out_pkt[4] = visible ? 1 : 0;
+        out_pkt[5] = seq;
+    }
+
     // Displays a non-blocking timed amber warning banner (even if the full telemetry HUD is off).
     void ShowWarningBanner(const std::string& message, double duration_sec, Presenter& presenter);
 
@@ -71,6 +91,10 @@ private:
 
     std::atomic<bool> visible_{false};
     uint8_t last_pc_seq_ = 0;
+    mutable std::mutex state_tx_mutex_;
+    uint8_t local_state_seq_ = 0;
+    int pending_state_sends_ = 0;
+    uint64_t next_state_send_ms_ = 0;
     std::atomic<double> last_update_ms_{0.0};
 
     mutable std::mutex banner_mutex_;

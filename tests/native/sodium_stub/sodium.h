@@ -11,5 +11,9 @@ inline int crypto_scalarmult(uint8_t*, const uint8_t*, const uint8_t*) { return 
 inline int crypto_kdf_hkdf_sha256_extract(uint8_t*, const uint8_t*, size_t, const uint8_t*, size_t) { return 0; }
 inline int crypto_kdf_hkdf_sha256_expand(uint8_t*, size_t, const char*, size_t, const uint8_t*) { return 0; }
 inline int crypto_aead_aes256gcm_is_available() { return 1; }
+struct crypto_aead_aes256gcm_state { alignas(16) uint8_t opaque[512]; };
+inline int crypto_aead_aes256gcm_beforenm(crypto_aead_aes256gcm_state*, const uint8_t*) { return 0; }
 inline int crypto_aead_aes256gcm_decrypt(uint8_t*, unsigned long long*, uint8_t*, const uint8_t*, unsigned long long, const uint8_t*, unsigned long long, const uint8_t*, const uint8_t*) { return -1; }
+inline int crypto_aead_aes256gcm_decrypt_afternm(uint8_t*, unsigned long long*, uint8_t*, const uint8_t*, unsigned long long, const uint8_t*, unsigned long long, const uint8_t*, const crypto_aead_aes256gcm_state*) { return -1; }
 inline int crypto_aead_aes256gcm_encrypt(uint8_t*, unsigned long long*, const uint8_t*, unsigned long long, const uint8_t*, unsigned long long, const uint8_t*, const uint8_t*, const uint8_t*) { return -1; }
+inline int crypto_aead_aes256gcm_encrypt_afternm(uint8_t*, unsigned long long*, const uint8_t*, unsigned long long, const uint8_t*, unsigned long long, const uint8_t*, const uint8_t*, const crypto_aead_aes256gcm_state*) { return -1; }

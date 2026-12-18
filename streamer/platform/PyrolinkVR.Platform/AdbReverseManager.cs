@@ -9,6 +9,8 @@ namespace PyrolinkVR.Platform;
 /// </summary>
 public sealed class AdbReverseManager : IDisposable
 {
+    public const int ControlPortOffset = 1;
+
     private readonly int _port;
     private readonly Action<string>? _log;
     private readonly CancellationTokenSource _cts = new();
@@ -102,10 +104,15 @@ public sealed class AdbReverseManager : IDisposable
 
                 foreach (string serial in toTunnel)
                 {
-                    if (await RunAdbAsync($"-s {serial} reverse tcp:{_port} tcp:{_port}", _cts.Token))
+                    bool videoOk = await RunAdbAsync($"-s {serial} reverse tcp:{_port} tcp:{_port}", _cts.Token);
+                    int ctrlPort = _port + ControlPortOffset;
+                    bool ctrlOk = await RunAdbAsync($"-s {serial} reverse tcp:{ctrlPort} tcp:{ctrlPort}", _cts.Token);
+                    if (videoOk)
                     {
                         lock (_serialLock) _tunneledSerials.Add(serial);
-                        _log?.Invoke($"  usb         adb reverse tcp:{_port} active for device {serial}");
+                        _log?.Invoke(ctrlOk
+                            ? $"  usb         adb reverse tcp:{_port} + control tcp:{ctrlPort} active for device {serial}"
+                            : $"  usb         adb reverse tcp:{_port} active for device {serial}");
                     }
                 }
             }
@@ -214,6 +221,15 @@ public sealed class AdbReverseManager : IDisposable
                         RedirectStandardError = true,
                     });
                     p?.WaitForExit(800);
+                    int ctrlPort = _port + ControlPortOffset;
+                    using var p2 = Process.Start(new ProcessStartInfo(_adbPath, $"-s {serial} reverse --remove tcp:{ctrlPort}")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                    });
+                    p2?.WaitForExit(800);
                 }
                 catch { }
             }

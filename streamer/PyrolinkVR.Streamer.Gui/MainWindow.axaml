@@ -397,8 +397,37 @@
           <Border Grid.Column="0" Classes="Card" Padding="12,10" VerticalAlignment="Top">
             <StackPanel Spacing="8">
               <TextBlock Classes="SectionTitle" Text="// AUDIO &amp; MICROPHONE" />
+              <StackPanel Spacing="6">
+                <TextBlock Text="Audio Output" Classes="FieldLabel" />
+                <Grid ColumnDefinitions="*,4,*,4,*">
+                  <ToggleButton x:Name="AudioModeHeadsetOnlyBtn"
+                                Grid.Column="0"
+                                Content="Headset Only"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                Click="OnAudioOutputModeButtonClick"
+                                Tag="headset"
+                                ToolTip.Tip="Stream audio to headset and mute PC speakers while streaming." />
+                  <ToggleButton x:Name="AudioModeBothBtn"
+                                Grid.Column="2"
+                                Content="Headset + PC"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                Click="OnAudioOutputModeButtonClick"
+                                Tag="both"
+                                ToolTip.Tip="Mirror PC audio to both the headset and PC speakers." />
+                  <ToggleButton x:Name="AudioModePcOnlyBtn"
+                                Grid.Column="4"
+                                Content="PC Only"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Center"
+                                Click="OnAudioOutputModeButtonClick"
+                                Tag="pc"
+                                ToolTip.Tip="Play audio on PC speakers only (headset mic remains active)." />
+                </Grid>
+              </StackPanel>
               <Grid x:Name="AudioOutputRow" Classes="SettingRow" ColumnDefinitions="130,10,*">
-                <TextBlock Classes="FieldLabel" Text="PC Audio Out" />
+                <TextBlock x:Name="AudioSourceLabel" Classes="FieldLabel" Text="Audio Source" />
                 <ComboBox x:Name="AudioOutputCombo" Grid.Column="2" Classes="StretchCombo" />
               </Grid>
               <Grid x:Name="MicTargetRow" Classes="SettingRow" ColumnDefinitions="130,10,*">

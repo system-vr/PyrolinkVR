@@ -1618,7 +1618,8 @@ public static class StreamerScheduling
         double meanFrameWireBytes = 0.0,
         double pingMinRttMs = 0.0,
         bool repeatedCutsInWindow = false,
-        double lastPlannedPcPaceMs = 0.0)
+        double lastPlannedPcPaceMs = 0.0,
+        bool isWiredTransport = false)
     {
         if (feedbackRttMs > 0.0f)
         {
@@ -1681,8 +1682,10 @@ public static class StreamerScheduling
         // Subtract deliberate PC pacing before checking airtime saturation so our own
         // pacer never triggers false zero-loss ABR cuts, while still guarding total rxSpan > 85%.
         var effectiveAirSpanMs = Math.Max(0.0, rxSpanMs - Math.Max(0.0, lastPlannedPcPaceMs) * 0.75);
-        var airtimeSaturated = (effectiveAirSpanMs > safePeriod * 0.65) || (rxSpanMs > safePeriod * 0.85);
-        var airtimeNearFull = (effectiveAirSpanMs >= safePeriod * 0.72) || (rxSpanMs >= safePeriod * 0.88);
+        double airtimeSatFactor = isWiredTransport ? 0.85 : 0.65;
+        double airtimeNearFullFactor = isWiredTransport ? 0.90 : 0.72;
+        var airtimeSaturated = (effectiveAirSpanMs > safePeriod * airtimeSatFactor) || (rxSpanMs > safePeriod * 0.85);
+        var airtimeNearFull = (effectiveAirSpanMs >= safePeriod * airtimeNearFullFactor) || (rxSpanMs >= safePeriod * 0.88);
         var clientRepeatingFromLoad = !withinPcStallCooldown && clientRepeats >= 2 &&
                                       (airtimeSaturated || queueDelay > effDelayThresholdMs * 0.8 || lossFrames > 0);
         // During a PC-side render/pose stall, residual poseAge-to-EMA lag leaks into queueDelay

@@ -1,5 +1,8 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.IO.Compression;
+using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -92,8 +95,11 @@ public sealed class SessionLogCollector
     private readonly string _sessionsDirectory;
     private readonly string _streamerLogPath;
     private readonly string _openXrLayerLogPath;
+    private readonly string? _digestKeyOverride;
     private readonly Func<IReadOnlyList<string>> _vrServerLogPaths;
     private readonly Func<IReadOnlyList<string>> _vrServerPreviousLogPaths;
+
+    private static readonly string? BuildDigestKey = ReadBuildDigestKey();
 
     private string? _activeSessionId;
     private DateTime _activeStartedUtc;
@@ -107,14 +113,87 @@ public sealed class SessionLogCollector
         string? streamerLogPath = null,
         Func<IReadOnlyList<string>>? vrServerLogPaths = null,
         Func<IReadOnlyList<string>>? vrServerPreviousLogPaths = null,
-        string? openXrLayerLogPath = null)
+        string? openXrLayerLogPath = null,
+        string? digestKeyOverride = null)
     {
         _options = options ?? new SessionLogCollectorOptions();
         _sessionsDirectory = sessionsDirectory ?? AppPaths.SessionsDirectory;
         _streamerLogPath = streamerLogPath ?? Path.Combine(AppPaths.LogDirectory, StreamerLogFileName);
         _openXrLayerLogPath = openXrLayerLogPath ?? Path.Combine(AppPaths.StateDirectory, OpenXrLayerLogFileName);
+        _digestKeyOverride = digestKeyOverride;
         _vrServerLogPaths = vrServerLogPaths ?? SteamVrEnvironment.FindVrServerLogPaths;
         _vrServerPreviousLogPaths = vrServerPreviousLogPaths ?? SteamVrEnvironment.FindVrServerPreviousLogPaths;
+    }
+
+    private static string? ReadBuildDigestKey()
+    {
+        foreach (var attr in typeof(SessionLogCollector).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>())
+        {
+            if (string.Equals(attr.Key, "PyrolinkVR.BundleDigestKey", StringComparison.Ordinal) &&
+                !string.IsNullOrWhiteSpace(attr.Value))
+            {
+                return attr.Value;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Computes a deterministic HMAC-SHA256 digest over session metadata and the exact
+    /// sorted bytes of all log files in the bundle (excluding session.json and manifest.txt).
+    /// Returns null when no digest key is configured.
+    /// </summary>
+    internal static string? ComputeContentDigest(
+        string? key,
+        string sessionId,
+        string startedUtc,
+        string endedUtc,
+        string streamerVersion,
+        bool redacted,
+        IReadOnlyDictionary<string, byte[]> bundleEntries)
+    {
+        if (string.IsNullOrEmpty(key))
+            return null;
+
+        byte[] keyBytes = Encoding.UTF8.GetBytes(key);
+        using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, keyBytes);
+
+        static void AppendField(IncrementalHash h, string value)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
+            Span<byte> lenBuf = stackalloc byte[8];
+            BinaryPrimitives.WriteUInt64LittleEndian(lenBuf, (ulong)bytes.Length);
+            h.AppendData(lenBuf);
+            h.AppendData(bytes);
+        }
+
+        AppendField(hmac, "v1");
+        AppendField(hmac, sessionId);
+        AppendField(hmac, startedUtc);
+        AppendField(hmac, endedUtc);
+        AppendField(hmac, streamerVersion);
+        AppendField(hmac, redacted ? "true" : "false");
+
+        var sortedNames = bundleEntries.Keys
+            .Where(name =>
+                !string.Equals(name, SessionJsonFileName, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(name, ManifestFileName, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(name => name, StringComparer.Ordinal);
+
+        Span<byte> nul = stackalloc byte[1] { 0 };
+        Span<byte> sizeBuf = stackalloc byte[8];
+
+        foreach (string name in sortedNames)
+        {
+            byte[] content = bundleEntries[name];
+            hmac.AppendData(Encoding.UTF8.GetBytes(name));
+            hmac.AppendData(nul);
+            BinaryPrimitives.WriteUInt64LittleEndian(sizeBuf, (ulong)content.Length);
+            hmac.AppendData(sizeBuf);
+            hmac.AppendData(content);
+        }
+
+        return Convert.ToHexString(hmac.GetHashAndReset()).ToLowerInvariant();
     }
 
     /// <summary>The session currently being recorded, or null between sessions.</summary>
@@ -344,6 +423,7 @@ public sealed class SessionLogCollector
     {
         var notes = new List<string>();
         var files = new List<string>();
+        var entryBytes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         var dir = Path.Combine(_sessionsDirectory, bundleId);
 
         try
@@ -360,7 +440,7 @@ public sealed class SessionLogCollector
         // marker, so the slice is the same range the final bundle will get.
         var streamerText = SliceStreamerLog(sessionId, notes);
         if (streamerText is not null)
-            files.Add(WriteText(dir, StreamerLogFileName, streamerText, notes));
+            files.Add(WriteText(dir, StreamerLogFileName, streamerText, notes, entryBytes));
 
         // streamer.previous.log: the immediately preceding session's streamer log slice,
         // preserved so a post-crash snapshot taken from standby still includes the real fault.
@@ -376,7 +456,7 @@ public sealed class SessionLogCollector
             if (string.IsNullOrEmpty(prevText))
                 prevText = SliceStreamerLog(prevId, new List<string>());
             if (!string.IsNullOrEmpty(prevText))
-                files.Add(WriteText(dir, StreamerPreviousLogFileName, prevText, notes));
+                files.Add(WriteText(dir, StreamerPreviousLogFileName, prevText, notes, entryBytes));
         }
 
         // vrserver.txt and its rotation: sliced by timestamp range.
@@ -384,13 +464,13 @@ public sealed class SessionLogCollector
             _vrServerLogPaths(), startedLocal, endedUtc.ToLocalTime(),
             VrServerLogFileName, notes);
         if (vrServerText is not null)
-            files.Add(WriteText(dir, VrServerLogFileName, vrServerText, notes));
+            files.Add(WriteText(dir, VrServerLogFileName, vrServerText, notes, entryBytes));
 
         var vrServerPreviousText = SliceVrServerLog(
             _vrServerPreviousLogPaths(), startedLocal, endedUtc.ToLocalTime(),
             VrServerPreviousLogFileName, notes, fallBackToTail: true);
         if (vrServerPreviousText is not null)
-            files.Add(WriteText(dir, VrServerPreviousLogFileName, vrServerPreviousText, notes));
+            files.Add(WriteText(dir, VrServerPreviousLogFileName, vrServerPreviousText, notes, entryBytes));
 
         // OpenXR layer log (when present, redacted and capped to tail 512 KB).
         if (File.Exists(_openXrLayerLogPath))
@@ -402,7 +482,7 @@ public sealed class SessionLogCollector
                 {
                     if (layerTruncated)
                         notes.Add($"{OpenXrLayerLogFileName} truncated to the last 512 KB");
-                    files.Add(WriteText(dir, OpenXrLayerLogFileName, layerText, notes));
+                    files.Add(WriteText(dir, OpenXrLayerLogFileName, layerText, notes, entryBytes));
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -417,7 +497,7 @@ public sealed class SessionLogCollector
             var capped = CapFromEnd(clientLogText, _options.ClientLogMaxBytes, out var truncated);
             if (truncated)
                 notes.Add($"{ClientLogFileName} truncated to the last {_options.ClientLogMaxBytes / 1024} KB");
-            files.Add(WriteText(dir, ClientLogFileName, capped, notes));
+            files.Add(WriteText(dir, ClientLogFileName, capped, notes, entryBytes));
         }
         else
         {
@@ -431,7 +511,18 @@ public sealed class SessionLogCollector
             liveHealthFindings,
             durationSeconds: durationSeconds);
 
-        var sessionJson = BuildSessionJson(bundleId, startedUtc, endedUtc, isSnapshot, files, notes, health);
+        var startedUtcIso = startedUtc.ToString("O", CultureInfo.InvariantCulture);
+        var endedUtcIso = endedUtc.ToString("O", CultureInfo.InvariantCulture);
+        var contentDigest = ComputeContentDigest(
+            _digestKeyOverride ?? BuildDigestKey,
+            bundleId,
+            startedUtcIso,
+            endedUtcIso,
+            _options.StreamerVersion ?? string.Empty,
+            _options.Redact,
+            entryBytes);
+
+        var sessionJson = BuildSessionJson(bundleId, startedUtc, endedUtc, isSnapshot, files, notes, health, contentDigest);
         files.Add(WriteText(dir, SessionJsonFileName, sessionJson, notes));
 
         var manifest = BuildManifest(bundleId, startedUtc, endedUtc, isSnapshot, files, notes, health);
@@ -563,13 +654,17 @@ public sealed class SessionLogCollector
         return string.Join('\n', lines[first..(last + 1)]);
     }
 
-    private string WriteText(string dir, string fileName, string text, List<string> notes)
+    private string WriteText(string dir, string fileName, string text, List<string> notes, Dictionary<string, byte[]>? capturedBytes = null)
     {
         var path = Path.Combine(dir, fileName);
         try
         {
             var content = _options.Redact ? SessionLogRedactor.Redact(text) : text;
-            File.WriteAllText(path, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            var bytes = utf8.GetBytes(content);
+            File.WriteAllBytes(path, bytes);
+            if (capturedBytes is not null)
+                capturedBytes[fileName] = bytes;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -585,7 +680,8 @@ public sealed class SessionLogCollector
         bool isSnapshot,
         IReadOnlyList<string> files,
         IReadOnlyList<string> notes,
-        SessionHealthReport? health = null)
+        SessionHealthReport? health = null,
+        string? contentDigest = null)
     {
         var oxrLayers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
         var payload = new SessionJson
@@ -597,6 +693,7 @@ public sealed class SessionLogCollector
             IsSnapshot = isSnapshot,
             StreamerVersion = _options.StreamerVersion,
             Redacted = _options.Redact,
+            ContentDigest = contentDigest,
             Files = files.Select(Path.GetFileName).Where(n => n is not null).Select(n => n!).ToList(),
             Notes = notes.ToList(),
             OpenXrApiLayers = oxrLayers.Count > 0
@@ -770,6 +867,9 @@ public sealed class SessionLogCollector
         [JsonPropertyName("isSnapshot")] public bool IsSnapshot { get; set; }
         [JsonPropertyName("streamerVersion")] public string? StreamerVersion { get; set; }
         [JsonPropertyName("redacted")] public bool Redacted { get; set; }
+        [JsonPropertyName("contentDigest")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ContentDigest { get; set; }
         [JsonPropertyName("files")] public List<string>? Files { get; set; }
         [JsonPropertyName("notes")] public List<string>? Notes { get; set; }
         [JsonPropertyName("openXrApiLayers")]

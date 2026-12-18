@@ -120,6 +120,8 @@ jobs:
 
       - name: Build Windows installer and portable zip
         shell: pwsh
+        env:
+          BUNDLE_DIGEST_KEY: ${{ secrets.BUNDLE_DIGEST_KEY }}
         run: |
           # The installer defaults to the 'test' channel; a public release must
           # not ship that self-identification.
@@ -170,6 +172,7 @@ jobs:
         # irrelevant.
         env:
           PYROLINKVR_REQUIRE_ADB: "1"
+          BUNDLE_DIGEST_KEY: ${{ secrets.BUNDLE_DIGEST_KEY }}
         run: |
           bash scripts/build-deb.sh --skip-driver
           bash scripts/build-linux-installer.sh --skip-codec --skip-driver

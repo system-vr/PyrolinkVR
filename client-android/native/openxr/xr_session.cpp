@@ -1428,23 +1428,65 @@ void XrSessionManager::SyncActions() {
     }
 }
 
+void XrSessionManager::SetPerformanceTier(PerfTier tier) {
+    if (!perf_settings_set_level_ || session_ == XR_NULL_HANDLE || !perf_level_focused_) {
+        return;
+    }
+    if (perf_tier_applied_ && tier == applied_perf_tier_) {
+        return;
+    }
+    applied_perf_tier_ = tier;
+    perf_tier_applied_ = true;
+
+    XrPerfSettingsLevelEXT cpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    XrPerfSettingsLevelEXT gpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    switch (tier) {
+        case PerfTier::LobbyLow:
+            cpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+            gpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+            break;
+        case PerfTier::StreamNormal:
+            cpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+            gpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+            break;
+        case PerfTier::StreamBoost:
+            cpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+            gpu_level = thermal_gpu_stepped_down_
+                ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT
+                : XR_PERF_SETTINGS_LEVEL_BOOST_EXT;
+            break;
+    }
+    perf_settings_set_level_(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, cpu_level);
+    perf_settings_set_level_(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, gpu_level);
+    CLOG("xr: perf tier -> %s (thermal_stepdown=%d cpu=%d gpu=%d)",
+         PerfTierName(tier), thermal_gpu_stepped_down_ ? 1 : 0,
+         static_cast<int>(cpu_level), static_cast<int>(gpu_level));
+}
+
+void XrSessionManager::UpdateAdaptivePerformance(
+    bool is_streaming, double gpu_busy_ms, double frame_period_ms,
+    bool had_decode_repeat, uint64_t now_ms) {
+    const PerfTier next = UpdateAdaptivePerfTier(
+        perf_state_, is_streaming, gpu_busy_ms, frame_period_ms, had_decode_repeat, now_ms);
+    SetPerformanceTier(next);
+}
+
 void XrSessionManager::UpdatePerformanceLevels(bool focused) {
     perf_level_focused_ = focused;
     if (!perf_settings_set_level_ || session_ == XR_NULL_HANDLE) {
         return;
     }
-    const XrPerfSettingsLevelEXT cpu_level =
-        focused ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT
-                : XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
-    const XrPerfSettingsLevelEXT gpu_level =
-        !focused ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT
-                 : (thermal_gpu_stepped_down_ ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT
-                                              : XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
-    perf_settings_set_level_(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, cpu_level);
-    perf_settings_set_level_(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, gpu_level);
-    CLOG("XR perf levels updated: focused=%d thermal_stepdown=%d cpu=%d gpu=%d",
-         focused ? 1 : 0, thermal_gpu_stepped_down_ ? 1 : 0,
-         static_cast<int>(cpu_level), static_cast<int>(gpu_level));
+    if (!focused) {
+        perf_tier_applied_ = false;
+        perf_settings_set_level_(session_, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
+        perf_settings_set_level_(session_, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT);
+        CLOG("XR perf levels updated: focused=0 cpu=%d gpu=%d",
+             static_cast<int>(XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT),
+             static_cast<int>(XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT));
+        return;
+    }
+    perf_tier_applied_ = false;
+    SetPerformanceTier(perf_state_.current);
 }
 
 bool XrSessionManager::WaitForFrame(bool& should_render) {
@@ -2470,6 +2512,9 @@ void XrSessionManager::Shutdown() {
     logged_first_render_ = false;
     logged_pump_fail_ = false;
     logged_endframe_ok_ = false;
+    perf_state_ = {};
+    applied_perf_tier_ = PerfTier::LobbyLow;
+    perf_tier_applied_ = false;
 }
 
 } // namespace pyrolinkvr

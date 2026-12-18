@@ -29,15 +29,28 @@ public static class AudioBackendFactory
     public static IAudioCapture? TryStartCapture(
         Action<ReadOnlySpan<byte>> onChunk,
         out string? reason,
-        string? deviceId = null)
+        string? deviceId = null,
+        AudioOutputMode mode = AudioOutputMode.HeadsetAndPc)
     {
         ArgumentNullException.ThrowIfNull(onChunk);
 
+        if (mode == AudioOutputMode.PcOnly)
+        {
+            reason = "audio output mode is PC Only";
+            return null;
+        }
+
         if (OperatingSystem.IsWindows())
-            return WasapiLoopbackCapture.TryStart(onChunk, out reason, deviceId);
+            return WasapiLoopbackCapture.TryStart(
+                onChunk, out reason, deviceId,
+                useProcessLoopback: mode == AudioOutputMode.HeadsetOnly);
 
         if (OperatingSystem.IsLinux())
+        {
+            if (mode == AudioOutputMode.HeadsetOnly)
+                Console.WriteLine("  audio       Headset Only sink mute is not yet supported on Linux; streaming to headset + PC");
             return PipeWireAudioCapture.TryStart(onChunk, out reason, deviceId);
+        }
 
         reason = $"desktop audio capture is not implemented on {PlatformName()}";
         return null;

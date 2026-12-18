@@ -10,6 +10,9 @@
   <ItemGroup>
     <InternalsVisibleTo Include="PyrolinkVR.Platform.Tests" />
   </ItemGroup>
+  <ItemGroup Condition="'$(BUNDLE_DIGEST_KEY)' != ''">
+    <AssemblyMetadata Include="PyrolinkVR.BundleDigestKey" Value="$(BUNDLE_DIGEST_KEY)" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Tmds.DBus.Protocol" Version="0.21.3" />
     <ProjectReference Include="..\..\PyrolinkVR.Transport\PyrolinkVR.Transport.csproj" />

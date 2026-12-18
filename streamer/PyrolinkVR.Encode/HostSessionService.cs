@@ -50,7 +50,8 @@ public sealed record HostSessionStatus(
     int FoveatedFocusWidth = 0,
     int FoveatedFocusHeight = 0,
     string? ResolvedProfileKey = null,
-    FocusResolutionStatus FocusStatus = default);
+    FocusResolutionStatus FocusStatus = default,
+    bool IsUsbTransport = false);
 
 public sealed record HostTelemetrySnapshot(
     double Fps,
@@ -87,7 +88,8 @@ public sealed record HostTelemetrySnapshot(
     int FoveatedFocusHeight = 0,
     byte HeadsetBatteryPercent = 255,
     bool HeadsetBatteryCharging = false,
-    FocusResolutionStatus FocusStatus = default);
+    FocusResolutionStatus FocusStatus = default,
+    bool IsUsbTransport = false);
 
 /// <summary>
 /// Headless host streaming orchestrator shared by both the CLI and the Avalonia GUI.
@@ -350,6 +352,25 @@ public sealed class HostSessionService : IDisposable
     /// Toggles the headset VR HUD overlay for the active stream (or stores it for the next stream)
     /// and notifies all live-state observers.
     /// </summary>
+    private void OnStreamerClientHudStateChanged(bool enabled)
+    {
+        if (Volatile.Read(ref _hudOverlayEnabled) == enabled)
+            return;
+        Volatile.Write(ref _hudOverlayEnabled, enabled);
+        LiveStateChanged?.Invoke();
+    }
+
+    public AudioOutputMode AudioOutputMode { get; private set; } = AudioOutputMode.HeadsetAndPc;
+
+    public void SetAudioOutputMode(AudioOutputMode mode)
+    {
+        AudioOutputMode = mode;
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        s?.SetAudioOutputMode(mode);
+        LiveStateChanged?.Invoke();
+    }
+
     public bool SetHudOverlay(bool enabled, out string? message)
     {
         Volatile.Write(ref _hudOverlayEnabled, enabled);
@@ -973,6 +994,7 @@ public sealed class HostSessionService : IDisposable
                 codedHeight = Math.Max(2, (int)(canvasHeight * announceScale) & ~1);
 
                 BringUpStreamer streamer;
+                FramedTcpDatagramChannel? ownedUsbCtrlChannel = null;
                 try
                 {
                     var ycocgAllowed = !string.Equals(
@@ -996,14 +1018,18 @@ public sealed class HostSessionService : IDisposable
                         ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
                     var usbTcp = handshake.TakeUsbTcpChannel();
+                    var usbCtrlTcp = usbTcp is not null ? handshake.TakeUsbControlTcpChannel() : null;
+                    ownedUsbCtrlChannel = usbCtrlTcp;
                     var clientSupportsSkipFrames = clientDevice?.SupportsSkipFrames == true;
                     EmitLog(usbTcp is not null
-                        ? $"  transport   Direct USB 3 (framed TCP, FEC off, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")})"
+                        ? $"  transport   Direct USB 3 (framed TCP 48 KB, FEC off, ctrl {(usbCtrlTcp is not null ? "40222" : "shared")}, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")})"
                         : $"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}");
                     streamer = BringUpStreamer.Create(
                         options, client, clientKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
                         out var note, handedDesktop, videoPayloadSize, clientSupportsSkipFrames, usbTcp, useYCoCg,
                         clientDevice?.MaxImageRectWidth ?? 0, clientDevice?.MaxImageRectHeight ?? 0);
+                    if (usbCtrlTcp is not null)
+                        streamer.AttachControlTcpChannel(usbCtrlTcp);
                     if (note is not null) EmitLog($"  note        {note}");
                 }
                 catch
@@ -1012,6 +1038,7 @@ public sealed class HostSessionService : IDisposable
                     throw;
                 }
                 using var ownedStreamer = streamer;
+                streamer.ClientHudStateChanged += OnStreamerClientHudStateChanged;
                 lock (_stateLock) _activeStreamer = streamer;
 
                 if (streamer.CodedWidth != codedWidth || streamer.CodedHeight != codedHeight)
@@ -1036,7 +1063,8 @@ public sealed class HostSessionService : IDisposable
                     streamer.FoveatedFocusWidth,
                     streamer.FoveatedFocusHeight,
                     ResolvedProfileKey: config.ResolvedProfileKey,
-                    FocusStatus: streamer.LatestFocusStatus));
+                    FocusStatus: streamer.LatestFocusStatus,
+                    IsUsbTransport: streamer.IsUsbTcp));
 
                 EmitLog($"  streaming {streamer.CodedWidth}x{streamer.CodedHeight} at {rateHz} Hz, cap {options.BitrateMbps} Mbps" +
                     (options.FramesPerSecond > 0 ? "" : " (rate follows the headset once a pose arrives)"));
@@ -1060,6 +1088,9 @@ public sealed class HostSessionService : IDisposable
                 }
                 finally
                 {
+                    streamer.AttachControlTcpChannel(null);
+                    try { ownedUsbCtrlChannel?.Dispose(); } catch { }
+                    streamer.ClientHudStateChanged -= OnStreamerClientHudStateChanged;
                     lock (_stateLock)
                     {
                         _activeClientCts = null;
@@ -1609,7 +1640,8 @@ public sealed class HostSessionService : IDisposable
                     streamer.FoveatedFocusWidth, streamer.FoveatedFocusHeight,
                     batSnap?.HeadsetPercent ?? (byte)255,
                     batSnap?.HeadsetCharging ?? false,
-                    streamer.LatestFocusStatus));
+                    streamer.LatestFocusStatus,
+                    streamer.IsUsbTcp));
 
                 var framePeriodMs = fps > 10.0 ? 1000.0 / fps : 11.1;
                 _health.OnTelemetryTick(new LiveHealthSample(
@@ -1626,7 +1658,8 @@ public sealed class HostSessionService : IDisposable
                     TargetFps: streamer.TargetFps,
                     PosesPerSec: fwdCount / sinceReport,
                     TotalFrames: frames,
-                    HalfRateActive: streamer.IsHalfRateLocked));
+                    HalfRateActive: streamer.IsHalfRateLocked,
+                    IsUsbTransport: streamer.IsUsbTcp));
 
                 foreach (var f in _health.Current.Findings)
                 {

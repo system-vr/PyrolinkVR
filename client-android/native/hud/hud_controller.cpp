@@ -12,6 +12,12 @@ namespace pyrolinkvr {
 void HudController::ResetSession() {
     visible_.store(false, std::memory_order_relaxed);
     last_pc_seq_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_tx_mutex_);
+        local_state_seq_ = 0;
+        pending_state_sends_ = 0;
+        next_state_send_ms_ = 0;
+    }
     last_update_ms_.store(0.0, std::memory_order_relaxed);
 
     {
@@ -35,6 +41,11 @@ void HudController::ResetSession() {
 void HudController::ApplyRemoteToggle(bool want_hud, uint8_t hud_seq, Presenter& presenter) {
     if (hud_seq == 0 || hud_seq == last_pc_seq_) return;
     last_pc_seq_ = hud_seq;
+    {
+        std::lock_guard<std::mutex> lk(state_tx_mutex_);
+        pending_state_sends_ = 0;
+        next_state_send_ms_ = 0;
+    }
     if (want_hud == visible_.load(std::memory_order_relaxed)) return;
 
     visible_.store(want_hud, std::memory_order_relaxed);
@@ -80,9 +91,26 @@ void HudController::OnRemoteStatPacket(const uint8_t* plaintext, size_t plaintex
     pc_gpu_name_[sizeof(pc_gpu_name_) - 1] = '\0';
 }
 
+bool HudController::PollOutgoingHudStatePacket(uint64_t now_ms, uint8_t out_pkt[6]) {
+    std::lock_guard<std::mutex> lk(state_tx_mutex_);
+    if (pending_state_sends_ <= 0) return false;
+    if (next_state_send_ms_ != 0 && now_ms < next_state_send_ms_) return false;
+
+    EncodeHudStatePacket(visible_.load(std::memory_order_relaxed), local_state_seq_, out_pkt);
+    --pending_state_sends_;
+    next_state_send_ms_ = (pending_state_sends_ > 0) ? (now_ms + 50) : 0;
+    return true;
+}
+
 void HudController::ToggleLocal(Presenter& presenter) {
     const bool next_hud = !visible_.load(std::memory_order_relaxed);
     visible_.store(next_hud, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(state_tx_mutex_);
+        local_state_seq_ = static_cast<uint8_t>(local_state_seq_ + 1);
+        pending_state_sends_ = 3;
+        next_state_send_ms_ = 0;
+    }
     bool banner_active = false;
     {
         std::lock_guard<std::mutex> blk(banner_mutex_);
@@ -202,6 +230,7 @@ void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, 
     hs.wifi_freq_mhz = inputs.wifi_freq_mhz;
     hs.wifi_link_mbps = inputs.wifi_link_mbps;
     hs.wifi_rssi_dbm = inputs.wifi_rssi_dbm;
+    hs.transport_mode = static_cast<uint8_t>(inputs.transport_mode);
 
     // Network stage combines unloaded one-way propagation (min ping / 2) with the non-overlapping
     // wire burst serialization span (excluding queued burst-delayed ping RTT and PC encode overlap).

@@ -26,14 +26,15 @@ public sealed class FramedTcpListener : IDisposable
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
     }
 
-    public bool TryAccept(out FramedTcpDatagramChannel? channel)
+    public bool TryAccept(out FramedTcpDatagramChannel? channel,
+        int sendBufferSize = FramedTcpDatagramChannel.AdbVideoSendBufferBytes)
     {
         channel = null;
         if (_disposed || !_listener.Pending()) return false;
         try
         {
             var client = _listener.AcceptTcpClient();
-            channel = new FramedTcpDatagramChannel(client);
+            channel = new FramedTcpDatagramChannel(client, sendBufferSize: sendBufferSize);
             return true;
         }
         catch (SocketException)
@@ -69,15 +70,17 @@ public sealed class FramedTcpListener : IDisposable
 public sealed class FramedTcpDatagramChannel : IDisposable
 {
     public const int MaxFrameSize = 65507;
-    public const int DefaultMaxQueuedVideoBytes = 1536 * 1024; // ~1.5 MB (~2 frames)
+    public const int DefaultMaxQueuedVideoBytes = 2 * 1024 * 1024; // 2 MB floor (scales up to 12 MB dynamically)
+    public const int AdbVideoSendBufferBytes = 1 * 1024 * 1024;  // 1 MB cap for ADB loopback bulk pipe
+    public const int ControlSendBufferBytes = 64 * 1024;           // 64 KB for dedicated control/pose/audio port
 
-    private readonly record struct QueuedFrame(byte[] Buffer, int Length);
-    private const int WriteBatchCapacity = 64 * 1024;
+    private readonly record struct QueuedFrame(byte[] Buffer, int Length, uint FrameIndex);
+    private const int WriteBatchCapacity = 256 * 1024;
     private const int ReadBufferCapacity = 64 * 1024;
 
     private readonly TcpClient _client;
     private readonly Socket _socket;
-    private readonly int _maxQueuedVideoBytes;
+    private volatile int _maxQueuedVideoBytes;
     private readonly object _queueLock = new();
     private readonly Queue<QueuedFrame> _controlQueue = new();
     private readonly Queue<QueuedFrame> _videoQueue = new();
@@ -98,8 +101,12 @@ public sealed class FramedTcpDatagramChannel : IDisposable
     public IPEndPoint RemoteEndPoint { get; }
     public bool IsClosed => _closed;
     public long DroppedVideoPackets => Interlocked.Read(ref _droppedVideoPackets);
+    public int SendBufferSize => _socket.SendBufferSize;
 
-    public FramedTcpDatagramChannel(TcpClient client, int maxQueuedVideoBytes = DefaultMaxQueuedVideoBytes)
+    public FramedTcpDatagramChannel(
+        TcpClient client,
+        int maxQueuedVideoBytes = DefaultMaxQueuedVideoBytes,
+        int sendBufferSize = AdbVideoSendBufferBytes)
     {
         _client = client;
         _socket = client.Client;
@@ -108,7 +115,7 @@ public sealed class FramedTcpDatagramChannel : IDisposable
 
         _client.NoDelay = true;
         _socket.NoDelay = true;
-        _socket.SendBufferSize = 4 * 1024 * 1024;
+        _socket.SendBufferSize = Math.Max(16 * 1024, sendBufferSize);
         _socket.ReceiveBufferSize = 1 * 1024 * 1024;
 
         _writerThread = new Thread(WriterLoop)
@@ -118,6 +125,35 @@ public sealed class FramedTcpDatagramChannel : IDisposable
             Priority = ThreadPriority.AboveNormal,
         };
         _writerThread.Start();
+    }
+
+    public static int ComputeVideoQueueCapBytes(int targetMbps, int refreshHz)
+    {
+        int hz = Math.Max(refreshHz, 60);
+        long frameBytes = (long)Math.Max(targetMbps, 10) * 1_000_000L / 8L / hz;
+        // Allow 3 full frames of headroom so unpaced 1000-1500 Mbps frames never self-drop
+        // when adb.exe is 1-2 ms behind draining the previous frame.
+        long desired = frameBytes * 3L;
+        return (int)Math.Clamp(desired, 2 * 1024 * 1024, 12 * 1024 * 1024);
+    }
+
+    public void EnsureVideoQueueCapBytes(int minBytes)
+    {
+        int clamped = Math.Clamp(minBytes, DefaultMaxQueuedVideoBytes, 12 * 1024 * 1024);
+        if (clamped > _maxQueuedVideoBytes)
+            _maxQueuedVideoBytes = clamped;
+    }
+
+    public void EnsureSendBufferSize(int bytes)
+    {
+        try
+        {
+            if (_socket.SendBufferSize < bytes)
+                _socket.SendBufferSize = bytes;
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        {
+        }
     }
 
     /// <summary>
@@ -145,19 +181,26 @@ public sealed class FramedTcpDatagramChannel : IDisposable
             }
             if (isVideo)
             {
+                uint frameIndex = datagram.Length >= 16
+                    ? BinaryPrimitives.ReadUInt32LittleEndian(datagram.Slice(12, 4))
+                    : 0u;
                 while (_queuedVideoBytes + framedLen > _maxQueuedVideoBytes && _videoQueue.Count > 0)
                 {
-                    var dropped = _videoQueue.Dequeue();
-                    _queuedVideoBytes -= dropped.Length;
-                    ArrayPool<byte>.Shared.Return(dropped.Buffer);
-                    Interlocked.Increment(ref _droppedVideoPackets);
+                    uint dropFrame = _videoQueue.Peek().FrameIndex;
+                    while (_videoQueue.Count > 0 && _videoQueue.Peek().FrameIndex == dropFrame)
+                    {
+                        var dropped = _videoQueue.Dequeue();
+                        _queuedVideoBytes -= dropped.Length;
+                        ArrayPool<byte>.Shared.Return(dropped.Buffer);
+                        Interlocked.Increment(ref _droppedVideoPackets);
+                    }
                 }
-                _videoQueue.Enqueue(new QueuedFrame(rented, framedLen));
+                _videoQueue.Enqueue(new QueuedFrame(rented, framedLen, frameIndex));
                 _queuedVideoBytes += framedLen;
             }
             else
             {
-                _controlQueue.Enqueue(new QueuedFrame(rented, framedLen));
+                _controlQueue.Enqueue(new QueuedFrame(rented, framedLen, 0u));
             }
             if (_writerWaiting)
             {

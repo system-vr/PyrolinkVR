@@ -244,7 +244,9 @@ void ClientEngine::CleanupStreamSessionResources() {
     if (partial_wake_fd_ >= 0) { close(partial_wake_fd_); partial_wake_fd_ = -1; }
     if (sock_ >= 0) { close(sock_); sock_ = -1; }
     usb_tcp_.Close();
+    usb_ctrl_tcp_.Close();
     use_usb_tcp_ = false;
+    keys_.ClearCryptoStates();
 }
 
 void ClientEngine::Stop() {
@@ -622,6 +624,7 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
             return RenderVortexFrame(white_fade, lobby_backdrop, e0, c0, e1, c1,
                                      custom_start, custom_intensity);
         };
+        xr_.UpdateAdaptivePerformance(false, 0.0, 0.0, false, static_cast<uint64_t>(NowMs()));
         if (!lobby_.RenderFrame(xr_, vortex_.is_ready(), speed_test_mode, speed_test_start, render_vortex)) {
             if (xr_.session_lost()) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -641,7 +644,9 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
 
 bool ClientEngine::SendSessionDatagram(const uint8_t* data, size_t len) {
     if (use_usb_tcp_) {
-        return usb_tcp_.SendDatagram(data, len);
+        return usb_ctrl_tcp_.IsOpen()
+            ? usb_ctrl_tcp_.SendDatagram(data, len)
+            : usb_tcp_.SendDatagram(data, len);
     }
     if (sock_ < 0) return false;
     return sendto(sock_, data, len, 0, (const sockaddr*)&peer_, sizeof(peer_)) >= 0;
@@ -663,6 +668,9 @@ bool ClientEngine::OpenSessionSocket(const std::string& host_ip, int port) {
             use_usb_tcp_ = false;
             ReportSessionFailure("USB connect failed (check USB 3 cable, USB debugging & PC Streamer)");
             return false;
+        }
+        if (usb_ctrl_tcp_.Connect(host_ip.c_str(), static_cast<uint16_t>(port + 1), 300)) {
+            CLOG("transport: USB control channel connected to 127.0.0.1:%d", port + 1);
         }
         CLOG("transport: connected over Direct USB 3 framed TCP to 127.0.0.1:%d", port);
     } else {
@@ -1197,7 +1205,8 @@ bool ClientEngine::InitStreamingPipeline() {
     }
     CLOG("vortex: post-handshake codec=%.0fms pres=%.0fms warm=%.0fms", codec_ms, pres_ms, warm_ms);
 
-    tracking_.Init(sock_, peer_, keys_, use_usb_tcp_ ? &usb_tcp_ : nullptr);
+    feedback_.SetUsbTransport(use_usb_tcp_);
+    tracking_.Init(sock_, peer_, keys_, use_usb_tcp_ ? (usb_ctrl_tcp_.IsOpen() ? &usb_ctrl_tcp_ : &usb_tcp_) : nullptr);
     CLOG("tracking uplink ready");
     LogSetStage("InitStreamingPipeline:Complete");
     LogFlush();
@@ -1845,8 +1854,13 @@ void ClientEngine::ReceiveLoop() {
     CLOG("crypto: libsodium aes256gcm_hw=%d", crypto_aead_aes256gcm_is_available());
     const int required_views = (layout_ == kLayoutFoveated) ? 4 : 1;
     constexpr int kRxBatch = 64;
-    constexpr size_t kDatagramBufSize = kDatagramHeaderSize + kMaxPayloadSize + kTagSize;
+    const size_t kDatagramBufSize = use_usb_tcp_
+        ? kMaxFramedTcpDatagramSize
+        : (kDatagramHeaderSize + kMaxPayloadSize + kTagSize);
     std::vector<uint8_t> rx_slab((size_t)kRxBatch * kDatagramBufSize);
+    // Reusable plaintext fallback buffer sized for 48 KB Direct USB TCP super-frames
+    // (replaces the 1436-byte stack_plaintext array that overflowed on frame 1).
+    std::vector<uint8_t> fallback_plaintext(kDatagramBufSize);
     sockaddr_in rx_addrs[kRxBatch]{};
     iovec rx_iov[kRxBatch]{};
     mmsghdr rx_msgs[kRxBatch]{};
@@ -1868,28 +1882,73 @@ void ClientEngine::ReceiveLoop() {
     }
 
     while (!stop_requested_.load() && running_.load()) {
-        pollfd pfds[2] = {
-            {use_usb_tcp_ ? usb_tcp_.NativeFd() : sock_, POLLIN, 0},
-            {partial_wake_fd_, POLLIN, 0},
-        };
-        const nfds_t nfds = (partial_wake_fd_ >= 0) ? 2 : 1;
-        const int pr = poll(pfds, nfds, 20);
-        if (pr <= 0) continue;
+        pollfd pfds[3]{};
+        nfds_t nfds = 0;
+        int video_pfd = -1;
+        int ctrl_pfd = -1;
+        int wake_pfd = -1;
+        if (use_usb_tcp_) {
+            if (usb_tcp_.IsOpen()) {
+                video_pfd = static_cast<int>(nfds);
+                pfds[nfds++] = {usb_tcp_.NativeFd(), POLLIN, 0};
+            }
+            if (usb_ctrl_tcp_.IsOpen()) {
+                ctrl_pfd = static_cast<int>(nfds);
+                pfds[nfds++] = {usb_ctrl_tcp_.NativeFd(), POLLIN, 0};
+            }
+        } else {
+            video_pfd = static_cast<int>(nfds);
+            pfds[nfds++] = {sock_, POLLIN, 0};
+        }
+        if (partial_wake_fd_ >= 0) {
+            wake_pfd = static_cast<int>(nfds);
+            pfds[nfds++] = {partial_wake_fd_, POLLIN, 0};
+        }
+        const bool has_complete_buffered =
+            use_usb_tcp_ && (usb_tcp_.HasCompleteFrame() || usb_ctrl_tcp_.HasCompleteFrame());
+        const int poll_timeout_ms = has_complete_buffered ? 0 : 20;
+        const int pr = (nfds > 0) ? poll(pfds, nfds, poll_timeout_ms) : 0;
+        if (pr <= 0 && !has_complete_buffered) continue;
 
-        if (nfds == 2 && (pfds[1].revents & POLLIN) != 0) {
+        if (wake_pfd >= 0 && (pfds[wake_pfd].revents & POLLIN) != 0) {
             uint64_t val = 0;
             while (read(partial_wake_fd_, &val, sizeof(val)) > 0) {}
         }
 
-        if ((pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        const bool video_ready =
+            (video_pfd >= 0 && (pfds[video_pfd].revents & (POLLIN | POLLHUP | POLLERR)) != 0) ||
+            (use_usb_tcp_ && usb_tcp_.HasCompleteFrame());
+        const bool ctrl_ready =
+            use_usb_tcp_ && usb_ctrl_tcp_.IsOpen() &&
+            ((ctrl_pfd >= 0 && (pfds[ctrl_pfd].revents & (POLLIN | POLLHUP | POLLERR)) != 0) ||
+             usb_ctrl_tcp_.HasCompleteFrame());
+
+        if (video_ready || ctrl_ready) {
         for (int drained = 0; drained < 2048; ) {
             if (stop_requested_.load() || !running_.load()) return;
 
             int got = 0;
             if (use_usb_tcp_) {
-                for (int b = 0; b < kRxBatch; b++) {
+                static constexpr int kTcpRxBatch = 8;
+                const int max_batch = kTcpRxBatch;
+                if (usb_ctrl_tcp_.IsOpen()) {
+                    for (int b = 0; b < max_batch && got < max_batch; b++) {
+                        const int r = usb_ctrl_tcp_.RecvDatagram(
+                            rx_slab.data() + (size_t)got * kDatagramBufSize, kDatagramBufSize, 0);
+                        if (r < 0) {
+                            CLOG("usb ctrl tcp: control channel closed; falling back to video port");
+                            usb_ctrl_tcp_.Close();
+                            break;
+                        }
+                        if (r == 0) break;
+                        rx_msgs[got].msg_len = (unsigned int)r;
+                        rx_addrs[got] = peer_;
+                        got++;
+                    }
+                }
+                for (int b = 0; b < max_batch && got < max_batch; b++) {
                     const int r = usb_tcp_.RecvDatagram(
-                        rx_slab.data() + (size_t)b * kDatagramBufSize, kDatagramBufSize, 0);
+                        rx_slab.data() + (size_t)got * kDatagramBufSize, kDatagramBufSize, 0);
                     if (r < 0) {
                         CLOG("usb tcp: connection closed by peer; exiting session");
                         {
@@ -1900,8 +1959,8 @@ void ClientEngine::ReceiveLoop() {
                         return;
                     }
                     if (r == 0) break;
-                    rx_msgs[b].msg_len = (unsigned int)r;
-                    rx_addrs[b] = peer_;
+                    rx_msgs[got].msg_len = (unsigned int)r;
+                    rx_addrs[got] = peer_;
                     got++;
                 }
             } else {
@@ -2121,14 +2180,13 @@ void ClientEngine::ReceiveLoop() {
             }
 
             size_t plaintext_len = 0;
-            uint8_t stack_plaintext[kMaxPayloadSize];
             uint8_t* direct_dst = nullptr;
             if (slot_idx >= 0 && slots_[slot_idx].views[v].fragment_count() > 0 && payload_len >= kTagSize) {
                 direct_dst = slots_[slot_idx].views[v].PrepareDirectSlot(
                     is_parity, header.fragment_index, payload_len - kTagSize);
             }
             if (!OpenDatagramRawAad(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
-                                    direct_dst ? direct_dst : stack_plaintext, plaintext_len)) {
+                                    direct_dst ? direct_dst : fallback_plaintext.data(), plaintext_len)) {
                 rx_rejected_++;
                 continue;
             }
@@ -2138,7 +2196,8 @@ void ClientEngine::ReceiveLoop() {
                 const bool first_peer = !video_peer_known_.load();
                 peer_ = from;
                 if (first_peer) {
-                    tracking_.Init(sock_, peer_, keys_, use_usb_tcp_ ? &usb_tcp_ : nullptr);
+                    feedback_.SetUsbTransport(use_usb_tcp_);
+    tracking_.Init(sock_, peer_, keys_, use_usb_tcp_ ? (usb_ctrl_tcp_.IsOpen() ? &usb_ctrl_tcp_ : &usb_tcp_) : nullptr);
                     video_peer_known_.store(true);
                 } else {
                     tracking_.UpdatePeerAddress(peer_);
@@ -2187,7 +2246,8 @@ void ClientEngine::ReceiveLoop() {
                     slots_[best].views[k].Reset(
                         header.frame_index,
                         (k == v) ? header.fragment_count : 0,
-                        (k == v) ? view_fec_group : FrameAssembler::kFecGroupSize);
+                        (k == v) ? view_fec_group : FrameAssembler::kFecGroupSize,
+                        use_usb_tcp_ ? kMaxFramedTcpPayloadSize : (size_t)kMaxPayloadSize);
                     slots_[best].view_copied[k] = false;
                     slots_[best].staged.view_bytes[k] = 0;
                 }
@@ -2232,7 +2292,9 @@ void ClientEngine::ReceiveLoop() {
                 slots_[slot_idx].last_pkt_ms = pkt_now_ms;
                 if (pkt_has_k) slots_[slot_idx].last_pkt_k_ns = pkt_k_rt_ns;
                 if (slots_[slot_idx].views[v].fragment_count() == 0) {
-                    slots_[slot_idx].views[v].Reset(header.frame_index, header.fragment_count, view_fec_group);
+                    slots_[slot_idx].views[v].Reset(
+                        header.frame_index, header.fragment_count, view_fec_group,
+                        use_usb_tcp_ ? kMaxFramedTcpPayloadSize : (size_t)kMaxPayloadSize);
                     slots_[slot_idx].view_copied[v] = false;
                     slots_[slot_idx].staged.view_bytes[v] = 0;
                 }
@@ -2248,8 +2310,8 @@ void ClientEngine::ReceiveLoop() {
                 if (is_parity) slot.views[v].CommitDirectParity(header.fragment_index, plaintext_len);
                 else slot.views[v].CommitDirectData(header.fragment_index, plaintext_len);
             } else {
-                if (is_parity) slot.views[v].AddParity(header.fragment_index, stack_plaintext, plaintext_len);
-                else slot.views[v].Add(header.fragment_index, stack_plaintext, plaintext_len);
+                if (is_parity) slot.views[v].AddParity(header.fragment_index, fallback_plaintext.data(), plaintext_len);
+                else slot.views[v].Add(header.fragment_index, fallback_plaintext.data(), plaintext_len);
             }
             const uint32_t repairs_after = slot.views[v].fec_repairs();
             if (repairs_after > repairs_before) {
@@ -2973,7 +3035,7 @@ void ClientEngine::ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {    
     const bool luma = (flags & 0x02u) != 0;
     const bool quality = (flags & 0x04u) != 0;
     if ((flags & 0x10u) != 0) {
-        const bool smooth = (flags & 0x08u) != 0;
+        const bool smooth = use_usb_tcp_ ? false : ((flags & 0x08u) != 0);
         if (smooth != smooth_jitter_buffer_) {
             smooth_jitter_buffer_ = smooth;
             low_latency_mode_.store(!smooth, std::memory_order_relaxed);
@@ -3249,6 +3311,22 @@ void ClientEngine::SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_
         hud_.ToggleLocal(presenter_);
     }
     prev_both_sticks_ = both_sticks;
+    {
+        uint8_t huds_pkt[6];
+        if (hud_.PollOutgoingHudStatePacket(static_cast<uint64_t>(NowMs()), huds_pkt)) {
+            DatagramHeader hdr{};
+            hdr.version = kProtocolVersion;
+            hdr.channel = Channel::Control;
+            hdr.flags = 0;
+            hdr.session_id = kSessionId;
+            hdr.sequence = control_tx_seq_++;
+            hdr.frame_index = hdr.sequence;
+            uint8_t dgram[kDatagramHeaderSize + sizeof(huds_pkt) + kTagSize];
+            hdr.WriteTo(dgram);
+            ProtectDatagram(keys_, hdr, huds_pkt, sizeof(huds_pkt), dgram + kDatagramHeaderSize);
+            SendSessionDatagram(dgram, sizeof(dgram));
+        }
+    }
 
     GazeSample gaze;
     if (have_gaze) {
@@ -3740,6 +3818,7 @@ HudRuntimeInputs ClientEngine::BuildHudInputs() const {
     in.wifi_freq_mhz = wifi_freq_mhz_.load(std::memory_order_relaxed);
     in.wifi_link_mbps = wifi_link_mbps_.load(std::memory_order_relaxed);
     in.wifi_rssi_dbm = wifi_rssi_dbm_.load(std::memory_order_relaxed);
+    in.transport_mode = use_usb_tcp_ ? HudTransportMode::Usb : HudTransportMode::Wifi;
     in.ping_rtt_ms = ping_rtt_ms_.load(std::memory_order_relaxed);
     in.ping_min_rtt_ms = ping_min_rtt_ms_.load(std::memory_order_relaxed);
     in.pose_rtt_mean_ms = pose_rtt_count_ > 0
@@ -3822,7 +3901,7 @@ void ClientEngine::SendSessionPingsAndFeedback() {
                         frames_superseded_.load(), rt_frames_dropped_, fec_repairs_total_.load(),
                         float(presenter_.gpu_decode_ms()),
                         float(ping_min_rtt_ms_.load(std::memory_order_relaxed)),
-                        use_usb_tcp_ ? &usb_tcp_ : nullptr,
+                        use_usb_tcp_ ? (usb_ctrl_tcp_.IsOpen() ? &usb_ctrl_tcp_ : &usb_tcp_) : nullptr,
                         float(presenter_.gpu_draw_ms()),
                         wait_ratio);
 
@@ -3929,6 +4008,13 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     const double post_gpu_ms = (presenter_.gpu_decode_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
         ? (presenter_.gpu_decode_ms() * 0.75 + presenter_.gpu_draw_ms())
         : wait_period_ms * 0.30;
+    const bool client_gpu_overload_repeat =
+        (current_repeat_run_ > 0 &&
+         last_repeat_cause_ == RepeatCause::Load &&
+         !reproj_active_);
+    xr_.UpdateAdaptivePerformance(
+        /*is_streaming=*/true, post_gpu_ms, wait_period_ms,
+        client_gpu_overload_repeat, static_cast<uint64_t>(NowMs()));
     const double s_cur = xr_.wake_slack_ms();
     const double s_ref = (natural_wake_slack_ms_ > 0.0)
         ? ((s_cur > 0.0) ? std::min(s_cur, natural_wake_slack_ms_) : natural_wake_slack_ms_)
@@ -4194,7 +4280,7 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             }
             // Only engage buf=1 on link-scale repeat bursts (vid_age <= 2.5 * period), never on
             // multi-frame PC pauses, level loads, or session wind-down silence.
-            if (vid_age_ms >= 0.0 && vid_age_ms <= wait_period_ms * 2.5) {
+            if (!use_usb_tcp_ && vid_age_ms >= 0.0 && vid_age_ms <= wait_period_ms * 2.5) {
                 jitter_ctrl_.OnBurstRepeat(wait_period_ms);
             }
             {

@@ -1,5 +1,29 @@
 namespace PyrolinkVR.Platform;
 
+public enum AudioOutputMode
+{
+    HeadsetAndPc = 0, // Default: mirror audio to both headset and PC speakers
+    HeadsetOnly = 1,  // Stream to headset, mute PC speakers while streaming
+    PcOnly = 2,       // Do not stream audio to headset; PC speakers only (mic stays independent)
+}
+
+public static class AudioOutputModeCodec
+{
+    public static string ToToken(AudioOutputMode mode) => mode switch
+    {
+        AudioOutputMode.HeadsetOnly => "headset",
+        AudioOutputMode.PcOnly => "pc",
+        _ => "both",
+    };
+
+    public static AudioOutputMode Parse(string? token) => token?.Trim().ToLowerInvariant() switch
+    {
+        "headset" or "headset_only" or "headsetonly" => AudioOutputMode.HeadsetOnly,
+        "pc" or "pc_only" or "pconly" or "none" or "disabled" => AudioOutputMode.PcOnly,
+        _ => AudioOutputMode.HeadsetAndPc,
+    };
+}
+
 /// <summary>
 /// The wire format every audio backend produces and consumes.
 /// </summary>

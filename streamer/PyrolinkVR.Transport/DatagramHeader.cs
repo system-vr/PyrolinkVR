@@ -55,6 +55,11 @@ public readonly struct DatagramHeader : IEquatable<DatagramHeader>
     /// </summary>
     public const int MaxFecPayloadSize = MaxPayloadSize - 2;
 
+    /// <summary>
+    /// Maximum video fragment payload for Direct USB TCP 48 KB super-frames (never used over Wi-Fi UDP).
+    /// </summary>
+    public const int MaxFramedTcpPayloadSize = 49152;
+
     public byte Version { get; init; }
     public Channel Channel { get; init; }
     public DatagramFlags Flags { get; init; }

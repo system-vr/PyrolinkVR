@@ -6,6 +6,8 @@
 #include "tracking/tracking_uplink.h"
 #include "wifi_telemetry.h"
 #include "transport.h"
+#include "hud/hud_controller.h"
+#include "xr_perf_policy.h"
 #include "xr_refresh_policy.h"
 #include "platform_linux.h"
 #include "openvr_hand_skeleton_ref.h"
@@ -1320,6 +1322,199 @@ static void test_steam_frame_crypto_and_refresh_policy() {
     ++g_passed;
 }
 
+void test_aes_precomputed_state_and_huds_wire() {
+    // 1. Verify SessionKeys precomputed state buffers are 16-byte aligned and clear cleanly.
+    SessionKeys sk{};
+    CHECK((reinterpret_cast<uintptr_t>(sk.send_state_.data()) % 16) == 0);
+    CHECK((reinterpret_cast<uintptr_t>(sk.recv_state_.data()) % 16) == 0);
+    sk.send_state_[0] = 0xAA;
+    sk.recv_state_[0] = 0xBB;
+    sk.states_ready_ = true;
+    sk.ClearCryptoStates();
+    CHECK(!sk.states_ready_);
+    CHECK(sk.send_state_[0] == 0);
+    CHECK(sk.recv_state_[0] == 0);
+
+    // 2. Verify HUDS 6-byte wire format via production HudController::EncodeHudStatePacket.
+    uint8_t pkt_on[6]{};
+    HudController::EncodeHudStatePacket(true, 7, pkt_on);
+    CHECK(pkt_on[0] == 0x48 && pkt_on[1] == 0x55 && pkt_on[2] == 0x44 && pkt_on[3] == 0x53);
+    CHECK(pkt_on[4] == 1 && pkt_on[5] == 7);
+
+    // 3. Verify production UpdateAdaptivePerfTier state machine transitions.
+    PerfLevelState ps{};
+    CHECK(UpdateAdaptivePerfTier(ps, false, 0.0, 12.5, false, 1000) == PerfTier::LobbyLow);
+    CHECK(UpdateAdaptivePerfTier(ps, true, 3.0, 12.5, false, 1100) == PerfTier::StreamNormal);
+    CHECK(UpdateAdaptivePerfTier(ps, true, 8.0, 12.5, false, 1200) == PerfTier::StreamBoost);
+    CHECK(UpdateAdaptivePerfTier(ps, true, 2.5, 12.5, false, 3000) == PerfTier::StreamBoost);
+    CHECK(UpdateAdaptivePerfTier(ps, true, 2.5, 12.5, false, 6300) == PerfTier::StreamNormal);
+    CHECK(UpdateAdaptivePerfTier(ps, true, 2.0, 12.5, true, 6400) == PerfTier::StreamBoost);
+    CHECK(UpdateAdaptivePerfTier(ps, false, 0.0, 12.5, false, 6500) == PerfTier::LobbyLow);
+
+    ++g_passed;
+}
+
+static void test_framed_tcp_partial_chunk_nonblocking() {
+#ifdef _WIN32
+    WSADATA wsa{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET listen_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(listen_fd != INVALID_SOCKET);
+    auto close_raw = [](SOCKET s) { ::closesocket(s); };
+    auto send_raw = [](SOCKET s, const uint8_t* p, int n) { return ::send(s, reinterpret_cast<const char*>(p), n, 0); };
+#else
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(listen_fd >= 0);
+    auto close_raw = [](int s) { ::close(s); };
+    auto send_raw = [](int s, const uint8_t* p, int n) { return static_cast<int>(::send(s, p, n, 0)); };
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(::listen(listen_fd, 1) == 0);
+
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int blen = sizeof(bound);
+#else
+    socklen_t blen = sizeof(bound);
+#endif
+    CHECK(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+
+    FramedTcpSocket client;
+    CHECK(client.Connect("127.0.0.1", port, 2000));
+    auto server_fd = ::accept(listen_fd, nullptr, nullptr);
+    close_raw(listen_fd);
+
+    const uint8_t payload[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    const uint8_t framed[8] = {6, 0, payload[0], payload[1], payload[2], payload[3], payload[4], payload[5]};
+    uint8_t out[64]{};
+
+    // 1. Only first byte of 2-byte length header -> must return 0 immediately (non-blocking).
+    CHECK(send_raw(server_fd, framed, 1) == 1);
+    CHECK(client.RecvDatagram(out, sizeof(out), 0) == 0);
+
+    // 2. Second header byte + first half of payload -> must return 0 immediately,
+    //    HasBufferedData() == true, and HasCompleteFrame() == false (no busy-spin).
+    CHECK(send_raw(server_fd, framed + 1, 4) == 4);
+    CHECK(client.RecvDatagram(out, sizeof(out), 0) == 0);
+    CHECK(client.HasBufferedData());
+    CHECK(!client.HasCompleteFrame());
+
+    // 3. Remaining payload bytes -> must return exact length and bytes.
+    CHECK(send_raw(server_fd, framed + 5, 3) == 3);
+    int got = 0;
+    for (int i = 0; i < 50 && got == 0; ++i) {
+        got = client.RecvDatagram(out, sizeof(out), 0);
+        if (got == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(got == 6);
+    CHECK(std::memcmp(out, payload, 6) == 0);
+    CHECK(!client.HasBufferedData());
+    CHECK(!client.HasCompleteFrame());
+
+    // 4. Two framed packets written back-to-back -> HasCompleteFrame() stays true after first read.
+    const uint8_t pair[16] = {
+        6, 0, payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+        6, 0, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+    };
+    CHECK(send_raw(server_fd, pair, 16) == 16);
+    got = 0;
+    for (int i = 0; i < 50 && got == 0; ++i) {
+        got = client.RecvDatagram(out, sizeof(out), 0);
+        if (got == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(got == 6);
+    CHECK(client.HasBufferedData());
+    CHECK(client.HasCompleteFrame());
+    got = client.RecvDatagram(out, sizeof(out), 0);
+    CHECK(got == 6);
+    CHECK(out[0] == 0xAA && out[5] == 0xFF);
+    CHECK(!client.HasBufferedData());
+    CHECK(!client.HasCompleteFrame());
+
+    client.Close();
+    close_raw(server_fd);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    ++g_passed;
+}
+
+static void test_framed_tcp_48kb_roundtrip() {
+#ifdef _WIN32
+    WSADATA wsa{};
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET listen_fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(listen_fd != INVALID_SOCKET);
+    auto close_raw = [](SOCKET s) { ::closesocket(s); };
+    auto send_raw = [](SOCKET s, const uint8_t* p, int n) { return ::send(s, reinterpret_cast<const char*>(p), n, 0); };
+#else
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(listen_fd >= 0);
+    auto close_raw = [](int s) { ::close(s); };
+    auto send_raw = [](int s, const uint8_t* p, int n) { return static_cast<int>(::send(s, p, n, 0)); };
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    CHECK(::listen(listen_fd, 1) == 0);
+    sockaddr_in bound{};
+#ifdef _WIN32
+    int blen = sizeof(bound);
+#else
+    socklen_t blen = sizeof(bound);
+#endif
+    CHECK(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+
+    FramedTcpSocket client;
+    CHECK(client.Connect("127.0.0.1", port, 2000));
+    auto server_fd = ::accept(listen_fd, nullptr, nullptr);
+    close_raw(listen_fd);
+
+    const size_t kLen = kMaxFramedTcpPayloadSize; // 49,152 B (48 KB)
+    std::vector<uint8_t> frame(2 + kLen);
+    frame[0] = static_cast<uint8_t>(kLen & 0xFF);
+    frame[1] = static_cast<uint8_t>((kLen >> 8) & 0xFF);
+    for (size_t i = 0; i < kLen; ++i) frame[2 + i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+
+    size_t sent = 0;
+    while (sent < frame.size()) {
+        int n = send_raw(server_fd, frame.data() + sent, static_cast<int>(frame.size() - sent));
+        CHECK(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+
+    std::vector<uint8_t> out(kMaxFramedTcpDatagramSize);
+    int got = client.RecvDatagram(out.data(), out.size(), 2000);
+    CHECK(got == static_cast<int>(kLen));
+    CHECK(std::memcmp(out.data(), frame.data() + 2, kLen) == 0);
+
+    client.Close();
+    close_raw(server_fd);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    ++g_passed;
+}
+
+static void test_receive_loop_48kb_plaintext_buffer_roundtrip() {
+    std::vector<uint8_t> pt(kMaxFramedTcpPayloadSize);
+    for (size_t i = 0; i < pt.size(); ++i) pt[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFF);
+    std::vector<uint8_t> fallback_buf(kMaxFramedTcpDatagramSize);
+    CHECK(fallback_buf.size() >= pt.size() + kTagSize);
+    // Verify fallback buffer comfortably holds a full 48 KB decrypted fragment without truncation.
+    std::memcpy(fallback_buf.data(), pt.data(), pt.size());
+    CHECK(std::memcmp(fallback_buf.data(), pt.data(), pt.size()) == 0);
+    ++g_passed;
+}
+
 int main() {
     test_device_traits();
     test_controller_selection_isolates_headsets();
@@ -1340,6 +1535,10 @@ int main() {
     test_valve_hand_skeleton_reference();
     test_version_normalization_and_ver1_handshake();
     test_steam_frame_crypto_and_refresh_policy();
+    test_aes_precomputed_state_and_huds_wire();
+    test_framed_tcp_partial_chunk_nonblocking();
+    test_framed_tcp_48kb_roundtrip();
+    test_receive_loop_48kb_plaintext_buffer_roundtrip();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

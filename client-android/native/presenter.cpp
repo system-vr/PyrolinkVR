@@ -3050,20 +3050,26 @@ void Presenter::UpdateHud(const HudStats& s) {
     draw_text_scaled(28, 25, "PYROLINKVR // HUD", kCyanText, 2);
     draw_chip(222, 24, 40, 18, "LIVE", true, kMagentaAccent);
 
-    const char* band_str = "Wi-Fi";
-    if (s.wifi_freq_mhz >= 5925) band_str = "6G";
-    else if (s.wifi_freq_mhz >= 4900) band_str = "5G";
-    else if (s.wifi_freq_mhz >= 2400) band_str = "2.4G";
     char wifi_hdr[48];
-    const bool rssi_ok = (s.wifi_rssi_dbm != -127 && s.wifi_rssi_dbm >= -120 && s.wifi_rssi_dbm <= 0);
-    if (s.wifi_link_mbps > 0 && rssi_ok) {
-        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm %dM", band_str, s.wifi_rssi_dbm, s.wifi_link_mbps);
-    } else if (s.wifi_link_mbps > 0) {
-        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %d Mbps", band_str, s.wifi_link_mbps);
-    } else if (rssi_ok) {
-        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm", band_str, s.wifi_rssi_dbm);
+    if (s.transport_mode == 1) {
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "LINK: USB");
+    } else if (s.transport_mode == 2) {
+        snprintf(wifi_hdr, sizeof(wifi_hdr), "LINK: ETH");
     } else {
-        snprintf(wifi_hdr, sizeof(wifi_hdr), "%s --", band_str);
+        const char* band_str = "Wi-Fi";
+        if (s.wifi_freq_mhz >= 5925) band_str = "6G";
+        else if (s.wifi_freq_mhz >= 4900) band_str = "5G";
+        else if (s.wifi_freq_mhz >= 2400) band_str = "2.4G";
+        const bool rssi_ok = (s.wifi_rssi_dbm != -127 && s.wifi_rssi_dbm >= -120 && s.wifi_rssi_dbm <= 0);
+        if (s.wifi_link_mbps > 0 && rssi_ok) {
+            snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm %dM", band_str, s.wifi_rssi_dbm, s.wifi_link_mbps);
+        } else if (s.wifi_link_mbps > 0) {
+            snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %d Mbps", band_str, s.wifi_link_mbps);
+        } else if (rssi_ok) {
+            snprintf(wifi_hdr, sizeof(wifi_hdr), "%s %ddBm", band_str, s.wifi_rssi_dbm);
+        } else {
+            snprintf(wifi_hdr, sizeof(wifi_hdr), "%s --", band_str);
+        }
     }
     draw_text_scaled(276, 26, wifi_hdr, kTextPrimary, 2);
 

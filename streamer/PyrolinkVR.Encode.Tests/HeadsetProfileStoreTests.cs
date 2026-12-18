@@ -1,3 +1,4 @@
+using PyrolinkVR.Platform;
 using PyrolinkVR.Encode;
 using PyrolinkVR.Protocol;
 using PyrolinkVR.Video;
@@ -447,6 +448,42 @@ public class HeadsetProfileStoreTests
                 var custom = reloaded.ResolveByKey("Quest3");
                 Assert.Equal(mode, custom.Settings.HandTrackingMode);
                 Assert.Equal(mode, custom.Settings.ToStreamerOptions().HandTrackingMode);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HeadsetProfileSettings_DefaultsToHeadsetAndPc_WhenFieldMissingFromLegacyJson()
+    {
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<HeadsetProfileSettings>("""{"BitrateMbps": 500}""");
+        Assert.NotNull(legacy);
+        Assert.Equal(AudioOutputMode.HeadsetAndPc, legacy!.AudioOutputMode);
+        Assert.Equal(AudioOutputMode.HeadsetAndPc, legacy.ToStreamerOptions().AudioOutputMode);
+    }
+
+    [Fact]
+    public void HeadsetProfileSettings_PersistsAudioOutputMode_RoundTrip()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var def = store.ResolveByKey("Quest3");
+            foreach (var mode in new[] { AudioOutputMode.HeadsetOnly, AudioOutputMode.PcOnly, AudioOutputMode.HeadsetAndPc })
+            {
+                store.SaveCustomProfile("Quest3", def.Settings with { AudioOutputMode = mode });
+                var reloaded = new HeadsetProfileStore(defaultPath, customPath);
+                var custom = reloaded.ResolveByKey("Quest3");
+                Assert.Equal(mode, custom.Settings.AudioOutputMode);
+                Assert.Equal(mode, custom.Settings.ToStreamerOptions().AudioOutputMode);
             }
         }
         finally

@@ -226,4 +226,50 @@ public sealed class ClientLogAssemblyTests
         Assert.False(Feed(assembly, payload));
         Assert.Equal(0, assembly.ReceivedCount);
     }
+
+    [Fact]
+    public void FramedTcpPlogUpload_AssemblesLogAndRepliesWithPlok()
+    {
+        using var host = BringUpHandshakeHost.Create(System.Net.IPAddress.Loopback, 0);
+        using var listener = new FramedTcpListener(0);
+        using var clientTcp = new System.Net.Sockets.TcpClient();
+        clientTcp.Connect(System.Net.IPAddress.Loopback, listener.Port);
+
+        FramedTcpDatagramChannel? server = null;
+        var deadline = Environment.TickCount64 + 2000;
+        while (server is null && Environment.TickCount64 < deadline)
+        {
+            listener.TryAccept(out server);
+            if (server is null) Thread.Sleep(5);
+        }
+        Assert.NotNull(server);
+        using var serverChannel = server!;
+        using var clientChannel = new FramedTcpDatagramChannel(clientTcp);
+
+        const uint uploadId = 0x12345678u;
+        var chunk0 = Encoding.UTF8.GetBytes("line1\n");
+        var chunk1 = Encoding.UTF8.GetBytes("line2\n");
+        static byte[] MakePlog(uint id, ushort idx, ushort total, byte[] data)
+        {
+            var pkt = new byte[12 + data.Length];
+            pkt[0] = (byte)'P'; pkt[1] = (byte)'L'; pkt[2] = (byte)'O'; pkt[3] = (byte)'G';
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pkt.AsSpan(4, 4), id);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(8, 2), idx);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(pkt.AsSpan(10, 2), total);
+            data.CopyTo(pkt, 12);
+            return pkt;
+        }
+
+        Assert.True(host.TryHandleClientLogChunk(MakePlog(uploadId, 0, 2, chunk0), serverChannel.RemoteEndPoint, tcpReplyChannel: serverChannel));
+        Assert.True(host.TryHandleClientLogChunk(MakePlog(uploadId, 1, 2, chunk1), serverChannel.RemoteEndPoint, tcpReplyChannel: serverChannel));
+
+        var rxBuf = new byte[64];
+        int n = clientChannel.TryReceiveDatagram(rxBuf, timeoutMs: 2000);
+        Assert.Equal(8, n);
+        Assert.Equal((byte)'P', rxBuf[0]);
+        Assert.Equal((byte)'L', rxBuf[1]);
+        Assert.Equal((byte)'O', rxBuf[2]);
+        Assert.Equal((byte)'K', rxBuf[3]);
+        Assert.Equal(uploadId, System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(rxBuf.AsSpan(4, 4)));
+    }
 }

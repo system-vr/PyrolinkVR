@@ -46,13 +46,14 @@ public sealed class DatagramCodec
     private readonly SecureSession _session;
     private readonly int _payloadSize;
 
-    public DatagramCodec(SecureSession session, int payloadSize = DefaultPayloadSize)
+    public DatagramCodec(SecureSession session, int payloadSize = DefaultPayloadSize, bool allowLargeFramedPayload = false)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
-        if (payloadSize <= 0 || payloadSize > DatagramHeader.MaxPayloadSize)
+        int maxAllowed = allowLargeFramedPayload ? DatagramHeader.MaxFramedTcpPayloadSize : DatagramHeader.MaxPayloadSize;
+        if (payloadSize <= 0 || payloadSize > maxAllowed)
         {
             throw new ArgumentOutOfRangeException(
-                nameof(payloadSize), $"Payload must be 1..{DatagramHeader.MaxPayloadSize} bytes");
+                nameof(payloadSize), $"Payload must be 1..{maxAllowed} bytes");
         }
         _payloadSize = payloadSize;
     }

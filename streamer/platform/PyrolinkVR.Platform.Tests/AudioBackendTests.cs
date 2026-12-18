@@ -143,4 +143,52 @@ public sealed class AudioBackendTests
             renderer.Dispose();
         }
     }
+
+    [Fact]
+    public void AudioOutputModeCodec_RoundTripsAndDefaultsCleanly()
+    {
+        Assert.Equal("headset", AudioOutputModeCodec.ToToken(AudioOutputMode.HeadsetOnly));
+        Assert.Equal("both", AudioOutputModeCodec.ToToken(AudioOutputMode.HeadsetAndPc));
+        Assert.Equal("pc", AudioOutputModeCodec.ToToken(AudioOutputMode.PcOnly));
+
+        Assert.Equal(AudioOutputMode.HeadsetOnly, AudioOutputModeCodec.Parse("headset"));
+        Assert.Equal(AudioOutputMode.HeadsetOnly, AudioOutputModeCodec.Parse("headset_only"));
+        Assert.Equal(AudioOutputMode.HeadsetAndPc, AudioOutputModeCodec.Parse("both"));
+        Assert.Equal(AudioOutputMode.PcOnly, AudioOutputModeCodec.Parse("pc"));
+        Assert.Equal(AudioOutputMode.PcOnly, AudioOutputModeCodec.Parse("none"));
+        Assert.Equal(AudioOutputMode.HeadsetAndPc, AudioOutputModeCodec.Parse(null));
+        Assert.Equal(AudioOutputMode.HeadsetAndPc, AudioOutputModeCodec.Parse("unknown"));
+    }
+
+    [Fact]
+    public void EndpointMuteGuard_MutesAndRestores_OnlyWhenNotPreviouslyMuted()
+    {
+        // Case A: initially unmuted -> mutes on Engage, restores on first Dispose, idempotent on second Dispose.
+        bool mutedA = false;
+        var callsA = new List<bool>();
+        var guardA = new EndpointMuteGuard(() => mutedA, v => { mutedA = v; callsA.Add(v); });
+        guardA.Engage();
+        Assert.True(mutedA);
+        Assert.True(guardA.DidMute);
+        guardA.Dispose();
+        Assert.False(mutedA);
+        guardA.Dispose();
+        Assert.Equal(new[] { true, false }, callsA);
+
+        // Case B: already muted by user -> does NOT mute and does NOT unmute on Dispose.
+        var callsB = new List<bool>();
+        var guardB = new EndpointMuteGuard(() => true, v => callsB.Add(v));
+        guardB.Engage();
+        Assert.False(guardB.DidMute);
+        guardB.Dispose();
+        Assert.Empty(callsB);
+    }
+
+    [Fact]
+    public void AudioBackendFactory_PcOnly_ReturnsNullCapture()
+    {
+        var capture = AudioBackendFactory.TryStartCapture(_ => { }, out var reason, null, AudioOutputMode.PcOnly);
+        Assert.Null(capture);
+        Assert.False(string.IsNullOrWhiteSpace(reason));
+    }
 }

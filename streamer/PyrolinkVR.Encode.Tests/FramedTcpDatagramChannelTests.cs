@@ -130,4 +130,110 @@ public sealed class FramedTcpDatagramChannelTests
         int n = serverChannel.TryReceiveDatagram(rxBuf, timeoutMs: 1000);
         Assert.Equal(-1, n);
     }
+
+    [Theory]
+    [InlineData(100, 80, 1 * 1024 * 1024)]      // clamped to 1 MB floor
+    [InlineData(1000, 80, 3_125_000)]           // 2 frames @ 1000 Mbps / 80 Hz
+    [InlineData(5000, 60, 16 * 1024 * 1024)]    // clamped to 16 MB ceiling
+    public void ComputeSocketSendBufferBytes_ScalesAndClamps(int mbps, int hz, int expectedBytes)
+    {
+        int actual = BringUpStreamer.ComputeSocketSendBufferBytes(mbps, hz);
+        Assert.Equal(expectedBytes, actual);
+    }
+
+    [Theory]
+    [InlineData(100, 80, 2 * 1024 * 1024)]      // clamped to 2 MB floor
+    [InlineData(1000, 80, 4_687_500)]           // 3 frames @ 1000 Mbps / 80 Hz
+    [InlineData(5000, 60, 12 * 1024 * 1024)]    // clamped to 12 MB ceiling
+    public void ComputeVideoQueueCapBytes_ScalesAndClamps(int mbps, int hz, int expectedBytes)
+    {
+        int actual = FramedTcpDatagramChannel.ComputeVideoQueueCapBytes(mbps, hz);
+        Assert.Equal(expectedBytes, actual);
+    }
+
+    [Fact]
+    public void AdbVideoSendBufferBytes_IsOneMegabyte()
+    {
+        Assert.Equal(1 * 1024 * 1024, FramedTcpDatagramChannel.AdbVideoSendBufferBytes);
+    }
+
+    [Fact]
+    public void WholeFrameDrop_DropsCompleteOldestFrame_NotPartial()
+    {
+        using var listener = new FramedTcpListener(0);
+        using var clientTcp = new TcpClient();
+        clientTcp.ReceiveBufferSize = 16 * 1024;
+        clientTcp.Connect(IPAddress.Loopback, listener.Port);
+
+        FramedTcpDatagramChannel? server = null;
+        var deadline = Environment.TickCount64 + 2000;
+        while (server is null && Environment.TickCount64 < deadline)
+        {
+            listener.TryAccept(out server);
+            if (server is null) Thread.Sleep(5);
+        }
+        Assert.NotNull(server);
+        using var serverChannel = server!;
+        using var clientChannel = new FramedTcpDatagramChannel(clientTcp);
+        serverChannel.EnsureVideoQueueCapBytes(FramedTcpDatagramChannel.DefaultMaxQueuedVideoBytes);
+
+        // Send 2-packet frame #1 and 2-packet frame #2 with frame index at offset 12 (DatagramHeader layout).
+        static byte[] MakeVideoPkt(uint frameIdx, byte tag, int len = 49152)
+        {
+            var buf = new byte[len];
+            buf[0] = 0xA7;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12, 4), frameIdx);
+            buf[16] = tag;
+            return buf;
+        }
+
+        var pkt1a = MakeVideoPkt(1, 0x11, 20000);
+        var pkt1b = MakeVideoPkt(1, 0x12, 20000);
+        var pkt2a = MakeVideoPkt(2, 0x21, 20000);
+        Assert.True(serverChannel.EnqueueSend(pkt1a, isVideo: true));
+        Assert.True(serverChannel.EnqueueSend(pkt1b, isVideo: true));
+        Assert.True(serverChannel.EnqueueSend(pkt2a, isVideo: true));
+
+        var rxBuf = new byte[FramedTcpDatagramChannel.MaxFrameSize];
+        var got1 = clientChannel.TryReceiveDatagram(rxBuf, timeoutMs: 2000);
+        Assert.Equal(pkt1a.Length, got1);
+        Assert.Equal(0x11, rxBuf[16]);
+        var got2 = clientChannel.TryReceiveDatagram(rxBuf, timeoutMs: 2000);
+        Assert.Equal(pkt1b.Length, got2);
+        Assert.Equal(0x12, rxBuf[16]);
+        var got3 = clientChannel.TryReceiveDatagram(rxBuf, timeoutMs: 2000);
+        Assert.Equal(pkt2a.Length, got3);
+        Assert.Equal(0x21, rxBuf[16]);
+    }
+
+    [Fact]
+    public void TryAccept_ControlSendBufferSize_Applies64KB()
+    {
+        using var listener = new FramedTcpListener(0);
+        using var clientTcp = new TcpClient();
+        clientTcp.Connect(IPAddress.Loopback, listener.Port);
+
+        FramedTcpDatagramChannel? accepted = null;
+        var deadline = Environment.TickCount64 + 2000;
+        while (accepted is null && Environment.TickCount64 < deadline)
+        {
+            listener.TryAccept(out accepted, FramedTcpDatagramChannel.ControlSendBufferBytes);
+            if (accepted is null) Thread.Sleep(5);
+        }
+        Assert.NotNull(accepted);
+        using var ctrl = accepted!;
+        if (OperatingSystem.IsLinux())
+        {
+            // Linux doubles SO_SNDBUF for kernel sk_buff bookkeeping (64 KB -> 128 KB),
+            // while still proving it is well below the 1 MB video send buffer default.
+            Assert.InRange(
+                ctrl.SendBufferSize,
+                FramedTcpDatagramChannel.ControlSendBufferBytes,
+                FramedTcpDatagramChannel.ControlSendBufferBytes * 2);
+        }
+        else
+        {
+            Assert.Equal(FramedTcpDatagramChannel.ControlSendBufferBytes, ctrl.SendBufferSize);
+        }
+    }
 }

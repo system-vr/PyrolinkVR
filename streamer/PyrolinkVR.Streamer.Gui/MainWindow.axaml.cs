@@ -127,6 +127,7 @@ public sealed partial class MainWindow : Window
         PopulateAudioAndGameChoices();
         RefreshProfileCombo(AutoProfileSelectionKey);
         ApplyProfileSettingsToUi(_profiles.ResolveByKey(HeadsetProfileStore.DefaultKey), keepSelection: true);
+        SyncControlsFromLiveSessionIfRunning();
         var savedGlobal = _globalSettings.Load();
         if (_ownsSession)
         {
@@ -204,12 +205,16 @@ public sealed partial class MainWindow : Window
                 };
                 if (MotionReprojectionModeCombo.SelectedIndex != reprojIdx)
                     MotionReprojectionModeCombo.SelectedIndex = reprojIdx;
+                ApplyAudioOutputModeUi(_session.AudioOutputMode);
                 UpdateLabels();
             }
             finally
             {
                 _applyingProfile = false;
             }
+            RefreshLatestSessionConfig();
+            UpdateProfileBadge();
+            UpdateSmoothToggleForWiredState();
         });
     }
 
@@ -612,7 +617,6 @@ public sealed partial class MainWindow : Window
         if (HudOverlayToggle is null || _initializing || _applyingProfile) return;
         RefreshLatestSessionConfig();
         UpdateProfileBadge();
-        if (!_session.IsRunning) return;
         var on = HudOverlayToggle.IsChecked == true;
         _session.SetHudOverlay(on, out _);
     }
@@ -1049,7 +1053,7 @@ public sealed partial class MainWindow : Window
                 _activeFocusWidth = status.FoveatedFocusWidth;
                 _activeFocusHeight = status.FoveatedFocusHeight;
                 _latestFocusStatus = status.FocusStatus;
-                SetRunningState(true, "Streaming", streamingActive: true);
+                SetRunningState(true, status.IsUsbTransport ? "Streaming · USB" : "Streaming · Wi-Fi", streamingActive: true);
                 StatusDot.Fill = Brush.Parse("#29B6F6");
                 UpdateFoveatedResolutionBadge();
                 break;
@@ -1527,6 +1531,141 @@ public sealed partial class MainWindow : Window
         if (_session.LogLevel == StreamerLogLevel.Debug)
             LogLine($"  debug ui    hydrated profile '{resolvedProfileKey}' ({HeadsetProfileStore.FormatSourceLabel(resolved.Source)}) on attach");
         ApplyProfileSettingsToUi(resolved, keepSelection: true);
+        SyncControlsFromLiveSessionIfRunning();
+    }
+
+    private void SyncControlsFromLiveSessionIfRunning()
+    {
+        if (!_session.IsRunning)
+            return;
+
+        bool prev = _applyingProfile;
+        _applyingProfile = true;
+        try
+        {
+            if (HudOverlayToggle.IsChecked != _session.HudOverlayEnabled)
+                HudOverlayToggle.IsChecked = _session.HudOverlayEnabled;
+
+            int liveMbps = _session.ConfiguredMbps;
+            if (liveMbps > 0 && Math.Abs(MbpsSlider.Value - liveMbps) >= 0.5)
+                MbpsSlider.Value = liveMbps;
+
+            int reprojIdx = _session.CurrentMotionReprojectionMode switch
+            {
+                MotionReprojectionMode.Off => 0,
+                MotionReprojectionMode.On => 2,
+                _ => 1,
+            };
+            if (MotionReprojectionModeCombo.SelectedIndex != reprojIdx)
+                MotionReprojectionModeCombo.SelectedIndex = reprojIdx;
+
+            UpdateLabels();
+        }
+        finally
+        {
+            _applyingProfile = prev;
+        }
+
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        UpdateSmoothToggleForWiredState();
+    }
+
+    private bool? _savedProfileSmoothBeforeWired;
+    private AudioOutputMode _selectedAudioOutputMode = AudioOutputMode.HeadsetAndPc;
+
+    private void ApplyAudioOutputModeUi(AudioOutputMode mode)
+    {
+        _selectedAudioOutputMode = mode;
+        if (AudioModeHeadsetOnlyBtn is not null)
+            AudioModeHeadsetOnlyBtn.IsChecked = mode == AudioOutputMode.HeadsetOnly;
+        if (AudioModeBothBtn is not null)
+            AudioModeBothBtn.IsChecked = mode == AudioOutputMode.HeadsetAndPc;
+        if (AudioModePcOnlyBtn is not null)
+            AudioModePcOnlyBtn.IsChecked = mode == AudioOutputMode.PcOnly;
+
+        if (AudioSourceLabel is null || AudioOutputCombo is null)
+            return;
+
+        switch (mode)
+        {
+            case AudioOutputMode.PcOnly:
+                AudioSourceLabel.Text = "Audio Source";
+                AudioOutputCombo.IsEnabled = false;
+                AudioOutputCombo.Opacity = 0.55;
+                ToolTip.SetTip(AudioOutputCombo, "Audio streaming is off in PC Only mode.");
+                break;
+            case AudioOutputMode.HeadsetOnly:
+                AudioSourceLabel.Text = "Mute PC Device";
+                AudioOutputCombo.IsEnabled = true;
+                AudioOutputCombo.Opacity = 1.0;
+                ToolTip.SetTip(AudioOutputCombo, "Captures all apps and mutes this PC playback device while streaming.");
+                break;
+            default:
+                AudioSourceLabel.Text = "Audio Source";
+                AudioOutputCombo.IsEnabled = true;
+                AudioOutputCombo.Opacity = 1.0;
+                ToolTip.SetTip(AudioOutputCombo, "Select which PC playback device to mirror to the headset.");
+                break;
+        }
+    }
+
+    private void OnAudioOutputModeButtonClick(object? sender, RoutedEventArgs e)
+    {
+        var mode = AudioOutputModeCodec.Parse((sender as Control)?.Tag as string);
+        ApplyAudioOutputModeUi(mode);
+        if (_initializing || _applyingProfile) return;
+        _session.SetAudioOutputMode(mode);
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+    }
+
+    private void UpdateSmoothToggleForWiredState()
+    {
+        if (SmoothJitterBufferRow is null || SmoothJitterBufferToggle is null)
+            return;
+
+        bool isWired = _session.IsRunning &&
+                       (_session.CurrentStatus.ClientEndPoint?.StartsWith("USB (", StringComparison.OrdinalIgnoreCase) == true);
+        if (isWired)
+        {
+            if (_savedProfileSmoothBeforeWired is null)
+                _savedProfileSmoothBeforeWired = SmoothJitterBufferToggle.IsChecked ?? false;
+
+            bool prev = _applyingProfile;
+            _applyingProfile = true;
+            try
+            {
+                if (SmoothJitterBufferToggle.IsChecked != false)
+                    SmoothJitterBufferToggle.IsChecked = false;
+            }
+            finally
+            {
+                _applyingProfile = prev;
+            }
+            SmoothJitterBufferRow.IsEnabled = false;
+            ToolTip.SetTip(SmoothJitterBufferRow, "Wired connections lock to Low Latency (0-frame jitter buffer).");
+        }
+        else
+        {
+            SmoothJitterBufferRow.IsEnabled = !IsAutoWaitingLocked();
+            ToolTip.SetTip(SmoothJitterBufferRow, null);
+            if (_savedProfileSmoothBeforeWired is bool saved)
+            {
+                _savedProfileSmoothBeforeWired = null;
+                bool prev = _applyingProfile;
+                _applyingProfile = true;
+                try
+                {
+                    if (SmoothJitterBufferToggle.IsChecked != saved)
+                        SmoothJitterBufferToggle.IsChecked = saved;
+                }
+                finally
+                {
+                    _applyingProfile = prev;
+                }
+            }
+        }
     }
 
     private bool IsAutoWaitingLocked()
@@ -1553,7 +1692,46 @@ public sealed partial class MainWindow : Window
         Chroma444Row.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         CompositorFilterRow.IsEnabled = !autoWaiting;
         ClientLumaSharpenRow.IsEnabled = !autoWaiting;
-        SmoothJitterBufferRow.IsEnabled = !autoWaiting;
+        var isWiredStreaming = running && streamingActive &&
+                               (_session.CurrentStatus.ClientEndPoint?.StartsWith("USB (", StringComparison.OrdinalIgnoreCase) == true);
+        if (isWiredStreaming)
+        {
+            if (_savedProfileSmoothBeforeWired is null)
+                _savedProfileSmoothBeforeWired = SmoothJitterBufferToggle.IsChecked ?? false;
+            bool prev = _applyingProfile;
+            _applyingProfile = true;
+            try
+            {
+                if (SmoothJitterBufferToggle.IsChecked != false)
+                    SmoothJitterBufferToggle.IsChecked = false;
+            }
+            finally
+            {
+                _applyingProfile = prev;
+            }
+            SmoothJitterBufferRow.IsEnabled = false;
+            ToolTip.SetTip(SmoothJitterBufferRow, "Wired connections lock to Low Latency (0-frame jitter buffer).");
+        }
+        else
+        {
+            SmoothJitterBufferRow.IsEnabled = !autoWaiting;
+            ToolTip.SetTip(SmoothJitterBufferRow, null);
+            if (_savedProfileSmoothBeforeWired is bool saved)
+            {
+                _savedProfileSmoothBeforeWired = null;
+                bool prev = _applyingProfile;
+                _applyingProfile = true;
+                try
+                {
+                    if (SmoothJitterBufferToggle.IsChecked != saved)
+                        SmoothJitterBufferToggle.IsChecked = saved;
+                }
+                finally
+                {
+                    _applyingProfile = prev;
+                }
+            }
+        }
         MotionBitrateRow.IsEnabled = !autoWaiting;
         DynamicPeriphRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         HudOverlayRow.IsEnabled = !autoWaiting;
@@ -1752,6 +1930,7 @@ public sealed partial class MainWindow : Window
             MotionBitrateToggle.IsChecked = s.MotionBitrateScaling;
             DynamicPeriphToggle.IsChecked = s.DynamicPeripheralScale;
             HudOverlayToggle.IsChecked = s.HudOverlay;
+            ApplyAudioOutputModeUi(s.AudioOutputMode);
             MbpsSlider.Value = Math.Clamp(s.BitrateMbps, MbpsSlider.Minimum, MbpsSlider.Maximum);
             FpsSlider.Value = Math.Clamp(s.TargetFps, FpsSlider.Minimum, FpsSlider.Maximum);
             PeriphSlider.Value = Math.Clamp(s.PeripheralMultiplier, PeriphSlider.Minimum, PeriphSlider.Maximum);
@@ -1931,6 +2110,7 @@ public sealed partial class MainWindow : Window
         HorizontalFocusSection = Math.Round(FocusXSlider.Value, 2),
         VerticalFocusSection = Math.Round(FocusYSlider.Value, 2),
         AudioOutputDeviceId = (AudioOutputCombo.SelectedItem as ComboChoice)?.Id,
+        AudioOutputMode = _selectedAudioOutputMode,
         MicTargetDeviceId = (MicTargetCombo.SelectedItem as ComboChoice)?.Id,
         MicGainDb = (int)Math.Round(MicGainSlider.Value),
         HapticsStrengthPercent = (int)Math.Round(HapticsSlider.Value),

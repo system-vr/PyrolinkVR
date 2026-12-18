@@ -178,4 +178,26 @@ public class LiveSessionHealthMonitorTests
         Assert.Contains("OpenXR runtime is not SteamVR", finding.Title, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Meta / Oculus Link", finding.Detail, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void AbrThrottled_OnUsbTransport_GivesUsbCableAdvice()
+    {
+        var mon = new LiveSessionHealthMonitor();
+        mon.ResetForNewSession();
+
+        var sample = HealthySample() with
+        {
+            ConfiguredMbps = 1000,
+            ActiveAbrMbps = 700,
+            IsUsbTransport = true,
+        };
+        for (int i = 0; i < 5; i++)
+            mon.OnTelemetryTick(HealthySample() with { IsUsbTransport = true });
+        for (int i = 0; i < 10; i++)
+            mon.OnTelemetryTick(sample);
+
+        var finding = Assert.Single(mon.Current.Findings, f => f.Code == "NET_ABR_THROTTLED");
+        Assert.Contains("USB 3.0+", finding.Recommendation ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Wi-Fi", finding.Recommendation ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
 }

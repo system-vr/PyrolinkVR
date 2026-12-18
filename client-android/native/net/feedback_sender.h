@@ -19,6 +19,8 @@ public:
     static constexpr size_t kPayloadSize = 50;
 
     void ResetSession();
+    void SetUsbTransport(bool is_usb) { is_usb_transport_ = is_usb; }
+    bool IsUsbTransport() const { return is_usb_transport_; }
 
     // Thread-safe max-hold invoked from the receive thread on FEC/frame burst losses.
     void RecordBurstLossRun(uint16_t run);
@@ -104,6 +106,7 @@ private:
     double net_jitter_tail_ms_ = 1.5;
     double repeat_bump_ms_ = 0.0;
     double rf_burst_cushion_ms_ = 0.0;
+    bool is_usb_transport_ = false;
     int extra_buffer_frames_ = 0;
     bool recovering_single_queue_ = false;
     uint64_t repeat_count_ = 0;

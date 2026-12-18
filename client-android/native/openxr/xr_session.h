@@ -24,6 +24,7 @@
 #include <vector>
 #include <string>
 
+#include "xr_perf_policy.h"
 #include "xr_refresh_policy.h"
 
 #include "device_traits.h"
@@ -92,6 +93,10 @@ public:
             layer_flags_.store(flags, std::memory_order_relaxed);
         }
         void RequestRefreshRate(float hz);
+        void SetPerformanceTier(PerfTier tier);
+        void UpdateAdaptivePerformance(bool is_streaming, double gpu_busy_ms,
+                                       double frame_period_ms, bool had_decode_repeat,
+                                       uint64_t now_ms);
 
     // --- frame-context API ---
         // Splits the OpenXR frame lifecycle so decode submits can run asynchronously on the
@@ -338,6 +343,9 @@ private:
     PFN_xrPerfSettingsSetPerformanceLevelEXT perf_settings_set_level_ = nullptr;
     bool perf_level_focused_ = true;
     bool thermal_gpu_stepped_down_ = false;
+    PerfLevelState perf_state_{};
+    PerfTier applied_perf_tier_ = PerfTier::LobbyLow;
+    bool perf_tier_applied_ = false;
     void UpdatePerformanceLevels(bool focused);
     bool has_thread_settings_ = false;
     bool has_layer_settings_ = false;

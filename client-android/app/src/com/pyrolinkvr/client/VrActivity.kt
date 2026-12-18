@@ -109,11 +109,15 @@ class VrActivity : Activity() {
 
     private var discoveryScanner: DiscoveryScanner? = null
     @Volatile private var usbProbeRunning = false
+    @Volatile private var lastUsbAvailable = false
     private var usbProbeThread: Thread? = null
     private val lobbyInput = FloatArray(8)
     private var lastClickSeq = 0
     private var pollTick = 0
     private var wasInLobby = false
+    private var lastWifiTelemetryMs = 0L
+    private var lastWiredStreamingLockState: Boolean? = null
+    private var activeConnectHost = ""
     private var showingPairingPrompt = false
 
     private val pollLoop = object : Runnable {
@@ -200,33 +204,65 @@ class VrActivity : Activity() {
                 }
             }
 
-            if ((pollTick++ % 30) == 0) {
-                runCatching {
-                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                    val info = wm?.connectionInfo
-                    if (info != null) {
-                        val rxMbps = if (Build.VERSION.SDK_INT >= 29) info.rxLinkSpeedMbps else -1
-                        val txMbps = if (Build.VERSION.SDK_INT >= 29) info.txLinkSpeedMbps else -1
-                        NativeBridge.nativeSetWifiStatsV2(
-                            info.frequency,
-                            info.linkSpeed,
-                            info.rssi,
-                            rxMbps,
-                            txMbps
-                        )
+            val nowElapsedMs = android.os.SystemClock.elapsedRealtime()
+            val shouldPollTelemetry = (nowElapsedMs - lastWifiTelemetryMs >= 2000L) ||
+                (!inLobby && lastWiredStreamingLockState == null)
+
+            if (inLobby) {
+                updateWifiLockForTransport(isWiredStreaming = false)
+                if (shouldPollTelemetry) {
+                    lastWifiTelemetryMs = nowElapsedMs
+                    runCatching {
+                        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                        val info = wm?.connectionInfo
+                        if (info != null) {
+                            val rxMbps = if (Build.VERSION.SDK_INT >= 29) info.rxLinkSpeedMbps else -1
+                            val txMbps = if (Build.VERSION.SDK_INT >= 29) info.txLinkSpeedMbps else -1
+                            NativeBridge.nativeSetWifiStatsV2(
+                                info.frequency,
+                                info.linkSpeed,
+                                info.rssi,
+                                rxMbps,
+                                txMbps
+                            )
+                        }
                     }
                 }
-                val summary = NativeBridge.stats()
-                status.text = summary
-                val returningToLobby = !autoConnectMode && summary.startsWith("returning", ignoreCase = true)
+            } else if (shouldPollTelemetry) {
+                lastWifiTelemetryMs = nowElapsedMs
+                val isLoopbackUsb = activeConnectHost == "127.0.0.1" || activeConnectHost == "localhost"
+                val isWiredStreaming = isLoopbackUsb || isEthernetActive()
+                updateWifiLockForTransport(isWiredStreaming)
+                if (!isWiredStreaming) {
+                    runCatching {
+                        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                        val info = wm?.connectionInfo
+                        if (info != null) {
+                            val rxMbps = if (Build.VERSION.SDK_INT >= 29) info.rxLinkSpeedMbps else -1
+                            val txMbps = if (Build.VERSION.SDK_INT >= 29) info.txLinkSpeedMbps else -1
+                            NativeBridge.nativeSetWifiStatsV2(
+                                info.frequency,
+                                info.linkSpeed,
+                                info.rssi,
+                                rxMbps,
+                                txMbps
+                            )
+                        }
+                    }
+                }
+            }
+            if ((pollTick++ % 30) == 0 || !inLobby) {
+                val statsSummary = NativeBridge.stats()
+                status.text = statsSummary
+                val returningToLobby = !autoConnectMode && statsSummary.startsWith("returning", ignoreCase = true)
                 val terminalState = !returningToLobby && (
-                    summary.startsWith("ERROR", ignoreCase = true) ||
-                    summary == "idle" ||
-                    (autoConnectMode && summary.startsWith("disconnected", ignoreCase = true))
+                    statsSummary.startsWith("ERROR", ignoreCase = true) ||
+                    statsSummary == "idle" ||
+                    (autoConnectMode && statsSummary.startsWith("disconnected", ignoreCase = true))
                 )
                 if (terminalState && (autoConnectMode || !inLobby)) {
-                    if (summary.startsWith("ERROR", ignoreCase = true)) {
-                        val errMsg = NativeBridge.lastError().ifBlank { summary.removePrefix("ERROR:").trim() }
+                    if (statsSummary.startsWith("ERROR", ignoreCase = true)) {
+                        val errMsg = NativeBridge.lastError().ifBlank { statsSummary.removePrefix("ERROR:").trim() }
                         android.util.Log.e("pyrolinkvr", "Fatal startup/session error: $errMsg")
                         android.widget.Toast.makeText(
                             applicationContext,
@@ -244,7 +280,8 @@ class VrActivity : Activity() {
                 }
             }
 
-            handler.postDelayed(this, 16)
+            val delayMs = if (inLobby) 16L else 250L
+            handler.postDelayed(this, delayMs)
         }
     }
 
@@ -281,6 +318,7 @@ class VrActivity : Activity() {
         setContentView(root)
 
         val cfg = readLaunchConfig()
+        activeConnectHost = cfg.host
         autoConnectMode = cfg.autoConnect
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val turnOffAnimation = prefs.getBoolean(KEY_TURN_OFF_ANIMATION, false)
@@ -304,6 +342,7 @@ class VrActivity : Activity() {
                 NativeBridge.setTurnOffAnimation(off)
             },
             onConnect = { host, resH, hz, floorCm ->
+                activeConnectHost = host
                 prefs.edit()
                     .putString(KEY_HOST, host)
                     .putInt(KEY_RES_HEIGHT, resH)
@@ -328,16 +367,23 @@ class VrActivity : Activity() {
             },
             onExportLog = {
                 val savedLocal = NativeBridge.exportLog(this)
-                val hostIp = lobbyUi?.hostIp?.trim().orEmpty()
+                val primaryHost = lobbyUi?.hostIp?.trim().orEmpty()
                     .ifEmpty { prefs.getString(KEY_HOST, "")?.trim().orEmpty() }
-                if (hostIp.isNotEmpty()) {
-                    lobbyUi?.setStatus("Uploading log to $hostIp...", isError = false)
+                val usbReady = lastUsbAvailable
+                val initialHost = primaryHost.ifEmpty { if (usbReady) "127.0.0.1" else "" }
+                if (initialHost.isNotEmpty()) {
+                    lobbyUi?.setStatus("Uploading log to $initialHost...", isError = false)
                     lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
                     Thread {
-                        val uploaded = NativeBridge.uploadLogToHost(this, hostIp)
+                        var targetHost = initialHost
+                        var uploaded = NativeBridge.uploadLogToHost(this, targetHost)
+                        if (!uploaded && usbReady && targetHost != "127.0.0.1") {
+                            targetHost = "127.0.0.1"
+                            uploaded = NativeBridge.uploadLogToHost(this, targetHost)
+                        }
                         handler.post {
                             val msg = when {
-                                uploaded -> "Log uploaded to PC ($hostIp)!"
+                                uploaded -> "Log uploaded to PC ($targetHost)!"
                                 savedLocal -> "Saved locally (PC unreachable)."
                                 else -> "Log export failed (PC unreachable)."
                             }
@@ -419,12 +465,14 @@ class VrActivity : Activity() {
         super.onNewIntent(intent)
         if (intent != null) setIntent(intent)
         val cfg = readLaunchConfig()
+        activeConnectHost = cfg.host
         autoConnectMode = cfg.autoConnect
         NativeBridge.log(this, "VrActivity onNewIntent (autoConnect=${cfg.autoConnect}); restarting session")
         restartSession(cfg)
     }
 
     private fun restartSession(cfg: LaunchConfig) {
+        activeConnectHost = cfg.host
         try {
             NativeBridge.stop()
         } catch (t: Throwable) {
@@ -541,6 +589,7 @@ class VrActivity : Activity() {
                     false
                 }
                 runOnUiThread {
+                    lastUsbAvailable = reachable
                     if (lobbyUi?.setUsbAvailable(reachable) == true) {
                         NativeBridge.log(
                             this@VrActivity,
@@ -624,6 +673,26 @@ class VrActivity : Activity() {
             }
         }
         batteryReceiver = null
+    }
+
+    private fun isEthernetActive(): Boolean {
+        return runCatching {
+            val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+        }.getOrDefault(false)
+    }
+
+    private fun updateWifiLockForTransport(isWiredStreaming: Boolean) {
+        if (lastWiredStreamingLockState == isWiredStreaming) return
+        lastWiredStreamingLockState = isWiredStreaming
+        if (isWiredStreaming) {
+            releaseWifiLock()
+        } else {
+            acquireLowLatencyWifiLock()
+        }
     }
 
     private fun releaseWifiLock() {

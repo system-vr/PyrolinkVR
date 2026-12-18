@@ -59,6 +59,7 @@ public readonly record struct StreamerOptions(
     bool Chroma444 = false,
     bool EnableAudio = false,
     string? AudioOutputDeviceId = null,
+    AudioOutputMode AudioOutputMode = AudioOutputMode.HeadsetAndPc,
     string? MicTargetDeviceId = null,
     int MicGainDb = 0,
     bool ShowHudOverlay = false,
@@ -168,11 +169,23 @@ public sealed class BringUpStreamer : IDisposable
     private uint[] _scatterSeqsR = Array.Empty<uint>();
     private readonly (byte ViewIndex, byte[] Payload, int Length)[] _foveatedPayloadsScratch = new (byte, byte[], int)[4];
     private readonly FramedTcpDatagramChannel? _tcpChannel;
+    private volatile FramedTcpDatagramChannel? _tcpControlChannel;
     private readonly PacedUdpSender _pacedSender;
     public bool IsUsbTcp => _tcpChannel is not null;
 
+    public void AttachControlTcpChannel(FramedTcpDatagramChannel? controlChannel)
+    {
+        _tcpControlChannel = controlChannel;
+    }
+
     private void SendControlDatagram(ReadOnlySpan<byte> data)
     {
+        var ctrl = _tcpControlChannel;
+        if (ctrl is not null && !ctrl.IsClosed)
+        {
+            ctrl.EnqueueSend(data, isVideo: false);
+            return;
+        }
         if (_tcpChannel is not null)
             _tcpChannel.EnqueueSend(data, isVideo: false);
         else
@@ -335,6 +348,8 @@ public sealed class BringUpStreamer : IDisposable
     private uint _hapticControlFrameIndex;
     private int _hapticsStrengthPercent = 100;
     private bool _hudOverlayEnabled;
+    private int _lastClientHudSeq = -1;
+    public event Action<bool>? ClientHudStateChanged;
     private byte _hudCommandSeq;
     private readonly byte[] _hudControlPayload = new byte[6];
     private readonly byte[] _hudControlDatagram = new byte[6 + DatagramHeader.Size + SessionCrypto.TagSize];
@@ -416,6 +431,8 @@ public sealed class BringUpStreamer : IDisposable
     private uint _audioFrameIndex;
     private readonly object _audioLock = new();
     private IAudioCapture? _audioCapture;
+    private AudioOutputMode _audioOutputMode = AudioOutputMode.HeadsetAndPc;
+    private string? _audioOutputDeviceId;
     private IAudioRenderer? _micRenderer;
     private int _micGainDb;
     private long _lastMicLogMs;
@@ -465,6 +482,39 @@ public sealed class BringUpStreamer : IDisposable
         get { lock (_settingsLock) return _motionBitrateScale; }
     }
 
+    public static int ComputeSocketSendBufferBytes(int targetMbps, int refreshHz)
+    {
+        int hz = Math.Max(refreshHz, 60);
+        long frameBytes = (long)Math.Max(targetMbps, 10) * 1_000_000L / 8L / hz;
+        long desired = frameBytes * 2L;
+        return (int)Math.Clamp(desired, 1 * 1024 * 1024, 16 * 1024 * 1024);
+    }
+
+    private void TryGrowSendBuffers(int targetMbps)
+    {
+        int desired = ComputeSocketSendBufferBytes(targetMbps, _targetFps);
+        try
+        {
+            if (_tcpChannel is null && _socket.Client.SendBufferSize < desired)
+            {
+                _socket.Client.SendBufferSize = desired;
+                Console.WriteLine($"  net         grew UDP SO_SNDBUF -> {desired / (1024 * 1024)} MB ({targetMbps} Mbps)");
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (_tcpChannel is { } tcp)
+            {
+                // Keep ADB loopback SO_SNDBUF capped at 1 MB; only grow the user-space video queue cap.
+                tcp.EnsureVideoQueueCapBytes(
+                    FramedTcpDatagramChannel.ComputeVideoQueueCapBytes(targetMbps, _targetFps));
+            }
+        }
+        catch { }
+    }
+
     public void SetBitrateMbps(int mbps)
     {
         if (mbps <= 0) return;
@@ -479,6 +529,7 @@ public sealed class BringUpStreamer : IDisposable
                 _abrWireFrameCount = 0;
             }
         }
+        TryGrowSendBuffers(mbps);
     }
 
     public void SetFocusSection(double? focusX = null, double? focusY = null) =>
@@ -518,6 +569,30 @@ public sealed class BringUpStreamer : IDisposable
         }
     }
 
+    public bool SetAudioOutputMode(AudioOutputMode mode)
+    {
+        lock (_audioLock)
+        {
+            if (_disposed || _audioOutputMode == mode) return false;
+            _audioCapture?.Dispose();
+            _audioCapture = null;
+            _audioOutputMode = mode;
+            if (_options.EnableAudio && mode != AudioOutputMode.PcOnly)
+            {
+                _audioCapture = AudioBackendFactory.TryStartCapture(
+                    SendAudioChunk, out var audioReason, _audioOutputDeviceId, mode);
+                Console.WriteLine(_audioCapture is not null
+                    ? $"  audio       output mode -> {AudioOutputModeCodec.ToToken(mode)} ({_audioCapture.Description})"
+                    : $"  audio       output mode -> {AudioOutputModeCodec.ToToken(mode)} (disabled: {audioReason})");
+            }
+            else
+            {
+                Console.WriteLine($"  audio       output mode -> {AudioOutputModeCodec.ToToken(mode)}");
+            }
+            return true;
+        }
+    }
+
     public bool SetAudioOutputDevice(string? deviceId, out string summary)
     {
         if (!_options.EnableAudio)
@@ -537,8 +612,15 @@ public sealed class BringUpStreamer : IDisposable
                 summary = "streamer disposed";
                 return false;
             }
+            _audioOutputDeviceId = normalized;
             _audioCapture?.Dispose();
-            _audioCapture = AudioBackendFactory.TryStartCapture(SendAudioChunk, out var audioReason, normalized);
+            _audioCapture = null;
+            if (_audioOutputMode == AudioOutputMode.PcOnly)
+            {
+                summary = "live        audio_out saved (inactive in PC Only mode)";
+                return true;
+            }
+            _audioCapture = AudioBackendFactory.TryStartCapture(SendAudioChunk, out var audioReason, normalized, _audioOutputMode);
             summary = _audioCapture is not null
                 ? $"live        audio_out -> {_audioCapture.Description}"
                 : $"live        audio_out disabled ({audioReason})";
@@ -629,6 +711,22 @@ public sealed class BringUpStreamer : IDisposable
         }
         try { SendControlDatagram(datagram.AsSpan(0, wireLen)); }
         catch { }
+    }
+
+    private void OnClientHudStateReported(bool enabled, byte seq)
+    {
+        bool changed;
+        lock (_settingsLock)
+        {
+            if (seq == _lastClientHudSeq)
+                return;
+            _lastClientHudSeq = seq;
+            changed = (_hudOverlayEnabled != enabled);
+            _hudOverlayEnabled = enabled;
+        }
+        Console.WriteLine($"  hud         headset toggled overlay -> {(enabled ? "ON" : "OFF")} (seq={seq})");
+        if (changed)
+            ClientHudStateChanged?.Invoke(enabled);
     }
 
     public void SetHudOverlay(bool enabled)
@@ -1206,6 +1304,15 @@ public sealed class BringUpStreamer : IDisposable
     {
         if (_tcpChannel is not null)
         {
+            if (_tcpControlChannel is { IsClosed: false } tcpCtrl)
+            {
+                for (var i = 0; i < 256; i++)
+                {
+                    int received = tcpCtrl.TryReceiveDatagram(_trackingBuffer, timeoutMs: 0);
+                    if (received <= 0) break;
+                    ProcessTrackingDatagramLocked(received);
+                }
+            }
             for (var i = 0; i < 256; i++)
             {
                 int received = _tcpChannel.TryReceiveDatagram(_trackingBuffer, timeoutMs: 0);
@@ -1344,7 +1451,10 @@ public sealed class BringUpStreamer : IDisposable
                                          _lastGameMsSampleTick > 0 &&
                                          (nowTick - _lastGameMsSampleTick) * 1000.0 / Stopwatch.Frequency <= 500.0;
                     var effAirSpanMs = Math.Max(0.0, rxSpanMaxMs - _lastPlannedPcPaceMs * 0.75);
-                    var abrAirtimeSat = (effAirSpanMs > periodMs * 0.65) || (rxSpanMaxMs > periodMs * 0.85);
+                    // Keep Wi-Fi strictly at 0.65x; only relax to 0.85x on Direct USB TCP (_tcpChannel != null)
+                    // where unpaced ADB serialization legitimately spans 7.5-9.0 ms at 1000 Mbps / 80 Hz.
+                    var airtimeSatFactor = _tcpChannel is not null ? 0.85 : 0.65;
+                    var abrAirtimeSat = (effAirSpanMs > periodMs * airtimeSatFactor) || (rxSpanMaxMs > periodMs * 0.85);
                     var abrEffRttMs = StreamerScheduling.ComputeSerializationAdjustedRttMs(
                         cleanEffFbRttMs, _minFeedbackRttMs, lossCount, fecRepairedDelta, abrAirtimeSat,
                         meanWireBytes, _emaDrainBytesPerMs, periodMs);
@@ -1353,7 +1463,8 @@ public sealed class BringUpStreamer : IDisposable
                         ref _lastAbrCutTick, nowTick, elapsedMs, (float)abrEffRttMs, lossCount,
                         periodMs, linkRepeatsDelta, rxSpanMaxMs, pktGapMaxMs, withinStallCooldown || pcGpuSaturated,
                         meanWireBytes, pingMinRttMs, repeatedCutsInWindow: _abrCutWindowCount >= 2,
-                        lastPlannedPcPaceMs: _lastPlannedPcPaceMs);
+                        lastPlannedPcPaceMs: _lastPlannedPcPaceMs,
+                        isWiredTransport: _tcpChannel is not null);
                     if (steppedDown)
                     {
                         if (_abrCutWindowCount == 0) _abrCutWindowStartTick = nowTick;
@@ -1729,7 +1840,9 @@ public sealed class BringUpStreamer : IDisposable
             try
             {
                 var received = _tcpChannel is not null
-                    ? _tcpChannel.TryReceiveDatagram(_trackingLoopBuffer, timeoutMs: 25)
+                    ? ((_tcpControlChannel is { IsClosed: false } ctrlLoop
+                        ? ctrlLoop.TryReceiveDatagram(_trackingLoopBuffer, timeoutMs: 25)
+                        : _tcpChannel.TryReceiveDatagram(_trackingLoopBuffer, timeoutMs: 25)))
                     : _socket.Client.Receive(_trackingLoopBuffer, SocketFlags.None);
                 if (_tcpChannel is not null && received < 0)
                     break;
@@ -1931,6 +2044,7 @@ public sealed class BringUpStreamer : IDisposable
         _configuredBitrateMbps = options.BitrateMbps;
         _liveViewSplit = options.EffectiveViewSplit;
         _hudOverlayEnabled = options.ShowHudOverlay;
+        _lastClientHudSeq = -1;
         _hudCommandSeq = options.ShowHudOverlay ? (byte)1 : (byte)0;
         _logLevel = options.LogLevel;
         _logCommandSeq = options.LogLevel == StreamerLogLevel.Debug ? (byte)1 : (byte)0;
@@ -1960,6 +2074,7 @@ public sealed class BringUpStreamer : IDisposable
                     BatchDatagramSocket.SendConnectedBatch(_socket.Client, buffer, offsets, lengths, startIndex, count),
                 OnPacerMessageSizeError);
         _tracking = new TrackingReceiver(wire);
+        _tracking.HudStateReported += OnClientHudStateReported;
         if (options.Source == FrameSource.Vr)
         {
             var maxBps = Math.Max(120_000_000.0, options.BitrateMbps * 1_000_000.0);
@@ -2007,10 +2122,20 @@ public sealed class BringUpStreamer : IDisposable
         }
         if (options.EnableAudio)
         {
-            _audioCapture = AudioBackendFactory.TryStartCapture(SendAudioChunk, out var audioReason, options.AudioOutputDeviceId);
-            Console.WriteLine(_audioCapture is not null
-                ? $"  audio       {AudioFormat.SampleRate} Hz stereo PCM16 via {_audioCapture.Description}"
-                : $"  audio       disabled ({audioReason})");
+            _audioOutputMode = options.AudioOutputMode;
+            _audioOutputDeviceId = options.AudioOutputDeviceId;
+            if (_audioOutputMode != AudioOutputMode.PcOnly)
+            {
+                _audioCapture = AudioBackendFactory.TryStartCapture(
+                    SendAudioChunk, out var audioReason, options.AudioOutputDeviceId, _audioOutputMode);
+                Console.WriteLine(_audioCapture is not null
+                    ? $"  audio       {AudioFormat.SampleRate} Hz stereo PCM16 via {_audioCapture.Description}"
+                    : $"  audio       disabled ({audioReason})");
+            }
+            else
+            {
+                Console.WriteLine("  audio       output mode -> pc (headset mic remains independent)");
+            }
 
             _micGainDb = Math.Clamp(options.MicGainDb, -12, 24);
             if (!string.IsNullOrWhiteSpace(options.MicTargetDeviceId))
@@ -2231,16 +2356,22 @@ public sealed class BringUpStreamer : IDisposable
             // the kernel before it ever reaches the wire. That is what "frame N not ready (2083324
             // bytes)" on the client means — fragments are missing, not late. Still bounded, so a stalled
             // link cannot queue arbitrary latency: the encoder is capped at one frame's worth.
-                        var frameBytes = (long)options.BitrateMbps * 1_000_000 / 8 / Math.Max(1, targetFps);
-                        // Metadata and per-datagram headers mean the wire size exceeds the payload budget
-                        // slightly, so allow a margin and never shrink below the old value.
-                        socket.Client.SendBufferSize = (int)Math.Clamp(frameBytes * 2, 1 << 20, 16 << 20);
+            socket.Client.SendBufferSize = ComputeSocketSendBufferBytes(options.BitrateMbps, targetFps);
+            if (usbTcpChannel is not null)
+            {
+                // Keep ADB loopback SO_SNDBUF capped at 1 MB; only grow user-space video queue cap.
+                usbTcpChannel.EnsureVideoQueueCapBytes(
+                    FramedTcpDatagramChannel.ComputeVideoQueueCapBytes(options.BitrateMbps, targetFps));
+            }
             socket.Connect(client);
 
-            var effectivePayloadSize = Math.Clamp(videoPayloadSize, DatagramHeader.SafePayloadSize, DatagramHeader.MaxPayloadSize);
+            var effectivePayloadSize = usbTcpChannel is not null
+                ? DatagramHeader.MaxFramedTcpPayloadSize
+                : Math.Clamp(videoPayloadSize, DatagramHeader.SafePayloadSize, DatagramHeader.MaxPayloadSize);
             var streamer = new BringUpStreamer(
                 options, capture, device, encoder, canvas, session,
-                            new DatagramCodec(session, effectivePayloadSize), socket, canvasWidth, canvasHeight, targetFps, foveatedEncoders,
+                            new DatagramCodec(session, effectivePayloadSize, allowLargeFramedPayload: usbTcpChannel is not null),
+                            socket, canvasWidth, canvasHeight, targetFps, foveatedEncoders,
                             clientSupportsSkipFrames, usbTcpChannel, useYCoCg,
                             clientMaxImageRectWidth, clientMaxImageRectHeight);
 
@@ -4117,6 +4248,7 @@ public sealed class BringUpStreamer : IDisposable
             lock (_settingsLock)
             {
                 hudEnabled = _hudOverlayEnabled;
+                _lastClientHudSeq = -1;
                 _hudCommandSeq = StreamerScheduling.NextControlCommandSeq(_hudCommandSeq);
                 hudSeq = _hudCommandSeq;
                 logLevel = _logLevel;

@@ -187,6 +187,7 @@ private:
     int sock_ = -1;
     bool use_usb_tcp_ = false;
     FramedTcpSocket usb_tcp_;
+    FramedTcpSocket usb_ctrl_tcp_;
     SessionKeys keys_{};
     KeyPair own_keys_{};
     int canvas_width_ = 0;

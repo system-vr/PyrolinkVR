@@ -619,7 +619,9 @@ public sealed class BringUpHandshakeHost : IDisposable
         private byte[]? _lastAcceptedKey;
         private long _lastAcceptedAtMs;
         private readonly FramedTcpListener? _tcpListener;
+        private readonly FramedTcpListener? _tcpControlListener;
         private FramedTcpDatagramChannel? _pendingTcpChannel;
+        private FramedTcpDatagramChannel? _pendingTcpControlChannel;
         private readonly byte[] _tcpHandshakeBuf = new byte[4096];
 
         /// <summary>True when the most recent accepted ClientHello arrived over the loopback USB TCP tunnel.</summary>
@@ -634,6 +636,13 @@ public sealed class BringUpHandshakeHost : IDisposable
             var ch = _pendingTcpChannel;
             _pendingTcpChannel = null;
             LastHelloWasUsbTcp = false;
+            return ch;
+        }
+
+        public FramedTcpDatagramChannel? TakeUsbControlTcpChannel()
+        {
+            var ch = _pendingTcpControlChannel;
+            _pendingTcpControlChannel = null;
             return ch;
         }
 
@@ -660,6 +669,7 @@ public sealed class BringUpHandshakeHost : IDisposable
             _chroma444 = chroma444;
             _speedTestHost = new UdpSpeedTestHost(IsAuthorizedSpeedTestPeer);
             _tcpListener = TryCreateTcpListener(port);
+            _tcpControlListener = TryCreateTcpListener(port + PyrolinkVR.Platform.AdbReverseManager.ControlPortOffset);
         }
 
         private bool IsAuthorizedSpeedTestPeer(IPAddress ip)
@@ -722,7 +732,8 @@ public sealed class BringUpHandshakeHost : IDisposable
             _speedTestHost.SetLogger(log);
         }
 
-        private bool TryHandleClientLogChunk(byte[] datagram, IPEndPoint remote, Action<string>? log = null)
+        public bool TryHandleClientLogChunk(byte[] datagram, IPEndPoint remote, Action<string>? log = null,
+            FramedTcpDatagramChannel? tcpReplyChannel = null)
         {
             if (datagram.Length < 12 ||
                 datagram[0] != (byte)'P' || datagram[1] != (byte)'L' ||
@@ -789,7 +800,14 @@ public sealed class BringUpHandshakeHost : IDisposable
                 byte[] ack = new byte[8];
                 ack[0] = (byte)'P'; ack[1] = (byte)'L'; ack[2] = (byte)'O'; ack[3] = (byte)'K';
                 BinaryPrimitives.WriteUInt32LittleEndian(ack.AsSpan(4, 4), uploadId);
-                try { _socket.Send(ack, ack.Length, remote); } catch { }
+                try
+                {
+                    if (tcpReplyChannel is not null)
+                        tcpReplyChannel.EnqueueSend(ack, isVideo: false);
+                    else
+                        _socket.Send(ack, ack.Length, remote);
+                }
+                catch { }
             }
             catch (Exception ex)
             {
@@ -1002,25 +1020,44 @@ public sealed class BringUpHandshakeHost : IDisposable
             return true;
         }
 
-        // Poll loopback TCP listener for direct USB 3 (adb reverse) connections.
+        // Poll loopback TCP listeners for direct USB 3 (adb reverse) connections.
         if (_tcpListener is not null && _tcpListener.TryAccept(out var accepted) && accepted is not null)
         {
             _pendingTcpChannel?.Dispose();
             _pendingTcpChannel = accepted;
         }
+        if (_tcpControlListener is not null &&
+            _tcpControlListener.TryAccept(out var acceptedCtrl, FramedTcpDatagramChannel.ControlSendBufferBytes) &&
+            acceptedCtrl is not null)
+        {
+            _pendingTcpControlChannel?.Dispose();
+            _pendingTcpControlChannel = acceptedCtrl;
+        }
 
         if (_pendingTcpChannel is not null)
         {
-            int n = _pendingTcpChannel.TryReceiveDatagram(_tcpHandshakeBuf, timeoutMs: 0);
-            if (n < 0)
+            for (int iter = 0; iter < 64 && _pendingTcpChannel is not null; iter++)
             {
-                _pendingTcpChannel.Dispose();
-                _pendingTcpChannel = null;
-                LastHelloWasUsbTcp = false;
-                return false;
-            }
-            if (n > 0)
-            {
+                int n = _pendingTcpChannel.TryReceiveDatagram(_tcpHandshakeBuf, timeoutMs: 0);
+                if (n < 0)
+                {
+                    _pendingTcpChannel.Dispose();
+                    _pendingTcpChannel = null;
+                    LastHelloWasUsbTcp = false;
+                    return false;
+                }
+                if (n == 0) break;
+
+                var remote = _pendingTcpChannel.RemoteEndPoint;
+                if (n >= 12 &&
+                    _tcpHandshakeBuf[0] == (byte)'P' && _tcpHandshakeBuf[1] == (byte)'L' &&
+                    _tcpHandshakeBuf[2] == (byte)'O' && _tcpHandshakeBuf[3] == (byte)'G')
+                {
+                    var plogChunk = _tcpHandshakeBuf.AsSpan(0, n).ToArray();
+                    TryHandleClientLogChunk(plogChunk, remote, tcpReplyChannel: _pendingTcpChannel);
+                    continue;
+                }
+
                 if (UdpSpeedTestHost.IsStartPacket(_tcpHandshakeBuf.AsSpan(0, n)))
                 {
                     var rawClient = _pendingTcpChannel.DetachTcpClient();
@@ -1032,7 +1069,6 @@ public sealed class BringUpHandshakeHost : IDisposable
                     return false;
                 }
 
-                var remote = _pendingTcpChannel.RemoteEndPoint;
                 if (!BringUpHandshake.TryRead(_tcpHandshakeBuf.AsSpan(0, n), out var role, out var publicKey,
                         out var reqW, out var reqH, out _, out _, out _, out _, out _, out _,
                         out optics, out device, out identity))
@@ -1151,6 +1187,9 @@ public sealed class BringUpHandshakeHost : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _pendingTcpControlChannel?.Dispose();
+        _pendingTcpControlChannel = null;
+        _tcpControlListener?.Dispose();
         _pendingTcpChannel?.Dispose();
         _pendingTcpChannel = null;
         _tcpListener?.Dispose();

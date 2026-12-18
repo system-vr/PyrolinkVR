@@ -311,6 +311,8 @@ int main(int argc, char** argv) {
     uint32_t tick = 0;
     bool was_in_lobby = false;
     bool unlocked_post_xr = false;
+    bool discovery_running = true;
+    auto last_telemetry_at = std::chrono::steady_clock::now() - std::chrono::seconds(2);
     std::string last_displayed_state;
 
     while (!g_quit_requested.load(std::memory_order_acquire)) {
@@ -322,6 +324,10 @@ int main(int argc, char** argv) {
         }
         const auto input = engine.GetLobbyInput();
         if (input.in_lobby) {
+            if (!discovery_running) {
+                discovery.Start(40210, active_host.empty() ? initial_host : active_host);
+                discovery_running = true;
+            }
             const bool entered = !was_in_lobby;
             was_in_lobby = true;
             if (entered) {
@@ -345,6 +351,10 @@ int main(int argc, char** argv) {
                 engine.UpdateLobbyPixels(lobby_ui.pixels(), lobby_ui.byte_size());
             }
         } else {
+            if (discovery_running) {
+                discovery.Stop();
+                discovery_running = false;
+            }
             was_in_lobby = false;
             // Surface pairing approval or connection errors even while transitioning out of lobby.
             if ((tick % 10) == 0) {
@@ -369,7 +379,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        if ((tick++ % 60) == 0) {
+        const auto now_tp = std::chrono::steady_clock::now();
+        tick++;
+        if (now_tp - last_telemetry_at >= std::chrono::milliseconds(1000)) {
+            last_telemetry_at = now_tp;
             const auto bat = pyrolinkvr::linux_platform::ReadBattery();
             const auto cbat = pyrolinkvr::linux_platform::ReadControllerBatteries();
             if (bat.valid || cbat.left.valid || cbat.right.valid) {
@@ -383,7 +396,7 @@ int main(int argc, char** argv) {
                 engine.SetWifiStatsV2(wifi.freq_mhz, wifi.link_mbps, wifi.rssi_dbm, wifi.rx_mbps, wifi.tx_mbps);
             }
             const auto stats = engine.GetStats();
-            if (!engine.IsRunning() && tick > 120) {
+            if (!engine.IsRunning() && tick > 4) {
                 if (!stats.last_error.empty()) {
                     CLOG("Linux client exiting: %s", stats.last_error.c_str());
                 }
@@ -391,7 +404,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        std::this_thread::sleep_for(std::chrono::milliseconds(input.in_lobby ? 16 : 250));
     }
 
     engine.Stop();

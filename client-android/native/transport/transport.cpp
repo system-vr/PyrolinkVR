@@ -177,6 +177,12 @@ KeyPair GenerateKeyPair() {
     return kp;
 }
 
+void SessionKeys::ClearCryptoStates() noexcept {
+    sodium_memzero(send_state_.data(), send_state_.size());
+    sodium_memzero(recv_state_.data(), recv_state_.size());
+    states_ready_ = false;
+}
+
 bool DeriveKeys(const uint8_t* own_private, const uint8_t* peer_public,
                 const uint8_t* own_public, uint32_t session_id, bool role_is_client,
                 SessionKeys& out) {
@@ -211,6 +217,20 @@ bool DeriveKeys(const uint8_t* own_private, const uint8_t* peer_public,
     memcpy(out.recv_key.data(), recv, kKeySize);
     memcpy(out.recv_nonce_prefix.data(), recv + kKeySize, kNoncePrefixSize);
     sodium_memzero(okm, kOkmLen);
+
+    static_assert(sizeof(crypto_aead_aes256gcm_state) <= 512,
+                  "SessionKeys state buffer too small for crypto_aead_aes256gcm_state");
+    static_assert(alignof(crypto_aead_aes256gcm_state) <= 16,
+                  "SessionKeys state buffer alignment too small for crypto_aead_aes256gcm_state");
+    if (crypto_aead_aes256gcm_is_available() == 1) {
+        auto* send_ctx = reinterpret_cast<crypto_aead_aes256gcm_state*>(out.send_state_.data());
+        auto* recv_ctx = reinterpret_cast<crypto_aead_aes256gcm_state*>(out.recv_state_.data());
+        crypto_aead_aes256gcm_beforenm(send_ctx, out.send_key.data());
+        crypto_aead_aes256gcm_beforenm(recv_ctx, out.recv_key.data());
+        out.states_ready_ = true;
+    } else {
+        out.ClearCryptoStates();
+    }
     return true;
 }
 
@@ -228,9 +248,15 @@ bool OpenDatagramRawAad(const SessionKeys& keys, const uint8_t* raw_aad20,
 
     // libsodium's combined mode expects ciphertext||tag, which is exactly the wire layout.
     unsigned long long mlen = 0;
-    if (crypto_aead_aes256gcm_decrypt(plaintext, &mlen, nullptr,
-                                      ciphertext, ciphertext_len, raw_aad20, kDatagramHeaderSize,
-                                      nonce, keys.recv_key.data()) != 0) {
+    const int rc = keys.states_ready_
+        ? crypto_aead_aes256gcm_decrypt_afternm(
+              plaintext, &mlen, nullptr, ciphertext, ciphertext_len,
+              raw_aad20, kDatagramHeaderSize, nonce,
+              reinterpret_cast<const crypto_aead_aes256gcm_state*>(keys.recv_state_.data()))
+        : crypto_aead_aes256gcm_decrypt(
+              plaintext, &mlen, nullptr, ciphertext, ciphertext_len,
+              raw_aad20, kDatagramHeaderSize, nonce, keys.recv_key.data());
+    if (rc != 0) {
         sodium_memzero(plaintext, payload_len);
         return false;
     }
@@ -253,8 +279,16 @@ void ProtectDatagram(const SessionKeys& keys, const DatagramHeader& header,
     uint8_t aad[kDatagramHeaderSize];
     header.WriteTo(aad);
     unsigned long long clen = 0;
-    crypto_aead_aes256gcm_encrypt(dest, &clen, plaintext, plaintext_len,
-                                  aad, kDatagramHeaderSize, nullptr, nonce, keys.send_key.data());
+    if (keys.states_ready_) {
+        crypto_aead_aes256gcm_encrypt_afternm(
+            dest, &clen, plaintext, plaintext_len,
+            aad, kDatagramHeaderSize, nullptr, nonce,
+            reinterpret_cast<const crypto_aead_aes256gcm_state*>(keys.send_state_.data()));
+    } else {
+        crypto_aead_aes256gcm_encrypt(
+            dest, &clen, plaintext, plaintext_len,
+            aad, kDatagramHeaderSize, nullptr, nonce, keys.send_key.data());
+    }
 }
 
 // ---- Handshake ----
@@ -416,11 +450,13 @@ bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
 
 // ---- FrameAssembler ----
 
-void FrameAssembler::Reset(uint32_t frame_index, uint16_t fragment_count, uint16_t fec_group_size) {
+void FrameAssembler::Reset(uint32_t frame_index, uint16_t fragment_count,
+                           uint16_t fec_group_size, size_t max_payload_size) {
     frame_index_ = frame_index;
     fragment_count_ = fragment_count;
     fec_group_size_ = (fec_group_size >= 2) ? fec_group_size : kFecGroupSize;
-    slot_stride_ = kSafePayloadSize;
+    max_payload_size_ = max_payload_size >= kSafePayloadSize ? max_payload_size : (size_t)kMaxPayloadSize;
+    slot_stride_ = (uint16_t)std::min<size_t>(max_payload_size_, 65535);
     contiguous_ = true;
     received_count_ = 0;
     received_bytes_ = 0;
@@ -433,7 +469,7 @@ void FrameAssembler::Reset(uint32_t frame_index, uint16_t fragment_count, uint16
         have_.resize(fragment_count);
         frag_lens_.resize(fragment_count);
     }
-    const size_t min_slab = (size_t)fragment_count * kMaxPayloadSize;
+    const size_t min_slab = (size_t)fragment_count * max_payload_size_;
     if (slab_.size() < min_slab) {
         slab_.resize(min_slab);
     }
@@ -443,7 +479,10 @@ void FrameAssembler::Reset(uint32_t frame_index, uint16_t fragment_count, uint16
             have_parity_.resize(parity_count_);
             parity_lens_.resize(parity_count_);
             parity_xor_lens_.resize(parity_count_);
-            parity_slab_.resize((size_t)parity_count_ * kMaxPayloadSize);
+        }
+        const size_t min_parity = (size_t)parity_count_ * max_payload_size_;
+        if (parity_slab_.size() < min_parity) {
+            parity_slab_.resize(min_parity);
         }
         memset(have_parity_.data(), 0, parity_count_);
     }
@@ -452,13 +491,13 @@ void FrameAssembler::Reset(uint32_t frame_index, uint16_t fragment_count, uint16
 void FrameAssembler::BreakContiguity() {
     if (!contiguous_) return;
     const size_t old_stride = (size_t)slot_stride_;
-    if (old_stride != (size_t)kMaxPayloadSize && fragment_count_ > 1) {
-        if (slab_.size() < (size_t)fragment_count_ * kMaxPayloadSize) {
-            slab_.resize((size_t)fragment_count_ * kMaxPayloadSize);
+    if (old_stride != max_payload_size_ && fragment_count_ > 1) {
+        if (slab_.size() < (size_t)fragment_count_ * max_payload_size_) {
+            slab_.resize((size_t)fragment_count_ * max_payload_size_);
         }
         for (int i = (int)fragment_count_ - 1; i > 0; --i) {
             if (have_[i]) {
-                memmove(slab_.data() + (size_t)i * kMaxPayloadSize,
+                memmove(slab_.data() + (size_t)i * max_payload_size_,
                         slab_.data() + (size_t)i * old_stride,
                         frag_lens_[i]);
             }
@@ -484,7 +523,7 @@ void FrameAssembler::TryRepairGroup(uint16_t g) {
     for (uint16_t i = start; i < end; i++) {
         if ((int)i != missing) m_len ^= frag_lens_[i];
     }
-    if (m_len == 0 || m_len > parity_lens_[g] || m_len > kMaxPayloadSize) return;
+    if (m_len == 0 || m_len > parity_lens_[g] || m_len > max_payload_size_) return;
 
     const bool is_non_last = ((uint16_t)missing + 1 < fragment_count_);
     if (contiguous_ && ((is_non_last && m_len != slot_stride_) || m_len > slot_stride_)) {
@@ -493,7 +532,7 @@ void FrameAssembler::TryRepairGroup(uint16_t g) {
 
     const size_t stride = SlotStride();
     uint8_t* dst = slab_.data() + (size_t)missing * stride;
-    const uint8_t* par = parity_slab_.data() + (size_t)g * kMaxPayloadSize;
+    const uint8_t* par = parity_slab_.data() + (size_t)g * max_payload_size_;
     memcpy(dst, par, m_len);
     for (uint16_t i = start; i < end; i++) {
         if ((int)i == missing) continue;
@@ -518,18 +557,18 @@ void FrameAssembler::TryRepairGroup(uint16_t g) {
 
 uint8_t* FrameAssembler::PrepareDirectSlot(bool is_parity, uint16_t index, size_t payload_capacity) const {
     if (is_parity) {
-        if (index >= parity_count_ || have_parity_[index] || payload_capacity > (size_t)kMaxPayloadSize) {
+        if (index >= parity_count_ || have_parity_[index] || payload_capacity > max_payload_size_) {
             return nullptr;
         }
-        return const_cast<uint8_t*>(parity_slab_.data()) + (size_t)index * kMaxPayloadSize;
+        return const_cast<uint8_t*>(parity_slab_.data()) + (size_t)index * max_payload_size_;
     }
-    if (index >= fragment_count_ || have_[index] || payload_capacity > (size_t)kMaxPayloadSize) {
+    if (index >= fragment_count_ || have_[index] || payload_capacity > max_payload_size_) {
         return nullptr;
     }
     auto* self = const_cast<FrameAssembler*>(this);
     if (contiguous_) {
         const bool is_non_last = (index + 1 < fragment_count_);
-        if (received_count_ == 0 && is_non_last && payload_capacity > 0 && payload_capacity <= (size_t)kMaxPayloadSize) {
+        if (received_count_ == 0 && is_non_last && payload_capacity > 0 && payload_capacity <= max_payload_size_) {
             self->slot_stride_ = (uint16_t)payload_capacity;
         } else if ((is_non_last && payload_capacity != (size_t)slot_stride_) || payload_capacity > (size_t)slot_stride_) {
             self->BreakContiguity();
@@ -540,7 +579,7 @@ uint8_t* FrameAssembler::PrepareDirectSlot(bool is_parity, uint16_t index, size_
 
 void FrameAssembler::CommitDirectData(uint16_t fragment_index, size_t len) {
     if (fragment_index >= fragment_count_ || have_[fragment_index]) return;
-    const size_t copy_len = len > kMaxPayloadSize ? (size_t)kMaxPayloadSize : len;
+    const size_t copy_len = len > max_payload_size_ ? max_payload_size_ : len;
     frag_lens_[fragment_index] = (uint16_t)copy_len;
     have_[fragment_index] = 1;
     received_count_++;
@@ -550,10 +589,10 @@ void FrameAssembler::CommitDirectData(uint16_t fragment_index, size_t len) {
 
 void FrameAssembler::CommitDirectParity(uint16_t group_index, size_t len) {
     if (group_index >= parity_count_ || have_parity_[group_index] || len < 2) return;
-    uint8_t* slot = parity_slab_.data() + (size_t)group_index * kMaxPayloadSize;
+    uint8_t* slot = parity_slab_.data() + (size_t)group_index * max_payload_size_;
     const uint16_t xor_len = LoadU16(slot);
     const size_t payload_len = len - 2;
-    const size_t copy_len = payload_len > kMaxPayloadSize ? (size_t)kMaxPayloadSize : payload_len;
+    const size_t copy_len = payload_len > max_payload_size_ ? max_payload_size_ : payload_len;
     // Shift left by 2 bytes in-place inside parity_slab_ so payload starts at offset 0.
     memmove(slot, slot + 2, copy_len);
     parity_xor_lens_[group_index] = xor_len;
@@ -564,7 +603,7 @@ void FrameAssembler::CommitDirectParity(uint16_t group_index, size_t len) {
 
 void FrameAssembler::Add(uint16_t fragment_index, const uint8_t* data, size_t len) {
     if (fragment_index >= fragment_count_ || have_[fragment_index]) return;
-    const size_t copy_len = len > kMaxPayloadSize ? (size_t)kMaxPayloadSize : len;
+    const size_t copy_len = len > max_payload_size_ ? max_payload_size_ : len;
     const bool is_non_last = (fragment_index + 1 < fragment_count_);
     if (contiguous_) {
         if (received_count_ == 0 && is_non_last && copy_len > 0) {
@@ -581,8 +620,8 @@ void FrameAssembler::AddParity(uint16_t group_index, const uint8_t* data, size_t
     if (group_index >= parity_count_ || have_parity_[group_index] || len < 2) return;
     const uint16_t xor_len = LoadU16(data);
     const size_t payload_len = len - 2;
-    const size_t copy_len = payload_len > kMaxPayloadSize ? (size_t)kMaxPayloadSize : payload_len;
-    memcpy(parity_slab_.data() + (size_t)group_index * kMaxPayloadSize, data + 2, copy_len);
+    const size_t copy_len = payload_len > max_payload_size_ ? max_payload_size_ : payload_len;
+    memcpy(parity_slab_.data() + (size_t)group_index * max_payload_size_, data + 2, copy_len);
     parity_xor_lens_[group_index] = xor_len;
     parity_lens_[group_index] = (uint16_t)copy_len;
     have_parity_[group_index] = 1;
@@ -852,13 +891,13 @@ bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
     if (rx_buf_.size() < kRxBufSize) rx_buf_.resize(kRxBufSize);
 
     const size_t avail = rx_tail_ - rx_head_;
-    if (avail > 0 && rx_head_ > 0) {
+    if (avail == 0) {
+        rx_head_ = 0;
+        rx_tail_ = 0;
+    } else if (rx_head_ > 0 && (kRxBufSize - rx_tail_) < (64 * 1024)) {
         std::memmove(rx_buf_.data(), rx_buf_.data() + rx_head_, avail);
         rx_head_ = 0;
         rx_tail_ = avail;
-    } else if (avail == 0) {
-        rx_head_ = 0;
-        rx_tail_ = 0;
     }
 
 #ifdef _WIN32
@@ -877,23 +916,34 @@ bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
     return true;
 #else
     for (;;) {
-        pollfd pfd{fd_, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, timeout_ms);
-        if (pr == 0) { timed_out = true; return false; }
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return false;
+        if (timeout_ms > 0) {
+            pollfd pfd{fd_, POLLIN, 0};
+            int pr = ::poll(&pfd, 1, timeout_ms);
+            if (pr == 0) { timed_out = true; return false; }
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+                return false;
+            }
         }
-        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN)) {
-            return false;
-        }
-        ssize_t n = ::recv(fd_, rx_buf_.data() + rx_tail_, kRxBufSize - rx_tail_, 0);
+        const int recv_flags = (timeout_ms <= 0) ? MSG_DONTWAIT : 0;
+        ssize_t n = ::recv(fd_, rx_buf_.data() + rx_tail_, kRxBufSize - rx_tail_, recv_flags);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (timeout_ms <= 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                timed_out = true;
+                return false;
+            }
             return false;
         }
         if (n == 0) return false;
         rx_tail_ += static_cast<size_t>(n);
+#ifdef TCP_QUICKACK
+        int one = 1;
+        ::setsockopt(fd_, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
         return true;
     }
 #endif
@@ -902,21 +952,18 @@ bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
 int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_ms) {
     if (fd_ < 0 || !out_buf || max_len == 0) return -1;
 
-    // Fast path: serve framed datagrams directly out of the 64 KB user-space read buffer
-    // with zero kernel syscalls (~200x fewer poll+recv calls at 500-800 Mbps over USB).
-    if (rx_tail_ - rx_head_ < 2) {
+    // Fast path: serve complete framed datagrams directly out of the 512 KB user-space read
+    // buffer with zero kernel syscalls. Leave partial headers/payloads intact and return 0
+    // immediately when timeout_ms == 0 so RX never blocks on a split frame.
+    while (rx_tail_ - rx_head_ < 2) {
         bool timed_out = false;
         if (!RefillRxBuffer(timeout_ms, timed_out)) {
             if (timed_out) return 0;
             Close();
             return -1;
         }
-        while (rx_tail_ - rx_head_ < 2) {
-            bool ignored_to = false;
-            if (!RefillRxBuffer(2000, ignored_to)) {
-                Close();
-                return -1;
-            }
+        if (rx_tail_ - rx_head_ < 2 && timeout_ms <= 0) {
+            return 0;
         }
     }
 
@@ -926,27 +973,25 @@ int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_
         Close();
         return -1;
     }
-    rx_head_ += 2;
 
-    size_t copied = 0;
-    while (copied < frame_len) {
-        const size_t avail = rx_tail_ - rx_head_;
-        if (avail > 0) {
-            const size_t take = std::min(avail, frame_len - copied);
-            std::memcpy(out_buf + copied, rx_buf_.data() + rx_head_, take);
-            rx_head_ += take;
-            copied += take;
-            if (rx_head_ == rx_tail_) {
-                rx_head_ = 0;
-                rx_tail_ = 0;
-            }
-        } else {
-            bool ignored_to = false;
-            if (!RefillRxBuffer(2000, ignored_to)) {
-                Close();
-                return -1;
-            }
+    const size_t total_needed = 2 + frame_len;
+    while (rx_tail_ - rx_head_ < total_needed) {
+        bool timed_out = false;
+        if (!RefillRxBuffer(timeout_ms, timed_out)) {
+            if (timed_out) return 0;
+            Close();
+            return -1;
         }
+        if (rx_tail_ - rx_head_ < total_needed && timeout_ms <= 0) {
+            return 0;
+        }
+    }
+
+    std::memcpy(out_buf, rx_buf_.data() + rx_head_ + 2, frame_len);
+    rx_head_ += total_needed;
+    if (rx_head_ == rx_tail_) {
+        rx_head_ = 0;
+        rx_tail_ = 0;
     }
     return static_cast<int>(frame_len);
 }

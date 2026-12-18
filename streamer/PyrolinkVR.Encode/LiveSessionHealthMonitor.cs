@@ -19,7 +19,8 @@ public sealed record LiveHealthSample(
     double TargetFps = 0,
     double PosesPerSec = 0,
     long TotalFrames = 0,
-    bool HalfRateActive = false);
+    bool HalfRateActive = false,
+    bool IsUsbTransport = false);
 
 public sealed class LiveSessionHealthMonitor
 {
@@ -313,7 +314,9 @@ public sealed class LiveSessionHealthMonitor
                     Category: HealthCategory.Network,
                     Title: $"Bitrate Throttled ({sample.ActiveAbrMbps:0} / {sample.ConfiguredMbps:0} Mbps)",
                     Detail: "ABR has held bitrate below 85% of your cap for over 10 seconds due to link congestion.",
-                    Recommendation: "Lower Bitrate Cap slightly or check 6 GHz Wi-Fi channel interference.",
+                    Recommendation: sample.IsUsbTransport
+                        ? "Check USB 3.0+ cable/port connection and avoid unpowered hubs."
+                        : "Lower Bitrate Cap slightly or check 6 GHz Wi-Fi channel interference.",
                     ActionId: "lower_bitrate_15pct",
                     ActionLabel: "Lower Bitrate 15%"));
 

@@ -22,6 +22,8 @@ constexpr uint8_t kDatagramVersion = 1;
 constexpr int kDatagramHeaderSize = 20;
 constexpr int kSafePayloadSize = 1400;
 constexpr int kMaxPayloadSize = 1436;
+constexpr size_t kMaxFramedTcpPayloadSize = 49152; // 48 KB super-frames (Direct USB TCP only)
+constexpr size_t kMaxFramedTcpDatagramSize = kMaxFramedTcpPayloadSize + 128;
 
 constexpr uint8_t kHandshakeMagic = 0xB7;
 constexpr uint8_t kHandshakeVersion = 1;
@@ -115,6 +117,11 @@ struct SessionKeys {
     std::array<uint8_t, kNoncePrefixSize> send_nonce_prefix{};
     std::array<uint8_t, kKeySize> recv_key{};
     std::array<uint8_t, kNoncePrefixSize> recv_nonce_prefix{};
+    // Precomputed 16-byte aligned libsodium crypto_aead_aes256gcm_state buffers (512 bytes each).
+    alignas(16) std::array<uint8_t, 512> send_state_{};
+    alignas(16) std::array<uint8_t, 512> recv_state_{};
+    bool states_ready_ = false;
+    void ClearCryptoStates() noexcept;
 };
 
 // X25519 keypair. The private key is the caller's to zero when done.
@@ -202,7 +209,9 @@ public:
     static constexpr uint16_t kFecGroupSize = 10;
     static constexpr uint16_t kBurstFecGroupSize = 5;
 
-    void Reset(uint32_t frame_index, uint16_t fragment_count, uint16_t fec_group_size = kFecGroupSize);
+    void Reset(uint32_t frame_index, uint16_t fragment_count,
+               uint16_t fec_group_size = kFecGroupSize,
+               size_t max_payload_size = kMaxPayloadSize);
     void Add(uint16_t fragment_index, const uint8_t* data, size_t len);
     void AddParity(uint16_t group_index, const uint8_t* data, size_t len);
     // Returns the destination slab buffer so AEAD decryption can write directly in-place
@@ -235,12 +244,13 @@ public:
 
 private:
     void TryRepairGroup(uint16_t group_index);
-    size_t SlotStride() const { return contiguous_ ? (size_t)slot_stride_ : (size_t)kMaxPayloadSize; }
+    size_t SlotStride() const { return contiguous_ ? (size_t)slot_stride_ : max_payload_size_; }
     void BreakContiguity();
 
     uint32_t frame_index_ = 0;
     uint16_t fragment_count_ = 0;
     uint16_t fec_group_size_ = kFecGroupSize;
+    size_t max_payload_size_ = kMaxPayloadSize;
     uint16_t slot_stride_ = kSafePayloadSize;
     bool contiguous_ = true;
     uint16_t received_count_ = 0;
@@ -317,6 +327,17 @@ public:
     bool Connect(const char* ip, uint16_t port, int timeout_ms = 2000);
     void Close();
     bool IsOpen() const { return fd_ >= 0; }
+    bool HasBufferedData() const { return rx_tail_ > rx_head_; }
+    // True ONLY when at least one complete [uint16_le len][payload] frame is buffered,
+    // preventing ReceiveLoop from busy-spinning on partial 48 KB TCP chunks.
+    bool HasCompleteFrame() const {
+        const size_t avail = rx_tail_ - rx_head_;
+        if (avail < 2) return false;
+        const uint16_t frame_len = static_cast<uint16_t>(
+            static_cast<uint16_t>(rx_buf_[rx_head_]) |
+            (static_cast<uint16_t>(rx_buf_[rx_head_ + 1]) << 8));
+        return avail >= (2u + static_cast<size_t>(frame_len));
+    }
     int NativeFd() const { return fd_; }
 
     // Sends [uint16_le len][data] in a single syscall where supported. Thread-safe via send_mu_.
@@ -330,7 +351,7 @@ private:
     bool RefillRxBuffer(int timeout_ms, bool& timed_out);
     bool WriteAll(const uint8_t* src, size_t len);
 
-    static constexpr size_t kRxBufSize = 65536;
+    static constexpr size_t kRxBufSize = 512 * 1024;
     int fd_ = -1;
     std::mutex send_mu_;
     std::vector<uint8_t> rx_buf_;

@@ -38,6 +38,7 @@ public sealed record HeadsetProfileSettings
     public double HorizontalFocusSection { get; init; } = 0.35;
     public double VerticalFocusSection { get; init; } = 0.35;
     public string? AudioOutputDeviceId { get; init; }
+    public AudioOutputMode AudioOutputMode { get; init; } = AudioOutputMode.HeadsetAndPc;
     public string? MicTargetDeviceId { get; init; }
     /// <summary>Headset microphone uplink gain in dB (-12 to +24 dB, default 0 dB).</summary>
     public int MicGainDb { get; init; } = 0;
@@ -99,6 +100,7 @@ public sealed record HeadsetProfileSettings
             Chroma444: Chroma444,
             EnableAudio: true,
             AudioOutputDeviceId: AudioOutputDeviceId,
+            AudioOutputMode: AudioOutputMode,
             MicTargetDeviceId: MicTargetDeviceId,
             MicGainDb: Math.Clamp(MicGainDb, -12, 24),
             ShowHudOverlay: VrMode && HudOverlay,
@@ -129,6 +131,7 @@ public sealed record HeadsetProfileSettings
         Math.Abs(HorizontalFocusSection - other.HorizontalFocusSection) < 1e-4 &&
         Math.Abs(VerticalFocusSection - other.VerticalFocusSection) < 1e-4 &&
         string.Equals(AudioOutputDeviceId, other.AudioOutputDeviceId, StringComparison.Ordinal) &&
+        AudioOutputMode == other.AudioOutputMode &&
         string.Equals(MicTargetDeviceId, other.MicTargetDeviceId, StringComparison.Ordinal) &&
         Math.Clamp(MicGainDb, -12, 24) == Math.Clamp(other.MicGainDb, -12, 24) &&
         Math.Clamp(HapticsStrengthPercent, 0, 200) == Math.Clamp(other.HapticsStrengthPercent, 0, 200) &&

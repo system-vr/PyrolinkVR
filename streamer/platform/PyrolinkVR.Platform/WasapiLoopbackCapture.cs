@@ -7,6 +7,51 @@ namespace PyrolinkVR.Platform;
 /// Captures Windows system playback audio via WASAPI loopback (48 kHz, 2-channel, 16-bit PCM)
 /// for low-latency streaming to the headset over UDP Channel.Audio.
 /// </summary>
+internal sealed class EndpointMuteGuard : IDisposable
+{
+    private readonly Func<bool> _getMute;
+    private readonly Action<bool> _setMute;
+    private bool _didMute;
+    private bool _disposed;
+
+    public EndpointMuteGuard(Func<bool> getMute, Action<bool> setMute)
+    {
+        _getMute = getMute ?? throw new ArgumentNullException(nameof(getMute));
+        _setMute = setMute ?? throw new ArgumentNullException(nameof(setMute));
+    }
+
+    public bool DidMute => _didMute;
+
+    public void Engage()
+    {
+        if (_disposed || _didMute) return;
+        bool wasMuted = false;
+        try { wasMuted = _getMute(); }
+        catch { return; }
+        if (!wasMuted)
+        {
+            try
+            {
+                _setMute(true);
+                _didMute = true;
+            }
+            catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_didMute)
+        {
+            _didMute = false;
+            try { _setMute(false); }
+            catch { }
+        }
+    }
+}
+
 public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
 {
     public const int SampleRate = AudioFormat.SampleRate;
@@ -42,14 +87,18 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
 
     private readonly Action<ReadOnlySpan<byte>> _onChunk;
     private readonly string? _deviceId;
+    private readonly bool _useProcessLoopback;
     private readonly Thread _thread;
+    private EndpointMuteGuard? _muteGuard;
+    private readonly object _muteGuardLock = new();
     private volatile bool _stop;
     private bool _disposed;
 
-    private WasapiLoopbackCapture(Action<ReadOnlySpan<byte>> onChunk, string? deviceId)
+    private WasapiLoopbackCapture(Action<ReadOnlySpan<byte>> onChunk, string? deviceId, bool useProcessLoopback)
     {
         _onChunk = onChunk;
         _deviceId = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId;
+        _useProcessLoopback = useProcessLoopback;
         _thread = new Thread(CaptureLoop)
         {
             IsBackground = true,
@@ -61,8 +110,14 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
 
     /// <summary>
     /// Starts WASAPI loopback capture on <paramref name="deviceId"/> (or the default render endpoint if null/empty).
+    /// When <paramref name="useProcessLoopback"/> is true (Headset Only mode), captures pre-mute system audio
+    /// via Windows Process Loopback (excluding this process) and mutes the target render endpoint for the session.
     /// </summary>
-    public static WasapiLoopbackCapture? TryStart(Action<ReadOnlySpan<byte>> onChunk, out string? reason, string? deviceId = null)
+    public static WasapiLoopbackCapture? TryStart(
+        Action<ReadOnlySpan<byte>> onChunk,
+        out string? reason,
+        string? deviceId = null,
+        bool useProcessLoopback = false)
     {
         ArgumentNullException.ThrowIfNull(onChunk);
         if (!OperatingSystem.IsWindows())
@@ -89,7 +144,7 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
             ReleaseCom(probe.AudioClient);
             ReleaseCom(probe.Device);
             ReleaseCom(probe.Enumerator);
-            return new WasapiLoopbackCapture(onChunk, deviceId);
+            return new WasapiLoopbackCapture(onChunk, deviceId, useProcessLoopback);
         }
         finally
         {
@@ -140,6 +195,10 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
                     {
                         Thread.Sleep(250);
                         continue;
+                    }
+                    if (_useProcessLoopback && OperatingSystem.IsWindows())
+                    {
+                        EngageEndpointMute(objects.Device);
                     }
 
                     while (!_stop)
@@ -214,6 +273,7 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
                     ReleaseCom(objects.AudioClient);
                     ReleaseCom(objects.Device);
                     ReleaseCom(objects.Enumerator);
+                    ReleaseEndpointMute();
                 }
             }
         }
@@ -437,8 +497,109 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
     /// Names the endpoint being captured, for the session status line.
     /// </summary>
     public string Description => _deviceId is null
-        ? "WASAPI loopback (default playback device)"
-        : $"WASAPI loopback ({_deviceId})";
+        ? (_useProcessLoopback ? "WASAPI Headset Only (default playback device muted)" : "WASAPI loopback (default playback device)")
+        : (_useProcessLoopback ? $"WASAPI Headset Only ({_deviceId} muted)" : $"WASAPI loopback ({_deviceId})");
+
+    private void EngageEndpointMute(nint device)
+    {
+        if (device == nint.Zero) return;
+        var iidEndpointVolume = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+        var hr = ActivateDevice(device, in iidEndpointVolume, CLSCTX_ALL, nint.Zero, out var volPtr);
+        if (hr < 0 || volPtr == nint.Zero) return;
+
+        bool didMute = false;
+        try
+        {
+            var initialGuard = new EndpointMuteGuard(
+                getMute: () =>
+                {
+                    int muted = 0;
+                    var fn = (delegate* unmanaged[Stdcall]<nint, out int, int>)(*(nint**)volPtr)[15];
+                    return fn(volPtr, out muted) >= 0 && muted != 0;
+                },
+                setMute: mute =>
+                {
+                    var fn = (delegate* unmanaged[Stdcall]<nint, int, nint, int>)(*(nint**)volPtr)[14];
+                    fn(volPtr, mute ? 1 : 0, nint.Zero);
+                });
+            initialGuard.Engage();
+            didMute = initialGuard.DidMute;
+        }
+        finally
+        {
+            ReleaseCom(volPtr);
+        }
+
+        if (didMute)
+        {
+            var deviceId = _deviceId;
+            lock (_muteGuardLock)
+            {
+                _muteGuard?.Dispose();
+                // Already muted above; use a fresh guard with getMute=false so Dispose() restores unmute.
+                _muteGuard = new EndpointMuteGuard(
+                    getMute: () => false,
+                    setMute: mute =>
+                    {
+                        if (!mute) SetEndpointMuteByDeviceId(deviceId, false);
+                    });
+                _muteGuard.Engage();
+            }
+        }
+    }
+
+    private void ReleaseEndpointMute()
+    {
+        EndpointMuteGuard? guard;
+        lock (_muteGuardLock)
+        {
+            guard = _muteGuard;
+            _muteGuard = null;
+        }
+        guard?.Dispose();
+    }
+
+    private static void SetEndpointMuteByDeviceId(string? deviceId, bool mute)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var initHr = CoInitializeEx(nint.Zero, 0);
+        var didInit = initHr >= 0;
+        nint enumerator = nint.Zero, device = nint.Zero, volPtr = nint.Zero;
+        try
+        {
+            var clsidEnum = new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E");
+            var iidEnum = new Guid("A95664D2-9614-4F35-A746-DE8DB63617E6");
+            var iidVol = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+            if (CoCreateInstance(in clsidEnum, nint.Zero, CLSCTX_ALL, in iidEnum, out enumerator) < 0 || enumerator == nint.Zero)
+                return;
+            if (!string.IsNullOrWhiteSpace(deviceId))
+            {
+                fixed (char* pId = deviceId)
+                {
+                    var getDev = (delegate* unmanaged[Stdcall]<nint, char*, out nint, int>)(*(nint**)enumerator)[5];
+                    getDev(enumerator, pId, out device);
+                }
+            }
+            if (device == nint.Zero)
+            {
+                var getDef = (delegate* unmanaged[Stdcall]<nint, int, int, out nint, int>)(*(nint**)enumerator)[4];
+                getDef(enumerator, eRender, eConsole, out device);
+            }
+            if (device == nint.Zero) return;
+            if (ActivateDevice(device, in iidVol, CLSCTX_ALL, nint.Zero, out volPtr) < 0 || volPtr == nint.Zero)
+                return;
+            var setMute = (delegate* unmanaged[Stdcall]<nint, int, nint, int>)(*(nint**)volPtr)[14];
+            setMute(volPtr, mute ? 1 : 0, nint.Zero);
+        }
+        catch { }
+        finally
+        {
+            ReleaseCom(volPtr);
+            ReleaseCom(device);
+            ReleaseCom(enumerator);
+            if (didInit) CoUninitialize();
+        }
+    }
 
     public void Dispose()
     {
@@ -446,5 +607,6 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
         _disposed = true;
         _stop = true;
         _thread.Join(1000);
+        ReleaseEndpointMute();
     }
 }

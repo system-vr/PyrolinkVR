@@ -643,4 +643,94 @@ public sealed class SessionLogCollectorTests : IDisposable
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void ComputeContentDigest_ReturnsNull_WhenKeyIsEmpty()
+    {
+        var entries = new Dictionary<string, byte[]>
+        {
+            ["streamer.log"] = System.Text.Encoding.UTF8.GetBytes("hello\n"),
+        };
+
+        string? digest = SessionLogCollector.ComputeContentDigest(
+            key: null, "s1", "2026-12-18T00:00:00Z", "2026-12-18T00:01:00Z", "0.114", true, entries);
+
+        Assert.Null(digest);
+    }
+
+    [Fact]
+    public void ComputeContentDigest_DetectsLogEdit_FileDrop_AndMetadataEdit()
+    {
+        const string key = "test-secret-key-1234";
+        var baseEntries = new Dictionary<string, byte[]>
+        {
+            ["streamer.log"] = System.Text.Encoding.UTF8.GetBytes("abr 1000/1000 Mbps\n"),
+            ["vrserver.txt"] = System.Text.Encoding.UTF8.GetBytes("vrserver ok\n"),
+        };
+
+        string? baseline = SessionLogCollector.ComputeContentDigest(
+            key, "s1", "2026-12-18T00:00:00Z", "2026-12-18T00:01:00Z", "0.114", true, baseEntries);
+        Assert.NotNull(baseline);
+        Assert.Equal(64, baseline!.Length);
+
+        var editedLog = new Dictionary<string, byte[]>(baseEntries)
+        {
+            ["streamer.log"] = System.Text.Encoding.UTF8.GetBytes("abr 1001/1000 Mbps\n"),
+        };
+        Assert.NotEqual(baseline, SessionLogCollector.ComputeContentDigest(
+            key, "s1", "2026-12-18T00:00:00Z", "2026-12-18T00:01:00Z", "0.114", true, editedLog));
+
+        var droppedFile = new Dictionary<string, byte[]>
+        {
+            ["streamer.log"] = baseEntries["streamer.log"],
+        };
+        Assert.NotEqual(baseline, SessionLogCollector.ComputeContentDigest(
+            key, "s1", "2026-12-18T00:00:00Z", "2026-12-18T00:01:00Z", "0.114", true, droppedFile));
+
+        Assert.NotEqual(baseline, SessionLogCollector.ComputeContentDigest(
+            key, "s1", "2026-12-18T00:00:00Z", "2026-12-18T00:01:00Z", "0.115", true, baseEntries));
+    }
+
+    [Fact]
+    public void EndSession_WritesContentDigest_OnlyWhenKeyProvided()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "pyrolinkvr-digest-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var streamerLog = Path.Combine(tempRoot, "streamer.log");
+            File.WriteAllText(streamerLog, ConsoleLog.SessionStartMarker("s-key") + "\n  headset     Quest Pro\n");
+
+            var withKey = new SessionLogCollector(
+                new SessionLogCollectorOptions { Redact = true, StreamerVersion = "0.114" },
+                sessionsDirectory: Path.Combine(tempRoot, "sessions-with-key"),
+                streamerLogPath: streamerLog,
+                vrServerLogPaths: Array.Empty<string>,
+                vrServerPreviousLogPaths: Array.Empty<string>,
+                digestKeyOverride: "unit-test-hmac-key");
+            withKey.BeginSession("s-key");
+            var bundleWithKey = withKey.EndSession();
+            Assert.NotNull(bundleWithKey);
+            var jsonWithKey = File.ReadAllText(Path.Combine(bundleWithKey!.Directory, SessionLogCollector.SessionJsonFileName));
+            Assert.Contains("\"contentDigest\":", jsonWithKey);
+
+            File.WriteAllText(streamerLog, ConsoleLog.SessionStartMarker("s-nokey") + "\n  headset     Quest Pro\n");
+            var withoutKey = new SessionLogCollector(
+                new SessionLogCollectorOptions { Redact = true, StreamerVersion = "0.114" },
+                sessionsDirectory: Path.Combine(tempRoot, "sessions-without-key"),
+                streamerLogPath: streamerLog,
+                vrServerLogPaths: Array.Empty<string>,
+                vrServerPreviousLogPaths: Array.Empty<string>,
+                digestKeyOverride: "");
+            withoutKey.BeginSession("s-nokey");
+            var bundleWithoutKey = withoutKey.EndSession();
+            Assert.NotNull(bundleWithoutKey);
+            var jsonWithoutKey = File.ReadAllText(Path.Combine(bundleWithoutKey!.Directory, SessionLogCollector.SessionJsonFileName));
+            Assert.DoesNotContain("\"contentDigest\":", jsonWithoutKey);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

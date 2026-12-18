@@ -100,7 +100,7 @@ void FeedbackSender::RecordRepeat(bool in_flight, bool link_caused) {
     // B3: Immediately raise the transient RF-burst lead cushion on the first link-caused repeat
     // instead of waiting for pkt_gap_max_ms after the burst clears, lifting lead absorption right
     // away while decaying cleanly back to 0 on clean frames.
-    if (link_caused) {
+    if (link_caused && !is_usb_transport_) {
         const double safe_period = last_period_ms_ > 0.0 ? last_period_ms_ : 12.5;
         rf_burst_cushion_ms_ = std::max(rf_burst_cushion_ms_, safe_period * 0.25);
     }
@@ -127,7 +127,9 @@ void FeedbackSender::RecordNewFrame(double lead_ms, bool has_lead, double delive
     // Dynamically raise a bounded pre-wake lead cushion when sub-period RF packet gaps occur
     // (> 45% of display period) and smoothly decay it back to 0 on clean Ethernet/Wi-Fi frames.
     const double burst_thresh_ms = safe_period * 0.45;
-    if (pkt_gap_max_ms > burst_thresh_ms) {
+    if (is_usb_transport_) {
+        rf_burst_cushion_ms_ = 0.0;
+    } else if (pkt_gap_max_ms > burst_thresh_ms) {
         const double desired = std::min(safe_period * 0.30, (pkt_gap_max_ms - burst_thresh_ms) * 0.60);
         rf_burst_cushion_ms_ = std::max(rf_burst_cushion_ms_, desired);
     } else if (pkt_gap_max_ms <= safe_period * 0.35 && repeat_count_ == 0 && rf_burst_cushion_ms_ > 0.0) {
@@ -282,6 +284,9 @@ void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer,
         target_lead_ms_ = ComputeTargetLeadMs(period_ms, smoothed_decode_ms_, roll_std_ms,
                                                extra_buffer_frames_, recovering_single_queue_,
                                                rf_burst_cushion_ms_);
+        if (is_usb_transport_) {
+            target_lead_ms_ = std::clamp(target_lead_ms_, 2.0, 3.2);
+        }
 
         double err_ms = FoldPeriodSignedMs(roll_med_ms - target_lead_ms_, period_ms);
         if (phase_repeats) {

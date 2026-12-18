@@ -207,6 +207,7 @@ public:
         int wifi_freq_mhz = 0;
         int wifi_link_mbps = 0;
         int wifi_rssi_dbm = -127;
+        uint8_t transport_mode = 0; // 0 = Wi-Fi, 1 = USB, 2 = Ethernet
         int motion_pct = 100;
         bool foveated_streaming = false;
         bool motion_abr = false;

@@ -170,4 +170,47 @@ public sealed class HudControlTests
         StreamerScheduling.EncodeLogAckPayload(requestSeq: 0x2A, nextExpected: 4, attempt: 2, ack);
         Assert.Equal("434c414b2a020400", Convert.ToHexString(ack).ToLowerInvariant());
     }
+
+    [Fact]
+    public void TryParseHudStatePacket_ParsesValidAndRejectsInvalid()
+    {
+        Assert.True(TrackingReceiver.TryParseHudStatePacket([(byte)'H', (byte)'U', (byte)'D', (byte)'S', 1, 7], out bool on, out byte seqOn));
+        Assert.True(on);
+        Assert.Equal(7, seqOn);
+
+        Assert.True(TrackingReceiver.TryParseHudStatePacket([(byte)'H', (byte)'U', (byte)'D', (byte)'S', 0, 8], out bool off, out byte seqOff));
+        Assert.False(off);
+        Assert.Equal(8, seqOff);
+
+        Assert.False(TrackingReceiver.TryParseHudStatePacket([(byte)'H', (byte)'U', (byte)'D', (byte)'O', 1, 7], out _, out _));
+        Assert.False(TrackingReceiver.TryParseHudStatePacket([(byte)'H', (byte)'U', (byte)'D', (byte)'S', 1], out _, out _));
+        Assert.False(TrackingReceiver.TryParseHudStatePacket([(byte)'H', (byte)'U', (byte)'D', (byte)'S', 1, 7, 0], out _, out _));
+    }
+
+    [Fact]
+    public void ClientHudStateReported_DeduplicatesSeq_InTrackingReceiverEvent()
+    {
+        int calls = 0;
+        bool lastEnabled = false;
+        int lastSeq = -1;
+        Action<bool, byte> handler = (enabled, seq) =>
+        {
+            if (seq == lastSeq) return;
+            lastSeq = seq;
+            lastEnabled = enabled;
+            calls++;
+        };
+
+        Assert.True(TrackingReceiver.TryParseHudStatePacket([(byte)'H', (byte)'U', (byte)'D', (byte)'S', 1, 1], out bool e1, out byte s1));
+        handler(e1, s1);
+        Assert.True(TrackingReceiver.TryParseHudStatePacket([(byte)'H', (byte)'U', (byte)'D', (byte)'S', 1, 1], out bool e2, out byte s2));
+        handler(e2, s2);
+        Assert.Equal(1, calls);
+        Assert.True(lastEnabled);
+
+        Assert.True(TrackingReceiver.TryParseHudStatePacket([(byte)'H', (byte)'U', (byte)'D', (byte)'S', 0, 2], out bool e3, out byte s3));
+        handler(e3, s3);
+        Assert.Equal(2, calls);
+        Assert.False(lastEnabled);
+    }
 }

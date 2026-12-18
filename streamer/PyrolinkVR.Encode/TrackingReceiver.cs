@@ -278,6 +278,25 @@ public sealed class TrackingReceiver
     /// classification for valid Audio/Ping/Control packets so callers do not miscount them
     /// as rejected tracking datagrams.
     /// </summary>
+    public event Action<bool, byte>? HudStateReported;
+
+    public static bool TryParseHudStatePacket(ReadOnlySpan<byte> payload, out bool enabled, out byte seq)
+    {
+        enabled = false;
+        seq = 0;
+        if (payload.Length != 6 ||
+            payload[0] != (byte)'H' ||
+            payload[1] != (byte)'U' ||
+            payload[2] != (byte)'D' ||
+            payload[3] != (byte)'S')
+        {
+            return false;
+        }
+        enabled = payload[4] != 0;
+        seq = payload[5];
+        return true;
+    }
+
     public TrackingReceiveResult ReceiveClassified(
         ReadOnlySpan<byte> datagram,
         long pcRecvTimeUs,
@@ -312,6 +331,12 @@ public sealed class TrackingReceiver
                 _payload[2] == (byte)'O' && _payload[3] == (byte)'G')
             {
                 onClientLog?.Invoke(_payload.AsSpan(0, payloadLength));
+                return TrackingReceiveResult.Control;
+            }
+
+            if (TryParseHudStatePacket(_payload.AsSpan(0, payloadLength), out bool hudEnabled, out byte hudSeq))
+            {
+                HudStateReported?.Invoke(hudEnabled, hudSeq);
                 return TrackingReceiveResult.Control;
             }
 

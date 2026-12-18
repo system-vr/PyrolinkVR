@@ -4,6 +4,25 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.115
+
+Direct USB 48 KB framed TCP & dual-port control channel recovery, 3-way audio output modes (`Headset Only` | `Headset + PC` | `PC Only`), headset power & thermal optimizations, bidirectional HUD overlay sync, and CI-injected bundle `contentDigest` integrity.
+
+- **Direct USB 48 KB Framed TCP & Dual-Port Control (`DatagramHeader.cs`, `DatagramCodec.cs`, `FramedTcpDatagramChannel.cs`, `AdbReverseManager.cs`, `BringUpHandshake.cs`, `BringUpStreamer.cs`, `HostSessionService.cs`, `StreamerScheduling.cs`, `transport.h`, `transport.cpp`, `client_engine.cpp`, `feedback_sender.h`, `feedback_sender.cpp`, `log_uploader.cpp`, `VrActivity.kt`):**
+  - 48 KB (`49,152 B`) TCP super-frames, `256 KB` write batching, whole-frame drop by `FrameIndex`, dynamic user-space queue caps (`2–12 MB`), and a `1 MB` ADB loopback `SO_SNDBUF` cap.
+  - Standby dual-port ADB control channel (`40222`, `64 KB` `SO_SNDBUF`) in `BringUpHandshakeHost` with `HasCompleteFrame()` non-blocking `512 KB` RX buffering, `TCP_QUICKACK`, `kTcpRxBatch = 8`, and wired-only `0.85×` / `0.90×` ABR airtime thresholds (Wi-Fi UDP untouched at `0.65×` / `0.72×`).
+  - Fixed the 48 KB `stack_plaintext` overflow in `ReceiveLoop()` using a reusable heap buffer, routed feedback/tracking over port `40222`, clamped USB `FeedbackSender` target lead to `2.0–3.2 ms` with `rf_burst_cushion_ms_ = 0.0`, added framed TCP `PLOG`/`PLOK` USB log export, and restored `LINK: USB` / `Streaming · USB` / USB health monitor labels.
+- **3-Way Audio Output Modes (`IAudioCapture.cs`, `WasapiLoopbackCapture.cs`, `AudioBackendFactory.cs`, `HeadsetProfileStore.cs`, `BringUpStreamer.cs`, `HostSessionService.cs`, `MainWindow.axaml`, `MainWindow.axaml.cs`):**
+  - Added `Headset Only`, `Headset + PC` (default), and `PC Only` modes with live switching, per-profile persistence, `EndpointMuteGuard` mute/restore safety, and headset microphone independence.
+- **Headset Power & Thermal Optimizations (`transport.h`, `transport.cpp`, `xr_perf_policy.h`, `xr_session.h`, `xr_session.cpp`, `client_engine.cpp`, `main.cpp`, `VrActivity.kt`):**
+  - Precomputed 16-byte aligned AES-256-GCM key schedules (`beforenm`/`afternm`) cleared on disconnect.
+  - Added adaptive OpenXR GPU/CPU performance tiers (`LobbyLow`, `StreamNormal`, `StreamBoost` gated on `RepeatCause::Load`).
+  - Paused Linux `LanDiscovery` while streaming, backed off idle polling to `250 ms`, and released Android `WIFI_MODE_FULL_LOW_LATENCY` lock on Direct USB / Ethernet using `activeConnectHost`.
+- **Bidirectional Performance HUD Sync (`hud_controller.h`, `hud_controller.cpp`, `TrackingReceiver.cs`, `BringUpStreamer.cs`, `HostSessionService.cs`, `MainWindow.axaml.cs`):**
+  - Added mutex-guarded 6-byte `HUDS` uplink packets with 3× UDP resend and sequence deduplication so local VR thumbstick toggles stay in sync with both PC UIs without echoing `HUDO`.
+- **Bundle `contentDigest` Integrity (`PyrolinkVR.Platform.csproj`, `SessionLogCollector.cs`, `.github/workflows/release.yml`):**
+  - Added optional CI-injected HMAC-SHA256 `contentDigest` in `session.json` over bound session metadata and redacted bundle log bytes (omitted when `BUNDLE_DIGEST_KEY` is unset).
+
 ## 0.114
 
 Steam Frame ARM64 crypto & 144 Hz timing hardening, read-only OpenXR `ActiveRuntime` diagnostics with live UI warning, and redacted `openxr_layer.log` session bundling.

@@ -1,5 +1,6 @@
 #include "net/log_uploader.h"
 #include "log.h"
+#include "transport/transport.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -38,7 +39,43 @@ bool UploadLogFileToHost(const std::string& host_ip, int port, const std::string
     }
     if (data.empty()) return false;
 
+    const uint32_t upload_id =
+        static_cast<uint32_t>(std::time(nullptr)) ^ static_cast<uint32_t>(::getpid());
+    const size_t kChunk = 1100;
+    const uint16_t total = static_cast<uint16_t>((data.size() + kChunk - 1) / kChunk);
     bool acked = false;
+
+    const bool use_tcp = (host_ip == "127.0.0.1" || host_ip == "localhost");
+    if (use_tcp) {
+        FramedTcpSocket tcp;
+        if (!tcp.Connect(host_ip.c_str(), static_cast<uint16_t>(port), 2000)) {
+            return false;
+        }
+        for (uint16_t idx = 0; idx < total; ++idx) {
+            const size_t off = static_cast<size_t>(idx) * kChunk;
+            const size_t len = std::min(kChunk, data.size() - off);
+            std::vector<uint8_t> pkt(12 + len);
+            std::memcpy(pkt.data(), "PLOG", 4);
+            std::memcpy(pkt.data() + 4, &upload_id, 4);
+            std::memcpy(pkt.data() + 8, &idx, 2);
+            std::memcpy(pkt.data() + 10, &total, 2);
+            std::memcpy(pkt.data() + 12, data.data() + off, len);
+            if (!tcp.SendDatagram(pkt.data(), pkt.size())) {
+                tcp.Close();
+                return false;
+            }
+        }
+        uint8_t resp[64]{};
+        const int n = tcp.RecvDatagram(resp, sizeof(resp), 2000);
+        if (n == 8 && std::memcmp(resp, "PLOK", 4) == 0) {
+            uint32_t resp_id = 0;
+            std::memcpy(&resp_id, resp + 4, 4);
+            acked = (resp_id == upload_id);
+        }
+        tcp.Close();
+        return acked;
+    }
+
     const int sock = ::socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) return false;
 
@@ -51,11 +88,6 @@ bool UploadLogFileToHost(const std::string& host_ip, int port, const std::string
     dst.sin_family = AF_INET;
     dst.sin_port = htons(static_cast<uint16_t>(port));
     if (::inet_pton(AF_INET, host_ip.c_str(), &dst.sin_addr) == 1) {
-        const uint32_t upload_id =
-            static_cast<uint32_t>(std::time(nullptr)) ^ static_cast<uint32_t>(::getpid());
-        const size_t kChunk = 1100;
-        const uint16_t total = static_cast<uint16_t>((data.size() + kChunk - 1) / kChunk);
-
         for (int attempt = 0; attempt < 2 && !acked; ++attempt) {
             for (uint16_t idx = 0; idx < total; ++idx) {
                 const size_t off = static_cast<size_t>(idx) * kChunk;
