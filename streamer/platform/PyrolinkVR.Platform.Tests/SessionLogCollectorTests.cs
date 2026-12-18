@@ -603,4 +603,44 @@ public sealed class SessionLogCollectorTests : IDisposable
         Assert.NotNull(snapshot!.Health);
         Assert.Contains(snapshot.Health!.Findings, f => f.Code == "ENC_OVER_BUDGET");
     }
+
+    [Fact]
+    public void EndSession_IncludesRedactedOpenXrLayerLogWhenPresent()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "pyrolinkvr-oxr-layer-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var layerLogPath = Path.Combine(tempRoot, "openxr_layer.log");
+            File.WriteAllText(layerLogPath, "xrLocateViews ok\npath=C:\\Users\\TestUser\\AppData\\Local\\Temp\n");
+
+            var collector = new SessionLogCollector(
+                new SessionLogCollectorOptions { Redact = true, AutoZip = true },
+                sessionsDirectory: Path.Combine(tempRoot, "sessions"),
+                streamerLogPath: Path.Combine(tempRoot, "streamer.log"),
+                vrServerLogPaths: Array.Empty<string>,
+                vrServerPreviousLogPaths: Array.Empty<string>,
+                openXrLayerLogPath: layerLogPath);
+
+            File.WriteAllText(Path.Combine(tempRoot, "streamer.log"),
+                ConsoleLog.SessionStartMarker("s1") + "\n  headset     Quest Pro\n");
+
+            collector.BeginSession("s1");
+            var bundle = collector.EndSession();
+
+            Assert.NotNull(bundle);
+            var bundledLayerPath = Path.Combine(bundle!.Directory, SessionLogCollector.OpenXrLayerLogFileName);
+            Assert.True(File.Exists(bundledLayerPath));
+            var bundledText = File.ReadAllText(bundledLayerPath);
+            Assert.Contains("xrLocateViews ok", bundledText);
+            Assert.DoesNotContain("TestUser", bundledText);
+
+            using var zip = System.IO.Compression.ZipFile.OpenRead(bundle.ZipPath!);
+            Assert.NotNull(zip.GetEntry(SessionLogCollector.OpenXrLayerLogFileName));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

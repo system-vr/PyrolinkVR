@@ -24,6 +24,8 @@
 #include <vector>
 #include <string>
 
+#include "xr_refresh_policy.h"
+
 #include "device_traits.h"
 #include "tracking/tracking_uplink.h"
 #include "xr_input.h"
@@ -301,9 +303,9 @@ public:
     float refresh_hz() const {
         if (predicted_display_period > 0) {
             const float hz = 1e9f / float(predicted_display_period);
-            if (hz >= 59.0f && hz <= 145.0f) return hz;
+            if (hz >= 50.0f && hz <= 240.0f) return hz;
         }
-        if (current_refresh_hz_ >= 59.0f && current_refresh_hz_ <= 145.0f) {
+        if (current_refresh_hz_ >= 50.0f && current_refresh_hz_ <= 240.0f) {
             return current_refresh_hz_;
         }
         return 0.0f;
@@ -376,6 +378,9 @@ private:
     XrFoveationProfileFB foveation_profile_ = XR_NULL_HANDLE;
     float pending_refresh_hz_ = 0.0f;
     float current_refresh_hz_ = 0.0f;
+    bool queried_auto_refresh_rate_ = false;
+    FovAngles last_stable_fov_[2]{};
+    bool has_stable_fov_[2]{};
     int refresh_attempts_ = 0;
     void ApplyPendingRefreshRate();
     void ReadHands();

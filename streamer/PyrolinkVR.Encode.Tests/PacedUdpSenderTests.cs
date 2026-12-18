@@ -132,6 +132,39 @@ public class PacedUdpSenderTests
     }
 
     [Fact]
+    public void PreSendStall_BeforeFirstPacedPacket_DoesNotCollapsePacingSpread()
+    {
+        var timestamps = new List<long>(128);
+        bool stalledOnce = false;
+
+        using var sender = new PacedUdpSender((buffer, offset, length) =>
+        {
+            if (!stalledOnce)
+            {
+                stalledOnce = true;
+                // Simulate a 15 ms OS preemption / GC pause right before packet 0 completes.
+                Thread.Sleep(15);
+            }
+            timestamps.Add(Stopwatch.GetTimestamp());
+            return length;
+        });
+
+        const int packetCount = 120;
+        const int packetSize = 1200;
+        var slot = sender.AcquireSlot(packetCount * packetSize, packetCount);
+        for (var i = 0; i < packetCount; i++) slot.PacketLengths[i] = packetSize;
+
+        long paceTicks = (long)(0.008 * Stopwatch.Frequency);
+        sender.Submit(slot, packetCount, paceTicks);
+        sender.Flush(2000);
+
+        Assert.Equal(packetCount, timestamps.Count);
+        double spreadMs = (timestamps[^1] - timestamps[0]) * 1000.0 / Stopwatch.Frequency;
+        Assert.True(spreadMs >= 4.0,
+            $"Pre-send stall collapsed pacing spread to {spreadMs:F2} ms (expected >= 4.0 ms against 8.0 ms target).");
+    }
+
+    [Fact]
     public void ComputeFoveatedCaps_weightsByActualCodedExtents_soPeripheralStaysAboveFloor()
     {
         // PFDM MR 450 Mbps @ 80 Hz with 10% FEC headroom: 632,812 B/frame across 1036x960 + 1728x1600.

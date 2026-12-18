@@ -417,7 +417,16 @@ public sealed class UdpSpeedTestHost : IDisposable
                     }
 
                     BinaryPrimitives.WriteUInt32LittleEndian(datagram.AsSpan(8, 4), sequence);
-                    udp.SendTo(datagram, target);
+                    try
+                    {
+                        udp.SendTo(datagram, target);
+                    }
+                    catch (SocketException ex) when (ex.SocketErrorCode is SocketError.NoBufferSpaceAvailable or SocketError.WouldBlock)
+                    {
+                        // Kernel TX queue momentarily full during high-rate flood; yield briefly instead of aborting SPDE.
+                        Thread.Sleep(1);
+                        continue;
+                    }
                     sequence++;
                     nextSendMs += intervalMs;
 
@@ -436,7 +445,8 @@ public sealed class UdpSpeedTestHost : IDisposable
                 BinaryPrimitives.WriteUInt32LittleEndian(endPacket.AsSpan(12, 4), peakOfferedX10);
                 for (int i = 0; i < 3; i++)
                 {
-                    udp.SendTo(endPacket, target);
+                    try { udp.SendTo(endPacket, target); }
+                    catch (SocketException ex) when (ex.SocketErrorCode is SocketError.NoBufferSpaceAvailable or SocketError.WouldBlock) { }
                     Thread.Sleep(5);
                 }
 

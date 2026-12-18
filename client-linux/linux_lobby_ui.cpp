@@ -705,7 +705,25 @@ bool LinuxLobbyUi::RenderIfDirty() {
             const std::string& line = show_warn ? ("! " + version_warning_) : status_;
             FillRect(72, 574, 1136, 68, bg);
             StrokeRect(72, 574, 1136, 68, 2, border);
-            DrawText(96, 598, line, 2, fg);
+            constexpr size_t kMaxCharsPerLine = 84;
+            if (line.size() <= kMaxCharsPerLine) {
+                DrawText(96, 598, line, 2, fg);
+            } else {
+                size_t split = line.rfind(' ', kMaxCharsPerLine);
+                if (split == std::string::npos || split < 32) {
+                    split = kMaxCharsPerLine;
+                }
+                const std::string line1 = line.substr(0, split);
+                size_t start2 = split;
+                while (start2 < line.size() && line[start2] == ' ') ++start2;
+                std::string line2 = line.substr(start2);
+                if (line2.size() > kMaxCharsPerLine) {
+                    line2.resize(kMaxCharsPerLine - 3);
+                    line2 += "...";
+                }
+                DrawText(96, 588, line1, 2, fg);
+                DrawText(96, 612, line2, 2, fg);
+            }
         }
 
         // Snapshot cursor-free base framebuffer before stamping the cursor dot

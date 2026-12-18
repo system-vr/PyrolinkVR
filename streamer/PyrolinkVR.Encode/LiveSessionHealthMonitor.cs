@@ -134,6 +134,32 @@ public sealed class LiveSessionHealthMonitor
         }
     }
 
+    public void ReportOpenXrRuntimeMismatch(string friendlyRuntimeName, string? activeRuntimePath, DateTimeOffset? now = null)
+    {
+        string runtimeLabel = string.IsNullOrWhiteSpace(friendlyRuntimeName)
+            ? "another OpenXR runtime"
+            : friendlyRuntimeName;
+
+        string detail =
+            $"Windows ActiveRuntime is set to {runtimeLabel}" +
+            (string.IsNullOrWhiteSpace(activeRuntimePath) ? "" : $" ({activeRuntimePath})") +
+            ". OpenXR games (e.g. MSFS 2024) will show a black screen or frozen mirror until you set SteamVR as the active OpenXR runtime in SteamVR Settings -> OpenXR.";
+
+        lock (_gate)
+        {
+            SetEnvFindingLocked(new SessionHealthFinding(
+                Code: "ENV_OPENXR_RUNTIME_MISMATCH",
+                Severity: HealthSeverity.Warning,
+                Category: HealthCategory.Environment,
+                Title: "OpenXR runtime is not SteamVR",
+                Detail: detail,
+                Recommendation: "Open SteamVR Settings -> OpenXR -> Set SteamVR as OpenXR Runtime.",
+                ActionId: "open_logs_tab",
+                ActionLabel: "View Logs"));
+            RebuildAndNotifyLocked(now ?? DateTimeOffset.UtcNow);
+        }
+    }
+
     public void ReportLegacyHandPacket(int packetBytes, DateTimeOffset? now = null)
     {
         lock (_gate)

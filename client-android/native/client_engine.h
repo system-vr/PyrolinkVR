@@ -115,6 +115,7 @@ public:
     void Stop();
     ClientStats GetStats() const;
     bool IsRunning() const { return session_active_.load(); }
+    bool IsXrSessionReady() const { return xr_session_ready_.load(std::memory_order_acquire); }
 
 private:
     void EngineMainLoop(const std::string& initial_host, int initial_port, bool auto_connect);
@@ -214,6 +215,7 @@ private:
     uint32_t vortex_frame_counter_ = 0;
     bool client_luma_sharpen_ = true;
     bool smooth_jitter_buffer_ = true;
+    float last_presenter_hz_ = 0.0f;
     uint8_t last_sharp_seq_ = 0;
     void ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq);
     void EnqueueRemoteSharpnessOptions(uint8_t flags, uint8_t seq);
@@ -657,6 +659,7 @@ private:
     std::thread thread_;
     std::thread rx_thread_;
     std::atomic<bool> session_active_{false};
+    std::atomic<bool> xr_session_ready_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> cancel_connect_requested_{false};

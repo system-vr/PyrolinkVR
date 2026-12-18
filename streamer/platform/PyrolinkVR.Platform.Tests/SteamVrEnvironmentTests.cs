@@ -152,4 +152,17 @@ public class SteamVrEnvironmentTests
         var layers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
         Assert.NotNull(layers);
     }
+
+    [Theory]
+    [InlineData(@"C:\Program Files (x86)\Steam\steamapps\common\SteamVR\steamxr_win64.json", true, "SteamVR")]
+    [InlineData(@"C:\Program Files\Oculus\Support\oculus-runtime\oculus_openxr_64.json", false, "Meta / Oculus Link")]
+    [InlineData(@"C:\Program Files\Virtual Desktop Streamer\OpenXR\vdxr_win64.json", false, "Virtual Desktop (VDXR)")]
+    [InlineData(null, false, "None / Unset")]
+    public void ClassifyOpenXrRuntime_IdentifiesSteamVrVsOtherRuntimes(
+        string? path, bool expectedIsSteamVr, string expectedFriendly)
+    {
+        var status = SteamVrEnvironment.ClassifyOpenXrRuntime(path);
+        Assert.Equal(expectedIsSteamVr, status.IsSteamVr);
+        Assert.Equal(expectedFriendly, status.FriendlyName);
+    }
 }

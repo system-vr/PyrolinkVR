@@ -1070,28 +1070,22 @@ void XrSessionManager::ApplyPendingRefreshRate() {
         return;
     }
     const float hz = pending_refresh_hz_;
-    float target = hz;
+    std::vector<float> rates;
     uint32_t count = 0;
     if (enumerate_refresh_rates_fb_) {
         const XrResult er = enumerate_refresh_rates_fb_(session_, 0, &count, nullptr);
         if (er == XR_SUCCESS && count > 0) {
-            std::vector<float> rates(count);
+            rates.resize(count);
             if (enumerate_refresh_rates_fb_(session_, count, &count, rates.data()) == XR_SUCCESS && count > 0) {
-                float best = rates[0];
-                float best_diff = std::fabs(rates[0] - hz);
+                rates.resize(count);
                 std::string list;
                 for (uint32_t i = 0; i < count; i++) {
                     if (i > 0) list += ",";
                     list += std::to_string((int)std::lround(rates[i]));
-                    const float diff = std::fabs(rates[i] - hz);
-                    if (diff < best_diff) {
-                        best_diff = diff;
-                        best = rates[i];
-                    }
                 }
-                CLOG("display refresh rates supported: [%s] (requested %.1f -> %.1f Hz)",
-                     list.c_str(), hz, best);
-                target = best;
+                CLOG("display refresh rates supported: [%s] (requested %.1f Hz)", list.c_str(), hz);
+            } else {
+                rates.clear();
             }
         } else {
             CLOG("xrEnumerateDisplayRefreshRatesFB: %s (%d), count=%u (attempt=%d)",
@@ -1109,6 +1103,18 @@ void XrSessionManager::ApplyPendingRefreshRate() {
         std::isfinite(cur_hz) && cur_hz >= 59.0f && cur_hz <= 145.0f) {
         current_refresh_hz_ = cur_hz;
     }
+    const float measured_hz = refresh_hz();
+    const bool is_steam_frame = (traits_.controller_family == "SteamFrame");
+    const RefreshRateDecision decision = rates.empty()
+        ? RefreshRateDecision{true, hz, "runtime did not enumerate rates; requesting directly"}
+        : DecideDisplayRefreshRateRequest(is_steam_frame, rates, hz, measured_hz);
+    CLOG("xr: refresh rate decision — family=%s requested=%.1fHz measured=%.1fHz supported_count=%zu -> call_xr=%d target=%.1fHz (%s)",
+         traits_.controller_family.c_str(), hz, measured_hz, rates.size(),
+         decision.should_call_xr ? 1 : 0, decision.target_hz, decision.reason.c_str());
+    if (!decision.should_call_xr) {
+        return;
+    }
+    const float target = decision.target_hz;
     const XrResult rr = request_refresh_rate_fb_(session_, target);
     if (rr == XR_SUCCESS && std::isfinite(target) && target >= 59.0f && target <= 145.0f) {
         current_refresh_hz_ = target;
@@ -1475,6 +1481,14 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
     if (!logged_first_render_) { CLOG("WaitForFrame: first frame"); logged_first_render_ = true; }
     if (pending_refresh_hz_ > 0.0f && session_focused_) {
         ApplyPendingRefreshRate();
+    } else if (session_focused_ && !queried_auto_refresh_rate_ && get_refresh_rate_fb_ && session_ != XR_NULL_HANDLE) {
+        queried_auto_refresh_rate_ = true;
+        float cur_hz = 0.0f;
+        if (get_refresh_rate_fb_(session_, &cur_hz) == XR_SUCCESS &&
+            std::isfinite(cur_hz) && cur_hz >= 50.0f && cur_hz <= 240.0f) {
+            current_refresh_hz_ = cur_hz;
+            CLOG("xrGetDisplayRefreshRateFB (auto): %.1f Hz", cur_hz);
+        }
     }
 
     XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
@@ -1576,8 +1590,20 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
     // The head is the MIDPOINT between the eyes, not the left eye.
     have_pose = true;
     head_pose = compute_head_from_views(views_.data(), eye_count_, view_state.viewStateFlags);
-    head_fov = views_[0].fov;
-    for (uint32_t i = 0; i < eye_count_ && i < 2; i++) eye_fov[i] = views_[i].fov;
+    const bool stabilize_fov = (traits_.controller_family == "SteamFrame");
+    for (uint32_t i = 0; i < eye_count_ && i < 2; i++) {
+        if (stabilize_fov) {
+            const FovAngles curr{
+                views_[i].fov.angleLeft, views_[i].fov.angleRight,
+                views_[i].fov.angleUp, views_[i].fov.angleDown};
+            const FovAngles stable = StabilizeSteamFrameFov(last_stable_fov_[i], has_stable_fov_[i], curr);
+            last_stable_fov_[i] = stable;
+            has_stable_fov_[i] = true;
+            views_[i].fov = XrFovf{stable.left, stable.right, stable.up, stable.down};
+        }
+        eye_fov[i] = views_[i].fov;
+    }
+    head_fov = eye_fov[0];
     eyes_positioned = (view_state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0 &&
                       eye_count_ == 2;
     if (eyes_positioned) {
@@ -1585,6 +1611,12 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
     }
     predicted_display_time = frame_state_.predictedDisplayTime;
     predicted_display_period = frame_state_.predictedDisplayPeriod;
+    if (predicted_display_period > 0) {
+        const float period_hz = 1e9f / float(predicted_display_period);
+        if (std::isfinite(period_hz) && period_hz >= 50.0f && period_hz <= 240.0f) {
+            current_refresh_hz_ = period_hz;
+        }
+    }
 
     // Velocities are what let the PC extrapolate to the photon time instead of rendering
     // for a pose that is already stale by the whole pipeline latency.
@@ -2394,6 +2426,9 @@ void XrSessionManager::Shutdown() {
     has_vk_fdm_ = false;
     session_focused_ = false;
     pending_refresh_hz_ = 0.0f;
+    queried_auto_refresh_rate_ = false;
+    has_stable_fov_[0] = false;
+    has_stable_fov_[1] = false;
     refresh_attempts_ = 0;
     vk_device_extensions_.clear();
     eye_count_ = 0;

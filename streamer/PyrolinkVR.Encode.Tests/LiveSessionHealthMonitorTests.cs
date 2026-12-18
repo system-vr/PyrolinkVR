@@ -162,4 +162,20 @@ public class LiveSessionHealthMonitorTests
 
         Assert.Contains(mon.Current.Findings, f => f.Code == "GPU_EXTERNAL_FRAME_LIMITER");
     }
+
+    [Fact]
+    public void ReportOpenXrRuntimeMismatch_EmitsLiveWarningFinding()
+    {
+        var mon = new LiveSessionHealthMonitor();
+        mon.ResetForNewSession();
+        mon.ReportOpenXrRuntimeMismatch(
+            "Meta / Oculus Link",
+            @"C:\Program Files\Oculus\Support\oculus-runtime\oculus_openxr_64.json");
+
+        Assert.Equal(HealthSeverity.Warning, mon.Current.Overall);
+        var finding = Assert.Single(mon.Current.Findings, f => f.Code == "ENV_OPENXR_RUNTIME_MISMATCH");
+        Assert.Equal(HealthSeverity.Warning, finding.Severity);
+        Assert.Contains("OpenXR runtime is not SteamVR", finding.Title, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Meta / Oculus Link", finding.Detail, StringComparison.OrdinalIgnoreCase);
+    }
 }

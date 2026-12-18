@@ -85,7 +85,7 @@ public static partial class SessionBundleHealthAnalyzer
         int? abrCuts = null;
         if (File.Exists(streamerLog))
         {
-            var (logHeadset, logHz, logCap, logAbrCuts) = AnalyzeStreamerLog(File.ReadLines(streamerLog));
+            var (logHeadset, logHz, logCap, logAbrCuts) = AnalyzeStreamerLog(File.ReadLines(streamerLog), byCode);
             headsetName ??= logHeadset;
             refreshHz ??= logHz;
             bitrateMbps ??= logCap;
@@ -117,16 +117,21 @@ public static partial class SessionBundleHealthAnalyzer
             summary);
     }
 
-    public static (string? HeadsetName, int? RefreshHz, int? BitrateMbps, int? AbrCuts) AnalyzeStreamerLog(IEnumerable<string> lines)
+    public static (string? HeadsetName, int? RefreshHz, int? BitrateMbps, int? AbrCuts) AnalyzeStreamerLog(
+        IEnumerable<string> lines,
+        Dictionary<string, SessionHealthFinding>? findings = null)
     {
         string? headset = null;
         int? hz = null;
         int? capMbps = null;
         int abrCuts = 0;
         bool sawAbr = false;
+        bool nonSteamVrOpenXr = false;
 
         foreach (var line in lines)
         {
+            if (line.Contains("ActiveRuntime is NOT SteamVR:", StringComparison.OrdinalIgnoreCase))
+                nonSteamVrOpenXr = true;
             if (headset is null)
             {
                 var hm = StreamerHeadsetRegex().Match(line);
@@ -162,6 +167,17 @@ public static partial class SessionBundleHealthAnalyzer
                 sawAbr = true;
                 abrCuts++;
             }
+        }
+
+        if (nonSteamVrOpenXr && findings is not null)
+        {
+            findings["ENV_OPENXR_RUNTIME_MISMATCH"] = new SessionHealthFinding(
+                Code: "ENV_OPENXR_RUNTIME_MISMATCH",
+                Severity: HealthSeverity.Warning,
+                Category: HealthCategory.Environment,
+                Title: "OpenXR runtime is not SteamVR",
+                Detail: "Windows ActiveRuntime is not set to SteamVR (e.g. Meta Link or VDXR is active). OpenXR titles such as MSFS 2024 will render a black screen or non-tracking mirror.",
+                Recommendation: "Set SteamVR as the active OpenXR runtime in SteamVR Settings -> OpenXR.");
         }
 
         return (headset, hz, capMbps, sawAbr || capMbps is not null ? abrCuts : (int?)null);

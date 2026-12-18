@@ -6,7 +6,10 @@
 #include "tracking/tracking_uplink.h"
 #include "wifi_telemetry.h"
 #include "transport.h"
+#include "xr_refresh_policy.h"
+#include "platform_linux.h"
 #include "openvr_hand_skeleton_ref.h"
+#include <sodium.h>
 #include "vr_config.h"
 #include "vr_math.h"
 
@@ -1261,6 +1264,62 @@ void test_version_normalization_and_ver1_handshake() {
     ++g_passed;
 }
 
+static void test_steam_frame_crypto_and_refresh_policy() {
+    // 1. Guarantees libsodium AES-256-GCM is available.
+    CHECK(sodium_init() >= 0);
+    CHECK(crypto_aead_aes256gcm_is_available() == 1);
+
+    // 2. Guarantees crypto/decryption failures never show a misleading "check PC firewall" message.
+    const auto e1 = pyrolinkvr::FormatNoVideoTimeoutError(false, 0, 0, 0);
+    CHECK(e1.find("AES-256-GCM") != std::string::npos);
+    CHECK(e1.find("firewall") == std::string::npos);
+
+    const auto e2 = pyrolinkvr::FormatNoVideoTimeoutError(true, 155175, 0, 26);
+    CHECK(e2.find("decryption") != std::string::npos);
+    CHECK(e2.find("not a firewall") != std::string::npos);
+
+    const auto e3 = pyrolinkvr::FormatNoVideoTimeoutError(true, 0, 0, 0);
+    CHECK(e3.find("firewall") != std::string::npos);
+
+    // 3. Guarantees Steam Frame never downgrades 144/120/90 Hz down to 72 Hz.
+    const auto d1 = pyrolinkvr::DecideDisplayRefreshRateRequest(true, {72.0f}, 144.0f, 144.0f);
+    CHECK(!d1.should_call_xr);
+
+    const auto d2 = pyrolinkvr::DecideDisplayRefreshRateRequest(true, {72.0f}, 72.0f, 72.0f);
+    CHECK(d2.should_call_xr && std::fabs(d2.target_hz - 72.0f) < 0.1f);
+
+    const auto d3 = pyrolinkvr::DecideDisplayRefreshRateRequest(false, {72.0f, 90.0f, 120.0f}, 144.0f, 90.0f);
+    CHECK(d3.should_call_xr && std::fabs(d3.target_hz - 120.0f) < 0.1f);
+
+    // 4. Verify Steam Frame FOV micro-jitter damping.
+    const pyrolinkvr::FovAngles base{-0.85f, 0.85f, 0.80f, -0.80f};
+    const pyrolinkvr::FovAngles jitter{-0.8508f, 0.8509f, 0.7992f, -0.8005f};
+    const pyrolinkvr::FovAngles real_ipd_change{-0.87f, 0.83f, 0.80f, -0.80f};
+    const auto s1 = pyrolinkvr::StabilizeSteamFrameFov(base, true, jitter);
+    CHECK(s1.left == base.left && s1.right == base.right);
+    const auto s2 = pyrolinkvr::StabilizeSteamFrameFov(base, true, real_ipd_change);
+    CHECK(s2.left == real_ipd_change.left && s2.right == real_ipd_change.right);
+
+    // 5. Verify FormatNoVideoTimeoutError is 100% pure ASCII.
+    for (const auto& s : {
+        pyrolinkvr::FormatNoVideoTimeoutError(false, 0, 0, 0),
+        pyrolinkvr::FormatNoVideoTimeoutError(true, 100, 0, 10),
+        pyrolinkvr::FormatNoVideoTimeoutError(true, 0, 0, 10),
+        pyrolinkvr::FormatNoVideoTimeoutError(true, 0, 0, 0),
+    }) {
+        for (unsigned char c : s) {
+            CHECK(c >= 32 && c <= 126);
+        }
+    }
+
+    // 6. Verify ResolveVrCmdFromRuntimeJson handles relative library_path.
+    const std::string rt_json = R"({"runtime":{"library_path":"./bin/linuxarm64/libsteamxr.so"}})";
+    const auto vrcmd_path = pyrolinkvr::ResolveVrCmdFromRuntimeJson("/opt/steamvr/steamxr_linuxarm64.json", rt_json);
+    CHECK(vrcmd_path.find("/opt/steamvr/bin/linuxarm64/vrcmd") != std::string::npos);
+
+    ++g_passed;
+}
+
 int main() {
     test_device_traits();
     test_controller_selection_isolates_headsets();
@@ -1280,6 +1339,7 @@ int main() {
     test_linux_settings_atomic_roundtrip();
     test_valve_hand_skeleton_reference();
     test_version_normalization_and_ver1_handshake();
+    test_steam_frame_crypto_and_refresh_policy();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

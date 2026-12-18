@@ -73,9 +73,39 @@ private:
     int sock_fd_ = -1;
 };
 
-/// On Steam Frame / SteamOS, checks whether SteamVR's per-app preferredRefreshRate
-/// is unset for this app; if unset, requests target_hz (default 120.0f) via `vrcmd`
-/// without overriding an explicit user setting. Safe no-op if `vrcmd` is absent.
-void UnlockSteamFrameRefreshRate(float target_hz = 120.0f);
+/// Resolves <steamvr_root>/bin/<arch>/vrcmd from an OpenXR runtime JSON's library_path.
+inline std::string ResolveVrCmdFromRuntimeJson(const std::string& json_path, const std::string& json_contents) {
+    const std::string needle = "\"library_path\"";
+    auto pos = json_contents.find(needle);
+    if (pos == std::string::npos) return {};
+    pos = json_contents.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    auto q1 = json_contents.find('"', pos + 1);
+    if (q1 == std::string::npos) return {};
+    auto q2 = json_contents.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    std::string lib_path = json_contents.substr(q1 + 1, q2 - q1 - 1);
+    if (lib_path.empty()) return {};
+
+    // Normalize slashes and resolve relative paths against json_path's parent directory.
+    std::string base_dir;
+    auto slash = json_path.find_last_of("/\\");
+    if (slash != std::string::npos) base_dir = json_path.substr(0, slash);
+
+    std::string full_lib = lib_path;
+    if (!lib_path.empty() && lib_path[0] != '/' && lib_path[0] != '\\' && !base_dir.empty()) {
+        if (lib_path.rfind("./", 0) == 0) lib_path = lib_path.substr(2);
+        full_lib = base_dir + "/" + lib_path;
+    }
+
+    auto lib_slash = full_lib.find_last_of("/\\");
+    if (lib_slash == std::string::npos) return {};
+    return full_lib.substr(0, lib_slash) + "/vrcmd";
+}
+
+/// On Steam Frame / SteamOS, updates SteamVR's per-app preferredRefreshRate via `vrcmd`
+/// when unset/lower than target_hz (default 144.0f) or when force_update is true.
+/// Safe no-op if `vrcmd` is absent.
+void UnlockSteamFrameRefreshRate(float target_hz = 144.0f, bool force_update = false);
 
 } // namespace pyrolinkvr

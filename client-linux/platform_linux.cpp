@@ -1,4 +1,5 @@
 #include "platform_linux.h"
+#include "log.h"
 
 #include <algorithm>
 #include <cctype>
@@ -293,26 +294,39 @@ std::string ExtractJsonStringValue(const std::string& json, const std::string& k
     return json.substr(q1 + 1, q2 - q1 - 1);
 }
 
-std::string FindVrCmdBinary() {
-    namespace fs = std::filesystem;
-    const char* home = std::getenv("HOME");
-    if (!home || home[0] == '\0') return {};
-
-    fs::path runtime_json = fs::path(home) / ".config/openxr/1/active_runtime.json";
-    std::ifstream f(runtime_json);
+std::string ReadTextFile(const std::string& path) {
+    std::ifstream f(path);
     if (!f.is_open()) return {};
-
     std::stringstream ss;
     ss << f.rdbuf();
-    std::string lib_path = ExtractJsonStringValue(ss.str(), "library_path");
-    if (lib_path.empty()) return {};
+    return ss.str();
+}
 
-    fs::path bin_dir = fs::path(lib_path).parent_path();
-    fs::path vrcmd = bin_dir / "vrcmd";
-    std::error_code ec;
-    if (fs::exists(vrcmd, ec)) {
-        return vrcmd.string();
+std::string FindVrCmdBinary() {
+    std::vector<std::string> candidate_jsons;
+    if (const char* env_rt = std::getenv("XR_RUNTIME_JSON"); env_rt && env_rt[0] != '\0') {
+        candidate_jsons.emplace_back(env_rt);
     }
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        candidate_jsons.emplace_back(std::string(home) + "/.config/openxr/1/active_runtime.json");
+    }
+    for (const auto& json_path : candidate_jsons) {
+        const std::string contents = ReadTextFile(json_path);
+        if (contents.empty()) continue;
+        const std::string resolved = ResolveVrCmdFromRuntimeJson(json_path, contents);
+        if (!resolved.empty() && ::access(resolved.c_str(), X_OK) == 0) {
+            return resolved;
+        }
+    }
+#if defined(__aarch64__)
+    if (::access("/opt/steamvr/bin/linuxarm64/vrcmd", X_OK) == 0) {
+        return "/opt/steamvr/bin/linuxarm64/vrcmd";
+    }
+#else
+    if (::access("/opt/steamvr/bin/linux64/vrcmd", X_OK) == 0) {
+        return "/opt/steamvr/bin/linux64/vrcmd";
+    }
+#endif
     return {};
 }
 
@@ -370,9 +384,15 @@ void SteamOsScanGuard::Release() {
     }
 }
 
-void UnlockSteamFrameRefreshRate(float target_hz) {
+void UnlockSteamFrameRefreshRate(float target_hz, bool force_update) {
+    const float effective_hz = (target_hz > 1.0f) ? target_hz : 144.0f;
     const std::string vrcmd = FindVrCmdBinary();
-    if (vrcmd.empty()) return;
+    if (vrcmd.empty()) {
+        const char* env_rt = std::getenv("XR_RUNTIME_JSON");
+        CLOG("steamframe: UnlockSteamFrameRefreshRate skipped (vrcmd not found; XR_RUNTIME_JSON=%s)",
+             (env_rt && env_rt[0]) ? env_rt : "<unset>");
+        return;
+    }
 
     std::string app_key;
     if (const char* steam_app_id = std::getenv("SteamAppId");
@@ -394,23 +414,34 @@ void UnlockSteamFrameRefreshRate(float target_hz) {
         }
     }
 
-    if (app_key.empty()) return;
+    if (app_key.empty()) {
+        CLOG("steamframe: UnlockSteamFrameRefreshRate skipped (app_key not yet in vrcmd --dumpapps; vrcmd=%s)",
+             vrcmd.c_str());
+        return;
+    }
 
     const std::string setting_key = app_key + ".preferredRefreshRate";
-    std::string current = RunCommandCapture(
-        "\"" + vrcmd + "\" --settings-float \"" + setting_key + "\" 2>/dev/null");
-    if (!current.empty()) {
-        float existing = std::strtof(current.c_str(), nullptr);
-        if (existing > 1.0f) {
-            return;
+    float existing = 0.0f;
+    {
+        std::string current = RunCommandCapture(
+            "\"" + vrcmd + "\" --settings-float \"" + setting_key + "\" 2>/dev/null");
+        if (!current.empty()) {
+            existing = std::strtof(current.c_str(), nullptr);
         }
+    }
+    if (!force_update && existing >= effective_hz - 0.5f) {
+        CLOG("steamframe: preferredRefreshRate already %.1f Hz for %s (target=%.1f Hz)",
+             existing, app_key.c_str(), effective_hz);
+        return;
     }
 
     char hz_buf[32];
-    std::snprintf(hz_buf, sizeof(hz_buf), "%.1f", target_hz);
+    std::snprintf(hz_buf, sizeof(hz_buf), "%.1f", effective_hz);
     std::string set_cmd = "\"" + vrcmd + "\" --set-settings-float \"" +
                           setting_key + "\" " + hz_buf + " >/dev/null 2>&1";
-    (void)std::system(set_cmd.c_str());
+    const int rc = std::system(set_cmd.c_str());
+    CLOG("steamframe: vrcmd=%s app_key=%s preferredRefreshRate %.1f -> %.1f Hz (force=%d, rc=%d)",
+         vrcmd.c_str(), app_key.c_str(), existing, effective_hz, force_update ? 1 : 0, rc);
 }
 
 } // namespace pyrolinkvr

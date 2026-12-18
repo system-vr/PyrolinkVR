@@ -81,6 +81,7 @@ public sealed class SessionLogCollector
     public const string StreamerPreviousLogFileName = "streamer.previous.log";
     public const string VrServerLogFileName = "vrserver.txt";
     public const string VrServerPreviousLogFileName = "vrserver.previous.txt";
+    public const string OpenXrLayerLogFileName = "openxr_layer.log";
     public const string SessionJsonFileName = "session.json";
     public const string ManifestFileName = "manifest.txt";
 
@@ -90,6 +91,7 @@ public sealed class SessionLogCollector
     private volatile SessionLogCollectorOptions _options;
     private readonly string _sessionsDirectory;
     private readonly string _streamerLogPath;
+    private readonly string _openXrLayerLogPath;
     private readonly Func<IReadOnlyList<string>> _vrServerLogPaths;
     private readonly Func<IReadOnlyList<string>> _vrServerPreviousLogPaths;
 
@@ -104,11 +106,13 @@ public sealed class SessionLogCollector
         string? sessionsDirectory = null,
         string? streamerLogPath = null,
         Func<IReadOnlyList<string>>? vrServerLogPaths = null,
-        Func<IReadOnlyList<string>>? vrServerPreviousLogPaths = null)
+        Func<IReadOnlyList<string>>? vrServerPreviousLogPaths = null,
+        string? openXrLayerLogPath = null)
     {
         _options = options ?? new SessionLogCollectorOptions();
         _sessionsDirectory = sessionsDirectory ?? AppPaths.SessionsDirectory;
         _streamerLogPath = streamerLogPath ?? Path.Combine(AppPaths.LogDirectory, StreamerLogFileName);
+        _openXrLayerLogPath = openXrLayerLogPath ?? Path.Combine(AppPaths.StateDirectory, OpenXrLayerLogFileName);
         _vrServerLogPaths = vrServerLogPaths ?? SteamVrEnvironment.FindVrServerLogPaths;
         _vrServerPreviousLogPaths = vrServerPreviousLogPaths ?? SteamVrEnvironment.FindVrServerPreviousLogPaths;
     }
@@ -387,6 +391,25 @@ public sealed class SessionLogCollector
             VrServerPreviousLogFileName, notes, fallBackToTail: true);
         if (vrServerPreviousText is not null)
             files.Add(WriteText(dir, VrServerPreviousLogFileName, vrServerPreviousText, notes));
+
+        // OpenXR layer log (when present, redacted and capped to tail 512 KB).
+        if (File.Exists(_openXrLayerLogPath))
+        {
+            try
+            {
+                var layerText = ReadTail(_openXrLayerLogPath, 512 * 1024, out var layerTruncated);
+                if (!string.IsNullOrEmpty(layerText))
+                {
+                    if (layerTruncated)
+                        notes.Add($"{OpenXrLayerLogFileName} truncated to the last 512 KB");
+                    files.Add(WriteText(dir, OpenXrLayerLogFileName, layerText, notes));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                notes.Add($"could not read {OpenXrLayerLogFileName}: {ex.Message}");
+            }
+        }
 
         // Client log: already in memory, capped from the end.
         if (!string.IsNullOrEmpty(clientLogText))

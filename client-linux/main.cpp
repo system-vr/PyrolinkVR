@@ -162,14 +162,16 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, HandleTerminationSignal);
     std::signal(SIGTERM, HandleTerminationSignal);
 
-    pyrolinkvr::UnlockSteamFrameRefreshRate(120.0f);
-    pyrolinkvr::SteamOsScanGuard scan_guard;
-    scan_guard.Acquire();
-
     pyrolinkvr::LinuxSettings settings = pyrolinkvr::LoadLinuxSettings(config_dir);
     if (cli_disable_animation) settings.disable_vortex_animation = true;
     if (cli_height > 0) settings.req_height = cli_height;
     if (cli_hz > 0) settings.req_refresh_hz = cli_hz;
+
+    pyrolinkvr::UnlockSteamFrameRefreshRate(
+        settings.req_refresh_hz > 0 ? static_cast<float>(settings.req_refresh_hz) : 144.0f,
+        /*force_update=*/false);
+    pyrolinkvr::SteamOsScanGuard scan_guard;
+    scan_guard.Acquire();
 
     const bool auto_connect = !cli_host_ip.empty();
     const std::string initial_host = auto_connect ? cli_host_ip : settings.last_host_ip;
@@ -208,6 +210,15 @@ int main(int argc, char** argv) {
     cb.on_change_refresh_hz = [&](int hz) {
         settings.req_refresh_hz = hz;
         pyrolinkvr::SaveLinuxSettings(config_dir, settings);
+        pyrolinkvr::UnlockSteamFrameRefreshRate(
+            hz > 0 ? static_cast<float>(hz) : 144.0f,
+            /*force_update=*/true);
+        if (ui_ptr && hz > 0) {
+            ui_ptr->SetStatus(
+                "Requested " + std::to_string(hz) + " Hz - if SteamOS stays at 72 Hz, set " +
+                std::to_string(hz) + " Hz in SteamOS Quick Settings",
+                false);
+        }
     };
     cb.on_change_floor_cm = [&](int cm) {
         settings.floor_cm = cm;
@@ -299,9 +310,16 @@ int main(int argc, char** argv) {
     uint32_t last_click_seq = 0;
     uint32_t tick = 0;
     bool was_in_lobby = false;
+    bool unlocked_post_xr = false;
     std::string last_displayed_state;
 
     while (!g_quit_requested.load(std::memory_order_acquire)) {
+        if (!unlocked_post_xr && engine.IsXrSessionReady()) {
+            unlocked_post_xr = true;
+            pyrolinkvr::UnlockSteamFrameRefreshRate(
+                settings.req_refresh_hz > 0 ? static_cast<float>(settings.req_refresh_hz) : 144.0f,
+                /*force_update=*/false);
+        }
         const auto input = engine.GetLobbyInput();
         if (input.in_lobby) {
             const bool entered = !was_in_lobby;

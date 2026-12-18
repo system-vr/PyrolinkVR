@@ -4,6 +4,18 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.114
+
+Steam Frame ARM64 crypto & 144 Hz timing hardening, read-only OpenXR `ActiveRuntime` diagnostics with live UI warning, and redacted `openxr_layer.log` session bundling.
+
+- **Steam Frame ARM64 & 144 Hz Hardening (`build-client-frame.sh`, `client_engine.h`, `client_engine.cpp`, `main.cpp`, `PacedUdpSender.cs`):**
+  - Verified libsodium 1.0.22 ARM64 AES-256-GCM support with an executable runtime round-trip smoke check in `build-client-frame.sh`.
+  - Gated `UnlockSteamFrameRefreshRate()` on `ClientEngine::IsXrSessionReady()` (set after `xr_.InitSession()` succeeds and cleared on shutdown) so `vrcmd` runs only after OpenXR registers the session.
+  - Cleaned up `PacedUdpSender` Steam Frame pacing state.
+- **OpenXR `ActiveRuntime` Diagnostics & `openxr_layer.log` Bundling (`SteamVrEnvironment.cs`, `HostSessionService.cs`, `LiveSessionHealthMonitor.cs`, `SessionBundleHealthAnalyzer.cs`, `SessionLogCollector.cs`):**
+  - Added read-only Windows `HKLM\SOFTWARE\Khronos\OpenXR\1\ActiveRuntime` inspection at session startup, surfacing `ENV_OPENXR_RUNTIME_MISMATCH` both live in `LiveSessionHealthMonitor` and post-session in `SessionBundleHealthAnalyzer` when SteamVR is not the active OpenXR runtime.
+  - Collected and redacted `openxr_layer.log` (up to 512 KB tail) into session diagnostic bundles.
+
 ## 0.113
 
 External frame-limiter resilience & live detection, link-liveness video timeout tolerance, DirectMode GPU priority, and CI Public ECR image migration.

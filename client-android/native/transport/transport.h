@@ -338,4 +338,23 @@ private:
     size_t rx_tail_ = 0;
 };
 
+inline std::string FormatNoVideoTimeoutError(
+    bool aes256gcm_hw_available,
+    uint64_t rx_rejected_pkts,
+    uint64_t rx_video_dgrams,
+    uint64_t rx_ctrl_pkts)
+{
+    if (!aes256gcm_hw_available) {
+        return "Client crypto error: AES-256-GCM unavailable in this build (aes256gcm_hw=0). Please update client.";
+    }
+    if (rx_rejected_pkts > 0 && rx_video_dgrams == 0) {
+        return "Packets reached headset (" + std::to_string(rx_rejected_pkts) +
+               " rejected) but failed decryption - crypto/session key mismatch (not a firewall issue).";
+    }
+    if (rx_ctrl_pkts > 0 && rx_video_dgrams == 0) {
+        return "Connected to host control channel, but no video UDP packets arrived (check PC firewall / UDP port 40221).";
+    }
+    return "No video packets received from host (check PC firewall or network connection).";
+}
+
 } // namespace pyrolinkvr

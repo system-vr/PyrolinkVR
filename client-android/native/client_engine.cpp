@@ -262,6 +262,7 @@ void ClientEngine::Stop() {
     if (rx_thread_.joinable()) rx_thread_.join();
     if (thread_.joinable()) thread_.join();
     CleanupStreamSessionResources();
+    xr_session_ready_.store(false, std::memory_order_release);
     vortex_.Shutdown();
     xr_.Shutdown();
     session_active_.store(false);
@@ -505,6 +506,7 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
         return;
     }
     CLOG("XrSession init ok");
+    xr_session_ready_.store(true, std::memory_order_release);
     if (req_refresh_hz_ > 0) {
         xr_.RequestRefreshRate(float(req_refresh_hz_));
     }
@@ -628,6 +630,7 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
 
     StopSpeedTest(true);
     lobby_.ExitLobby();
+    xr_session_ready_.store(false, std::memory_order_release);
     vortex_.Shutdown();
     xr_.Shutdown();
     audio_.Stop();
@@ -645,6 +648,12 @@ bool ClientEngine::SendSessionDatagram(const uint8_t* data, size_t len) {
 }
 
 bool ClientEngine::OpenSessionSocket(const std::string& host_ip, int port) {
+    (void)sodium_init();
+    if (crypto_aead_aes256gcm_is_available() == 0) {
+        CLOG("crypto: FATAL — libsodium aes256gcm_hw=0; cannot decrypt video stream. Aborting connect.");
+        ReportSessionFailure(FormatNoVideoTimeoutError(false, 0, 0, 0));
+        return false;
+    }
     if (partial_wake_fd_ < 0) {
         partial_wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     }
@@ -742,7 +751,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
         const float fallback_hz = (req_refresh_hz_ >= 60 && req_refresh_hz_ <= 144)
             ? float(req_refresh_hz_)
             : 72.0f;
-        if (std::isfinite(raw_hz) && raw_hz >= 59.0f && raw_hz <= 145.0f) {
+        if (std::isfinite(raw_hz) && raw_hz >= 50.0f && raw_hz <= 240.0f) {
             opt.refresh_hz = raw_hz;
         } else {
             const float raw_period_hz = xr_.predicted_display_period > 0
@@ -1114,7 +1123,9 @@ bool ClientEngine::InitStreamingPipeline() {
     presenter_.set_layout(pres_layout);
     presenter_.set_chroma444(chroma444_);
     presenter_.set_ycocg(use_ycocg_);
-    presenter_.set_frame_period_ms(1000.0f / std::max(30.0f, xr_.refresh_hz()));
+    const float init_hz = xr_.refresh_hz();
+    last_presenter_hz_ = (init_hz >= 50.0f && init_hz <= 240.0f) ? init_hz : 0.0f;
+    presenter_.set_frame_period_ms(1000.0f / std::max(30.0f, init_hz));
     presenter_.SetLumaSharpen(client_luma_sharpen_);
     compositor_quality_ = true;
     comp_gov_tier_ = compositor_filter_ ? 0 : 2;
@@ -5011,6 +5022,16 @@ bool ClientEngine::StreamOnce() {
     if (transition_phase_ != TransitionPhase::Streaming) {
         PumpVortexAudio();
     }
+    {
+        const float live_hz = xr_.refresh_hz();
+        if (std::isfinite(live_hz) && live_hz >= 50.0f && live_hz <= 240.0f &&
+            (last_presenter_hz_ <= 0.0f || std::fabs(live_hz - last_presenter_hz_) > 1.5f)) {
+            last_presenter_hz_ = live_hz;
+            presenter_.set_frame_period_ms(1000.0f / live_hz);
+            CLOG("xr: live refresh rate changed -> %.1f Hz (presenter period=%.2f ms)",
+                 live_hz, 1000.0 / static_cast<double>(live_hz));
+        }
+    }
     FlushPendingHaptics();
     if (video_peer_known_.load()) {
         SendDeviceProfileControl();
@@ -5102,14 +5123,21 @@ bool ClientEngine::StreamOnce() {
     const double stream_start_ms = stream_started_ms_.load(std::memory_order_relaxed);
     if (last_vid <= 0.0 && !have_decoded_frame_ && stream_start_ms > 0.0 &&
         (now_to - stream_start_ms) > 10000.0 && !log_transfer_recent) {
-        CLOG("no initial video packets received after 10 s (vid_dgram=%llu rej=%llu audio=%llu ctrl=%llu)",
-             (unsigned long long)rx_datagrams_.load(),
-             (unsigned long long)rx_rejected_.load(),
-             (unsigned long long)rx_audio_pkts_.load(std::memory_order_relaxed),
-             (unsigned long long)rx_ctrl_pkts_.load(std::memory_order_relaxed));
+        const bool aes_hw = (crypto_aead_aes256gcm_is_available() != 0);
+        const uint64_t vid_dgrams = rx_datagrams_.load();
+        const uint64_t rejected = rx_rejected_.load();
+        const uint64_t audio_pkts = rx_audio_pkts_.load(std::memory_order_relaxed);
+        const uint64_t ctrl_pkts = rx_ctrl_pkts_.load(std::memory_order_relaxed);
+        CLOG("stream: no video timeout — aes256gcm_hw=%d vid_dgram=%llu rej=%llu ctrl=%llu audio=%llu peer_known=%d",
+             aes_hw ? 1 : 0,
+             (unsigned long long)vid_dgrams,
+             (unsigned long long)rejected,
+             (unsigned long long)ctrl_pkts,
+             (unsigned long long)audio_pkts,
+             video_peer_known_.load() ? 1 : 0);
         {
             std::lock_guard<std::mutex> lk(exit_mutex_);
-            exit_error_ = "No video packets received (check PC firewall)";
+            exit_error_ = FormatNoVideoTimeoutError(aes_hw, rejected, vid_dgrams, ctrl_pkts);
         }
         xr_.EndFrame(false);
         return false;

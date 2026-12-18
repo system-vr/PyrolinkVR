@@ -184,4 +184,28 @@ public class SessionBundleHealthAnalyzerTests
             try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void AnalyzeDirectory_FlagsNonSteamVrOpenXrRuntimeWarning()
+    {
+        var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "pyrolinkvr-oxr-test-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(dir);
+        try
+        {
+            System.IO.File.WriteAllLines(System.IO.Path.Combine(dir, SessionLogCollector.StreamerLogFileName), new[]
+            {
+                @"  openxr      ActiveRuntime is NOT SteamVR: Meta / Oculus Link (C:\Program Files\Oculus\Support\oculus-runtime\oculus_openxr_64.json).",
+            });
+
+            var report = SessionBundleHealthAnalyzer.AnalyzeDirectory(dir);
+
+            var finding = Assert.Single(report.Findings, f => f.Code == "ENV_OPENXR_RUNTIME_MISMATCH");
+            Assert.Equal(HealthSeverity.Warning, finding.Severity);
+            Assert.Contains("OpenXR runtime is not SteamVR", finding.Title, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

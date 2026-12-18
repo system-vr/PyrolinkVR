@@ -817,6 +817,20 @@ public sealed class HostSessionService : IDisposable
 
                     _health.ResetForNewSession();
                 _loggedLimiterAlertCodes.Clear();
+                    if (SteamVrEnvironment.ReadWindowsOpenXrActiveRuntime() is { } oxr)
+                    {
+                        if (oxr.IsSteamVr)
+                        {
+                            EmitLog($"  openxr      ActiveRuntime: SteamVR ({oxr.ActiveRuntimePath})");
+                        }
+                        else
+                        {
+                            EmitLog(
+                                $"  openxr      ActiveRuntime is NOT SteamVR: {oxr.FriendlyName} ({oxr.ActiveRuntimePath ?? "<unset>"}). " +
+                                "OpenXR games (e.g. MSFS 2024) will show a black screen / no tracking until SteamVR is set as the active OpenXR runtime.");
+                            _health.ReportOpenXrRuntimeMismatch(oxr.FriendlyName, oxr.ActiveRuntimePath);
+                        }
+                    }
                     var oxrLayers = SteamVrEnvironment.EnumerateEnabledOpenXrApiLayers();
                     var conflicts = oxrLayers.Where(l => l.IsKnownConflict).Select(l => Path.GetFileName(l.ManifestPath)).ToArray();
                     if (conflicts.Length > 0)

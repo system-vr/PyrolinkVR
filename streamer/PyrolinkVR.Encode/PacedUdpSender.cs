@@ -344,6 +344,13 @@ public sealed class PacedUdpSender : IDisposable
                     {
                         break;
                     }
+                    if (paceTicks > 0 && pacedIdx == 0)
+                    {
+                        // Anchor the pacing window to when the first paced packet actually leaves,
+                        // so a thread preemption or JIT/GC pause before packet 0 cannot collapse
+                        // the entire remaining frame into an unpaced catch-up burst.
+                        sendStart = Stopwatch.GetTimestamp();
+                    }
                     i = burstEnd;
                 }
 

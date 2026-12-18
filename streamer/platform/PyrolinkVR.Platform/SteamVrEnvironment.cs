@@ -30,6 +30,14 @@ public readonly record struct OpenXrApiLayerInfo(
     bool IsKnownConflict);
 
 /// <summary>
+/// Read-only classification of Windows' active OpenXR runtime (<c>ActiveRuntime</c>).
+/// </summary>
+public readonly record struct OpenXrRuntimeStatus(
+    string? ActiveRuntimePath,
+    bool IsSteamVr,
+    string FriendlyName);
+
+/// <summary>
 /// Discovers the bundled SteamVR driver, registers it with OpenVR (<c>vrpathreg</c>) when
 /// needed, launches SteamVR across native/Flatpak Linux and Windows setups, and extracts
 /// actionable diagnostics from SteamVR logs when startup fails.
@@ -37,7 +45,65 @@ public readonly record struct OpenXrApiLayerInfo(
 public static class SteamVrEnvironment
 {
     private const string SteamVrAppId = "250820";
+    private const string OpenXrRootKeyPath = @"SOFTWARE\Khronos\OpenXR\1";
     private const string OpenXrImplicitLayersKeyPath = @"SOFTWARE\Khronos\OpenXR\1\ApiLayers\Implicit";
+
+    /// <summary>
+    /// Classifies an OpenXR ActiveRuntime JSON path (e.g. steamxr_win64.json vs oculus_openxr_64.json / vdxr).
+    /// </summary>
+    public static OpenXrRuntimeStatus ClassifyOpenXrRuntime(string? activeRuntimePath)
+    {
+        if (string.IsNullOrWhiteSpace(activeRuntimePath))
+            return new OpenXrRuntimeStatus(null, IsSteamVr: false, FriendlyName: "None / Unset");
+
+        string normalized = activeRuntimePath.Trim();
+        if (normalized.Contains("steamxr", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Contains("SteamVR", StringComparison.OrdinalIgnoreCase))
+        {
+            return new OpenXrRuntimeStatus(normalized, IsSteamVr: true, FriendlyName: "SteamVR");
+        }
+
+        if (normalized.Contains("oculus", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Contains("meta", StringComparison.OrdinalIgnoreCase))
+        {
+            return new OpenXrRuntimeStatus(normalized, IsSteamVr: false, FriendlyName: "Meta / Oculus Link");
+        }
+
+        if (normalized.Contains("vdxr", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Contains("VirtualDesktop", StringComparison.OrdinalIgnoreCase))
+        {
+            return new OpenXrRuntimeStatus(normalized, IsSteamVr: false, FriendlyName: "Virtual Desktop (VDXR)");
+        }
+
+        if (normalized.Contains("MixedReality", StringComparison.OrdinalIgnoreCase) ||
+            normalized.Contains("WindowsMixedReality", StringComparison.OrdinalIgnoreCase))
+        {
+            return new OpenXrRuntimeStatus(normalized, IsSteamVr: false, FriendlyName: "Windows Mixed Reality");
+        }
+
+        return new OpenXrRuntimeStatus(normalized, IsSteamVr: false, FriendlyName: Path.GetFileName(normalized));
+    }
+
+    /// <summary>
+    /// Reads Windows HKLM\SOFTWARE\Khronos\OpenXR\1\ActiveRuntime (read-only).
+    /// Returns null on non-Windows platforms.
+    /// </summary>
+    public static OpenXrRuntimeStatus? ReadWindowsOpenXrActiveRuntime()
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(OpenXrRootKeyPath, writable: false);
+            string? value = key?.GetValue("ActiveRuntime") as string;
+            return ClassifyOpenXrRuntime(value);
+        }
+        catch
+        {
+            return new OpenXrRuntimeStatus(null, IsSteamVr: false, FriendlyName: "Unknown (registry read failed)");
+        }
+    }
 
     /// <summary>
     /// Read-only enumeration of enabled Windows OpenXR implicit API layers from HKLM and HKCU.
