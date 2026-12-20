@@ -67,6 +67,8 @@ object NativeBridge {
     external fun nativeStats(): String
     external fun nativeLastError(): String
     external fun nativeGetVersionMismatchWarning(): String
+    external fun nativeGetEyeAspect(): Float
+    external fun nativeGetAutoResolutionHeight(): Int
     external fun nativeSetLogPath(path: String)
     external fun nativeSetIdentityKeyPath(path: String)
     external fun nativeSetTurnOffAnimation(off: Boolean)
@@ -213,6 +215,24 @@ object NativeBridge {
             nativeGetVersionMismatchWarning()
         } catch (_: Throwable) {
             ""
+        }
+    }
+
+    fun eyeAspect(): Float {
+        if (!loaded) return 1.0f
+        return try {
+            nativeGetEyeAspect()
+        } catch (_: Throwable) {
+            1.0f
+        }
+    }
+
+    fun autoResolutionHeight(): Int {
+        if (!loaded) return 0
+        return try {
+            nativeGetAutoResolutionHeight()
+        } catch (_: Throwable) {
+            0
         }
     }
 

@@ -474,6 +474,7 @@ public sealed partial class MainWindow : Window
     {
         1 => HandTrackingMode.ControllerFingers,
         2 => HandTrackingMode.HandsAndControllers,
+        3 => HandTrackingMode.LighthouseCameraFingers,
         _ => HandTrackingMode.Off,
     };
 
@@ -482,6 +483,7 @@ public sealed partial class MainWindow : Window
         {
             HandTrackingMode.ControllerFingers => 1,
             HandTrackingMode.HandsAndControllers => 2,
+            HandTrackingMode.LighthouseCameraFingers => 3,
             _ => 0,
         };
 
@@ -600,7 +602,8 @@ public sealed partial class MainWindow : Window
         if (HandTrackingRestartBanner is not null)
         {
             var streamingActive = _session.CurrentStatus.State is HostSessionState.PreparingSteamVr or HostSessionState.Streaming;
-            HandTrackingRestartBanner.IsVisible = _session.IsRunning && streamingActive && mode == HandTrackingMode.HandsAndControllers;
+            HandTrackingRestartBanner.IsVisible = _session.IsRunning && streamingActive &&
+                mode is HandTrackingMode.HandsAndControllers or HandTrackingMode.LighthouseCameraFingers;
         }
         if (_session.IsRunning && HandTrackingRow.IsEnabled)
         {

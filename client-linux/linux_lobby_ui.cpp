@@ -83,6 +83,9 @@ constexpr uint32_t kCardColor = 0x1A2136FFu;
 constexpr uint32_t kBorderColor = 0x334466FFu;
 constexpr uint32_t kBtnColor = 0x24304DFFu;
 constexpr uint32_t kBtnHoverColor = 0x354975FFu;
+constexpr uint32_t kBtnDisabledColor = 0x141A2AFFu;
+constexpr uint32_t kBtnDisabledBorderColor = 0x243044FFu;
+constexpr uint32_t kBtnDisabledTextColor = 0x526280FFu;
 constexpr uint32_t kPrimaryColor = 0xE65C1AFFu;
 constexpr uint32_t kPrimaryHoverColor = 0xFF7733FFu;
 constexpr uint32_t kTextColor = 0xF0F4FFFFu;
@@ -177,6 +180,112 @@ void LinuxLobbyUi::SetLastHostIp(const std::string& ip) {
     }
 }
 
+int LinuxLobbyUi::EffectiveMaxResHeight() const {
+    const double asp = std::clamp(static_cast<double>(eye_aspect_), 0.5, 2.5);
+    const double max_h = (asp > 1.05)
+        ? (kMaxEyeWidthAt150 / std::sqrt(asp))
+        : (kMaxEyeWidthAt150 / asp);
+    const int floored = static_cast<int>(std::floor(max_h / 32.0)) * 32;
+    return std::clamp(floored, kCustomResMin, kCustomResMax);
+}
+
+int LinuxLobbyUi::ClampCustomDraft(int height) const {
+    const int clamped = std::clamp(height, kCustomResMin, kCustomResMax);
+    const int aligned = ((clamped + 16) / 32) * 32;
+    return std::clamp(aligned, kCustomResMin, EffectiveMaxResHeight());
+}
+
+std::pair<int, int> LinuxLobbyUi::ComputeEyeDimensions(int square_height) const {
+    if (square_height <= 0) return {0, 0};
+    const double asp = std::clamp(static_cast<double>(eye_aspect_), 0.5, 2.5);
+    double h = static_cast<double>(square_height);
+    double w = h * asp;
+    if (asp > 1.05) {
+        const double inv_sqrt = 1.0 / std::sqrt(asp);
+        h = static_cast<double>(square_height) * inv_sqrt;
+        w = h * asp;
+    }
+    if (w > kMaxEyeWidthAt150) {
+        const double s = kMaxEyeWidthAt150 / w;
+        w = kMaxEyeWidthAt150;
+        h *= s;
+    }
+    const int iw = (static_cast<int>(std::lround(w)) + 1) & ~1;
+    const int ih = (static_cast<int>(std::lround(h)) + 1) & ~1;
+    return {iw, ih};
+}
+
+std::string LinuxLobbyUi::FormatResButtonLabel() const {
+    if (is_custom_res_) {
+        const auto [w, h] = ComputeEyeDimensions(custom_res_height_);
+        const double mp = (static_cast<double>(w) * static_cast<double>(h)) / 1e6;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "RES: %.1f MP", mp);
+        return buf;
+    }
+    switch (req_height_) {
+        case 0: {
+            if (auto_res_height_ > 0) {
+                const auto [w, h] = ComputeEyeDimensions(auto_res_height_);
+                const double mp = (static_cast<double>(w) * static_cast<double>(h)) / 1e6;
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "RES: AUTO %.1f MP", mp);
+                return buf;
+            }
+            return "RES: AUTO";
+        }
+        case 2160: return "RES: 5 MP";
+        case 2880: return "RES: 8 MP";
+        case 3600: return "RES: 13 MP";
+        case 5024: return "RES: 25 MP";
+        default: {
+            const auto [w, h] = ComputeEyeDimensions(req_height_);
+            const double mp = (static_cast<double>(w) * static_cast<double>(h)) / 1e6;
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "RES: %.1f MP", mp);
+            return buf;
+        }
+    }
+}
+
+void LinuxLobbyUi::SetResolution(int req_height, bool is_custom, int custom_height) {
+    const int clamped_custom = ClampCustomDraft(custom_height);
+    const int eff_height = is_custom ? clamped_custom : req_height;
+    if (req_height_ == eff_height && is_custom_res_ == is_custom && custom_res_height_ == clamped_custom) {
+        return;
+    }
+    req_height_ = eff_height;
+    is_custom_res_ = is_custom;
+    custom_res_height_ = clamped_custom;
+    if (view_mode_ == ViewMode::Main || view_mode_ == ViewMode::Resolution) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
+}
+
+void LinuxLobbyUi::SetEyeAspect(float aspect) {
+    if (!std::isfinite(aspect) || aspect < 0.5f || aspect > 2.5f) return;
+    if (std::fabs(aspect - eye_aspect_) <= 0.01f) return;
+    eye_aspect_ = aspect;
+    if (res_draft_is_custom_) {
+        res_draft_custom_height_ = ClampCustomDraft(res_draft_custom_height_);
+        res_draft_height_ = res_draft_custom_height_;
+    }
+    if (view_mode_ == ViewMode::Main || view_mode_ == ViewMode::Resolution) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
+}
+
+void LinuxLobbyUi::SetAutoResolutionHeight(int height) {
+    if (height <= 0 || height == auto_res_height_) return;
+    auto_res_height_ = height;
+    if (view_mode_ == ViewMode::Main || view_mode_ == ViewMode::Resolution) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
+}
+
 void LinuxLobbyUi::SetRefreshHz(int hz) {
     if (req_refresh_hz_ == hz) return;
     req_refresh_hz_ = hz;
@@ -232,6 +341,7 @@ int LinuxLobbyUi::HitTestButton(int x, int y) const {
     if (x < 0 || y < 0) return -1;
     for (size_t i = 0; i < buttons_.size(); ++i) {
         const auto& b = buttons_[i];
+        if (!b.enabled) continue;
         if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
             return static_cast<int>(i);
         }
@@ -267,6 +377,7 @@ void LinuxLobbyUi::HandleClick(float u, float v) {
     const int cx = static_cast<int>(u * kWidth);
     const int cy = static_cast<int>(v * kHeight);
     for (const auto& b : buttons_) {
+        if (!b.enabled) continue;
         if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
             auto cb = b.on_click;
             if (cb) cb();
@@ -339,6 +450,97 @@ void LinuxLobbyUi::RebuildLayout() {
                 if (cb_.on_connect) cb_.on_connect(target);
             },
             true, 3
+        });
+        return;
+    }
+
+    if (view_mode_ == ViewMode::Resolution) {
+        struct ResPreset { int height; const char* label; };
+        constexpr ResPreset kPresets[5] = {
+            {0, "AUTO"},
+            {2160, "5 MP"},
+            {2880, "8 MP"},
+            {3600, "13 MP"},
+            {5024, "25 MP"},
+        };
+        for (int i = 0; i < 5; ++i) {
+            const int h_val = kPresets[i].height;
+            const bool selected = (!res_draft_is_custom_ && res_draft_height_ == h_val);
+            buttons_.push_back({
+                72 + i * 230, 336, 214, 64, kPresets[i].label,
+                [this, h_val]() {
+                    res_draft_is_custom_ = false;
+                    res_draft_height_ = h_val;
+                    if (h_val > 0) {
+                        res_draft_custom_height_ = ClampCustomDraft(h_val);
+                    }
+                    RebuildLayout();
+                    layout_dirty_ = true;
+                },
+                selected, 3, true
+            });
+        }
+
+        const int active_custom = res_draft_is_custom_
+            ? ClampCustomDraft(res_draft_custom_height_)
+            : ClampCustomDraft(res_draft_height_ > 0 ? res_draft_height_ : kCustomResDefault);
+        const bool at_min = res_draft_is_custom_ && (active_custom <= kCustomResMin);
+        const bool at_max = res_draft_is_custom_ && (active_custom >= EffectiveMaxResHeight());
+        constexpr int kDeltas[4] = {-320, -64, 64, 320};
+        constexpr const char* kDeltaLabels[4] = {"-320", "-64", "+64", "+320"};
+        for (int i = 0; i < 4; ++i) {
+            const int delta = kDeltas[i];
+            const bool enabled = !((delta < 0 && at_min) || (delta > 0 && at_max));
+            buttons_.push_back({
+                72 + i * 288, 444, 272, 64, kDeltaLabels[i],
+                [this, delta]() {
+                    const int base = res_draft_is_custom_
+                        ? res_draft_custom_height_
+                        : (res_draft_height_ > 0 ? res_draft_height_ : kCustomResDefault);
+                    res_draft_is_custom_ = true;
+                    res_draft_custom_height_ = ClampCustomDraft(base + delta);
+                    res_draft_height_ = res_draft_custom_height_;
+                    RebuildLayout();
+                    layout_dirty_ = true;
+                },
+                false, 3, enabled
+            });
+        }
+
+        buttons_.push_back({
+            72, 540, 368, 68, "RESET",
+            [this]() {
+                res_draft_is_custom_ = true;
+                res_draft_custom_height_ = ClampCustomDraft(kCustomResDefault);
+                res_draft_height_ = res_draft_custom_height_;
+                RebuildLayout();
+                layout_dirty_ = true;
+            },
+            false, 3, true
+        });
+        buttons_.push_back({
+            456, 540, 368, 68, "CANCEL",
+            [this]() {
+                view_mode_ = ViewMode::Main;
+                RebuildLayout();
+                layout_dirty_ = true;
+            },
+            false, 3, true
+        });
+        buttons_.push_back({
+            840, 540, 368, 68, "APPLY",
+            [this]() {
+                is_custom_res_ = res_draft_is_custom_;
+                custom_res_height_ = ClampCustomDraft(res_draft_custom_height_);
+                req_height_ = is_custom_res_ ? custom_res_height_ : res_draft_height_;
+                view_mode_ = ViewMode::Main;
+                RebuildLayout();
+                layout_dirty_ = true;
+                if (cb_.on_change_resolution) {
+                    cb_.on_change_resolution(req_height_, is_custom_res_, custom_res_height_);
+                }
+            },
+            true, 3, true
         });
         return;
     }
@@ -430,13 +632,27 @@ void LinuxLobbyUi::RebuildLayout() {
         });
     }
 
-    // Settings row (y = 502, h = 58)
+    // Settings row (y = 502, h = 58, spanning x = 72..1208)
     const int set_y = 502;
     buttons_.push_back({
-        72, set_y, 230, 58, "MANUAL IP",
+        72, set_y, 164, 58, "MANUAL IP",
         [this]() {
             ip_draft_ = last_host_ip_;
             view_mode_ = ViewMode::ManualIp;
+            RebuildLayout();
+            layout_dirty_ = true;
+        },
+        false, 2
+    });
+    buttons_.push_back({
+        248, set_y, 204, 58, FormatResButtonLabel(),
+        [this]() {
+            res_draft_is_custom_ = is_custom_res_;
+            res_draft_height_ = req_height_;
+            res_draft_custom_height_ = ClampCustomDraft(
+                is_custom_res_ ? custom_res_height_
+                               : (req_height_ > 0 ? req_height_ : kCustomResDefault));
+            view_mode_ = ViewMode::Resolution;
             RebuildLayout();
             layout_dirty_ = true;
         },
@@ -446,7 +662,7 @@ void LinuxLobbyUi::RebuildLayout() {
         ? "HZ: AUTO"
         : ("HZ: " + std::to_string(req_refresh_hz_));
     buttons_.push_back({
-        318, set_y, 230, 58, hz_label,
+        464, set_y, 156, 58, hz_label,
         [this]() {
             req_refresh_hz_ = NextRefreshHz(req_refresh_hz_);
             RebuildLayout();
@@ -459,7 +675,7 @@ void LinuxLobbyUi::RebuildLayout() {
         ? "FLOOR: AUTO"
         : ("FLOOR: " + std::to_string(floor_cm_) + " CM");
     buttons_.push_back({
-        564, set_y, 250, 58, floor_label,
+        632, set_y, 224, 58, floor_label,
         [this]() {
             floor_cm_ = 0;
             RebuildLayout();
@@ -469,7 +685,7 @@ void LinuxLobbyUi::RebuildLayout() {
         false, 2
     });
     buttons_.push_back({
-        824, set_y, 64, 58, "-",
+        866, set_y, 58, 58, "-",
         [this]() {
             floor_cm_ = std::max(0, floor_cm_ - 5);
             RebuildLayout();
@@ -479,7 +695,7 @@ void LinuxLobbyUi::RebuildLayout() {
         false, 3
     });
     buttons_.push_back({
-        898, set_y, 64, 58, "+",
+        934, set_y, 58, 58, "+",
         [this]() {
             floor_cm_ = std::min(220, floor_cm_ + 5);
             RebuildLayout();
@@ -489,7 +705,7 @@ void LinuxLobbyUi::RebuildLayout() {
         false, 3
     });
     buttons_.push_back({
-        978, set_y, 230, 58, "SPEED TEST",
+        1006, set_y, 202, 58, "SPEED TEST",
         [this]() {
             std::string target = last_host_ip_;
             if (target.empty() && !hosts_.empty()) target = hosts_.front().ip;
@@ -644,6 +860,43 @@ bool LinuxLobbyUi::RenderIfDirty() {
             FillRect(72, 180, 1136, 72, kCardColor);
             StrokeRect(72, 180, 1136, 72, 2, kAccentTextColor);
             DrawText(104, 202, ip_draft_ + "_", 4, kTextColor);
+        } else if (view_mode_ == ViewMode::Resolution) {
+            DrawText(72, 152, "RENDER RESOLUTION (PER-EYE PIXEL BUDGET):", 2, kMutedTextColor);
+            FillRect(72, 176, 1136, 136, kCardColor);
+            StrokeRect(72, 176, 1136, 136, 2, kAccentTextColor);
+
+            const int eff_sq = res_draft_is_custom_ ? ClampCustomDraft(res_draft_custom_height_) : res_draft_height_;
+            if (eff_sq <= 0) {
+                if (auto_res_height_ > 0) {
+                    const auto [w, h] = ComputeEyeDimensions(auto_res_height_);
+                    const double mp = (static_cast<double>(w) * static_cast<double>(h)) / 1e6;
+                    char line1[96];
+                    std::snprintf(line1, sizeof(line1), "%d X %d / EYE", w, h);
+                    DrawText(104, 196, line1, 4, kTextColor);
+                    char line2[128];
+                    std::snprintf(line2, sizeof(line2), "%.1f MP PER EYE (AUTO - 150%% PANEL)", mp);
+                    DrawText(104, 244, line2, 2, kMutedTextColor);
+                } else {
+                    DrawText(104, 206, "AUTO (150% PANEL)", 4, kTextColor);
+                    DrawText(104, 256, "150% LINEAR PANEL RESOLUTION (CAPPED AT 25.2 MP)", 2, kMutedTextColor);
+                }
+            } else {
+                const auto [w, h] = ComputeEyeDimensions(eff_sq);
+                const double mp = (static_cast<double>(w) * static_cast<double>(h)) / 1e6;
+                char line1[96];
+                std::snprintf(line1, sizeof(line1), "%d X %d / EYE", w, h);
+                DrawText(104, 196, line1, 4, kTextColor);
+
+                char line2[128];
+                std::snprintf(line2, sizeof(line2), "%.1f MP PER EYE (%s)",
+                              mp, res_draft_is_custom_ ? "CUSTOM" : "PRESET");
+                DrawText(104, 244, line2, 2, kMutedTextColor);
+
+                if (mp > 25.5) {
+                    DrawText(104, 276, "HIGH VRAM - SOME GAMES MAY STRUGGLE OR FAIL TO LAUNCH", 2, kWarnTextColor);
+                }
+            }
+            DrawText(72, 416, "CUSTOM FINE-TUNING:", 2, kMutedTextColor);
         } else if (view_mode_ == ViewMode::SpeedTest) {
             FillRect(72, 180, 1136, 360, kCardColor);
             StrokeRect(72, 180, 1136, 360, 2, kBorderColor);
@@ -686,14 +939,19 @@ bool LinuxLobbyUi::RenderIfDirty() {
         // Buttons
         for (size_t i = 0; i < buttons_.size(); ++i) {
             const auto& b = buttons_[i];
-            const bool hovered = (static_cast<int>(i) == hovered_btn_);
-            const uint32_t fill = b.primary
-                ? (hovered ? kPrimaryHoverColor : kPrimaryColor)
-                : (hovered ? kBtnHoverColor : kBtnColor);
+            const bool hovered = b.enabled && (static_cast<int>(i) == hovered_btn_);
+            const uint32_t fill = !b.enabled
+                ? kBtnDisabledColor
+                : (b.primary ? (hovered ? kPrimaryHoverColor : kPrimaryColor)
+                             : (hovered ? kBtnHoverColor : kBtnColor));
+            const uint32_t border = !b.enabled
+                ? kBtnDisabledBorderColor
+                : (hovered ? kTextColor : kBorderColor);
+            const uint32_t fg = !b.enabled ? kBtnDisabledTextColor : kTextColor;
             FillRect(b.x, b.y, b.w, b.h, fill);
-            StrokeRect(b.x, b.y, b.w, b.h, hovered ? 3 : 2, hovered ? kTextColor : kBorderColor);
+            StrokeRect(b.x, b.y, b.w, b.h, hovered ? 3 : 2, border);
             const int text_y = b.y + std::max(8, (b.h - 7 * b.text_scale) / 2);
-            DrawText(b.x + 20, text_y, b.label, b.text_scale, kTextColor);
+            DrawText(b.x + 20, text_y, b.label, b.text_scale, fg);
         }
 
         // Status banner (Main and ManualIp); amber non-blocking version mismatch warning when no error is active

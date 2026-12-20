@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pyrolinkvr {
@@ -18,9 +19,15 @@ public:
     static constexpr uint32_t kWidth = VortexRenderer::kPanelWidth;
     static constexpr uint32_t kHeight = VortexRenderer::kPanelHeight;
 
+    static constexpr int kCustomResMin = 1440;
+    static constexpr int kCustomResMax = 5888;
+    static constexpr int kCustomResDefault = 3200;
+    static constexpr double kMaxEyeWidthAt150 = 6656.0;
+
     enum class ViewMode {
         Main,
         ManualIp,
+        Resolution,
         SpeedTest,
         Pairing,
     };
@@ -28,6 +35,7 @@ public:
     struct Callbacks {
         std::function<void(const std::string& host_ip)> on_connect;
         std::function<void(bool disable_animation)> on_toggle_animation;
+        std::function<void(int req_height, bool is_custom, int custom_height)> on_change_resolution;
         std::function<void(int req_refresh_hz)> on_change_refresh_hz;
         std::function<void(int floor_cm)> on_change_floor_cm;
         std::function<void(const std::string& host_ip)> on_start_speed_test;
@@ -44,6 +52,9 @@ public:
     void SetStatus(const std::string& text, bool is_error = false);
     void SetVersionWarning(const std::string& warning);
     void SetLastHostIp(const std::string& ip);
+    void SetResolution(int req_height, bool is_custom, int custom_height);
+    void SetEyeAspect(float aspect);
+    void SetAutoResolutionHeight(int height);
     void SetRefreshHz(int hz);
     void SetFloorCm(int cm);
     void SetPairingHost(const std::string& host_or_empty);
@@ -59,6 +70,10 @@ public:
     const uint8_t* pixels() const { return pixels_.data(); }
     size_t byte_size() const { return pixels_.size(); }
 
+    int EffectiveMaxResHeight() const;
+    int ClampCustomDraft(int height) const;
+    std::pair<int, int> ComputeEyeDimensions(int square_height) const;
+
     static bool IsValidIpv4(const std::string& ip);
 
 private:
@@ -71,10 +86,12 @@ private:
         std::function<void()> on_click;
         bool primary = false;
         int text_scale = 3;
+        bool enabled = true;
     };
 
     int HitTestButton(int x, int y) const;
     void RebuildLayout();
+    std::string FormatResButtonLabel() const;
     void RestoreCursorFromBase();
     void StampCursor(int x, int y);
     void FillRect(int x, int y, int w, int h, uint32_t rgba);
@@ -84,6 +101,14 @@ private:
     std::string version_;
     std::string last_host_ip_;
     bool disable_animation_ = false;
+    int req_height_ = 0;
+    bool is_custom_res_ = false;
+    int custom_res_height_ = kCustomResDefault;
+    float eye_aspect_ = 1.0f;
+    int auto_res_height_ = 0;
+    bool res_draft_is_custom_ = false;
+    int res_draft_height_ = 0;
+    int res_draft_custom_height_ = kCustomResDefault;
     int req_refresh_hz_ = 0;
     int floor_cm_ = 0;
     Callbacks cb_;

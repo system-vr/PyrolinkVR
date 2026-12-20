@@ -128,6 +128,7 @@ void XrTrackerManager::DestroyHandTrackers() {
 void XrTrackerManager::SetHandTrackingMode(HandTrackingMode mode) {
     const bool needs_trackers =
         (mode == HandTrackingMode::HandsAndControllers) ||
+        (mode == HandTrackingMode::LighthouseCameraFingers) ||
         (mode == HandTrackingMode::ControllerFingers && caps_.has_hand_data_source);
     const bool has_trackers =
         (left_hand_tracker_ != XR_NULL_HANDLE) || (right_hand_tracker_ != XR_NULL_HANDLE);
@@ -168,6 +169,9 @@ void XrTrackerManager::SetHandTrackingMode(HandTrackingMode mode) {
         if (caps_.has_hand_data_source) {
             if (mode == HandTrackingMode::ControllerFingers) {
                 sources[0] = XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT;
+                ds_info.requestedDataSourceCount = 1;
+            } else if (mode == HandTrackingMode::LighthouseCameraFingers) {
+                sources[0] = XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;
                 ds_info.requestedDataSourceCount = 1;
             } else {
                 sources[0] = XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT;

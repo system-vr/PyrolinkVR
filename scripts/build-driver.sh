@@ -52,7 +52,7 @@ driver_so="$pkg/driver_pyrolinkvr.so"
 echo "== building $driver_so"
 "$CXX" -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -pthread -Wall -Wextra -Wno-unused-parameter \
     -I"$openvr" -I"$bridge" -I"$vulkan_inc" \
-    "$bridge/driver_pyrolinkvr.cpp" "$bridge/direct_mode_vk.cpp" \
+    "$bridge/driver_pyrolinkvr.cpp" "$bridge/direct_mode_vk.cpp" "$bridge/lighthouse_finger_overlay.cpp" \
     -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL \
     -o "$driver_so" -ldl -lrt -lpthread
 

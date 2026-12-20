@@ -601,8 +601,8 @@ public static class StreamerScheduling
     public const double MotionDeadzoneRadPerSec = 1.00;
     public const double MotionMaxTurnRadPerSec = 4.50;
     public const double MotionCleanMinScale = 0.88;
-    public const double MotionMinScale = 0.58;
-    public const double MotionSectorMinScale = 0.68;
+    public const double MotionMinScale = 0.78;        // was 0.58
+    public const double MotionSectorMinScale = 0.80;  // was 0.68
     public const double MotionAttackTauSec = 0.025;
     public const double MotionReleaseTauSec = 0.055;
     public const double MotionFloorMbps = 120.0;
@@ -650,7 +650,9 @@ public static class StreamerScheduling
         if (turningOrRecentTurn && (severePressure || mildPressure))
         {
             cleanFeedbackStreak = 0;
-            var step = severePressure ? 0.15 : 0.08;
+            // Step down gently (-0.08 instead of -0.15) so a single brief 6 GHz shadow dip
+            // doesn't immediately slam the floor to MotionMinScale.
+            var step = severePressure ? 0.08 : 0.05;
             return Math.Max(MotionMinScale, floor - step);
         }
 
@@ -659,10 +661,12 @@ public static class StreamerScheduling
             if (floor < MotionCleanMinScale)
             {
                 cleanFeedbackStreak++;
-                if (cleanFeedbackStreak >= 150)
+                // Recover after ~4.5 s of clean feedback (45 ticks instead of 150)
+                // in +0.04 steps (instead of +0.02) so clean turns return to full quality quickly.
+                if (cleanFeedbackStreak >= 45)
                 {
-                    cleanFeedbackStreak = 130; // relax +0.02 every ~2 s after 15 s clean
-                    return Math.Min(MotionCleanMinScale, floor + 0.02);
+                    cleanFeedbackStreak = 25; // relax +0.04 every ~2 s after 4.5 s clean
+                    return Math.Min(MotionCleanMinScale, floor + 0.04);
                 }
             }
             else

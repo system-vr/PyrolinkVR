@@ -471,10 +471,35 @@ public sealed class BringUpStreamer : IDisposable
             {
                 var baseMbps = _rateController is not null ? _rateController.CurrentBps / 1_000_000.0 : _configuredBitrateMbps;
                 return _options.Source == FrameSource.Vr && _motionBitrateEnabled
-                    ? StreamerScheduling.ApplyMotionBitrateScale(baseMbps, _motionBitrateScale)
+                    ? ComputeEffectiveBitrateMbps(baseMbps, _configuredBitrateMbps, _motionBitrateScale)
                     : baseMbps;
             }
         }
+    }
+
+    public static double ComputeEffectiveBitrateMbps(
+        double abrBaseMbps,
+        double configuredCapMbps,
+        double motionScale)
+    {
+        double clampedScale = Math.Clamp(motionScale, 0.1, 1.0);
+        double motionCappedMbps = configuredCapMbps * clampedScale;
+        // Never compound motion scaling on top of an active ABR cut:
+        // take the lower of the ABR rate and the motion-scaled cap.
+        return Math.Min(abrBaseMbps, motionCappedMbps);
+    }
+
+    public static int ComputeFocusCeilingPct(
+        double frameMotionScale,
+        double activeMbps,
+        double configuredCapMbps)
+    {
+        // When ABR has cut bitrate significantly (< 78% of cap or < 380 Mbps),
+        // keep focus ceiling at 58% so peripheral views are not starved to ~0.25 bpp.
+        bool abrReduced = activeMbps < Math.Min(380.0, configuredCapMbps * 0.78);
+        if (abrReduced)
+            return 58;
+        return frameMotionScale < 0.99 ? 68 : 58;
     }
 
     public double MotionBitrateScale
@@ -1088,6 +1113,8 @@ public sealed class BringUpStreamer : IDisposable
                     parsedHandMode = HandTrackingMode.ControllerFingers;
                 else if (parts[1].Equals("hands", StringComparison.OrdinalIgnoreCase) || parts[1] == "2")
                     parsedHandMode = HandTrackingMode.HandsAndControllers;
+                else if (parts[1].Equals("lighthouse", StringComparison.OrdinalIgnoreCase) || parts[1] == "3")
+                    parsedHandMode = HandTrackingMode.LighthouseCameraFingers;
                 else
                     return false;
                 Volatile.Write(ref _handTrackingModeInt, (int)parsedHandMode);
@@ -2565,7 +2592,7 @@ public sealed class BringUpStreamer : IDisposable
                         : 1.0;
                     _motionBitrateScale = StreamerScheduling.UpdateMotionBitrateScale(
                         _motionBitrateScale, angSpeedRadPerSec, dtSec, effectiveFloor, sectorScale);
-                    activeMbps = StreamerScheduling.ApplyMotionBitrateScale(baseMbps, _motionBitrateScale);
+                    activeMbps = ComputeEffectiveBitrateMbps(baseMbps, _configuredBitrateMbps, _motionBitrateScale);
                 }
                 else
                 {
@@ -3270,9 +3297,10 @@ public sealed class BringUpStreamer : IDisposable
                 // configured bitrate first whenever ABR or motion scaling trims active throughput.
                 // During fast head turns, raise the focus share ceiling (68% vs 58%) so the peripheral
                 // donut absorbs the motion cut first while center sharpness stays locked in.
-                var configuredBudgetBytes = (long)(Volatile.Read(ref _configuredBitrateMbps) * 1_000_000.0 * fecHeadroom / 8.0 / Math.Max(1, _targetFps));
+                var configuredCapMbpsVal = Volatile.Read(ref _configuredBitrateMbps);
+                var configuredBudgetBytes = (long)(configuredCapMbpsVal * 1_000_000.0 * fecHeadroom / 8.0 / Math.Max(1, _targetFps));
                 var configuredCap = (int)Math.Min(configuredBudgetBytes, int.MaxValue);
-                var focusCeilingPct = frameMotionScale < 0.99 ? 68 : 58;
+                var focusCeilingPct = ComputeFocusCeilingPct(frameMotionScale, activeMbps, configuredCapMbpsVal);
                 var (rawPeriphCap, focusCap) = FoveatedGeometry.ComputeFoveatedCapsFocusFirst(
                     cap, configuredCap, periphW, periphH, focusW, focusH, focusCeilingPct);
                 // Smooth small peripheral byte-cap wiggles so RDO cutoffs stay temporally stable

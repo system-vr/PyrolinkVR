@@ -121,7 +121,7 @@ inline int load_hand_tracking_mode_config() {
     if (!f) return 0;
     int mode = 0;
     f >> mode;
-    return (mode == 1 || mode == 2) ? mode : 0;
+    return (mode >= 1 && mode <= 3) ? mode : 0;
 }
 
 inline bool load_hand_tracking_enabled_config() {
@@ -371,7 +371,7 @@ inline Config load_config(const std::string& path) {
     std::ifstream req(appdata_pyro_path("client_request.txt"));
     int req_h = 0, req_hz = 0, req_full_h = 0;
     if (req >> req_h >> req_hz) {
-        if (req_h >= 480 && req_h <= 5600) {
+        if (req_h >= 480 && req_h <= 6144) {
             config.height = req_h;
             config.width = req_h * 2;
         }

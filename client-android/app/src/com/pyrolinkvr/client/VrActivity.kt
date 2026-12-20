@@ -26,6 +26,8 @@ class VrActivity : Activity() {
         const val PREFS = "pyrolinkvr"
         const val KEY_HOST = "host"
         const val KEY_RES_HEIGHT = "res_height"
+        const val KEY_RES_IS_CUSTOM = "resolution_is_custom"
+        const val KEY_CUSTOM_RES_HEIGHT = "custom_resolution_height"
         const val KEY_REFRESH_HZ = "refresh_hz"
         const val KEY_FLOOR_CM = "floor_cm"
         const val KEY_TURN_OFF_ANIMATION = "turn_off_animation"
@@ -52,8 +54,14 @@ class VrActivity : Activity() {
             ?: prefs.getString(KEY_HOST, DEFAULT_HOST)
             ?: DEFAULT_HOST
         val savedResHeight = migrateLegacyResolutionPref(prefs)
+        val isCustomRes = prefs.getBoolean(KEY_RES_IS_CUSTOM, false)
+        val customResHeight = VrLobbyUi.alignCustomRes(
+            prefs.getInt(KEY_CUSTOM_RES_HEIGHT, VrLobbyUi.CUSTOM_RES_DEFAULT)
+        )
         val reqHeight = if (intent?.hasExtra(EXTRA_RES_HEIGHT) == true) {
             intent.getIntExtra(EXTRA_RES_HEIGHT, 0)
+        } else if (isCustomRes) {
+            customResHeight
         } else {
             savedResHeight
         }
@@ -78,7 +86,7 @@ class VrActivity : Activity() {
     private fun migrateLegacyResolutionPref(prefs: android.content.SharedPreferences): Int {
         val rawHeight = prefs.getInt(KEY_RES_HEIGHT, 0)
         if (prefs.getBoolean("res_preset_1to1_migrated", false)) {
-            return rawHeight
+            return migrateTopPresetTo5024(prefs, rawHeight)
         }
         val migratedHeight = when (rawHeight) {
             1920 -> 2880
@@ -94,7 +102,28 @@ class VrActivity : Activity() {
         if (migratedHeight != rawHeight) {
             android.util.Log.i("pyrolinkvr", "Migrated saved resolution preset $rawHeight -> $migratedHeight (1:1)")
         }
-        return migratedHeight
+        return migrateTopPresetTo5024(prefs, migratedHeight)
+    }
+
+    /**
+     * One-time migration of prior top presets (5120 / 5280) to the HL:Alyx-safe 25.2 MP top preset
+     * (5024) so the button highlights cleanly. Custom resolutions are never touched.
+     */
+    private fun migrateTopPresetTo5024(
+        prefs: android.content.SharedPreferences,
+        height: Int
+    ): Int {
+        if ((height != 5120 && height != 5280) || prefs.getBoolean(KEY_RES_IS_CUSTOM, false) ||
+            prefs.getBoolean("res_preset_to_5024_migrated", false)
+        ) {
+            return height
+        }
+        prefs.edit()
+            .putInt(KEY_RES_HEIGHT, 5024)
+            .putBoolean("res_preset_to_5024_migrated", true)
+            .apply()
+        android.util.Log.i("pyrolinkvr", "Migrated saved top resolution preset $height -> 5024 (25.2 MP)")
+        return 5024
     }
 
     private lateinit var status: TextView
@@ -174,6 +203,16 @@ class VrActivity : Activity() {
                     if (clickSeq != lastClickSeq) {
                         lastClickSeq = clickSeq
                         ui.handleClick(clickU, clickV)
+                    }
+                    if (!inSpeedTestUi) {
+                        val liveAspect = NativeBridge.eyeAspect()
+                        if (liveAspect > 0.5f) {
+                            ui.setEyeAspect(liveAspect)
+                        }
+                        val liveAutoH = NativeBridge.autoResolutionHeight()
+                        if (liveAutoH > 0) {
+                            ui.setAutoResHeight(liveAutoH)
+                        }
                     }
                     if (!inSpeedTestUi && (ui.renderIfDirty() || enteredLobby)) {
                         NativeBridge.updateLobbyPixels(ui.bitmap)
@@ -329,6 +368,10 @@ class VrActivity : Activity() {
             it.contains("yvr") || it.contains("pfd") || it.contains("dream")
         }
 
+        val savedIsCustomRes = prefs.getBoolean(KEY_RES_IS_CUSTOM, false)
+        val savedCustomResHeight = VrLobbyUi.alignCustomRes(
+            prefs.getInt(KEY_CUSTOM_RES_HEIGHT, VrLobbyUi.CUSTOM_RES_DEFAULT)
+        )
         lobbyUi = VrLobbyUi(
             context = this,
             version = version,
@@ -336,7 +379,15 @@ class VrActivity : Activity() {
             initialResHeight = cfg.resHeight,
             initialRefreshHz = cfg.refreshHz,
             initialFloorCm = cfg.floorCm,
+            initialIsCustomRes = savedIsCustomRes,
+            initialCustomResHeight = savedCustomResHeight,
             initialTurnOffAnimation = turnOffAnimation,
+            onCustomResChanged = { isCustom, customHeight ->
+                prefs.edit()
+                    .putBoolean(KEY_RES_IS_CUSTOM, isCustom)
+                    .putInt(KEY_CUSTOM_RES_HEIGHT, VrLobbyUi.alignCustomRes(customHeight))
+                    .apply()
+            },
             onTurnOffAnimationChanged = { off ->
                 prefs.edit().putBoolean(KEY_TURN_OFF_ANIMATION, off).apply()
                 NativeBridge.setTurnOffAnimation(off)

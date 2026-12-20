@@ -159,4 +159,22 @@ public sealed class OpticsCacheSyncTests : IDisposable
         Assert.True(r2.RequestWritten);
         Assert.Equal("3238 0 5120\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
     }
+
+    [Fact]
+    public void SyncFiles_At100PercentSlider_AllowsCustomHeightUpTo5888WithoutClampingAt5600()
+    {
+        WriteSteamVrSettings("""
+        {
+            "steamvr": {
+                "supersampleManualOverride": true,
+                "supersampleScale": 1.0
+            }
+        }
+        """);
+
+        var res = OpticsCacheSync.SyncFiles(_stateDir, null, 5888, 90, null, _steamConfigDir);
+
+        Assert.True(res.RequestWritten);
+        Assert.Equal("5888 90 5888\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
+    }
 }

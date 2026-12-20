@@ -26,9 +26,10 @@ constexpr uint8_t kHandAimFlagIndexPinching = 1u << 1; // XR_HAND_TRACKING_AIM_I
 constexpr uint8_t kHandAimFlagSupported     = 1u << 2; // Runtime supports XR_FB_hand_tracking_aim
 
 enum class HandTrackingMode : uint8_t {
-    Off                 = 0,
-    ControllerFingers   = 1,
-    HandsAndControllers = 2,
+    Off                     = 0,
+    ControllerFingers       = 1,
+    HandsAndControllers     = 2,
+    LighthouseCameraFingers = 3,
 };
 
 enum HandDataSourceFlags : uint8_t {

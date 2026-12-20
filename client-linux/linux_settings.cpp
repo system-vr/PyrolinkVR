@@ -36,6 +36,10 @@ LinuxSettings LoadLinuxSettings(const std::string& config_dir) {
             s.disable_vortex_animation = (val == "1" || val == "true");
         } else if (key == "req_height") {
             try { s.req_height = std::stoi(val); } catch (...) {}
+        } else if (key == "resolution_is_custom") {
+            s.resolution_is_custom = (val == "1" || val == "true");
+        } else if (key == "custom_resolution_height") {
+            try { s.custom_resolution_height = ClampCustomResolutionHeight(std::stoi(val)); } catch (...) {}
         } else if (key == "req_refresh_hz") {
             try { s.req_refresh_hz = std::stoi(val); } catch (...) {}
         } else if (key == "floor_cm") {
@@ -53,6 +57,8 @@ bool SaveLinuxSettings(const std::string& config_dir, const LinuxSettings& s) {
     f << "last_host_ip=" << s.last_host_ip << "\n";
     f << "disable_vortex_animation=" << (s.disable_vortex_animation ? "1" : "0") << "\n";
     f << "req_height=" << s.req_height << "\n";
+    f << "resolution_is_custom=" << (s.resolution_is_custom ? "1" : "0") << "\n";
+    f << "custom_resolution_height=" << ClampCustomResolutionHeight(s.custom_resolution_height) << "\n";
     f << "req_refresh_hz=" << s.req_refresh_hz << "\n";
     f << "floor_cm=" << s.floor_cm << "\n";
     f.flush();

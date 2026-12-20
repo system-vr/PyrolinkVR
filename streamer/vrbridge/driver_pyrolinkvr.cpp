@@ -20,6 +20,7 @@
 #include "frame_publisher.h"
 #include "hand_tracker_device.h"
 #include "hmd_device.h"
+#include "lighthouse_finger_overlay.h"
 #include "pose_channel.h"
 #include "pose_state.h"
 #include "vr_config.h"
@@ -204,15 +205,23 @@ public:
         }
 
         // Register separate low-priority (-1) optical hand trackers ONLY in Hands + Controllers
-        // (Auto) mode. Physical oculus_touch controllers stay on SteamVR's native calibrated
-        // skeleton at priority 0.
+        // (Auto) mode. In Lighthouse + Camera Fingers mode (3), suppress PLVR-HAND-L/R entirely
+        // and hook IVRDriverInput inside vrserver.exe to splice optical fingers onto Lighthouse
+        // controllers without bare-hand takeover churn.
         const int hand_mode = load_hand_tracking_mode_config();
+        hand_mode_ = hand_mode;
         if (hand_mode == 2) {
             for (int i = 0; i < 2; i++) {
                 hand_trackers_[i] = new HandTrackerDevice(i == 1, &pose_, specs);
                 VRServerDriverHost()->TrackedDeviceAdded(i == 1 ? "PLVR-HAND-R" : "PLVR-HAND-L",
                                                          TrackedDeviceClass_Controller, hand_trackers_[i]);
             }
+        } else if (hand_mode == 3) {
+            // Keep PLVR-CTRL-L/R active until external Lighthouse controllers are actually
+            // discovered so headset controllers still work when Lighthouse is powered off.
+            LighthouseFingerOverlay::Instance().InstallHook(VRDriverInput(), VRDriverContext());
+            LighthouseFingerOverlay::Instance().InstallHostHook(VRServerDriverHost());
+            LighthouseFingerOverlay::Instance().SetEnabled(true);
         }
 
         running_ = true;
@@ -234,6 +243,11 @@ public:
 
     void Cleanup() override {
         running_ = false;
+        LighthouseFingerOverlay::Instance().UninstallHostHook();
+        LighthouseFingerOverlay::Instance().UninstallHook();
+        LighthouseFingerOverlay::Instance().ResetSlots();
+        lfo_hand_view_ = nullptr;
+        lfo_hand_shm_.close();
         pose_.arrived.notify_all();
     #ifdef _WIN32
         if (direct_mode_ != nullptr) {
@@ -301,8 +315,15 @@ public:
                 }
             }
         }
+        if (hand_mode_ == 3) {
+            LighthouseFingerOverlay::Instance().PushSyntheticSkeletonsIfNeeded();
+        }
         for (int hand = 0; hand < 2; ++hand) {
             if (controllers_[hand] != nullptr) {
+                const bool suppress =
+                    (hand_mode_ == 3) &&
+                    LighthouseFingerOverlay::Instance().HasDiscoveredExternalController(hand);
+                controllers_[hand]->SetLighthouseSuppressed(suppress);
                 controllers_[hand]->FlushPendingSkeleton();
             }
             if (hand_trackers_[hand] != nullptr) {
@@ -520,7 +541,102 @@ private:
         return true;
     }
 
+    void poll_lighthouse_optical_hands() {
+        auto register_own = [&](uint32_t obj_id) {
+            if (obj_id != k_unTrackedDeviceIndexInvalid) {
+                LighthouseFingerOverlay::Instance().RegisterOwnContainer(
+                    VRProperties()->TrackedDeviceToPropertyContainer(obj_id));
+            }
+        };
+        if (!lfo_own_containers_registered_) {
+            bool all_ready = (hmd_ != nullptr && hmd_->object_id() != k_unTrackedDeviceIndexInvalid);
+            if (hmd_ != nullptr) register_own(hmd_->object_id());
+            for (int i = 0; i < 2; ++i) {
+                if (controllers_[i] != nullptr) {
+                    if (controllers_[i]->object_id() == k_unTrackedDeviceIndexInvalid) all_ready = false;
+                    else register_own(controllers_[i]->object_id());
+                }
+                if (hand_trackers_[i] != nullptr) {
+                    if (hand_trackers_[i]->object_id() == k_unTrackedDeviceIndexInvalid) all_ready = false;
+                    else register_own(hand_trackers_[i]->object_id());
+                }
+            }
+            lfo_own_containers_registered_ = all_ready;
+        }
+
+        if (hand_mode_ != 3) {
+            for (int i = 0; i < 2; ++i) {
+                if (controllers_[i] != nullptr) controllers_[i]->SetLighthouseSuppressed(false);
+            }
+            LighthouseFingerOverlay::Instance().SetEnabled(false);
+            return;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (controllers_[i] != nullptr) {
+                controllers_[i]->SetLighthouseSuppressed(
+                    LighthouseFingerOverlay::Instance().HasDiscoveredExternalController(i));
+            }
+        }
+        LighthouseFingerOverlay::Instance().SetEnabled(true);
+
+        if (!lfo_hand_view_) {
+            const uint64_t ms = now_us() / 1000ULL;
+            if (ms - lfo_last_open_ms_ < 500) return;
+            lfo_last_open_ms_ = ms;
+            if (!lfo_hand_shm_.open_read_only(pyrolinkvr::kHandTrackingChannelName, pyrolinkvr::kHandTrackingShmSize))
+                return;
+            lfo_hand_view_ = reinterpret_cast<const pyrolinkvr::HandTrackingSharedMemory*>(lfo_hand_shm_.data());
+            if (!lfo_hand_view_) {
+                lfo_hand_shm_.close();
+                return;
+            }
+        }
+
+        const uint64_t s1 = lfo_hand_view_->sequence;
+        if (s1 == 0 || (s1 & 1u) != 0 || s1 == lfo_cached_seq_) return;
+        memory_barrier();
+        const uint32_t enabled = lfo_hand_view_->enabled;
+        const uint32_t mode = lfo_hand_view_->host_mode;
+        const pyrolinkvr::HandTrackingPacket pkt = lfo_hand_view_->packet;
+        memory_barrier();
+        if (lfo_hand_view_->sequence != s1) return;
+        lfo_cached_seq_ = s1;
+
+        if (enabled == 0 || mode != 3 ||
+            pkt.magic != pyrolinkvr::kHandTrackingMagic ||
+            pkt.version != pyrolinkvr::kHandTrackingVersion) {
+            LighthouseFingerOverlay::Instance().UpdateOpticalHand(false, nullptr, 0, false);
+            LighthouseFingerOverlay::Instance().UpdateOpticalHand(true, nullptr, 0, false);
+            return;
+        }
+
+        const uint64_t sample_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        const bool left_optical = (pkt.left.flags & pyrolinkvr::kHandFlagActive) != 0 &&
+                                  (pkt.left.flags & pyrolinkvr::kHandFlagOptical) != 0;
+        const bool right_optical = (pkt.right.flags & pyrolinkvr::kHandFlagActive) != 0 &&
+                                   (pkt.right.flags & pyrolinkvr::kHandFlagOptical) != 0;
+
+        if (left_optical) {
+            vr::VRBoneTransform_t bones[31]{};
+            ConvertPlhtToValveSkeleton(pkt.left, false, bones);
+            LighthouseFingerOverlay::Instance().UpdateOpticalHand(false, bones, sample_us, true);
+        } else {
+            LighthouseFingerOverlay::Instance().UpdateOpticalHand(false, nullptr, 0, false);
+        }
+
+        if (right_optical) {
+            vr::VRBoneTransform_t bones[31]{};
+            ConvertPlhtToValveSkeleton(pkt.right, true, bones);
+            LighthouseFingerOverlay::Instance().UpdateOpticalHand(true, bones, sample_us, true);
+        } else {
+            LighthouseFingerOverlay::Instance().UpdateOpticalHand(true, nullptr, 0, false);
+        }
+    }
+
     void push_poses_to_steamvr() {
+        poll_lighthouse_optical_hands();
         if (hmd_ != nullptr && hmd_->object_id() != k_unTrackedDeviceIndexInvalid) {
             VRServerDriverHost()->TrackedDevicePoseUpdated(hmd_->object_id(), hmd_->GetPose(),
                                                            sizeof(DriverPose_t));
@@ -875,9 +991,12 @@ private:
             const float span_x = eyes[0].vBottomRight.v[0] - eyes[0].vTopLeft.v[0];
             const float span_y = eyes[0].vBottomRight.v[1] - eyes[0].vTopLeft.v[1];
             const float aspect = span_y > 0.001f ? span_x / span_y : 1.0f;
-            target_h = uint32_t(config_.height);
-            target_w = uint32_t(target_h * aspect) & ~1u;
+            const pyrolinkvr::EyeTargetSize safe =
+                pyrolinkvr::ComputeSafeEyeTarget(uint32_t(config_.height), double(aspect));
+            target_w = safe.width;
+            target_h = safe.height;
             if (target_w < 64) target_w = 64;
+            if (target_h < 64) target_h = 64;
 
             std::ostringstream text;
             text << "display push: target " << target_w << "x" << target_h << " aspect " << aspect
@@ -1026,6 +1145,12 @@ private:
     DirectMode* direct_mode_ = nullptr;
     Controller* controllers_[2] = {nullptr, nullptr};
     HandTrackerDevice* hand_trackers_[2] = {nullptr, nullptr};
+    int hand_mode_ = 0;
+    bool lfo_own_containers_registered_ = false;
+    SharedMemoryRegion lfo_hand_shm_;
+    const pyrolinkvr::HandTrackingSharedMemory* lfo_hand_view_ = nullptr;
+    uint64_t lfo_last_open_ms_ = 0;
+    uint64_t lfo_cached_seq_ = 0;
     SharedMemoryRegion pose_mapping_;
     NamedWakeEvent pose_event_;
     uint8_t* pose_base_ = nullptr;

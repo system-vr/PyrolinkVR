@@ -116,6 +116,15 @@ public:
     ClientStats GetStats() const;
     bool IsRunning() const { return session_active_.load(); }
     bool IsXrSessionReady() const { return xr_session_ready_.load(std::memory_order_acquire); }
+    float GetEyeAspect() const { return eye_aspect_.load(std::memory_order_relaxed); }
+    int GetAutoResolutionHeight() const { return auto_res_height_.load(std::memory_order_relaxed); }
+    static int ComputeAutoResolutionHeight(uint32_t panel_eye_w, uint32_t panel_eye_h) {
+        const uint32_t base = (panel_eye_h > 0) ? panel_eye_h : panel_eye_w;
+        if (base == 0) return 0;
+        const int scaled = static_cast<int>(std::lround(static_cast<double>(base) * 1.5));
+        const int aligned = ((scaled + 16) / 32) * 32;
+        return std::clamp(aligned, 1440, 5024);
+    }
 
 private:
     void EngineMainLoop(const std::string& initial_host, int initial_port, bool auto_connect);
@@ -661,6 +670,8 @@ private:
     std::thread rx_thread_;
     std::atomic<bool> session_active_{false};
     std::atomic<bool> xr_session_ready_{false};
+    std::atomic<float> eye_aspect_{1.0f};
+    std::atomic<int> auto_res_height_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> cancel_connect_requested_{false};

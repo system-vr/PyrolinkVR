@@ -291,6 +291,18 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeGetVersionMismatchWarning(JNIEnv* 
     return env->NewStringUTF(warn.c_str());
 }
 
+JNIEXPORT jfloat JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeGetEyeAspect(JNIEnv*, jobject) {
+    if (!g_engine) return 1.0f;
+    return static_cast<jfloat>(g_engine->GetEyeAspect());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeGetAutoResolutionHeight(JNIEnv*, jobject) {
+    if (!g_engine) return 0;
+    return static_cast<jint>(g_engine->GetAutoResolutionHeight());
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeUploadLogToHost(
     JNIEnv* env, jobject, jstring j_host_ip, jint port, jstring j_log_path) {

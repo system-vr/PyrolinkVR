@@ -14,6 +14,7 @@ public enum HandTrackingMode
     Off = 0,
     ControllerFingers = 1,
     HandsAndControllers = 2,
+    LighthouseCameraFingers = 3,
 }
 
 /// <summary>
@@ -55,7 +56,7 @@ public sealed record HeadsetProfileSettings
     public VoidHandColor VoidHandColor { get; init; } = VoidHandColor.StealthCarbon;
 
     public static HandTrackingMode SanitizeHandTrackingMode(HandTrackingMode mode) =>
-        mode is HandTrackingMode.Off or HandTrackingMode.ControllerFingers or HandTrackingMode.HandsAndControllers
+        mode is HandTrackingMode.Off or HandTrackingMode.ControllerFingers or HandTrackingMode.HandsAndControllers or HandTrackingMode.LighthouseCameraFingers
             ? mode
             : HandTrackingMode.Off;
 

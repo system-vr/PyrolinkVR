@@ -62,7 +62,7 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
     public unsafe void SetMode(byte mode)
     {
         if (_disposed) return;
-        _hostMode = mode <= 2 ? mode : 0u;
+        _hostMode = mode <= 3 ? mode : 0u;
         _enabled = _hostMode != 0 ? 1u : 0u;
 
         // Avoid creating shared memory while mode is Off unless already mapped.

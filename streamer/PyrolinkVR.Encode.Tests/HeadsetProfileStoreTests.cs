@@ -491,4 +491,29 @@ public class HeadsetProfileStoreTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void HeadsetProfileSettings_PersistsLighthouseCameraFingersMode()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var def = store.ResolveByKey("Quest3");
+            store.SaveCustomProfile("Quest3", def.Settings with { HandTrackingMode = HandTrackingMode.LighthouseCameraFingers });
+
+            var reloaded = new HeadsetProfileStore(defaultPath, customPath);
+            var custom = reloaded.ResolveByKey("Quest3");
+            Assert.Equal(HandTrackingMode.LighthouseCameraFingers, custom.Settings.HandTrackingMode);
+            Assert.Equal(3, (int)custom.Settings.HandTrackingMode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

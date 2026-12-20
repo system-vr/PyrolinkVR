@@ -900,13 +900,19 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
     auto rebuild_hello = [&]() {
         std::memset(hello, 0, sizeof(hello));
         dev_profile = build_device_profile();
+        uint32_t panel_h = xr_.device_traits().swapchain_floor_h;
+        if (panel_h == 0) panel_h = xr_.device_traits().native_panel_eye_width;
+        if (panel_h == 0 && xr_.eye_count() > 0) panel_h = xr_.eye_height(0);
+        const int auto_h = ComputeAutoResolutionHeight(xr_.device_traits().native_panel_eye_width, panel_h);
+        if (auto_h > 0) auto_res_height_.store(auto_h, std::memory_order_relaxed);
+        const int effective_req_height = (req_height_ > 0) ? req_height_ : auto_h;
         if (optics.valid) {
             WriteHandshakeWithOpticsAndDevice(
-                hello, own_keys_.public_key.data(), req_refresh_hz_, req_height_, optics, dev_profile);
+                hello, own_keys_.public_key.data(), req_refresh_hz_, effective_req_height, optics, dev_profile);
             hello_len = kRawHelloBufSize;
         } else {
             WriteHandshakeWithDevice(
-                hello, own_keys_.public_key.data(), req_refresh_hz_, req_height_, dev_profile);
+                hello, own_keys_.public_key.data(), req_refresh_hz_, effective_req_height, dev_profile);
             hello_len = kHandshakeSize + kHandshakeDeviceExtra;
         }
         if (has_identity_keypair_ && hello_len + kHandshakeIdn1Extra <= sizeof(hello)) {
@@ -2048,7 +2054,7 @@ void ClientEngine::ReceiveLoop() {
                             has_pending_reproj_config_ = true;
                         }
                     } else if (plaintext_len >= 6 && memcmp(plaintext, "HNDP", 4) == 0) {
-                        const HandTrackingMode mode = (plaintext[4] <= 2)
+                        const HandTrackingMode mode = (plaintext[4] <= 3)
                             ? static_cast<HandTrackingMode>(plaintext[4])
                             : HandTrackingMode::Off;
                         {
@@ -3684,11 +3690,87 @@ void ClientEngine::PumpVortexAudio(bool force_step) {
     });
 }
 
+// Compute head-parallel bounding aspect ratio so canted displays (e.g. PFD MR +/-4 deg)
+// report the exact same aspect ratio (~1.30165) as SteamVR's parallel_proj=1 target.
+// Projects the 4 frustum corner rays through the relative eye-to-head rotation onto the
+// head-parallel plane (z = -1), identical to vr_math.h::compute_eye_reproj.
+static float ComputeParallelEyeAspect(const XrFovf& fov, const XrQuaternionf& eye_to_head_rot) {
+    const float l = std::tan(fov.angleLeft);
+    const float r = std::tan(fov.angleRight);
+    const float u = std::tan(fov.angleUp);
+    const float d = std::tan(fov.angleDown);
+    const float raw_h = u - d;
+    if (raw_h <= 0.001f) return 1.0f;
+
+    // Rotate the 4 frustum corner rays (x, y, -1) by eye_to_head_rot.
+    const float qx = eye_to_head_rot.x, qy = eye_to_head_rot.y;
+    const float qz = eye_to_head_rot.z, qw = eye_to_head_rot.w;
+    const float r00 = 1.0f - 2.0f * (qy * qy + qz * qz);
+    const float r01 = 2.0f * (qx * qy - qz * qw);
+    const float r02 = 2.0f * (qx * qz + qy * qw);
+    const float r10 = 2.0f * (qx * qy + qz * qw);
+    const float r11 = 1.0f - 2.0f * (qx * qx + qz * qz);
+    const float r12 = 2.0f * (qy * qz - qx * qw);
+    const float r20 = 2.0f * (qx * qz - qy * qw);
+    const float r21 = 2.0f * (qy * qz + qx * qw);
+    const float r22 = 1.0f - 2.0f * (qx * qx + qy * qy);
+
+    const float corners[4][2] = {{l, u}, {r, u}, {l, d}, {r, d}};
+    float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+    for (int i = 0; i < 4; ++i) {
+        const float vx = corners[i][0], vy = corners[i][1], vz = -1.0f;
+        const float hx = r00 * vx + r01 * vy + r02 * vz;
+        const float hy = r10 * vx + r11 * vy + r12 * vz;
+        const float hz = r20 * vx + r21 * vy + r22 * vz;
+        if (hz >= -1e-4f) return (r - l) / raw_h;
+        const float tx = hx / (-hz);
+        const float ty = hy / (-hz);
+        if (tx < min_x) min_x = tx;
+        if (tx > max_x) max_x = tx;
+        if (ty < min_y) min_y = ty;
+        if (ty > max_y) max_y = ty;
+    }
+    const float span_y = max_y - min_y;
+    return (span_y > 0.001f) ? ((max_x - min_x) / span_y) : ((r - l) / raw_h);
+}
+
 bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
                                      const VortexRenderer::OverlayQuad* eye0_overlays, uint32_t eye0_count,
                                      const VortexRenderer::OverlayQuad* eye1_overlays, uint32_t eye1_count,
                                      double custom_start_ms, float custom_intensity) {
     if (!vortex_.is_ready() || xr_.eye_count() == 0) return false;
+    if (xr_.have_pose) {
+        // Head-parallel bounding aspect so canted displays (e.g. PFD MR +/-4 deg) report the
+        // same aspect SteamVR renders at with parallel_proj=1 instead of the raw canted span.
+        XrQuaternionf rel_eye0_rot{0.0f, 0.0f, 0.0f, 1.0f};
+        {
+            auto norm_q = [](const XrQuaternionf& q) -> XrQuaternionf {
+                const float n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+                return (n > 1e-6f) ? XrQuaternionf{q.x / n, q.y / n, q.z / n, q.w / n}
+                                   : XrQuaternionf{0.0f, 0.0f, 0.0f, 1.0f};
+            };
+            const XrQuaternionf head = norm_q(xr_.head_pose.orientation);
+            const XrQuaternionf head_inv{-head.x, -head.y, -head.z, head.w};
+            const XrQuaternionf eye_q = norm_q(xr_.eye_view(0).orientation);
+            rel_eye0_rot = norm_q({
+                head_inv.w * eye_q.x + head_inv.x * eye_q.w + head_inv.y * eye_q.z - head_inv.z * eye_q.y,
+                head_inv.w * eye_q.y - head_inv.x * eye_q.z + head_inv.y * eye_q.w + head_inv.z * eye_q.x,
+                head_inv.w * eye_q.z + head_inv.x * eye_q.y - head_inv.y * eye_q.x + head_inv.z * eye_q.w,
+                head_inv.w * eye_q.w - head_inv.x * eye_q.x - head_inv.y * eye_q.y - head_inv.z * eye_q.z,
+            });
+        }
+        const float asp = ComputeParallelEyeAspect(xr_.eye_fov[0], rel_eye0_rot);
+        if (std::isfinite(asp) && asp >= 0.5f && asp <= 2.5f) {
+            eye_aspect_.store(asp, std::memory_order_relaxed);
+        }
+    }
+    if (auto_res_height_.load(std::memory_order_relaxed) == 0) {
+        uint32_t panel_h = xr_.device_traits().swapchain_floor_h;
+        if (panel_h == 0) panel_h = xr_.device_traits().native_panel_eye_width;
+        if (panel_h == 0 && xr_.eye_count() > 0) panel_h = xr_.eye_height(0);
+        const int auto_h = ComputeAutoResolutionHeight(xr_.device_traits().native_panel_eye_width, panel_h);
+        if (auto_h > 0) auto_res_height_.store(auto_h, std::memory_order_relaxed);
+    }
     if (!vortex_.BeginFrame()) return false;
 
     auto qmul = [](const float a[4], const float b[4], float out[4]) {

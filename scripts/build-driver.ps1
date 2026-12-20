@@ -31,9 +31,10 @@ New-Item -ItemType Directory -Force -Path $obj | Out-Null
 # heap and allocator state, which is a known source of cross-module crashes.
 $src = Join-Path $bridge 'driver_pyrolinkvr.cpp'
 $dmSrc = Join-Path $bridge 'direct_mode.cpp'
+$lfoSrc = Join-Path $bridge 'lighthouse_finger_overlay.cpp'
 $dll = Join-Path $pkg 'driver_pyrolinkvr.dll'
 $cmd = "call `"$vcvars`" >nul && cd /d `"$bridge`" && cl /nologo /std:c++17 /O2 /EHsc /W3 /MD /LD " +
-       "/I`"$openvr`" /I`"$bridge`" /Fo`"$obj\\`" /Fe`"$dll`" `"$src`" `"$dmSrc`" " +
+       "/I`"$openvr`" /I`"$bridge`" /Fo`"$obj\\`" /Fe`"$dll`" `"$src`" `"$dmSrc`" `"$lfoSrc`" " +
        "/link d3d11.lib dxgi.lib d3dcompiler.lib user32.lib"
 & $env:ComSpec /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "cl.exe failed with exit code $LASTEXITCODE" }

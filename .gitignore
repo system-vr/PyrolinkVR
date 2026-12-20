@@ -39,6 +39,7 @@ dist/
 
 # Docs to ignore
 docs/ignore
+docs/patches
 
 # Scratch output from manual two-process runs (redirection targets).
 host-out.txt

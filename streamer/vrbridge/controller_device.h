@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hand_tracking_channel.h"
+#include "lighthouse_finger_overlay.h"
 #include "openvr_hand_skeleton_ref.h"
 #include "pose_channel.h"
 #include "pose_state.h"
@@ -77,6 +78,10 @@ public:
     vr::EVRInitError Activate(uint32_t object_id) override {
         object_id_ = object_id;
         const vr::PropertyContainerHandle_t c = vr::VRProperties()->TrackedDeviceToPropertyContainer(object_id);
+        // Register our own property container BEFORE creating any input components so
+        // LighthouseFingerOverlay's IVRDriverInput hooks can never mistake PLVR-CTRL-L/R
+        // for external Lighthouse controllers.
+        LighthouseFingerOverlay::Instance().RegisterOwnContainer(c);
         const char* side = right_ ? "right" : "left";
         const std::string& model_num = right_ ? specs_.ctrl_model_right : specs_.ctrl_model_left;
         vr::VRProperties()->SetStringProperty(c, vr::Prop_ModelNumber_String, model_num.c_str());
@@ -123,7 +128,9 @@ public:
                                              right_ ? vr::TrackedControllerRole_RightHand
                                                     : vr::TrackedControllerRole_LeftHand);
         // Priority 0 beats optical HandTrackerDevice (-1) whenever physical controllers are active.
-        vr::VRProperties()->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32, 0);
+        // In Lighthouse + Camera Fingers mode (3), SetLighthouseSuppressed(true) drops this to -2.
+        vr::VRProperties()->SetInt32Property(
+            c, vr::Prop_ControllerHandSelectionPriority_Int32, lighthouse_suppressed_ ? -2 : 0);
         vr::VRProperties()->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
 
         auto boolean = [&](const char* path, vr::VRInputComponentHandle_t& handle) {
@@ -237,11 +244,47 @@ public:
         return now - last_active_ < std::chrono::milliseconds(250);
     }
 
+    void SetLighthouseSuppressed(bool suppressed) {
+        if (lighthouse_suppressed_ == suppressed) return;
+        lighthouse_suppressed_ = suppressed;
+        log(std::string("controller ") + (right_ ? "R" : "L") +
+            (suppressed ? " suppressed (external Lighthouse controller detected)" : " unsuppressed"));
+        if (object_id_ != vr::k_unTrackedDeviceIndexInvalid) {
+            const vr::PropertyContainerHandle_t c =
+                vr::VRProperties()->TrackedDeviceToPropertyContainer(object_id_);
+            if (c != vr::k_ulInvalidPropertyContainer) {
+                vr::VRProperties()->SetInt32Property(
+                    c,
+                    vr::Prop_ControllerHandSelectionPriority_Int32,
+                    suppressed ? -2 : 0);
+            }
+            if (suppressed) {
+                vr::DriverPose_t off_pose{};
+                off_pose.poseIsValid = false;
+                off_pose.result = vr::TrackingResult_Uninitialized;
+                off_pose.deviceIsConnected = false;
+                off_pose.qWorldFromDriverRotation.w = 1.0;
+                off_pose.qDriverFromHeadRotation.w = 1.0;
+                off_pose.qRotation.w = 1.0;
+                vr::VRServerDriverHost()->TrackedDevicePoseUpdated(
+                    object_id_, off_pose, sizeof(vr::DriverPose_t));
+            }
+        }
+    }
+
     vr::DriverPose_t GetPose() override {
         vr::DriverPose_t p = {};
         const ControllerState& s = right_ ? pose_->right : pose_->left;
         p.qWorldFromDriverRotation.w = 1;
         p.qDriverFromHeadRotation.w = 1;
+
+        if (lighthouse_suppressed_) {
+            p.deviceIsConnected = false;
+            p.poseIsValid = false;
+            p.result = vr::TrackingResult_Uninitialized;
+            p.qRotation.w = 1;
+            return p;
+        }
 
         // When bare-hand optical tracking has taken over this side (and no controller input is
         // pressed), disconnect the physical controller device so SteamVR immediately yields
@@ -347,6 +390,7 @@ public:
 
     void UpdateInput() {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        if (lighthouse_suppressed_) return;
         const ControllerState& s = right_ ? pose_->right : pose_->left;
         auto set_bool = [&](vr::VRInputComponentHandle_t h, bool v) {
             if (h != vr::k_ulInvalidInputComponentHandle) vr::VRDriverInput()->UpdateBooleanComponent(h, v, 0.0);
@@ -500,6 +544,7 @@ private:
     PoseState* pose_;
     DeviceSpecs specs_;
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+    bool lighthouse_suppressed_ = false;
     vr::VRInputComponentHandle_t system_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t system_touch_ = vr::k_ulInvalidInputComponentHandle;
     vr::VRInputComponentHandle_t menu_ = vr::k_ulInvalidInputComponentHandle;

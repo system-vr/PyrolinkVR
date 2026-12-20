@@ -11,6 +11,8 @@
 #include "xr_refresh_policy.h"
 #include "platform_linux.h"
 #include "openvr_hand_skeleton_ref.h"
+#include "lighthouse_finger_overlay.h"
+#include "hmd_device.h"
 #include <sodium.h>
 #include "vr_config.h"
 #include "vr_math.h"
@@ -1157,9 +1159,12 @@ static void test_linux_settings_atomic_roundtrip() {
     CHECK(loaded1.req_refresh_hz == 120);
     CHECK(loaded1.floor_cm == 175);
 
-    // Atomic overwrite with new values
+    // Atomic overwrite with new values including custom resolution fields
     LinuxSettings s2 = s1;
     s2.last_host_ip = "10.0.0.5";
+    s2.resolution_is_custom = true;
+    s2.custom_resolution_height = 5824;
+    s2.req_height = 5824;
     s2.req_refresh_hz = 144;
     s2.floor_cm = 0;
     CHECK(SaveLinuxSettings(tmp_dir.string(), s2));
@@ -1167,8 +1172,13 @@ static void test_linux_settings_atomic_roundtrip() {
 
     const LinuxSettings loaded2 = LoadLinuxSettings(tmp_dir.string());
     CHECK(loaded2.last_host_ip == "10.0.0.5");
+    CHECK(loaded2.resolution_is_custom == true);
+    CHECK(loaded2.custom_resolution_height == 5824);
+    CHECK(loaded2.req_height == 5824);
     CHECK(loaded2.req_refresh_hz == 144);
     CHECK(loaded2.floor_cm == 0);
+    CHECK(ClampCustomResolutionHeight(1000) == 1440);
+    CHECK(ClampCustomResolutionHeight(6400) == 5888);
 
     std::filesystem::remove_all(tmp_dir, ec);
     ++g_passed;
@@ -1515,6 +1525,276 @@ static void test_receive_loop_48kb_plaintext_buffer_roundtrip() {
     ++g_passed;
 }
 
+void test_lighthouse_finger_splice_and_occlusion_blend() {
+    vr::VRBoneTransform_t native_bones[31]{};
+    vr::VRBoneTransform_t optical_bones[31]{};
+    vr::VRBoneTransform_t out_bones[31]{};
+
+    for (int i = 0; i < 31; ++i) {
+        native_bones[i].position = {0.1f * float(i), 0.2f, 0.3f, 1.0f};
+        native_bones[i].orientation = {1.0f, 0.0f, 0.0f, 0.0f};
+        optical_bones[i].position = {0.5f, -0.4f, 0.05f * float(i), 1.0f};
+        // 90-degree rotation around Z
+        optical_bones[i].orientation = {0.70710678f, 0.0f, 0.0f, 0.70710678f};
+    }
+
+    FingerBlendState state{};
+    for (int tick = 0; tick < 8; ++tick) {
+        SpliceAndBlendFingerBones(native_bones, optical_bones, 31, true, 0.05f, state, out_bones);
+        // Root/wrist bones[0..1] must stay bit-identical to native controller skeleton.
+        CHECK(std::memcmp(&out_bones[0], &native_bones[0], sizeof(vr::VRBoneTransform_t)) == 0);
+        CHECK(std::memcmp(&out_bones[1], &native_bones[1], sizeof(vr::VRBoneTransform_t)) == 0);
+    }
+    CHECK(state.alpha > 0.95f);
+    auto is_finger_joint = [](int idx) {
+        return (idx >= 2 && idx <= 4) || (idx >= 7 && idx <= 9) ||
+               (idx >= 12 && idx <= 14) || (idx >= 17 && idx <= 19) ||
+               (idx >= 22 && idx <= 24);
+    };
+    for (int i = 2; i < 26; ++i) {
+        CHECK(std::isfinite(out_bones[i].orientation.w));
+        CHECK(std::isfinite(out_bones[i].orientation.x));
+        CHECK(std::isfinite(out_bones[i].orientation.y));
+        CHECK(std::isfinite(out_bones[i].orientation.z));
+        // All bone positions[0..25] must remain locked to native_bones (no palm/finger squashing).
+        CHECK(std::memcmp(&out_bones[i].position, &native_bones[i].position, sizeof(vr::HmdVector4_t)) == 0);
+        if (is_finger_joint(i)) {
+            CHECK_NEAR(out_bones[i].orientation.w, optical_bones[i].orientation.w, 0.02);
+            CHECK_NEAR(out_bones[i].orientation.z, optical_bones[i].orientation.z, 0.02);
+        } else {
+            // Rigid palm metacarpals (6, 11, 16, 21) and leaf tip ends (5, 10, 15, 20, 25) stay locked.
+            CHECK(std::memcmp(&out_bones[i], &native_bones[i], sizeof(vr::VRBoneTransform_t)) == 0);
+        }
+    }
+
+    // Lose optical tracking -> smoothly blend back to native skeleton with no NaNs.
+    for (int tick = 0; tick < 8; ++tick) {
+        SpliceAndBlendFingerBones(native_bones, optical_bones, 31, false, 0.05f, state, out_bones);
+        CHECK(std::memcmp(&out_bones[0], &native_bones[0], sizeof(vr::VRBoneTransform_t)) == 0);
+        CHECK(std::memcmp(&out_bones[1], &native_bones[1], sizeof(vr::VRBoneTransform_t)) == 0);
+    }
+    CHECK(state.alpha < 0.05f);
+    for (int i = 2; i < 26; ++i) {
+        CHECK(std::isfinite(out_bones[i].orientation.w));
+        CHECK_NEAR(out_bones[i].orientation.w, native_bones[i].orientation.w, 0.02);
+        CHECK_NEAR(out_bones[i].orientation.z, native_bones[i].orientation.z, 0.02);
+    }
+    ++g_passed;
+}
+
+void test_lighthouse_synthetic_neutral_skeleton_splice() {
+    vr::VRBoneTransform_t native_bones[31]{};
+    vr::VRBoneTransform_t optical_bones[31]{};
+    vr::VRBoneTransform_t out_bones[31]{};
+
+    BuildNeutralControllerSkeleton(false, native_bones);
+    CHECK_NEAR(native_bones[0].orientation.w, 1.0, 1e-5);
+    // Wrist (bone 1) is rotated 180 deg around Y (0, 0, 1, 0) to align fingers forward along -Z.
+    CHECK_NEAR(native_bones[1].orientation.w, 0.0, 1e-5);
+    CHECK_NEAR(native_bones[1].orientation.y, 1.0, 1e-5);
+    for (int c = 0; c < 3; ++c) {
+        CHECK(std::isfinite(native_bones[0].position.v[c]));
+        CHECK(std::isfinite(native_bones[1].position.v[c]));
+    }
+
+    for (int i = 0; i < 31; ++i) {
+        optical_bones[i].position = {0.25f, -0.15f, 0.02f * float(i), 1.0f};
+        optical_bones[i].orientation = {0.70710678f, 0.70710678f, 0.0f, 0.0f};
+    }
+    // Deliberately put drifted camera-space values in optical aux tips[26..30] to verify FK ignores them.
+    for (int i = 26; i < 31; ++i) {
+        optical_bones[i].position = {9.0f, -9.0f, 9.0f, 1.0f};
+    }
+
+    FingerBlendState state{};
+    for (int tick = 0; tick < 8; ++tick) {
+        SpliceAndBlendFingerBones(native_bones, optical_bones, 31, true, 0.05f, state, out_bones);
+        CHECK(std::memcmp(&out_bones[0], &native_bones[0], sizeof(vr::VRBoneTransform_t)) == 0);
+        CHECK(std::memcmp(&out_bones[1], &native_bones[1], sizeof(vr::VRBoneTransform_t)) == 0);
+    }
+    CHECK(state.alpha > 0.95f);
+    auto is_finger_joint = [](int idx) {
+        return (idx >= 2 && idx <= 4) || (idx >= 7 && idx <= 9) ||
+               (idx >= 12 && idx <= 14) || (idx >= 17 && idx <= 19) ||
+               (idx >= 22 && idx <= 24);
+    };
+    for (int i = 2; i < 26; ++i) {
+        CHECK(std::memcmp(&out_bones[i].position, &native_bones[i].position, sizeof(vr::HmdVector4_t)) == 0);
+        if (is_finger_joint(i)) {
+            const auto& a = out_bones[i].orientation;
+            const auto& b = optical_bones[i].orientation;
+            const float dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+            CHECK(std::fabs(dot) > 0.999f);
+        } else {
+            CHECK(std::memcmp(&out_bones[i], &native_bones[i], sizeof(vr::VRBoneTransform_t)) == 0);
+        }
+    }
+    // Aux tip bones[26..30] must be FK-recomputed in controller space, never pulled toward (9, -9, 9).
+    for (int i = 26; i < 31; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            CHECK(std::isfinite(out_bones[i].position.v[c]));
+            CHECK(std::fabs(out_bones[i].position.v[c]) < 1.0f);
+        }
+    }
+    ++g_passed;
+}
+
+void test_lighthouse_external_controller_identity_filter() {
+    // PyrolinkVR's own controllers and hand trackers must ALWAYS be rejected
+    CHECK(!IsExternalControllerIdentity("pyrolinkvr", "PLVR-CTRL-L"));
+    CHECK(!IsExternalControllerIdentity("pyrolinkvr", "PLVR-CTRL-R"));
+    CHECK(!IsExternalControllerIdentity("pyrolinkvr", "PLVR-HAND-L"));
+    CHECK(!IsExternalControllerIdentity("", "PLVR-CTRL-R"));
+    CHECK(!IsExternalControllerIdentity("pyrolinkvr", ""));
+
+    // External Lighthouse controllers (Shiftall GripVR, Index, Vive, etc.) must be accepted
+    CHECK(IsExternalControllerIdentity("lighthouse", "LHR-8A315218"));
+    CHECK(IsExternalControllerIdentity("lighthouse", "LHR-84775E07"));
+    CHECK(IsExternalControllerIdentity("lighthouse", ""));
+    ++g_passed;
+}
+
+void test_lighthouse_host_hook_idempotency_and_identity() {
+    CHECK(IsExternalControllerIdentity(nullptr, "LHR-8A315218"));
+    CHECK(!IsExternalControllerIdentity(nullptr, "PLVR-CTRL-R"));
+    CHECK(!LighthouseFingerOverlay::Instance().InstallHook(nullptr, nullptr));
+    CHECK(!LighthouseFingerOverlay::Instance().InstallHostHook(nullptr));
+    LighthouseFingerOverlay::Instance().UninstallHostHook();
+    CHECK(ClassifyFingerSensorPath("/input/joystick/touch", false) == FingerSensorTarget::ThumbTouch);
+    CHECK(ClassifyFingerSensorPath("/input/joystick/click", false) == FingerSensorTarget::ThumbClick);
+    CHECK(ClassifyFingerSensorPath("/input/finger/index", true) == FingerSensorTarget::IndexValue);
+    CHECK(ClassifyFingerSensorPath("/input/grip/pull", true) == FingerSensorTarget::GripValue);
+    ++g_passed;
+}
+
+void test_lighthouse_optical_splay_damping_and_curl_gain() {
+    vr::VRBoneTransform_t bones[31]{};
+    BuildNeutralControllerSkeleton(false, bones);
+    // Give index proximal (bone 7) a wide 40 deg Y-splay + 30 deg Z-curl.
+    const float half_y = 0.5f * 0.6981317f; // 40 deg
+    const float half_z = 0.5f * 0.5235988f; // 30 deg
+    const vr::HmdQuaternionf_t qy{std::cos(half_y), 0.0f, std::sin(half_y), 0.0f};
+    const vr::HmdQuaternionf_t qz{std::cos(half_z), 0.0f, 0.0f, std::sin(half_z)};
+    bones[7].orientation = {
+        qy.w * qz.w - qy.x * qz.x - qy.y * qz.y - qy.z * qz.z,
+        qy.w * qz.x + qy.x * qz.w + qy.y * qz.z - qy.z * qz.y,
+        qy.w * qz.y - qy.x * qz.z + qy.y * qz.w + qy.z * qz.x,
+        qy.w * qz.z + qy.x * qz.y - qy.y * qz.x + qy.z * qz.w,
+    };
+    const float orig_y = std::fabs(bones[7].orientation.y);
+    const float orig_z = bones[7].orientation.z;
+
+    RefineOpticalFingerPose(bones);
+    // Y splay must be significantly dampened while +Z flexion curl is boosted.
+    CHECK(std::fabs(bones[7].orientation.y) < orig_y * 0.5f);
+    CHECK(bones[7].orientation.z > orig_z);
+    ++g_passed;
+}
+
+void test_lighthouse_capacitive_priority_and_optical_fallback() {
+    CHECK(ClassifyFingerSensorPath("/input/thumbstick/touch", false) == FingerSensorTarget::ThumbTouch);
+    CHECK(ClassifyFingerSensorPath("/input/a/click", false) == FingerSensorTarget::ThumbClick);
+    CHECK(ClassifyFingerSensorPath("/input/trigger/touch", false) == FingerSensorTarget::IndexTouch);
+    CHECK(ClassifyFingerSensorPath("/input/trigger/value", true) == FingerSensorTarget::IndexValue);
+    CHECK(ClassifyFingerSensorPath("/input/grip/value", true) == FingerSensorTarget::GripValue);
+    CHECK(ClassifyFingerSensorPath("/input/finger/pinky", true) == FingerSensorTarget::PinkyValue);
+    CHECK(ClassifyFingerSensorPath("/input/trigger/value", false) == FingerSensorTarget::None);
+
+    vr::VRBoneTransform_t rest_bones[31]{};
+    vr::VRBoneTransform_t optical_bones[31]{};
+    vr::VRBoneTransform_t out_bones[31]{};
+    BuildNeutralControllerSkeleton(false, rest_bones);
+    for (int i = 0; i < 31; ++i) {
+        optical_bones[i] = rest_bones[i];
+        // Optical hand has all fingers straight/neutral except a distinct X rotation.
+        optical_bones[i].orientation = {0.9238795f, 0.3826834f, 0.0f, 0.0f};
+    }
+
+    FingerBlendState opt_state{};
+    CapacitiveBlendState cap_state{};
+    ControllerFingerSensors sensors{};
+    sensors.index_touch = true;
+    sensors.index_value = 0.90f;
+
+    for (int tick = 0; tick < 8; ++tick) {
+        SpliceAndBlendFingerBones(rest_bones, optical_bones, 31, true, 0.05f, opt_state, out_bones);
+        ApplyCapacitiveFingerPriority(rest_bones, sensors, 0.05f, cap_state, out_bones, 31);
+    }
+    CHECK(cap_state.finger_alpha[1] > 0.95f);
+    CHECK(cap_state.finger_alpha[0] < 0.05f);
+    CHECK(cap_state.finger_alpha[2] < 0.05f);
+    // Untouched middle finger (bone 12) keeps optical rotation.
+    {
+        const auto& a = out_bones[12].orientation;
+        const auto& b = optical_bones[12].orientation;
+        const float dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+        CHECK(std::fabs(dot) > 0.995f);
+    }
+    // Touched/pulled index finger (bone 7) overrides optical with capacitive curl.
+    {
+        const auto& a = out_bones[7].orientation;
+        const auto& b = optical_bones[7].orientation;
+        const float dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+        CHECK(std::fabs(dot) < 0.95f);
+    }
+
+    // Release index sensor -> smoothly falls back to optical tracking.
+    sensors.index_touch = false;
+    sensors.index_value = 0.0f;
+    for (int tick = 0; tick < 8; ++tick) {
+        SpliceAndBlendFingerBones(rest_bones, optical_bones, 31, true, 0.05f, opt_state, out_bones);
+        ApplyCapacitiveFingerPriority(rest_bones, sensors, 0.05f, cap_state, out_bones, 31);
+    }
+    CHECK(cap_state.finger_alpha[1] < 0.05f);
+    {
+        const auto& a = out_bones[7].orientation;
+        const auto& b = optical_bones[7].orientation;
+        const float dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+        CHECK(std::fabs(dot) > 0.995f);
+    }
+    ++g_passed;
+}
+
+void test_lighthouse_reset_slots_clears_stale_handles() {
+    auto& overlay = LighthouseFingerOverlay::Instance();
+    overlay.ResetSlots();
+    overlay.SetEnabled(false);
+    CHECK(!overlay.HasDiscoveredExternalController(0));
+    CHECK(!overlay.HasDiscoveredExternalController(1));
+    CHECK(!overlay.HasAnyDiscoveredExternalController());
+    CHECK(!overlay.HasDiscoveredExternalController(-1));
+    CHECK(!overlay.HasDiscoveredExternalController(2));
+    // Calling ResetSlots() multiple times must be idempotent and safe when no hooks are installed.
+    overlay.ResetSlots();
+    ++g_passed;
+}
+
+void test_compute_safe_eye_target_wide_fov_and_standard() {
+    // 1. Stock near-square PFD MR (aspect ~1.00755) must remain unchanged
+    auto stock = pyrolinkvr::ComputeSafeEyeTarget(4180, 1.00755);
+    CHECK(stock.height == 4180);
+    CHECK(stock.width == 4212);
+
+    // 2. 25.2 MP top preset (5024 -> ~4102 base @ 150%) at 110 deg canted FOV (1.30165)
+    //    must stay safely within HL:Alyx's sqrt(2) headroom (< 8192 px) and preserve ~16.8 MP base (~25.2 MP @ 150%)
+    auto wide_25mp = pyrolinkvr::ComputeSafeEyeTarget(4102, 1.30165);
+    CHECK(wide_25mp.width < pyrolinkvr::kMaxBaseEyeWidth);
+    CHECK(static_cast<double>(wide_25mp.width) * std::sqrt(1.5) * std::sqrt(2.0) < 8192.0);
+    double area_ratio = (static_cast<double>(wide_25mp.width) * wide_25mp.height) / (4102.0 * 4102.0);
+    CHECK(area_ratio > 0.99 && area_ratio < 1.01);
+
+    // 3. Extreme wide-FOV Custom target must clamp width cleanly to <= kMaxBaseEyeWidth (5440)
+    auto wide_max = pyrolinkvr::ComputeSafeEyeTarget(5888, 1.42815);
+    CHECK(wide_max.width == pyrolinkvr::kMaxBaseEyeWidth);
+    CHECK((wide_max.width % 2) == 0 && (wide_max.height % 2) == 0);
+
+    // 4. DirectMode effective_cap_h for aspect=1.30165 at cap_h=5120 keeps pixel area ~26.2 MP/eye (not 29.0 MP/eye)
+    const uint32_t eff_cap_h = static_cast<uint32_t>(std::lround(5120.0 / std::sqrt(1.30165)));
+    const double area_mp = (static_cast<double>(eff_cap_h) * (eff_cap_h * 1.30165)) / 1e6;
+    CHECK(area_mp > 25.9 && area_mp < 26.5);
+    ++g_passed;
+}
+
 int main() {
     test_device_traits();
     test_controller_selection_isolates_headsets();
@@ -1539,6 +1819,14 @@ int main() {
     test_framed_tcp_partial_chunk_nonblocking();
     test_framed_tcp_48kb_roundtrip();
     test_receive_loop_48kb_plaintext_buffer_roundtrip();
+    test_lighthouse_finger_splice_and_occlusion_blend();
+    test_lighthouse_synthetic_neutral_skeleton_splice();
+    test_lighthouse_external_controller_identity_filter();
+    test_lighthouse_host_hook_idempotency_and_identity();
+    test_lighthouse_optical_splay_damping_and_curl_gain();
+    test_lighthouse_capacitive_priority_and_optical_fallback();
+    test_lighthouse_reset_slots_clears_stale_handles();
+    test_compute_safe_eye_target_wide_fov_and_standard();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

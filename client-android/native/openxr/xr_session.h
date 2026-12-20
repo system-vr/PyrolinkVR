@@ -289,6 +289,8 @@ public:
     float last_floor_raw_y_ = 0.0f;
     bool have_last_floor_raw_y_ = false;
     bool logged_stage_diag_ = false;
+    bool was_stopping_ = false;
+    bool yvr_resume_floor_log_pending_ = false;
     // The pose the current frame's image was rendered for, when known. See SetLayerPose.
     XrPosef layer_pose_[2]{};
     XrFovf layer_fov_[2]{};

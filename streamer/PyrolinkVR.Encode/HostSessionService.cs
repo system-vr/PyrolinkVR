@@ -808,7 +808,7 @@ public sealed class HostSessionService : IDisposable
                     {
                         var svScale = OpticsCacheSync.ReadSteamVrAreaSupersampleScale(null);
                         var driverBase = reqHeight > 0
-                            ? Math.Clamp((int)Math.Round(reqHeight / Math.Sqrt(Math.Max(0.25, svScale))), 480, 5600)
+                            ? Math.Clamp((int)Math.Round(reqHeight / Math.Sqrt(Math.Max(0.25, svScale))), 480, 6144)
                             : 0;
                         EmitLog(string.Create(
                             System.Globalization.CultureInfo.InvariantCulture,

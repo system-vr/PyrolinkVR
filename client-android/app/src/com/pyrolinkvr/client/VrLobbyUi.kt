@@ -24,10 +24,13 @@ class VrLobbyUi(
     initialResHeight: Int,
     initialRefreshHz: Int,
     initialFloorCm: Int,
+    initialIsCustomRes: Boolean = false,
+    initialCustomResHeight: Int = 3200,
     initialTurnOffAnimation: Boolean = false,
     private val onTurnOffAnimationChanged: (Boolean) -> Unit = {},
     private val onConnect: (host: String, resHeight: Int, refreshHz: Int, floorCm: Int) -> Unit,
     private val onOptionChanged: (resHeight: Int, refreshHz: Int, floorCm: Int) -> Unit,
+    private val onCustomResChanged: (isCustom: Boolean, customHeight: Int) -> Unit = { _, _ -> },
     private val onRecenter: () -> Unit,
     private val onExportLog: () -> Unit,
     private val onSpeedTest: (host: String) -> Unit,
@@ -36,6 +39,18 @@ class VrLobbyUi(
     companion object {
         const val WIDTH = 1280
         const val HEIGHT = 800
+        const val RES_CUSTOM_TAG = -2
+        const val CUSTOM_RES_MIN = 1440
+        const val CUSTOM_RES_MAX = 5888   // Raised to support up to ~34 MP/eye (5440 base @ 150%)
+        const val CUSTOM_RES_STEP = 160
+        const val CUSTOM_RES_DEFAULT = 3200
+        // Mirrors driver's kMaxBaseEyeWidth (5440) at SteamVR 150% (5440 * sqrt(1.5) ≈ 6662 -> 6656)
+        const val MAX_EYE_WIDTH_AT_150 = 6656.0
+
+        fun alignCustomRes(height: Int): Int {
+            val clamped = height.coerceIn(CUSTOM_RES_MIN, CUSTOM_RES_MAX)
+            return ((clamped + 16) / 32) * 32
+        }
     }
 
     val bitmap: Bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
@@ -48,6 +63,80 @@ class VrLobbyUi(
         private set
     var resHeight: Int = initialResHeight
         private set
+    var isCustomResolution: Boolean = initialIsCustomRes
+        private set
+    var customResHeight: Int = alignCustomRes(initialCustomResHeight)
+        private set
+    private var eyeAspect: Float = 1.0f
+    private var customResModalOpen: Boolean = false
+    private var customResDraftHeight: Int = alignCustomRes(initialCustomResHeight)
+
+    private var autoResHeight: Int = 0
+
+    fun setEyeAspect(aspect: Float) {
+        if (aspect.isFinite() && aspect in 0.5f..2.5f && kotlin.math.abs(aspect - eyeAspect) > 0.01f) {
+            eyeAspect = aspect
+            dirty = true
+        }
+    }
+
+    fun setAutoResHeight(height: Int) {
+        if (height > 0 && height != autoResHeight) {
+            autoResHeight = height
+            dirty = true
+        }
+    }
+
+    private fun effectiveMaxResHeight(): Int {
+        val asp = eyeAspect.toDouble().coerceIn(0.5, 2.5)
+        val maxH = if (asp > 1.05) {
+            MAX_EYE_WIDTH_AT_150 / kotlin.math.sqrt(asp)
+        } else {
+            MAX_EYE_WIDTH_AT_150 / asp
+        }
+        // Floor to a multiple of 32 so customResDraftHeight never exceeds the visible cap.
+        val floored = (kotlin.math.floor(maxH / 32.0).toInt() * 32)
+        return floored.coerceIn(CUSTOM_RES_MIN, CUSTOM_RES_MAX)
+    }
+
+    private fun clampCustomDraft(height: Int): Int {
+        val aligned = alignCustomRes(height)
+        return aligned.coerceIn(CUSTOM_RES_MIN, effectiveMaxResHeight())
+    }
+
+    private fun computeEyeDimensions(squareHeight: Int): Pair<Int, Int> {
+        if (squareHeight <= 0) return 0 to 0
+        val asp = eyeAspect.toDouble().coerceIn(0.5, 2.5)
+        var h = squareHeight.toDouble()
+        var w = h * asp
+        if (asp > 1.05) {
+            val invSqrt = 1.0 / kotlin.math.sqrt(asp)
+            h = squareHeight.toDouble() * invSqrt
+            w = h * asp
+        }
+        // Mirror driver's safe SteamVR 150% ceiling (kMaxBaseEyeWidth 5440 * sqrt(1.5) ≈ 6656 px)
+        val maxW = MAX_EYE_WIDTH_AT_150
+        if (w > maxW) {
+            val s = maxW / w
+            w = maxW
+            h *= s
+        }
+        val iw = ((kotlin.math.round(w).toInt() + 1) and 1.inv())
+        val ih = ((kotlin.math.round(h).toInt() + 1) and 1.inv())
+        return iw to ih
+    }
+
+    private fun formatResReadout(squareHeight: Int): String {
+        val effective = if (squareHeight > 0) squareHeight else autoResHeight
+        if (effective <= 0) return "Auto (150%)"
+        val (w, h) = computeEyeDimensions(effective)
+        val mp = (w.toDouble() * h.toDouble()) / 1_000_000.0
+        return if (squareHeight <= 0) {
+            String.format(java.util.Locale.US, "Auto · %dx%d/eye (%.1f MP)", w, h, mp)
+        } else {
+            String.format(java.util.Locale.US, "%dx%d/eye (%.1f MP)", w, h, mp)
+        }
+    }
     var refreshHz: Int = initialRefreshHz
         private set
     var floorCm: Int = initialFloorCm
@@ -249,17 +338,22 @@ class VrLobbyUi(
         selected: Boolean = false,
         accentHex: String = "#00E5FF",
         textSize: Float = 20f,
+        enabled: Boolean = true,
         onClick: () -> Unit
     ) {
-        hitBoxes.add(HitBox(id, RectF(r), onClick))
-        val hovered = hoveredId == id
+        if (enabled) {
+            hitBoxes.add(HitBox(id, RectF(r), onClick))
+        }
+        val hovered = enabled && (hoveredId == id)
         val fill = when {
+            !enabled -> Color.parseColor("#060E18")
             hovered && selected -> Color.parseColor("#185474")
             hovered -> Color.parseColor("#123952")
             selected -> Color.parseColor("#0E3A54")
             else -> Color.parseColor("#0A1626")
         }
         val stroke = when {
+            !enabled -> Color.parseColor("#1E293B")
             hovered -> Color.parseColor("#67E8F9")
             selected -> Color.parseColor(accentHex)
             else -> Color.parseColor("#1D4769")
@@ -272,7 +366,11 @@ class VrLobbyUi(
 
         textPaint.typeface = monoBold
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.color = if (hovered || selected) Color.parseColor("#F0FDFF") else Color.parseColor("#B8CFE4")
+        textPaint.color = when {
+            !enabled -> Color.parseColor("#475569")
+            hovered || selected -> Color.parseColor("#F0FDFF")
+            else -> Color.parseColor("#B8CFE4")
+        }
         if (subLabel == null) {
             textPaint.textSize = textSize
             val fm = textPaint.fontMetrics
@@ -283,7 +381,7 @@ class VrLobbyUi(
             canvas.drawText(label, r.centerX(), r.centerY() - 3f, textPaint)
             textPaint.typeface = mono
             textPaint.textSize = textSize - 4f
-            textPaint.color = Color.parseColor("#7EA8C8")
+            textPaint.color = if (!enabled) Color.parseColor("#334155") else Color.parseColor("#7EA8C8")
             canvas.drawText(subLabel, r.centerX(), r.centerY() + 19f, textPaint)
         }
     }
@@ -545,22 +643,47 @@ class VrLobbyUi(
         textPaint.color = Color.parseColor("#E879F9")
         canvas.drawText("// STEAMVR LAUNCH OPTIONS", 634f, 222f, textPaint)
 
-        // 1) Render Resolution
+        // 1) Render Resolution (Pure Megapixels + live exact WxH readout)
+        textPaint.textAlign = Paint.Align.LEFT
         textPaint.typeface = mono
-        textPaint.textSize = 18f
+        textPaint.textSize = 17f
         textPaint.color = Color.parseColor("#D4E4F4")
-        canvas.drawText("Render Resolution (per-eye height)", 634f, 260f, textPaint)
-        // 1:1 target per-eye vertical resolutions (at SteamVR 100%).
-        // If SteamVR's Global Resolution slider is >100%, the PC host divides by sqrt(supersampleScale).
+        val activeReadout = formatResReadout(resHeight)
+        canvas.drawText("Render Resolution · $activeReadout", 634f, 258f, textPaint)
+
+        // Right-aligned CUSTOM pill on the header row (opens centered modal)
+        drawButton(
+            "res_custom_open",
+            RectF(1126f, 234f, 1232f, 266f),
+            "CUSTOM",
+            null,
+            selected = isCustomResolution,
+            accentHex = "#00E5FF",
+            textSize = 14f
+        ) {
+            customResDraftHeight = clampCustomDraft(
+                if (isCustomResolution) customResHeight
+                else if (resHeight > 0) resHeight
+                else if (autoResHeight > 0) autoResHeight
+                else CUSTOM_RES_DEFAULT
+            )
+            customResModalOpen = true
+            dirty = true
+        }
+
+        // 5 symmetrical buttons matching the Refresh Rate & Floor rows below
         val resChoices = listOf(
             0 to ("Auto" to null),
-            2160 to ("2160p" to null),
-            2880 to ("2880p" to null),
-            3600 to ("3600p" to null),
-            5120 to ("5120p" to null)
+            2160 to ("5 MP" to null),
+            2880 to ("8 MP" to null),
+            3600 to ("13 MP" to null),
+            5024 to ("25 MP" to null)
         )
-        drawOptionRow("res", 634f, 276f, 598f, 84f, resChoices, resHeight) { chosen ->
+        val activeResSelection = if (isCustomResolution) Int.MIN_VALUE else resHeight
+        drawOptionRow("res", 634f, 276f, 598f, 80f, resChoices, activeResSelection) { chosen ->
+            isCustomResolution = false
             resHeight = chosen
+            onCustomResChanged(false, customResHeight)
             onOptionChanged(resHeight, refreshHz, floorCm)
             dirty = true
         }
@@ -638,6 +761,8 @@ class VrLobbyUi(
         // Optional in-VR IP Keypad modal overlay
         if (editingIp) {
             drawIpKeypadModal()
+        } else if (customResModalOpen) {
+            drawCustomResModal()
         }
     }
 
@@ -737,6 +862,77 @@ class VrLobbyUi(
                 hostIp = cleaned
             }
             editingIp = false
+            dirty = true
+        }
+    }
+
+    private fun drawCustomResModal() {
+        btnFillPaint.color = Color.parseColor("#CC020611")
+        canvas.drawRect(0f, 0f, WIDTH.toFloat(), HEIGHT.toFloat(), btnFillPaint)
+        hitBoxes.clear() // modal captures all pointer interaction
+
+        val modal = RectF(310f, 190f, 970f, 610f)
+        drawChamferPanel(
+            modal, 20f,
+            Color.parseColor("#F50D1729"),
+            Color.parseColor("#FA070C17"),
+            Color.parseColor("#00E5FF")
+        )
+
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.typeface = monoBold
+        textPaint.textSize = 22f
+        textPaint.color = Color.parseColor("#22D3EE")
+        canvas.drawText("// CUSTOM RENDER RESOLUTION", 344f, 238f, textPaint)
+
+        val (w, h) = computeEyeDimensions(customResDraftHeight)
+        val mp = (w.toDouble() * h.toDouble()) / 1_000_000.0
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.typeface = monoBold
+        textPaint.textSize = 32f
+        textPaint.color = Color.parseColor("#22D3EE")
+        canvas.drawText("$w × $h / eye", 640f, 308f, textPaint)
+        textPaint.typeface = mono
+        textPaint.textSize = 18f
+        textPaint.color = Color.parseColor("#94A3B8")
+        canvas.drawText(String.format(java.util.Locale.US, "%.1f MP per eye", mp), 640f, 342f, textPaint)
+        if (mp > 25.5) {
+            textPaint.textSize = 14f
+            textPaint.color = Color.parseColor("#F59E0B")
+            canvas.drawText("High VRAM · Some games may struggle or fail to launch", 640f, 366f, textPaint)
+        }
+
+        val deltas = listOf(-320, -64, 64, 320)
+        val bx0 = 344f
+        val bw = 136f
+        val bg = 16f
+        val atMin = customResDraftHeight <= CUSTOM_RES_MIN
+        val atMax = customResDraftHeight >= effectiveMaxResHeight()
+        deltas.forEachIndexed { idx, delta ->
+            val x = bx0 + idx * (bw + bg)
+            val label = if (delta > 0) "+$delta" else "$delta"
+            val dimmed = (delta < 0 && atMin) || (delta > 0 && atMax)
+            drawButton("cr_$delta", RectF(x, 386f, x + bw, 450f), label, accentHex = "#00E5FF", textSize = 22f, enabled = !dimmed) {
+                customResDraftHeight = clampCustomDraft(customResDraftHeight + delta)
+                dirty = true
+            }
+        }
+
+        drawButton("cr_reset", RectF(344f, 514f, 506f, 572f), "RESET", accentHex = "#FB7185", textSize = 19f) {
+            customResDraftHeight = clampCustomDraft(CUSTOM_RES_DEFAULT)
+            dirty = true
+        }
+        drawButton("cr_cancel", RectF(526f, 514f, 706f, 572f), "CANCEL", accentHex = "#64748B", textSize = 19f) {
+            customResModalOpen = false
+            dirty = true
+        }
+        drawButton("cr_apply", RectF(726f, 514f, 936f, 572f), "APPLY", selected = true, accentHex = "#00E5FF", textSize = 20f) {
+            isCustomResolution = true
+            customResHeight = clampCustomDraft(customResDraftHeight)
+            resHeight = customResHeight
+            onCustomResChanged(true, customResHeight)
+            onOptionChanged(resHeight, refreshHz, floorCm)
+            customResModalOpen = false
             dirty = true
         }
     }

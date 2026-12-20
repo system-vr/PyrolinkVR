@@ -4,6 +4,28 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.116
+
+`Lighthouse + Camera Fingers` mode inside `vrserver.exe` (with synchronous `Activate()` registration, finger-only controller-locked rigging, splay damping, dynamic controller suppression, and per-finger capacitive sensor priority), ABR × motion bitrate double-cut fix with peripheral starvation protection, wide-FOV constant-pixel-area resolution caps (`5440` base / `6656` published), `150%` linear `Auto` resolution with live preview, and pure megapixel lobby resolution controls with a Custom Resolution modal on both Android and Linux / Steam Frame.
+
+- **Lighthouse + Camera Fingers Mode (`lighthouse_finger_overlay.h`, `lighthouse_finger_overlay.cpp`, `driver_pyrolinkvr.cpp`, `controller_device.h`, `hand_tracker_device.h`, `hand_tracking_channel.h`, `vr_config.h`, `client_engine.cpp`, `xr_trackers.cpp`, `HeadsetProfileStore.cs`, `VrHandTrackingPublisher.cs`, `BringUpStreamer.cs`, `MainWindow.axaml`, `MainWindow.axaml.cs`):**
+  - Added `HandTrackingMode.LighthouseCameraFingers = 3` (strictly inside `driver_pyrolinkvr` / `vrserver.exe`, zero game-process injection) with cross-platform `VirtualProtect` / `mprotect` vtable hooks across `IVRDriverInput_004..001`.
+  - Dynamically suppressed `PLVR-CTRL-L/R` (priority `-2`, disconnected) per hand only when external Lighthouse controllers are detected, keeping headset controllers usable when Lighthouse is powered off.
+  - Hooked `IVRServerDriverHost::TrackedDeviceAdded` and external `ITrackedDeviceServerDriver::Activate()` so synthetic skeletons register synchronously before SteamVR loads input bindings, with `ResetSlots()` and safe vtable restoration on cleanup.
+  - Snapped synthetic skeletons to `/pose/raw` controller space (`180°` Y wrist alignment), locked root/wrist, rigid palm metacarpals (`6, 11, 16, 21`), and all bone positions (`0..25`) with FK-recomputed aux tips (`26..30`), and added `RefineOpticalFingerPose(...)` to dampen optical splay and boost occluded curl.
+  - Added per-finger capacitive/analog sensor priority (`ApplyCapacitiveFingerPriority(...)`) with deferred container binding and smooth fallback to optical camera tracking when sensors are released.
+- **ABR × Motion Bitrate Double-Cut & Peripheral Starvation Fix (`BringUpStreamer.cs`, `StreamerScheduling.cs`, `MotionBitrateTests.cs`):**
+  - Added `BringUpStreamer.ComputeEffectiveBitrateMbps(...)` (`Math.Min(abrBaseMbps, configuredCapMbps * motionScale)`) so motion scaling never compounds on top of an active ABR cut.
+  - Softened `MotionMinScale` (`0.58 → 0.78`), `MotionSectorMinScale` (`0.68 → 0.80`), severe step-down (`0.15 → 0.08`), mild step-down (`0.08 → 0.05`), clean recovery streak (`150 → 45`), and recovery step (`+0.02 → +0.04`).
+  - Added `BringUpStreamer.ComputeFocusCeilingPct(...)` keeping focus share ceiling at `58%` when ABR cuts bitrate below `Math.Min(380.0, configuredCapMbps * 0.78)` so peripheral views are not starved during 6 GHz head-turn dips.
+- **Wide-FOV Constant-Area Resolution Cap (`hmd_device.h`, `driver_pyrolinkvr.cpp`, `direct_mode.cpp`, `OpticsCacheSync.cs`, `HostSessionService.cs`):**
+  - Added `pyrolinkvr::ComputeSafeEyeTarget(...)` preserving constant pixel area for `aspect > 1.05` (exact legacy behavior for `aspect <= 1.05`) with `kMaxBaseEyeWidth = 5440` and `kMaxPublishedEyeWidth = 6656` (keeping `1.5×` swapchains safely below D3D11's `8192 px/eye` ceiling), plus constant-area `effective_cap_h` clamping in `DirectMode::ensure_targets()`.
+- **Pure Megapixel Lobby Labels, 150% Linear Auto & Custom Resolution Modal (`client_engine.h`, `client_engine.cpp`, `client_jni.cpp`, `NativeBridge.kt`, `VrActivity.kt`, `VrLobbyUi.kt`, `linux_lobby_ui.h`, `linux_lobby_ui.cpp`, `linux_settings.h`, `linux_settings.cpp`, `main.cpp`):**
+  - Resolved `Auto` (`req_height == 0`) to `150%` linear (`1.5×` per axis) of the headset's native panel resolution (32 px aligned, capped at `5024` / `25.2 MP`) and exposed live `WxH/eye (XX.X MP)` previews on both Android and Linux / Steam Frame.
+  - Relabeled the symmetrical 5-button Resolution row to `Auto`, `5 MP`, `8 MP`, `13 MP`, `25 MP` (`5024`, migrating prior `5120`/`5280` presets cleanly) and added a `CUSTOM` modal (`-320`, `-64`, `+64`, `+320`, `RESET`, `CANCEL`, `APPLY`, bound dimming, and a generic high-VRAM warning above `25.5 MP`) across both Android and the Linux / Steam Frame native lobby.
+- **YVR Resume Floor Diagnostic (`xr_session.h`, `xr_session.cpp`):**
+  - Logged `YVR resume floor check` (`local_floor_y`, `stage_y`, `floor_offset`) on `STOPPING → READY` resume for `is_yvr_runtime_` headsets.
+
 ## 0.115
 
 Direct USB 48 KB framed TCP & dual-port control channel recovery, 3-way audio output modes (`Headset Only` | `Headset + PC` | `PC Only`), headset power & thermal optimizations, bidirectional HUD overlay sync, and CI-injected bundle `contentDigest` integrity.

@@ -469,6 +469,9 @@
                   <ComboBoxItem Content="Off" />
                   <ComboBoxItem Content="Controller Fingers Only" />
                   <ComboBoxItem Content="Hands + Controllers (Auto)" />
+                  <ComboBoxItem Content="Lighthouse + Camera Fingers"
+                                Tag="3"
+                                ToolTip.Tip="Uses headset cameras to add finger tracking to Lighthouse controllers (anti-cheat safe, vrserver-only)." />
                 </ComboBox>
               </Grid>
               <Border x:Name="HandTrackingRestartBanner"

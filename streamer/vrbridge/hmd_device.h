@@ -16,6 +16,57 @@
 #include <sstream>
 #include <string>
 
+namespace pyrolinkvr {
+
+struct EyeTargetSize {
+    uint32_t width;
+    uint32_t height;
+};
+
+// True safe base per-eye width cap so vrcompositor's 1.5x swapchain (5440 * 1.5 = 8160 px)
+// stays safely below D3D11's hard 8192 px/eye (16384 stereo) ceiling, allowing up to ~34 MP/eye
+// at SteamVR 150% in Custom mode while keeping the 25.2 MP top preset well within HL:Alyx budget.
+constexpr uint32_t kMaxBaseEyeWidth = 5440;
+
+inline uint32_t AlignEven(uint32_t v) {
+    return (v + 1u) & ~1u;
+}
+
+// Computes per-eye render target from a configured height budget and FOV tangent aspect.
+// - For near-square headsets (aspect <= 1.05): preserves exact legacy behavior (w = H * aspect, h = H).
+// - For wide-FOV overrides (aspect > 1.05): preserves constant pixel area (w * h == H * H)
+//   so widening horizontal FOV does not multiply pixel count by +40%+, then enforces kMaxBaseEyeWidth.
+inline EyeTargetSize ComputeSafeEyeTarget(
+    uint32_t configured_height,
+    double aspect,
+    uint32_t max_eye_width = kMaxBaseEyeWidth) {
+    if (configured_height < 256) configured_height = 256;
+    if (!std::isfinite(aspect) || aspect < 0.5) aspect = 1.0;
+    if (aspect > 2.5) aspect = 2.5;
+
+    double target_h = static_cast<double>(configured_height);
+    double target_w = target_h * aspect;
+
+    if (aspect > 1.05) {
+        const double inv_sqrt_aspect = 1.0 / std::sqrt(aspect);
+        target_h = static_cast<double>(configured_height) * inv_sqrt_aspect;
+        target_w = target_h * aspect;
+    }
+
+    if (target_w > static_cast<double>(max_eye_width)) {
+        const double scale = static_cast<double>(max_eye_width) / target_w;
+        target_w = static_cast<double>(max_eye_width);
+        target_h *= scale;
+    }
+
+    return {
+        AlignEven(static_cast<uint32_t>(std::lround(target_w))),
+        AlignEven(static_cast<uint32_t>(std::lround(target_h)))
+    };
+}
+
+} // namespace pyrolinkvr
+
 namespace pyrolinkvr::bridge {
 
 inline std::string default_chaperone_json() {
@@ -85,7 +136,7 @@ public:
         std::ifstream req(appdata_pyro_path("client_request.txt"));
         int req_h = 0, req_hz = 0;
         if (req >> req_h >> req_hz) {
-            if (req_h >= 480 && req_h <= 5600) {
+            if (req_h >= 480 && req_h <= 6144) {
                 config_.height = req_h;
                 config_.width = req_h * 2;
             }
@@ -261,7 +312,6 @@ public:
     }
 
     void per_eye_target(uint32_t* width, uint32_t* height) const {
-        const float h = float(config_.height);
         float aspect = fallback_aspect();
         {
             std::lock_guard<std::mutex> lock(pose_->mutex);
@@ -277,9 +327,12 @@ public:
                 aspect = cached_aspect_;
             }
         }
-        uint32_t w = uint32_t(h * aspect);
-        w &= ~1u;
+        const pyrolinkvr::EyeTargetSize safe =
+            pyrolinkvr::ComputeSafeEyeTarget(uint32_t(config_.height), double(aspect));
+        uint32_t w = safe.width;
+        uint32_t h = safe.height;
         if (w < 64) w = 64;
+        if (h < 64) h = 64;
         const float scale = config_.render_scale > 0.1f ? config_.render_scale : 1.0f;
         if (scale < 0.999f || scale > 1.001f) {
             w = uint32_t(float(w) * scale) & ~1u;
@@ -290,7 +343,7 @@ public:
             return;
         }
         *width = w;
-        *height = uint32_t(h);
+        *height = h;
     }
 
     void GetRecommendedRenderTargetSize(uint32_t* width, uint32_t* height) override {

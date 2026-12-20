@@ -237,7 +237,7 @@ public static class OpticsCacheSync
             {
                 areaScale = ReadSteamVrAreaSupersampleScale(steamConfigDir);
                 double linearScale = Math.Sqrt(Math.Max(0.25, areaScale));
-                driverBaseHeight = Math.Clamp((int)Math.Round(reqHeight / linearScale), 480, 5600);
+                driverBaseHeight = Math.Clamp((int)Math.Round(reqHeight / linearScale), 480, 6144);
             }
 
             if (!parsed || oldH != driverBaseHeight || oldHz != reqHz || oldFullH != reqHeight)

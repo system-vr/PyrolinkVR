@@ -27,7 +27,7 @@ $cmd = "call `"$vcvars`" >nul && cd /d `"$testDir`" && cl /nologo /std:c++17 /EH
        "/I`"$bridge`" /I`"$openvr`" /I`"$openxr`" /I`"$net`" /I`"$transport`" /I`"$sodiumStub`" /I`"$androidStub`" /I`"$nativeDir`" /I`"$linuxDir`" " +
        "/Fo`"$outDir\\`" /Fe`"$exe`" " +
        "`"$testDir\native_tests.cpp`" `"$openxr\device_traits.cpp`" `"$transport\transport.cpp`" " +
-       "`"$nativeDir\log.cpp`" `"$linuxDir\linux_settings.cpp`""
+       "`"$nativeDir\log.cpp`" `"$linuxDir\linux_settings.cpp`" `"$bridge\lighthouse_finger_overlay.cpp`""
 & $env:ComSpec /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "cl.exe (native_tests) failed with exit code $LASTEXITCODE" }
 

@@ -10,6 +10,7 @@
 //     sample staleness window and a 2.0 s grace hold across brief optical occlusions.
 
 #include "hand_tracking_channel.h"
+#include "lighthouse_finger_overlay.h"
 #include "openvr_hand_skeleton_ref.h"
 #include "pose_channel.h"
 #include "pose_state.h"
@@ -39,6 +40,7 @@ public:
     vr::EVRInitError Activate(uint32_t object_id) override {
         object_id_ = object_id;
         const vr::PropertyContainerHandle_t c = vr::VRProperties()->TrackedDeviceToPropertyContainer(object_id);
+        LighthouseFingerOverlay::Instance().RegisterOwnContainer(c);
         const char* side = right_ ? "right" : "left";
 
         vr::VRProperties()->SetStringProperty(c, vr::Prop_ModelNumber_String,
@@ -916,6 +918,90 @@ private:
         return {w, x, y, z};
     }
 
+public:
+    static void ConvertPlhtToValveSkeleton(
+        const pyrolinkvr::PackedHandState& hand_state,
+        bool is_right,
+        vr::VRBoneTransform_t out_bones[31]) {
+        std::array<vr::VRBoneTransform_t, 31> bones{};
+        init_valve_rest_skeleton(bones, is_right);
+
+        Quat xr_q[pyrolinkvr::kHandJointCount]{};
+        Vec3 xr_p[pyrolinkvr::kHandJointCount]{};
+        for (uint32_t j = 0; j < pyrolinkvr::kHandJointCount; ++j) {
+            xr_q[j] = unpack_joint_q(hand_state.joints[j]);
+            xr_p[j] = {hand_state.joints[j].px, hand_state.joints[j].py, hand_state.joints[j].pz};
+        }
+
+        const Quat q_wrist_basis = openvr_wrist_basis(is_right);
+        const Quat q_wrist_basis_inv = q_conj(q_wrist_basis);
+        const Quat q_finger_basis = openvr_finger_basis(is_right);
+        const Quat dev_q = xr_q[0];
+        const Vec3 dev_p = xr_p[0];
+        const Quat dev_inv = q_conj(dev_q);
+
+        if ((hand_state.joints[1].flags & pyrolinkvr::kJointOrientationValid) != 0 &&
+            (hand_state.joints[1].flags & pyrolinkvr::kJointPositionValid) != 0) {
+            const Vec3 rel_pos = q_rot(dev_inv, {xr_p[1].x - dev_p.x, xr_p[1].y - dev_p.y, xr_p[1].z - dev_p.z});
+            const Quat rel_q = q_mul(dev_inv, xr_q[1]);
+            const Quat ovr_wrist_q = q_mul(rel_q, q_wrist_basis);
+            bones[1].orientation = {ovr_wrist_q.w, ovr_wrist_q.x, ovr_wrist_q.y, ovr_wrist_q.z};
+            bones[1].position = {rel_pos.x, rel_pos.y, rel_pos.z, 1.0f};
+        }
+
+        static constexpr int kXrForSteamVr[26] = {
+            -1, 1,
+            2, 3, 4, 5,
+            6, 7, 8, 9, 10,
+            11, 12, 13, 14, 15,
+            16, 17, 18, 19, 20,
+            21, 22, 23, 24, 25,
+        };
+        for (int b = 2; b < 26; ++b) {
+            const int parent_b = kSteamVrParentBone[b];
+            const int xr_j = kXrForSteamVr[b];
+            const int xr_p_idx = kXrForSteamVr[parent_b];
+            if (xr_j < 0 || xr_p_idx < 0) continue;
+            if ((hand_state.joints[xr_j].flags & pyrolinkvr::kJointOrientationValid) == 0 ||
+                (hand_state.joints[xr_p_idx].flags & pyrolinkvr::kJointOrientationValid) == 0) {
+                continue;
+            }
+            const Quat q_p_inv = q_conj(xr_q[xr_p_idx]);
+            const Quat q_rel = q_mul(q_p_inv, xr_q[xr_j]);
+            if (parent_b == 1) {
+                const Quat rel_q_ovr = q_mul(q_mul(q_wrist_basis_inv, q_rel), q_finger_basis);
+                bones[b].orientation = {rel_q_ovr.w, rel_q_ovr.x, rel_q_ovr.y, rel_q_ovr.z};
+            } else {
+                const vr::VRBoneTransform_t fb = to_openvr_finger_bone(q_rel, {0.0f, 0.0f, 0.0f}, is_right);
+                bones[b].orientation = fb.orientation;
+            }
+        }
+
+        populate_aux_tip_bones(bones);
+        {
+            constexpr int kAuxTipXr[5] = {5, 10, 15, 20, 25};
+            constexpr int kAuxDistalXr[5] = {4, 9, 14, 19, 24};
+            for (int i = 0; i < 5; ++i) {
+                const int b = 26 + i;
+                if ((hand_state.joints[kAuxTipXr[i]].flags & pyrolinkvr::kJointPositionValid) != 0 &&
+                    (hand_state.joints[kAuxDistalXr[i]].flags & pyrolinkvr::kJointOrientationValid) != 0) {
+                    const Vec3 tip_rel = q_rot(dev_inv, {
+                        xr_p[kAuxTipXr[i]].x - dev_p.x,
+                        xr_p[kAuxTipXr[i]].y - dev_p.y,
+                        xr_p[kAuxTipXr[i]].z - dev_p.z,
+                    });
+                    const Quat dist_ovr_q = q_mul(xr_q[kAuxDistalXr[i]], q_finger_basis);
+                    const Quat tip_q = q_norm(q_mul(dev_inv, dist_ovr_q));
+                    bones[b].orientation = {tip_q.w, tip_q.x, tip_q.y, tip_q.z};
+                    bones[b].position = {tip_rel.x, tip_rel.y, tip_rel.z, 1.0f};
+                }
+            }
+        }
+        sanitize_skeleton_bones(bones);
+        std::memcpy(out_bones, bones.data(), sizeof(vr::VRBoneTransform_t) * 31);
+    }
+
+private:
     static vr::VRBoneTransform_t to_openvr_finger_bone(Quat q_rel, Vec3 p_rel, bool is_right) {
         vr::VRBoneTransform_t b{};
         if (is_right) {
@@ -1065,5 +1151,14 @@ private:
         return false;
     }
 };
+
+// Populates out_bones[0..30] from a 26-joint PLHT hand sample.
+// Caller can preserve out_bones[0..1] (root/wrist) when splicing onto a Lighthouse controller.
+inline void ConvertPlhtToValveSkeleton(
+    const pyrolinkvr::PackedHandState& sample,
+    bool is_right_hand,
+    vr::VRBoneTransform_t out_bones[31]) {
+    HandTrackerDevice::ConvertPlhtToValveSkeleton(sample, is_right_hand, out_bones);
+}
 
 } // namespace pyrolinkvr::bridge

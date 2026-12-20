@@ -66,7 +66,9 @@ void LogXrResult(const char* what, XrResult r) {
 bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& ready,
                 bool& focused, uint64_t& space_generation, float* current_refresh_hz_out = nullptr,
                 bool* interaction_profile_changed_out = nullptr,
-                int* perf_thermal_change_out = nullptr) {
+                int* perf_thermal_change_out = nullptr,
+                bool* was_stopping_io = nullptr,
+                bool* resumed_from_stop_out = nullptr) {
     while (true) {
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
         XrResult r = xrPollEvent(instance, &event);
@@ -102,6 +104,10 @@ bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& rea
                             // does) so the frame loop drives the session forward; gating on
                             // SYNCHRONIZED would deadlock (it never arrives without xrWaitFrame).
                             running = true;
+                    if (was_stopping_io != nullptr && *was_stopping_io) {
+                        *was_stopping_io = false;
+                        if (resumed_from_stop_out != nullptr) *resumed_from_stop_out = true;
+                    }
                     break;
                 }
                 case XR_SESSION_STATE_SYNCHRONIZED:
@@ -116,6 +122,7 @@ bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& rea
                 case XR_SESSION_STATE_STOPPING:
                     running = false;
                     focused = false;
+                    if (was_stopping_io != nullptr) *was_stopping_io = true;
                     xrEndSession(session);
                     break;
                 case XR_SESSION_STATE_EXITING:
@@ -1497,10 +1504,15 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
 
     const bool was_focused = session_focused_;
     int perf_thermal_change = 0;
+    bool resumed_from_stop = false;
     if (!PumpEvents(instance_, session_, running_, session_ready_, session_focused_, space_generation_,
-                    &current_refresh_hz_, &interaction_profile_dirty_, &perf_thermal_change)) {
+                    &current_refresh_hz_, &interaction_profile_dirty_, &perf_thermal_change,
+                    &was_stopping_, &resumed_from_stop)) {
         if (!logged_pump_fail_) { CLOG("WaitForFrame: PumpEvents reported session lost"); logged_pump_fail_ = true; }
         return false;
+    }
+    if (resumed_from_stop && is_yvr_runtime_) {
+        yvr_resume_floor_log_pending_ = true;
     }
     bool perf_dirty = (session_focused_ != was_focused);
     if (perf_thermal_change > 0 && !thermal_gpu_stepped_down_) {
@@ -1758,8 +1770,11 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
                      floor_offset_, raw_y, raw_y + floor_offset_);
             }
         } else if (is_yvr_runtime_) {
-            if (!logged_stage_diag_ && reference_space_kind_ == 1 && view_space_ != XR_NULL_HANDLE) {
+            if ((!logged_stage_diag_ || yvr_resume_floor_log_pending_) &&
+                reference_space_kind_ == 1 && view_space_ != XR_NULL_HANDLE) {
+                const bool is_resume_check = yvr_resume_floor_log_pending_;
                 logged_stage_diag_ = true;
+                yvr_resume_floor_log_pending_ = false;
                 XrSpace stage_sp = XR_NULL_HANDLE;
                 XrReferenceSpaceCreateInfo sci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
                 sci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
@@ -1768,8 +1783,13 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
                     XrSpaceLocation sloc{XR_TYPE_SPACE_LOCATION};
                     if (xrLocateSpace(view_space_, stage_sp, frame_state_.predictedDisplayTime, &sloc) == XR_SUCCESS &&
                         (sloc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
-                        CLOG("floor: YVR diagnostic STAGE_y=%.3f m vs LOCAL_FLOOR_y=%.3f m",
-                             sloc.pose.position.y, raw_y);
+                        if (is_resume_check) {
+                            CLOG("YVR resume floor check: local_floor_y=%.3f stage_y=%.3f floor_offset=%.3f",
+                                 raw_y, sloc.pose.position.y, floor_offset_);
+                        } else {
+                            CLOG("floor: YVR diagnostic STAGE_y=%.3f m vs LOCAL_FLOOR_y=%.3f m",
+                                 sloc.pose.position.y, raw_y);
+                        }
                     }
                     xrDestroySpace(stage_sp);
                 }

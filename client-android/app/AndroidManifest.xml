@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.pyrolinkvr.client"
-    android:versionCode="115"
-    android:versionName="0.115">
+    android:versionCode="116"
+    android:versionName="0.116">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />
 
@@ -78,7 +78,6 @@
             android:roundIcon="@mipmap/ic_launcher_round"
             android:exported="true"
             android:label="PyrolinkVR"
-            android:process=":vr"
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|keyboardHidden|density|uiMode"

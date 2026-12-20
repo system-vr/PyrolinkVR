@@ -166,6 +166,14 @@ int main(int argc, char** argv) {
     if (cli_disable_animation) settings.disable_vortex_animation = true;
     if (cli_height > 0) settings.req_height = cli_height;
     if (cli_hz > 0) settings.req_refresh_hz = cli_hz;
+    // Migrate prior top presets (5120 / 5280) to the HL:Alyx-safe 25.2 MP top preset (5024); leave custom values untouched.
+    if (cli_height <= 0 && !settings.resolution_is_custom && (settings.req_height == 5120 || settings.req_height == 5280)) {
+        settings.req_height = 5024;
+    }
+    // A saved custom resolution wins over the preset height unless --height was given.
+    if (cli_height <= 0 && settings.resolution_is_custom) {
+        settings.req_height = pyrolinkvr::ClampCustomResolutionHeight(settings.custom_resolution_height);
+    }
 
     pyrolinkvr::UnlockSteamFrameRefreshRate(
         settings.req_refresh_hz > 0 ? static_cast<float>(settings.req_refresh_hz) : 144.0f,
@@ -206,6 +214,12 @@ int main(int argc, char** argv) {
         settings.disable_vortex_animation = off;
         pyrolinkvr::SaveLinuxSettings(config_dir, settings);
         engine.SetTurnOffAnimation(off);
+    };
+    cb.on_change_resolution = [&](int req_h, bool is_custom, int custom_h) {
+        settings.resolution_is_custom = is_custom;
+        settings.custom_resolution_height = pyrolinkvr::ClampCustomResolutionHeight(custom_h);
+        settings.req_height = is_custom ? settings.custom_resolution_height : req_h;
+        pyrolinkvr::SaveLinuxSettings(config_dir, settings);
     };
     cb.on_change_refresh_hz = [&](int hz) {
         settings.req_refresh_hz = hz;
@@ -293,6 +307,7 @@ int main(int argc, char** argv) {
 #error "PYROLINKVR_VER_MAJOR and PYROLINKVR_VER_MINOR must be defined by CMake"
 #endif
     pyrolinkvr::LinuxLobbyUi lobby_ui(app_version, initial_host, settings.disable_vortex_animation, std::move(cb));
+    lobby_ui.SetResolution(settings.req_height, settings.resolution_is_custom, settings.custom_resolution_height);
     lobby_ui.SetRefreshHz(settings.req_refresh_hz);
     lobby_ui.SetFloorCm(settings.floor_cm);
     ui_ptr = &lobby_ui;
@@ -337,6 +352,8 @@ int main(int argc, char** argv) {
                     lobby_ui.SetStatus(stats.last_error, true);
                 }
             }
+            lobby_ui.SetEyeAspect(engine.GetEyeAspect());
+            lobby_ui.SetAutoResolutionHeight(engine.GetAutoResolutionHeight());
             lobby_ui.SetHosts(discovery.Snapshot());
             const auto st_stats = engine.GetSpeedTestStats();
             if (st_stats.ui_active) {

@@ -77,7 +77,7 @@ public class MotionBitrateTests
         // Severe queue delay during a turn deepens the proactive floor immediately.
         floor = StreamerScheduling.UpdateAdaptiveMotionFloor(
             floor, ref cleanStreak, turningOrRecentTurn: true, queueDelayMs: 45.0, lossCount: 0, clientRepeatsDelta: 3, holdCongestion: false);
-        Assert.True(floor < 0.75, $"expected proactive floor drop on severe turn stall, got {floor:F3}");
+        Assert.Equal(StreamerScheduling.MotionCleanMinScale - 0.08, floor, 6);
 
         // PC stall holdCongestion must not falsely penalize Wi-Fi motion floor.
         var beforeHold = floor;
@@ -843,5 +843,39 @@ public class MotionBitrateTests
         Assert.True(focusShare > 0.78, $"Expected focus share > 0.78 under ABR, got {focusShare:F3}");
         Assert.True(focusShare <= 0.921, $"Expected focus share <= 0.92 hard ceiling, got {focusShare:F3}");
         Assert.InRange(periphBytes + focusBytes, perEyeBudget - 8, perEyeBudget);
+    }
+
+    [Fact]
+    public void ComputeEffectiveBitrateMbps_DoesNotDoubleCutWhenAbrAlreadyReduced()
+    {
+        // Cap = 500 Mbps, ABR already cut to 300 Mbps, Motion scale = 0.78 (390 Mbps).
+        // Must stay at 300 Mbps rather than double-cutting to 300 * 0.78 = 234 Mbps.
+        double effective = BringUpStreamer.ComputeEffectiveBitrateMbps(
+            abrBaseMbps: 300.0,
+            configuredCapMbps: 500.0,
+            motionScale: 0.78);
+        Assert.Equal(300.0, effective, precision: 3);
+
+        // When ABR is at full 500 Mbps cap, motion scale trims to 390 Mbps.
+        double motionTrimmed = BringUpStreamer.ComputeEffectiveBitrateMbps(
+            abrBaseMbps: 500.0,
+            configuredCapMbps: 500.0,
+            motionScale: 0.78);
+        Assert.Equal(390.0, motionTrimmed, precision: 3);
+    }
+
+    [Fact]
+    public void MotionFloorConstants_RespectSoftenedMinimums()
+    {
+        Assert.Equal(0.78, StreamerScheduling.MotionMinScale, precision: 3);
+        Assert.Equal(0.80, StreamerScheduling.MotionSectorMinScale, precision: 3);
+    }
+
+    [Fact]
+    public void ComputeFocusCeilingPct_ProtectsPeripheryWhenAbrReduced()
+    {
+        Assert.Equal(68, BringUpStreamer.ComputeFocusCeilingPct(0.80, 500.0, 500.0));
+        Assert.Equal(58, BringUpStreamer.ComputeFocusCeilingPct(0.80, 300.0, 500.0));
+        Assert.Equal(58, BringUpStreamer.ComputeFocusCeilingPct(1.00, 500.0, 500.0));
     }
 }
