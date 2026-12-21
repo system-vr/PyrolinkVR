@@ -198,6 +198,134 @@ public readonly record struct FocusResolutionStatus(
     }
 }
 
+/// <summary>Live status of whether Focus bitrate is sufficient to meet the user's target quality ceiling.</summary>
+public enum FocusQualityMeetState : byte
+{
+    Unknown = 0,
+    TargetMetReclaiming = 1,
+    TargetMet = 2,
+    BitrateLimited = 3,
+    Uncapped = 4,
+}
+
+/// <summary>
+/// Live Focus quantization quality vs. user ceiling target for non-intrusive Streamer GUI feedback.
+/// </summary>
+public readonly record struct FocusQualityStatus(
+    double EstimatedPsnrDb,
+    double TargetCeilingDb,
+    float FocusCapUtil,
+    FocusQualityMeetState State)
+{
+    public static FocusQualityStatus Evaluate(double estPsnrDb, double targetCeilingDb, float focusCapUtil)
+    {
+        var cleanTarget = FoveatedGeometry.SanitizeFocusQualityCeilingDb(targetCeilingDb);
+        var util = float.IsFinite(focusCapUtil) ? Math.Clamp(focusCapUtil, 0.0f, 1.05f) : 1.0f;
+        if (!double.IsFinite(estPsnrDb) || estPsnrDb <= 0.0)
+            return new FocusQualityStatus(0.0, cleanTarget, util, FocusQualityMeetState.Unknown);
+
+        if (FoveatedGeometry.IsUncappedFocusQuality(cleanTarget))
+            return new FocusQualityStatus(estPsnrDb, cleanTarget, util, FocusQualityMeetState.Uncapped);
+
+        // Focus is bitrate-limited when its byte cap is saturated (>= 94%) yet measured quality
+        // stays noticeably below the requested ceiling (> 0.8 dB shortfall).
+        if (estPsnrDb < cleanTarget - 0.8 && util >= 0.94f)
+            return new FocusQualityStatus(estPsnrDb, cleanTarget, util, FocusQualityMeetState.BitrateLimited);
+
+        if (util < 0.94f && estPsnrDb >= cleanTarget - 0.8)
+            return new FocusQualityStatus(estPsnrDb, cleanTarget, util, FocusQualityMeetState.TargetMetReclaiming);
+
+        return new FocusQualityStatus(estPsnrDb, cleanTarget, util, FocusQualityMeetState.TargetMet);
+    }
+
+    public static string? FormatBadgeText(FocusQualityStatus s) => s.State switch
+    {
+        FocusQualityMeetState.TargetMetReclaiming =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Live {s.EstimatedPsnrDb:0.0} dB · Target met (sharing surplus)"),
+        FocusQualityMeetState.TargetMet =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Live {s.EstimatedPsnrDb:0.0} dB · Target met"),
+        FocusQualityMeetState.BitrateLimited =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Live {s.EstimatedPsnrDb:0.0} dB · Below {s.TargetCeilingDb:0.0} dB target (bitrate limited)"),
+        FocusQualityMeetState.Uncapped =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Live {s.EstimatedPsnrDb:0.0} dB · Uncapped"),
+        _ => null,
+    };
+
+    public static string FormatTooltip(FocusQualityStatus s) => s.State switch
+    {
+        FocusQualityMeetState.TargetMetReclaiming =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Focus is meeting your {s.TargetCeilingDb:0.0} dB target using {s.FocusCapUtil * 100.0f:0}% of its cap; spare bitrate is flowing to the Periphery."),
+        FocusQualityMeetState.TargetMet =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Focus is meeting your {s.TargetCeilingDb:0.0} dB target ({s.FocusCapUtil * 100.0f:0}% of cap used)."),
+        FocusQualityMeetState.BitrateLimited =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Focus is at {s.FocusCapUtil * 100.0f:0}% of its bitrate cap ({s.EstimatedPsnrDb:0.0} dB) and cannot reach your {s.TargetCeilingDb:0.0} dB target. Raise Bitrate Cap, narrow Horiz/Vert Focus, or lower the target dB."),
+        FocusQualityMeetState.Uncapped =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Focus quality ceiling is Uncapped (currently {s.EstimatedPsnrDb:0.0} dB at {s.FocusCapUtil * 100.0f:0}% cap utilization)."),
+        _ => string.Empty,
+    };
+}
+
+/// <summary>Live quantization quality tier for the Peripheral view.</summary>
+public enum PeripheralQualityState : byte
+{
+    Unknown = 0,
+    High = 1,
+    Balanced = 2,
+    Compressed = 3,
+}
+
+/// <summary>
+/// Live Peripheral quantization quality and cap utilization for non-intrusive Streamer GUI feedback.
+/// </summary>
+public readonly record struct PeripheralQualityStatus(
+    double EstimatedPsnrDb,
+    float PeriphCapUtil,
+    PeripheralQualityState State)
+{
+    public static PeripheralQualityStatus Evaluate(double estPsnrDb, float periphCapUtil)
+    {
+        var util = float.IsFinite(periphCapUtil) ? Math.Clamp(periphCapUtil, 0.0f, 1.05f) : 1.0f;
+        if (!double.IsFinite(estPsnrDb) || estPsnrDb <= 0.0)
+            return new PeripheralQualityStatus(0.0, util, PeripheralQualityState.Unknown);
+
+        var state = estPsnrDb >= 43.0
+            ? PeripheralQualityState.High
+            : estPsnrDb >= 39.0
+                ? PeripheralQualityState.Balanced
+                : PeripheralQualityState.Compressed;
+        return new PeripheralQualityStatus(estPsnrDb, util, state);
+    }
+
+    public static string? FormatBadgeText(PeripheralQualityStatus s) => s.State switch
+    {
+        PeripheralQualityState.High =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Live {s.EstimatedPsnrDb:0.0} dB · High"),
+        PeripheralQualityState.Balanced =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Live {s.EstimatedPsnrDb:0.0} dB · Balanced"),
+        PeripheralQualityState.Compressed =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Live {s.EstimatedPsnrDb:0.0} dB · Compressed"),
+        _ => null,
+    };
+
+    public static string FormatTooltip(PeripheralQualityStatus s) => s.State switch
+    {
+        PeripheralQualityState.High =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Peripheral luma HF quality is {s.EstimatedPsnrDb:0.0} dB ({s.PeriphCapUtil * 100.0f:0}% of peripheral cap used)."),
+        PeripheralQualityState.Balanced =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Peripheral luma HF quality is {s.EstimatedPsnrDb:0.0} dB ({s.PeriphCapUtil * 100.0f:0}% of peripheral cap used)."),
+        PeripheralQualityState.Compressed =>
+            string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"Peripheral luma HF quality is {s.EstimatedPsnrDb:0.0} dB ({s.PeriphCapUtil * 100.0f:0}% of peripheral cap used). Raise Bitrate Cap, lower Peripheral Scale, or lower Focus Quality Ceiling to share more surplus."),
+        _ => string.Empty,
+    };
+}
+
 /// <summary>
 /// Foveated streaming coded-extent sizing, bit-budget splitting, and 12-byte payload framing.
 /// </summary>
@@ -524,11 +652,16 @@ public static class FoveatedGeometry
     /// Updates the asymmetric EMA of peripheral cap utilization (<c>actualBytes / capBytes</c>).
     /// Reacts quickly when peripheral bytes expand (<c>0.35</c>) and smoothly when under-cap (<c>0.12</c>).
     /// </summary>
-    public static float UpdatePeripheralCapUtilEma(float currentEma, int actualLeftBytes, int actualRightBytes, int periphCapBytes)
+    public static float UpdatePeripheralCapUtilEma(
+        float currentEma, int actualLeftBytes, int actualRightBytes, int periphCapBytes, int nominalPeriphCapBytes = 0)
     {
-        if (periphCapBytes <= 0)
+        var denom = nominalPeriphCapBytes > 0 ? nominalPeriphCapBytes : periphCapBytes;
+        if (denom <= 0)
             return currentEma;
-        var util = Math.Clamp((actualLeftBytes + actualRightBytes) / (2.0f * periphCapBytes), 0.50f, 1.05f);
+        var avgBytes = 0.5f * (actualLeftBytes + actualRightBytes);
+        var util = (periphCapBytes > 0 && avgBytes >= periphCapBytes * 0.985f)
+            ? 1.00f
+            : Math.Clamp(avgBytes / denom, 0.50f, 1.05f);
         var alpha = util > currentEma ? 0.35f : 0.12f;
         return currentEma + alpha * (util - currentEma);
     }
@@ -551,17 +684,134 @@ public static class FoveatedGeometry
         return (periphCapBytes - reclaimBytes, focusCapBytes + reclaimBytes);
     }
 
+    /// <summary>
+    /// Updates the asymmetric EMA of focus cap utilization (<c>actualBytes / capBytes</c>).
+    /// Reacts very quickly when focus bytes expand (<c>0.45</c>) to protect center detail,
+    /// and smoothly when focus finishes under cap (<c>0.10</c>, e.g. under CDF 9/7).
+    /// </summary>
+    public static float UpdateFocusCapUtilEma(
+        float currentEma, int actualLeftBytes, int actualRightBytes, int focusCapBytes, int nominalFocusCapBytes = 0)
+    {
+        var denom = nominalFocusCapBytes > 0 ? nominalFocusCapBytes : focusCapBytes;
+        if (denom <= 0)
+            return currentEma;
+        var avgBytes = 0.5f * (actualLeftBytes + actualRightBytes);
+        // If Focus hit its active (post-reclaim) cap, treat as 100% saturated so budget returns immediately.
+        // Otherwise measure against nominalFocusCapBytes to prevent proportional feedback droop/oscillation.
+        var util = (focusCapBytes > 0 && avgBytes >= focusCapBytes * 0.985f)
+            ? 1.00f
+            : Math.Clamp(avgBytes / denom, 0.50f, 1.05f);
+        var alpha = util > currentEma ? 0.45f : 0.10f;
+        return currentEma + alpha * (util - currentEma);
+    }
+
+    /// <summary>
+    /// Bidirectional VBR headroom reclaim between Periphery and Focus:
+    /// - When Focus is near cap (&gt;= 95%) and Periphery has unused headroom, shifts surplus Periphery -&gt; Focus.
+    /// - When Periphery is near cap (&gt;= 94%) and Focus finishes consistently under cap (e.g. hitting its
+    ///   quality ceiling early), shifts up to 85% of Focus's surplus (after a 4% safety cushion, capped at
+    ///   45% * 85% = 38.25% of <paramref name="focusCapBytes"/>) from Focus -&gt; Periphery.
+    /// - When both views are under cap, makes no transfer to prevent oscillation and preserve Wi-Fi headroom.
+    /// </summary>
+    public static (int PeriphCap, int FocusCap) ApplyBidirectionalHeadroomReclaim(
+        int periphCapBytes, int focusCapBytes, float periphCapUtilEma, float focusCapUtilEma)
+    {
+        if (!float.IsFinite(periphCapUtilEma) || !float.IsFinite(focusCapUtilEma))
+            return (periphCapBytes, focusCapBytes);
+
+        if (focusCapUtilEma >= 0.95f)
+            return ApplyPeripheralHeadroomReclaim(periphCapBytes, focusCapBytes, periphCapUtilEma);
+
+        if (periphCapUtilEma >= 0.94f && focusCapBytes > 4096)
+        {
+            var focusUnusedFrac = Math.Clamp(1.0f - focusCapUtilEma - 0.04f, 0.0f, 0.45f);
+            var maxReclaim = Math.Max(0, focusCapBytes - 4096);
+            var reclaimBytes = Math.Min((int)(focusCapBytes * focusUnusedFrac * 0.85f), maxReclaim) & ~3;
+            if (reclaimBytes > 1024)
+                return (periphCapBytes + reclaimBytes, focusCapBytes - reclaimBytes);
+        }
+
+        return (periphCapBytes, focusCapBytes);
+    }
+
+    public const double MinFocusQualityCeilingDb = 41.0;
+    public const double DefaultFocusQualityCeilingDb = 46.5;
+    public const double MaxCappedFocusQualityCeilingDb = 48.0;
+    public const double UncappedFocusQualityCeilingDb = 48.5;
+
+    /// <summary>
+    /// Sanitizes the user's Focus quality ceiling target into 0.5 dB steps across
+    /// [41.0, 48.0] dB, or <see cref="UncappedFocusQualityCeilingDb"/> (48.5 = Max / Uncapped).
+    /// </summary>
+    public static double SanitizeFocusQualityCeilingDb(double db)
+    {
+        if (!double.IsFinite(db) || db <= 0.0 || db >= UncappedFocusQualityCeilingDb - 1e-4)
+            return UncappedFocusQualityCeilingDb;
+        var snapped = Math.Round(db * 2.0) / 2.0;
+        return Math.Clamp(snapped, MinFocusQualityCeilingDb, MaxCappedFocusQualityCeilingDb);
+    }
+
+    public static bool IsUncappedFocusQuality(double db) =>
+        SanitizeFocusQualityCeilingDb(db) >= UncappedFocusQualityCeilingDb - 1e-4;
+
+    /// <summary>
+    /// Maps a Focus quality ceiling (dB) to its open-loop baseline <c>minRdoBucket</c> in the
+    /// active PyroWave L0/L1 RDO bucket band (<c>60 + 2*log2(dD/dWords)</c>):
+    /// 20 = Max/Uncapped, 52 = 48.0 dB, 55 = 44.5 dB Balanced, 58 = 41.0 dB Periph Boost.
+    /// </summary>
+    public static uint ComputeBaseFocusMinRdoBucket(double ceilingDb)
+    {
+        var clean = SanitizeFocusQualityCeilingDb(ceilingDb);
+        if (clean >= UncappedFocusQualityCeilingDb - 1e-4)
+            return 20u;
+        var bucket = (int)Math.Round(52.0 + (MaxCappedFocusQualityCeilingDb - clean) * (6.0 / 7.0));
+        return (uint)Math.Clamp(bucket, 50, 62);
+    }
+
+    /// <summary>
+    /// Computes one closed-loop step of the Focus <c>minRdoBucket</c> trim (clamped to [-6, +10])
+    /// from the measured Focus luma HF PSNR EMA. Nudges up when Focus exceeds its ceiling so
+    /// surplus budget flows to Periphery, and backs off immediately when scenes get busier.
+    /// </summary>
+    public static int UpdateFocusQualityBucketTrim(int currentTrim, double estPsnrEmaDb, double ceilingDb)
+    {
+        var clean = SanitizeFocusQualityCeilingDb(ceilingDb);
+        if (clean >= UncappedFocusQualityCeilingDb - 1e-4 || !double.IsFinite(estPsnrEmaDb) || estPsnrEmaDb <= 0.0)
+            return 0;
+        if (estPsnrEmaDb > clean + 0.6)
+            return Math.Clamp(currentTrim + 1, -6, 10);
+        if (estPsnrEmaDb < clean - 0.5)
+            return Math.Clamp(currentTrim - 1, -6, 10);
+        return Math.Clamp(currentTrim, -6, 10);
+    }
+
+    public const ushort CodedWidthColorFlagPresent = 0x8000;
+    public const ushort CodedWidthYCoCgFlag = 0x4000;
+    public const ushort CodedWidthMask = 0x3FFF;
+
+    public static ushort DecodeCodedWidth(ushort rawCodedWidth, out bool hasColorFlag, out bool ycocg)
+    {
+        hasColorFlag = (rawCodedWidth & CodedWidthColorFlagPresent) != 0;
+        ycocg = hasColorFlag && (rawCodedWidth & CodedWidthYCoCgFlag) != 0;
+        return (ushort)(rawCodedWidth & CodedWidthMask);
+    }
+
     public const ushort CodedHeightChroma444Flag = 0x8000;
     public const ushort CodedHeightSkipFlag = 0x4000;
-    public const ushort CodedHeightMask = 0x3FFF;
+    public const ushort CodedHeightCdf97Flag = 0x2000;
+    public const ushort CodedHeightMask = 0x1FFF;
 
     public static ushort DecodeCodedHeight(ushort rawCodedHeight, out bool chroma444) =>
-        DecodeCodedHeight(rawCodedHeight, out chroma444, out _);
+        DecodeCodedHeight(rawCodedHeight, out chroma444, out _, out _);
 
-    public static ushort DecodeCodedHeight(ushort rawCodedHeight, out bool chroma444, out bool skip)
+    public static ushort DecodeCodedHeight(ushort rawCodedHeight, out bool chroma444, out bool skip) =>
+        DecodeCodedHeight(rawCodedHeight, out chroma444, out skip, out _);
+
+    public static ushort DecodeCodedHeight(ushort rawCodedHeight, out bool chroma444, out bool skip, out bool cdf97)
     {
         chroma444 = (rawCodedHeight & CodedHeightChroma444Flag) != 0;
         skip = (rawCodedHeight & CodedHeightSkipFlag) != 0;
+        cdf97 = (rawCodedHeight & CodedHeightCdf97Flag) != 0;
         return (ushort)(rawCodedHeight & CodedHeightMask);
     }
 
@@ -574,16 +824,25 @@ public static class FoveatedGeometry
         ushort codedWidth,
         ushort codedHeight,
         bool chroma444 = false,
-        bool skip = false)
+        bool skip = false,
+        bool cdf97 = false,
+        bool? ycocg = null)
     {
+        var rawW = codedWidth == 0 ? width : codedWidth;
+        var effCodedW = ycocg.HasValue
+            ? (ushort)((rawW & CodedWidthMask)
+                | CodedWidthColorFlagPresent
+                | (ycocg.Value ? CodedWidthYCoCgFlag : 0))
+            : rawW;
         var effCodedH = (ushort)(((codedHeight == 0 ? height : codedHeight) & CodedHeightMask)
             | (chroma444 ? CodedHeightChroma444Flag : 0)
-            | (skip ? CodedHeightSkipFlag : 0));
+            | (skip ? CodedHeightSkipFlag : 0)
+            | (cdf97 ? CodedHeightCdf97Flag : 0));
         BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(0, 2), offsetX);
         BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(2, 2), offsetY);
         BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(4, 2), width);
         BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(6, 2), height);
-        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(8, 2), codedWidth == 0 ? width : codedWidth);
+        BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(8, 2), effCodedW);
         BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(10, 2), effCodedH);
     }
 
@@ -597,11 +856,13 @@ public static class FoveatedGeometry
         ushort codedWidth = 0,
         ushort codedHeight = 0,
         bool chroma444 = false,
-        bool skip = false)
+        bool skip = false,
+        bool cdf97 = false,
+        bool? ycocg = null)
     {
         if (buffer is null || buffer.Length < minBytes)
             buffer = new byte[minBytes];
-        WriteFoveatedHeader(buffer.AsSpan(0, FoveatedViewHeaderSize), offsetX, offsetY, width, height, codedWidth, codedHeight, chroma444, skip);
+        WriteFoveatedHeader(buffer.AsSpan(0, FoveatedViewHeaderSize), offsetX, offsetY, width, height, codedWidth, codedHeight, chroma444, skip, cdf97, ycocg);
     }
 
     public static void EnsureFoveatedPayloadBuffer(

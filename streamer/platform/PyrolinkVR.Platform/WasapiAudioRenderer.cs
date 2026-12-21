@@ -108,6 +108,8 @@ public sealed unsafe class WasapiAudioRenderer : IAudioRenderer
 
     public void SetGainDb(float gainDb) => _jitter.SetGainDb(gainDb);
 
+    public void Reset() => _jitter.Reset();
+
     public MicAudioStats GetStats() => _jitter.GetStats();
 
     private void RenderLoop()

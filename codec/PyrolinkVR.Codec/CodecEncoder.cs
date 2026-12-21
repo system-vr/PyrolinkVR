@@ -164,6 +164,16 @@ public sealed class CodecEncoder : IDisposable
         NativeMethods.EncoderSetYCoCg(_handle, enable);
     }
 
+    /// <summary>
+    /// Selects LogQuant + Compact1 (3-mode GPU-parallel E1/E2) on this encoder instance.
+    /// Must match the bitstream version negotiated with the client during handshake.
+    /// </summary>
+    public void SetLogQuantCompact1(bool enable)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        NativeMethods.EncoderSetLogQuantCompact1(_handle, enable);
+    }
+
     public int Height { get; }
 
     /// <summary>

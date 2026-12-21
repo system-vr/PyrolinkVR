@@ -83,6 +83,10 @@ internal static unsafe partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial void EncoderSetYCoCg(nint encoder, [MarshalAs(UnmanagedType.I1)] bool enable);
 
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_encoder_set_logquant_compact1")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void EncoderSetLogQuantCompact1(nint encoder, [MarshalAs(UnmanagedType.I1)] bool enable);
+
     [LibraryImport(LibraryName, EntryPoint = "pyrowave_encoder_encode_cpu_synchronous")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int EncoderEncodeCpuSynchronous(nint encoder, in NativeCpuBuffer buffers, in NativeRateControl rateControl);
@@ -158,6 +162,10 @@ internal static unsafe partial class NativeMethods
     [LibraryImport(LibraryName, EntryPoint = "pyrowave_decoder_set_wavelet_profile")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int DecoderSetWaveletProfile(nint decoder, int mode);
+
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_decoder_set_logquant_compact1")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void DecoderSetLogQuantCompact1(nint decoder, [MarshalAs(UnmanagedType.I1)] bool enable);
 
     [UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)]
     internal delegate void MessageCallback(nint userdata, nint message);

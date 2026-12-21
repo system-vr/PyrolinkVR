@@ -34,7 +34,10 @@ public readonly record struct ClientDeviceHint(
     bool SupportsYCoCg = false,
     int MaxImageRectWidth = 0,
     int MaxImageRectHeight = 0,
-    bool SupportsHostVersion = false);
+    bool SupportsHostVersion = false,
+    bool SupportsLogQuantCompact1 = false,
+    bool SupportsWiredEthernet = false,
+    bool SupportsHeaderYCoCg = false);
 
 /// <summary>
 /// A deliberately minimal key exchange so the streamer and viewer can find each other
@@ -103,10 +106,18 @@ public static class BringUpHandshake
     public const byte ClientCapYCoCg = 0x04;
     /// <summary>Bit 3 of <c>DEV1</c> reserved capability byte (+6): client supports optional <c>'VER1'</c> trailer on <see cref="RoleHostReply"/>.</summary>
     public const byte ClientCapHostVersion = 0x08;
+    /// <summary>Bit 4 of <c>DEV1</c> reserved capability byte (+6): client parses per-frame YCoCg color-space bits in <c>FoveatedViewHeader.coded_width</c>.</summary>
+    public const byte ClientCapHeaderYCoCg = 0x10;
+    /// <summary>Bit 5 of <c>DEV1</c> reserved capability byte (+6): client supports fast 128-way PyroWave LogQuant + Compact1 (LogQuant + Compact1).</summary>
+    public const byte ClientCapLogQuantCompact1 = 0x20;
+    /// <summary>Bit 6 of <c>DEV1</c> reserved capability byte (+6): client is connected over a wired Ethernet adapter.</summary>
+    public const byte ClientCapWiredEthernet = 0x40;
     /// <summary>Magic marker (<c>'VER1'</c> LE) for optional streamer version trailer on <see cref="RoleHostReply"/>: 4B magic + 1B len + UTF-8.</summary>
     public const int HostVersionMagic = 0x31524556;
     /// <summary>Maximum UTF-8 byte length of the streamer version string in a <c>'VER1'</c> trailer.</summary>
     public const int MaxHostVersionBytes = 32;
+    /// <summary>Bit 1 of <see cref="RoleHostReply"/> extra flags byte: host encodes video planes with LogQuant + Compact1 (LogQuant + E1/E2).</summary>
+    public const byte HostFlagLogQuantCompact1 = 0x02;
     /// <summary>Bit 7 of <see cref="RoleHostReply"/> extra flags byte: host encodes video planes in full-range YCoCg.</summary>
     public const byte HostFlagYCoCg = 0x80;
 
@@ -184,10 +195,12 @@ public static class BringUpHandshake
             bool chroma444 = false,
             bool compositorFilter = true, bool clientLumaSharpen = true,
             bool smoothJitterBuffer = true,
-            bool ycocg = false)
+            bool ycocg = false,
+            bool logQuantCompact1 = false)
         {
             byte extraFlags = (byte)(
                 (chroma444 ? 0x01 : 0) |
+                (logQuantCompact1 ? HostFlagLogQuantCompact1 : 0) |
                 (compositorFilter ? 0x04 : 0) |
                 (clientLumaSharpen ? 0x08 : 0) |
                 0x10 |
@@ -540,7 +553,10 @@ public static class BringUpHandshake
                         ReadUtf8Fixed(dev.Slice(168, 48)),
                         SupportsSkipFrames: (dev[6] & ClientCapSkipFrames) != 0,
                         SupportsYCoCg: (dev[6] & ClientCapYCoCg) != 0,
-                        SupportsHostVersion: (dev[6] & ClientCapHostVersion) != 0);
+                        SupportsHostVersion: (dev[6] & ClientCapHostVersion) != 0,
+                        SupportsLogQuantCompact1: (dev[6] & ClientCapLogQuantCompact1) != 0,
+                        SupportsWiredEthernet: (dev[6] & ClientCapWiredEthernet) != 0,
+                        SupportsHeaderYCoCg: (dev[6] & ClientCapHeaderYCoCg) != 0);
                 }
                 if (cursor + Idn1TrailerSize <= datagram.Length &&
                     datagram.Slice(cursor, 4).SequenceEqual(Idn1Magic))
@@ -639,9 +655,31 @@ public sealed class BringUpHandshakeHost : IDisposable
             return ch;
         }
 
-        public FramedTcpDatagramChannel? TakeUsbControlTcpChannel()
+        public FramedTcpDatagramChannel? TakeUsbControlTcpChannel(IPAddress? expectedPeerAddress = null)
         {
+            // Poll once more in case the control TCP channel finished connecting right after ClientHello.
+            if (_tcpControlListener is not null &&
+                _tcpControlListener.TryAccept(out var acceptedCtrl, FramedTcpDatagramChannel.ControlSendBufferBytes) &&
+                acceptedCtrl is not null)
+            {
+                if (IsPrivateOrLinkLocalLan(acceptedCtrl.RemoteEndPoint.Address))
+                {
+                    _pendingTcpControlChannel?.Dispose();
+                    _pendingTcpControlChannel = acceptedCtrl;
+                }
+                else
+                {
+                    acceptedCtrl.Dispose();
+                }
+            }
             var ch = _pendingTcpControlChannel;
+            if (ch is not null && expectedPeerAddress is not null)
+            {
+                var exp = expectedPeerAddress.IsIPv4MappedToIPv6 ? expectedPeerAddress.MapToIPv4() : expectedPeerAddress;
+                var got = ch.RemoteEndPoint.Address.IsIPv4MappedToIPv6 ? ch.RemoteEndPoint.Address.MapToIPv4() : ch.RemoteEndPoint.Address;
+                if (!exp.Equals(got))
+                    return null;
+            }
             _pendingTcpControlChannel = null;
             return ch;
         }
@@ -649,8 +687,14 @@ public sealed class BringUpHandshakeHost : IDisposable
         private static FramedTcpListener? TryCreateTcpListener(int port)
         {
             if (port <= 0) return null;
-            try { return new FramedTcpListener(port); }
-            catch { return null; }
+            // Bind Any so both ADB loopback USB 3 and private-LAN USB Ethernet adapters can use
+            // 48 KB Framed TCP super-frames; non-LAN peers are rejected immediately on accept.
+            try { return new FramedTcpListener(port, IPAddress.Any); }
+            catch
+            {
+                try { return new FramedTcpListener(port, IPAddress.Loopback); }
+                catch { return null; }
+            }
         }
 
         private BringUpHandshakeHost(UdpClient socket, int port, X25519KeyPair ownKeys, int canvasWidth, int canvasHeight,
@@ -832,6 +876,8 @@ public sealed class BringUpHandshakeHost : IDisposable
         public bool LastClientSupportsMaxPayload { get; private set; }
         /// <summary>True when the last accepted ClientHello advertised <see cref="BringUpHandshake.ClientCapHostVersion"/>.</summary>
         public bool LastClientSupportsHostVersion { get; private set; }
+        /// <summary>True when the last accepted ClientHello advertised <see cref="BringUpHandshake.ClientCapLogQuantCompact1"/>.</summary>
+        public bool LastClientSupportsLogQuantCompact1 { get; private set; }
 
     private static void ConfigureHostSocket(UdpClient socket)
     {
@@ -930,6 +976,7 @@ public sealed class BringUpHandshakeHost : IDisposable
             _speedTestHost.StopActive();
             LastClientSupportsMaxPayload = datagram.Length >= BringUpHandshake.FullMtuProbeUdpPayloadSize;
             LastClientSupportsHostVersion = device?.SupportsHostVersion == true;
+            LastClientSupportsLogQuantCompact1 = device?.SupportsLogQuantCompact1 == true;
             RememberAcceptedHello(remote, publicKey);
             return (remote, publicKey, reqW, reqH, optics, device);
         }
@@ -1012,6 +1059,7 @@ public sealed class BringUpHandshakeHost : IDisposable
             LastHelloWasUsbTcp = false;
             LastClientSupportsMaxPayload = datagram.Length >= BringUpHandshake.FullMtuProbeUdpPayloadSize;
             LastClientSupportsHostVersion = device?.SupportsHostVersion == true;
+            LastClientSupportsLogQuantCompact1 = device?.SupportsLogQuantCompact1 == true;
             RememberAcceptedHello(remote, publicKey);
             client = remote;
             clientPublicKey = publicKey;
@@ -1020,18 +1068,32 @@ public sealed class BringUpHandshakeHost : IDisposable
             return true;
         }
 
-        // Poll loopback TCP listeners for direct USB 3 (adb reverse) connections.
+        // Poll TCP listeners for Direct USB 3 (adb reverse) and private-LAN Ethernet connections.
         if (_tcpListener is not null && _tcpListener.TryAccept(out var accepted) && accepted is not null)
         {
-            _pendingTcpChannel?.Dispose();
-            _pendingTcpChannel = accepted;
+            if (IsPrivateOrLinkLocalLan(accepted.RemoteEndPoint.Address))
+            {
+                _pendingTcpChannel?.Dispose();
+                _pendingTcpChannel = accepted;
+            }
+            else
+            {
+                accepted.Dispose();
+            }
         }
         if (_tcpControlListener is not null &&
             _tcpControlListener.TryAccept(out var acceptedCtrl, FramedTcpDatagramChannel.ControlSendBufferBytes) &&
             acceptedCtrl is not null)
         {
-            _pendingTcpControlChannel?.Dispose();
-            _pendingTcpControlChannel = acceptedCtrl;
+            if (IsPrivateOrLinkLocalLan(acceptedCtrl.RemoteEndPoint.Address))
+            {
+                _pendingTcpControlChannel?.Dispose();
+                _pendingTcpControlChannel = acceptedCtrl;
+            }
+            else
+            {
+                acceptedCtrl.Dispose();
+            }
         }
 
         if (_pendingTcpChannel is not null)
@@ -1080,6 +1142,7 @@ public sealed class BringUpHandshakeHost : IDisposable
                 LastHelloWasUsbTcp = true;
                 LastClientSupportsMaxPayload = true;
                 LastClientSupportsHostVersion = device?.SupportsHostVersion == true;
+            LastClientSupportsLogQuantCompact1 = device?.SupportsLogQuantCompact1 == true;
                 RememberAcceptedHello(remote, publicKey);
                 client = remote;
                 clientPublicKey = publicKey;
@@ -1122,7 +1185,8 @@ public sealed class BringUpHandshakeHost : IDisposable
         bool compositorFilter = true, bool clientLumaSharpen = true,
         bool smoothJitterBuffer = true,
         bool ycocg = false,
-        string? streamerVersion = null)
+        string? streamerVersion = null,
+        bool logQuantCompact1 = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var baseLen = layout == BringUpHandshake.LayoutFoveated
@@ -1138,7 +1202,7 @@ public sealed class BringUpHandshakeHost : IDisposable
         var reply = new byte[replyLen];
         BringUpHandshake.Write(reply.AsSpan(0, baseLen), BringUpHandshake.RoleHostReply, _ownKeys.PublicKey,
             canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct,
-            chroma444, compositorFilter, clientLumaSharpen, smoothJitterBuffer, ycocg);
+            chroma444, compositorFilter, clientLumaSharpen, smoothJitterBuffer, ycocg, logQuantCompact1);
         if (verUtf8Len > 0)
         {
             BringUpHandshake.WriteHostVersionTrailer(reply.AsSpan(baseLen), verToSend);
@@ -1146,7 +1210,8 @@ public sealed class BringUpHandshakeHost : IDisposable
         if (LastHelloWasUsbTcp && _pendingTcpChannel is not null)
         {
             _pendingTcpChannel.EnqueueSend(reply, isVideo: false);
-            log?.Invoke($"viewer connected via USB ({remote})");
+            var via = _pendingTcpChannel.IsLoopbackPeer ? "USB" : "Ethernet TCP";
+            log?.Invoke($"viewer connected via {via} ({remote})");
             return;
         }
         try

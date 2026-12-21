@@ -110,4 +110,37 @@ public sealed class MicJitterBufferTests
         Assert.All(dst, s => Assert.InRange(s, (short)28000, short.MaxValue));
         Assert.True(jb.GetStats().PeakDbfs > -2.0f);
     }
+
+    [Fact]
+    public void PushPacket_ResyncsCleanly_WhenSequenceResetsToZeroAfterReconnect()
+    {
+        var jb = new MicJitterBuffer();
+        jb.PushPacket(401645, MakePacket(2000));
+        jb.PushPacket(401646, MakePacket(2000));
+        jb.PushPacket(401647, MakePacket(2000));
+        Assert.True(jb.TryDequeuePlayChunk(isBufferLow: false, out var pre, out var prePlc));
+        Assert.False(prePlc);
+        Assert.Equal(2000, pre![0]);
+
+        // Client reconnects and resets mic_frame_index_ to 0: must resync instead of dropping forever.
+        jb.PushPacket(0, MakePacket(7777));
+        jb.PushPacket(1, MakePacket(7778));
+        jb.PushPacket(2, MakePacket(7779));
+
+        Assert.True(jb.TryDequeuePlayChunk(isBufferLow: false, out var c0, out var plc0));
+        Assert.False(plc0);
+        Assert.Equal(7777, c0![0]);
+        Assert.True(jb.TryDequeuePlayChunk(isBufferLow: false, out var c1, out var plc1));
+        Assert.False(plc1);
+        Assert.Equal(7778, c1![0]);
+
+        // Explicit Reset() clears buffered sequence state for immediate reuse.
+        jb.Reset();
+        jb.PushPacket(0, MakePacket(4321));
+        jb.PushPacket(1, MakePacket(4322));
+        jb.PushPacket(2, MakePacket(4323));
+        Assert.True(jb.TryDequeuePlayChunk(isBufferLow: false, out var r0, out var rPlc));
+        Assert.False(rPlc);
+        Assert.Equal(4321, r0![0]);
+    }
 }

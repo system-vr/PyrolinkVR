@@ -51,7 +51,8 @@ public sealed record HostSessionStatus(
     int FoveatedFocusHeight = 0,
     string? ResolvedProfileKey = null,
     FocusResolutionStatus FocusStatus = default,
-    bool IsUsbTransport = false);
+    bool IsUsbTransport = false,
+    bool IsEthernetTransport = false);
 
 public sealed record HostTelemetrySnapshot(
     double Fps,
@@ -89,7 +90,9 @@ public sealed record HostTelemetrySnapshot(
     byte HeadsetBatteryPercent = 255,
     bool HeadsetBatteryCharging = false,
     FocusResolutionStatus FocusStatus = default,
-    bool IsUsbTransport = false);
+    bool IsUsbTransport = false,
+    FocusQualityStatus FocusQuality = default,
+    PeripheralQualityStatus PeripheralQuality = default);
 
 /// <summary>
 /// Headless host streaming orchestrator shared by both the CLI and the Avalonia GUI.
@@ -1000,6 +1003,9 @@ public sealed class HostSessionService : IDisposable
                     var ycocgAllowed = !string.Equals(
                         Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
                     var useYCoCg = ycocgAllowed && clientDevice?.SupportsYCoCg == true;
+                    var logQuantCompact1Allowed = !string.Equals(
+                        Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal);
+                    var useLogQuantCompact1 = logQuantCompact1Allowed && clientDevice?.SupportsLogQuantCompact1 == true;
                     handshake.SendHostReply(client, codedWidth, codedHeight, layout,
                         (byte)Math.Round(split.FocusSectionX * 100),
                         (byte)Math.Round(split.FocusSectionY * 100),
@@ -1010,7 +1016,8 @@ public sealed class HostSessionService : IDisposable
                         options.CompositorFilter,
                         options.ClientLumaSharpen,
                         options.SmoothJitterBuffer,
-                        ycocg: useYCoCg);
+                        ycocg: useYCoCg,
+                        logQuantCompact1: useLogQuantCompact1);
 
                     var handedDesktop = preOpenedDesktop;
                     preOpenedDesktop = null;
@@ -1018,22 +1025,40 @@ public sealed class HostSessionService : IDisposable
                         ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
                         : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
                     var usbTcp = handshake.TakeUsbTcpChannel();
-                    var usbCtrlTcp = usbTcp is not null ? handshake.TakeUsbControlTcpChannel() : null;
+                    var usbCtrlTcp = usbTcp is not null ? handshake.TakeUsbControlTcpChannel(usbTcp.RemoteEndPoint.Address) : null;
                     ownedUsbCtrlChannel = usbCtrlTcp;
                     var clientSupportsSkipFrames = clientDevice?.SupportsSkipFrames == true;
-                    EmitLog(usbTcp is not null
-                        ? $"  transport   Direct USB 3 (framed TCP 48 KB, FEC off, ctrl {(usbCtrlTcp is not null ? "40222" : "shared")}, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")})"
-                        : $"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}");
+                    var clientWiredEthernet = clientDevice?.SupportsWiredEthernet == true;
+                    var clientSupportsHeaderYCoCg = clientDevice?.SupportsHeaderYCoCg == true;
+                    if (usbTcp is not null)
+                    {
+                        var tcpLabel = usbTcp.IsLoopbackPeer ? "Direct USB 3" : "Ethernet";
+                        EmitLog($"  transport   {tcpLabel} (framed TCP 48 KB, FEC off, ctrl {(usbCtrlTcp is not null ? "40222" : "shared")}, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
+                    }
+                    else if (clientWiredEthernet)
+                    {
+                        EmitLog($"  transport   Ethernet (Wired UDP {videoPayloadSize} B, FEC off, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
+                    }
+                    else
+                    {
+                        EmitLog($"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")}");
+                    }
                     streamer = BringUpStreamer.Create(
                         options, client, clientKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
                         out var note, handedDesktop, videoPayloadSize, clientSupportsSkipFrames, usbTcp, useYCoCg,
-                        clientDevice?.MaxImageRectWidth ?? 0, clientDevice?.MaxImageRectHeight ?? 0);
+                        clientDevice?.MaxImageRectWidth ?? 0, clientDevice?.MaxImageRectHeight ?? 0, useLogQuantCompact1,
+                        isWiredEthernet: clientWiredEthernet,
+                        clientSupportsHeaderYCoCg: clientSupportsHeaderYCoCg);
                     if (usbCtrlTcp is not null)
+                    {
                         streamer.AttachControlTcpChannel(usbCtrlTcp);
+                        ownedUsbCtrlChannel = null;
+                    }
                     if (note is not null) EmitLog($"  note        {note}");
                 }
                 catch
                 {
+                    try { ownedUsbCtrlChannel?.Dispose(); } catch { }
                     preOpenedDesktop?.Capture.Dispose();
                     throw;
                 }
@@ -1064,7 +1089,8 @@ public sealed class HostSessionService : IDisposable
                     streamer.FoveatedFocusHeight,
                     ResolvedProfileKey: config.ResolvedProfileKey,
                     FocusStatus: streamer.LatestFocusStatus,
-                    IsUsbTransport: streamer.IsUsbTcp));
+                    IsUsbTransport: streamer.IsUsbTcp,
+                    IsEthernetTransport: streamer.IsEthernetTransport));
 
                 EmitLog($"  streaming {streamer.CodedWidth}x{streamer.CodedHeight} at {rateHz} Hz, cap {options.BitrateMbps} Mbps" +
                     (options.FramesPerSecond > 0 ? "" : " (rate follows the headset once a pose arrives)"));
@@ -1344,33 +1370,53 @@ public sealed class HostSessionService : IDisposable
                 var ppPct = (byte)Math.Round(curSplit.PeripheralScale * 100);
                 var fmPct = (byte)Math.Round(curSplit.EffectiveFocusMultiplier * 100);
                 if (nextDev.HasValue) knownDevice = nextDev;
+                var liveFocusChroma444 = streamer.ActiveFocusChroma444;
                 if (activeClientKey is not null && nextKey.AsSpan().SequenceEqual(activeClientKey))
                 {
                     handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
-                        fxPct, fyPct, ppPct, fmPct, options.Chroma444,
-                        log: null, options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer);
+                        fxPct, fyPct, ppPct, fmPct, liveFocusChroma444,
+                        log: null, options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer,
+                        ycocg: streamer.UsesYCoCg, logQuantCompact1: streamer.UsesLogQuantCompact1);
                 }
                 else
                 {
                     var ycocgAllowed = !string.Equals(
                         Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
                     var resumedYCoCg = ycocgAllowed && nextDev?.SupportsYCoCg == true;
+                    var logQuantCompact1Allowed = !string.Equals(
+                        Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal);
+                    var resumedLogQuantCompact1 = logQuantCompact1Allowed && nextDev?.SupportsLogQuantCompact1 == true;
+                    var resumedHeaderYCoCg = nextDev?.SupportsHeaderYCoCg == true;
                     handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
-                        fxPct, fyPct, ppPct, fmPct, options.Chroma444,
+                        fxPct, fyPct, ppPct, fmPct, liveFocusChroma444,
                         message => EmitLog($"  {message}"),
                         options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer,
-                        ycocg: resumedYCoCg);
-                    var resumedPayloadSize = handshake.LastClientSupportsMaxPayload
-                        ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
-                        : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize;
+                        ycocg: resumedYCoCg, logQuantCompact1: resumedLogQuantCompact1);
+                    var resumedTcp = handshake.TakeUsbTcpChannel();
+                    var resumedCtrlTcp = resumedTcp is not null ? handshake.TakeUsbControlTcpChannel(resumedTcp.RemoteEndPoint.Address) : null;
+                    var resumedWiredEthernet = nextDev?.SupportsWiredEthernet == true;
+                    var resumedPayloadSize = resumedTcp is not null
+                        ? PyrolinkVR.Transport.DatagramHeader.MaxFramedTcpPayloadSize
+                        : (handshake.LastClientSupportsMaxPayload
+                            ? PyrolinkVR.Transport.DatagramHeader.MaxFecPayloadSize
+                            : PyrolinkVR.Transport.DatagramHeader.SafePayloadSize);
                     var resumedSkipFrames = nextDev?.SupportsSkipFrames == true;
                     streamer.ResumeClient(nextClient, nextKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
                         resumedPayloadSize, resumedSkipFrames, resumedYCoCg,
-                        nextDev?.MaxImageRectWidth ?? 0, nextDev?.MaxImageRectHeight ?? 0);
+                        nextDev?.MaxImageRectWidth ?? 0, nextDev?.MaxImageRectHeight ?? 0, resumedLogQuantCompact1,
+                        isWiredEthernet: resumedWiredEthernet, newTcpChannel: resumedTcp, newControlTcpChannel: resumedCtrlTcp,
+                        clientSupportsHeaderYCoCg: resumedHeaderYCoCg);
                     activeClientKey = nextKey;
                     lastPeerSwitchTick = Stopwatch.GetTimestamp();
                     loggedNoPoseHint = false;
-                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B, skip-frame {(resumedSkipFrames ? "on" : "off")}, color {(resumedYCoCg ? "YCoCg" : "BT.709")})");
+                    PublishStatus(CurrentStatus with
+                    {
+                        Summary = $"Streaming to {streamer.ClientEndPoint}",
+                        ClientEndPoint = streamer.ClientEndPoint,
+                        IsUsbTransport = streamer.IsUsbTcp,
+                        IsEthernetTransport = streamer.IsEthernetTransport,
+                    });
+                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B, skip-frame {(resumedSkipFrames ? "on" : "off")}, color {(resumedYCoCg ? "YCoCg" : "BT.709")}, bitstream {(resumedLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
                 }
             }
 
@@ -1641,7 +1687,9 @@ public sealed class HostSessionService : IDisposable
                     batSnap?.HeadsetPercent ?? (byte)255,
                     batSnap?.HeadsetCharging ?? false,
                     streamer.LatestFocusStatus,
-                    streamer.IsUsbTcp));
+                    streamer.IsUsbTcp,
+                    streamer.LatestFocusQualityStatus,
+                    streamer.LatestPeripheralQualityStatus));
 
                 var framePeriodMs = fps > 10.0 ? 1000.0 / fps : 11.1;
                 _health.OnTelemetryTick(new LiveHealthSample(
@@ -1659,7 +1707,8 @@ public sealed class HostSessionService : IDisposable
                     PosesPerSec: fwdCount / sinceReport,
                     TotalFrames: frames,
                     HalfRateActive: streamer.IsHalfRateLocked,
-                    IsUsbTransport: streamer.IsUsbTcp));
+                    IsUsbTransport: streamer.IsUsbTcp,
+                    IsEthernetTransport: streamer.IsEthernetTransport));
 
                 foreach (var f in _health.Current.Findings)
                 {

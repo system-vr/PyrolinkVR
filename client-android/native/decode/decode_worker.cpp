@@ -410,7 +410,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             }
             const double f_prep_start = SteadyNowMs();
             VkCommandBuffer cmd = VK_NULL_HANDLE;
-            if (!presenter_->BeginDecodeRecording(target_slot, cmd, wait_draw_seq, /*timed=*/false)) {
+            if (!presenter_->BeginDecodeRecording(target_slot, cmd, wait_draw_seq, /*timed=*/true, frame_index, /*is_final_submit=*/false)) {
                 continue;
             }
             const double f_prep_ms = SteadyNowMs() - f_prep_start;
@@ -445,7 +445,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             if (pre_focus_slot < 0) continue;
             const double p0_prep_start = SteadyNowMs();
             VkCommandBuffer cmd = VK_NULL_HANDLE;
-            if (!presenter_->BeginDecodeRecording(pre_focus_slot, cmd, /*wait_draw_seq=*/0, /*timed=*/false)) {
+            if (!presenter_->BeginDecodeRecording(pre_focus_slot, cmd, /*wait_draw_seq=*/0, /*timed=*/true, frame_index, /*is_final_submit=*/false)) {
                 continue;
             }
             const double p0_prep_ms = SteadyNowMs() - p0_prep_start;
@@ -565,10 +565,12 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
 
         uint16_t pw = 0, ph = 0, fw = 0, fh = 0;
         bool focus_444 = false;
-        if (ops_.needs_foveated_resize && ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444)) {
+        bool focus_cdf97 = false;
+        bool ycocg = false;
+        if (ops_.needs_foveated_resize && ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg)) {
             if (!RequestResizeAndWait()) { clear_in_flight(); break; }
             resize_guard.Arm(mu_, cv_, resize_requested_, resize_acked_);
-            const bool ok = ops_.resize_foveated_views && ops_.resize_foveated_views(pw, ph, fw, fh, focus_444);
+            const bool ok = ops_.resize_foveated_views && ops_.resize_foveated_views(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg);
             if (ok) {
                 std::lock_guard<std::mutex> lk(mu_);
                 next_wait_draw_seq_ = 0;
@@ -601,7 +603,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
         const bool skip_gpu_decode = (meta.focus_only && overlapped_periph_only);
         if (!skip_gpu_decode) {
             VkCommandBuffer cmd = VK_NULL_HANDLE;
-            if (!presenter_->BeginDecodeRecording(target_slot, cmd, wait_draw_seq)) {
+            if (!presenter_->BeginDecodeRecording(target_slot, cmd, wait_draw_seq, /*timed=*/true, frame_index, /*is_final_submit=*/true)) {
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     if (stop_) { decode_in_flight_ = false; consume_cv_.notify_all(); break; }

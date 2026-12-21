@@ -89,22 +89,26 @@ public sealed class MicJitterBuffer
 
         lock (_lock)
         {
-            if (_havePlaySeq && unchecked((int)(seq - _nextPlaySeq)) < 0)
+            if (_havePlaySeq)
             {
-                return; // Already played past this sequence number.
+                long delta = unchecked((int)(seq - _nextPlaySeq));
+                // If sequence jumped wildly in either direction (e.g. client reconnected and reset seq to 0),
+                // resync cleanly instead of discarding all post-reconnect packets as "already played".
+                if (Math.Abs(delta) > 200)
+                {
+                    _packets.Clear();
+                    _nextPlaySeq = seq;
+                    _prefilled = false;
+                    _consecutivePlc = 0;
+                }
+                else if (delta < 0)
+                {
+                    return; // Already played past this sequence number.
+                }
             }
             if (_packets.ContainsKey(seq))
             {
                 return; // Duplicate (e.g. redundant copy when primary arrived).
-            }
-
-            // If sequence jumped wildly (e.g. client reconnected/restarted), resync cleanly.
-            if (_havePlaySeq && unchecked((int)(seq - _nextPlaySeq)) > 200)
-            {
-                _packets.Clear();
-                _nextPlaySeq = seq;
-                _prefilled = false;
-                _consecutivePlc = 0;
             }
 
             _packets[seq] = samples;
@@ -230,6 +234,20 @@ public sealed class MicJitterBuffer
         float prev = _peakLinear;
         float next = chunkPeak > prev ? chunkPeak : prev * 0.88f + chunkPeak * 0.12f;
         _peakLinear = next;
+    }
+
+    /// <summary>Resets sequence tracking and clears queued packets for a fresh client connection.</summary>
+    public void Reset()
+    {
+        lock (_lock)
+        {
+            _packets.Clear();
+            Array.Clear(_lastGood);
+            _havePlaySeq = false;
+            _prefilled = false;
+            _nextPlaySeq = 0;
+            _consecutivePlc = 0;
+        }
     }
 
     public MicAudioStats GetStats()

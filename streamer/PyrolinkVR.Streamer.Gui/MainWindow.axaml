@@ -159,29 +159,44 @@
     </Border>
 
     <!-- Slim Telemetry Strip -->
-    <Grid Grid.Row="3" ColumnDefinitions="*,*,*,*" Margin="0,0,0,8">
-      <Border Grid.Column="0" Classes="Card" Margin="0,0,8,0" Padding="10,6" BorderBrush="#0E7490">
+    <Grid Grid.Row="3" ColumnDefinitions="*,*,*,*,1.25*" Margin="0,0,0,8">
+      <Border Grid.Column="0" Classes="Card" Margin="0,0,6,0" Padding="9,6" BorderBrush="#0E7490">
         <Grid ColumnDefinitions="*,Auto">
           <TextBlock Classes="StatLabel" Text="FRAME RATE" VerticalAlignment="Center" />
-          <TextBlock x:Name="StatFps" Grid.Column="1" FontSize="15" FontWeight="Bold" Foreground="#22D3EE" Text="-- fps" VerticalAlignment="Center" />
+          <TextBlock x:Name="StatFps" Grid.Column="1" FontSize="14" FontWeight="Bold" Foreground="#22D3EE" Text="-- fps" VerticalAlignment="Center" />
         </Grid>
       </Border>
-      <Border Grid.Column="1" Classes="Card" Margin="0,0,8,0" Padding="10,6" BorderBrush="#6B21A8">
+      <Border x:Name="StatBitrateCard" Grid.Column="1" Classes="Card" Margin="0,0,6,0" Padding="9,6" BorderBrush="#6B21A8">
         <Grid ColumnDefinitions="*,Auto">
           <TextBlock Classes="StatLabel" Text="BITRATE" VerticalAlignment="Center" />
-          <TextBlock x:Name="StatMbps" Grid.Column="1" FontSize="15" FontWeight="Bold" Foreground="#E879F9" Text="-- Mbps" VerticalAlignment="Center" />
+          <TextBlock x:Name="StatMbps" Grid.Column="1" FontSize="14" FontWeight="Bold" Foreground="#E879F9" Text="-- Mbps" VerticalAlignment="Center" />
         </Grid>
       </Border>
-      <Border Grid.Column="2" Classes="Card" Margin="0,0,8,0" Padding="10,6" BorderBrush="#0E7490">
+      <Border x:Name="StatEncodeCard" Grid.Column="2" Classes="Card" Margin="0,0,6,0" Padding="9,6" BorderBrush="#0E7490">
         <Grid ColumnDefinitions="*,Auto">
           <TextBlock Classes="StatLabel" Text="ENCODE" VerticalAlignment="Center" />
-          <TextBlock x:Name="StatEnc" Grid.Column="1" FontSize="15" FontWeight="Bold" Foreground="#F0F6FA" Text="-- ms" VerticalAlignment="Center" />
+          <TextBlock x:Name="StatEnc" Grid.Column="1" FontSize="14" FontWeight="Bold" Foreground="#F0F6FA" Text="-- ms" VerticalAlignment="Center" />
         </Grid>
       </Border>
-      <Border Grid.Column="3" Classes="Card" Padding="10,6" BorderBrush="#6B21A8">
+      <Border x:Name="StatDriverCard" Grid.Column="3" Classes="Card" Margin="0,0,6,0" Padding="9,6" BorderBrush="#6B21A8">
         <Grid ColumnDefinitions="*,Auto">
           <TextBlock Classes="StatLabel" Text="DRIVER / CAP" VerticalAlignment="Center" />
-          <TextBlock x:Name="StatDriver" Grid.Column="1" FontSize="15" FontWeight="Bold" Foreground="#F0F6FA" Text="-- ms" VerticalAlignment="Center" />
+          <TextBlock x:Name="StatDriver" Grid.Column="1" FontSize="14" FontWeight="Bold" Foreground="#F0F6FA" Text="-- ms" VerticalAlignment="Center" />
+        </Grid>
+      </Border>
+      <Border x:Name="StatQualityCard" Grid.Column="4" Classes="Card" Padding="9,6" BorderBrush="#0E7490"
+              ToolTip.Tip="Live Focus (F) and Peripheral (P) quantization quality in dB (PSNR estimate).">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock Classes="StatLabel" Text="QUALITY" VerticalAlignment="Center" />
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+            <TextBlock x:Name="StatQualityEmpty" FontSize="14" FontWeight="Bold" Foreground="#7EA2C0" Text="-- dB" VerticalAlignment="Center" />
+            <StackPanel x:Name="StatQualityValues" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" IsVisible="False">
+              <TextBlock x:Name="StatFocusDb" FontSize="14" FontWeight="Bold" Foreground="#34D399" Text="F --" VerticalAlignment="Center" />
+              <TextBlock FontSize="13" Foreground="#475569" Text="·" VerticalAlignment="Center" />
+              <TextBlock x:Name="StatPeriphDb" FontSize="14" FontWeight="Bold" Foreground="#2DD4BF" Text="P --" VerticalAlignment="Center" />
+              <TextBlock FontSize="11" FontWeight="SemiBold" Foreground="#7EA2C0" Text="dB" VerticalAlignment="Bottom" Margin="0,0,0,1" />
+            </StackPanel>
+          </StackPanel>
         </Grid>
       </Border>
     </Grid>
@@ -192,26 +207,33 @@
       <StackPanel Orientation="Horizontal" Spacing="4">
         <Button x:Name="SettingsTabButton" Classes="NavTab" Content="Visuals" Tag="settings" Click="OnTabClick"
                 Background="#0B354C" BorderBrush="#00E5FF" Foreground="#ECFEFF" />
-        <Button x:Name="AudioSystemTabButton" Classes="NavTab" Content="Audio &amp; System" Tag="audio" Click="OnTabClick" />
-        <Button x:Name="GamesTabButton" Classes="NavTab" Content="Steam Games" Tag="games" Click="OnTabClick" />
-        <Button x:Name="LogsTabButton" Classes="NavTab" Content="Streamer Logs" Tag="logs" Click="OnTabClick" />
+        <Button x:Name="AudioSystemTabButton" Classes="NavTab" Content="Audio &amp; Input" Tag="audio" Click="OnTabClick" />
+        <Button x:Name="AdvancedTabButton" Classes="NavTab" Tag="advanced" Click="OnTabClick">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <TextBlock Text="Advanced" VerticalAlignment="Center" />
+            <Ellipse x:Name="AdvancedModifiedDot" Width="6" Height="6" Fill="#F59E0B"
+                     IsVisible="False" VerticalAlignment="Center"
+                     ToolTip.Tip="One or more Advanced settings differ from defaults" />
+          </StackPanel>
+        </Button>
+        <Button x:Name="LogsTabButton" Classes="NavTab" Content="Logs" Tag="logs" Click="OnTabClick" />
       </StackPanel>
     </Border>
 
     <!-- Tab Panels -->
     <Grid Grid.Row="5">
 
-      <!-- Panel 1: Visuals (Bitrate, Sharpness & Foveated Streaming) -->
+      <!-- Panel 1: Visuals (Stream Quality & Foveated Streaming) -->
       <ScrollViewer x:Name="SettingsTabPanel"
                     IsVisible="True"
                     VerticalScrollBarVisibility="Auto"
                     HorizontalScrollBarVisibility="Disabled">
         <Grid ColumnDefinitions="*,14,*" VerticalAlignment="Top" Margin="0,2,0,4">
 
-          <!-- Left Column: Bitrate & Sharpness -->
+          <!-- Left Column: Stream Quality -->
           <Border Grid.Column="0" Classes="Card" Padding="12,10" VerticalAlignment="Top">
-            <StackPanel Spacing="5">
-              <TextBlock Classes="SectionTitle" Text="// BITRATE &amp; SHARPNESS" Margin="0,0,0,2" />
+            <StackPanel Spacing="6">
+              <TextBlock Classes="SectionTitle" Text="// STREAM QUALITY" Margin="0,0,0,2" />
 
               <Grid x:Name="VrModeRow" Classes="SettingRow" ColumnDefinitions="*,Auto" IsVisible="False" IsEnabled="False">
                 <TextBlock Text="VR Mode (SteamVR)" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
@@ -236,159 +258,103 @@
                         ValueChanged="OnSliderChanged" />
               </StackPanel>
 
-              <Grid x:Name="Chroma444Row" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                <TextBlock Text="Pyrowave 4:4:4 Focus Color" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ToggleSwitch x:Name="Chroma444Toggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
-                              IsCheckedChanged="OnChroma444Changed" />
-              </Grid>
-
-              <Grid x:Name="CompositorFilterRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                <TextBlock Text="Compositor Supersample + Sharpen" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ToggleSwitch x:Name="CompositorFilterToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
-                              IsCheckedChanged="OnSharpnessOptionChanged" />
-              </Grid>
-
               <Grid x:Name="ClientLumaSharpenRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
                 <TextBlock Text="Client Luma Sharpening" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
                 <ToggleSwitch x:Name="ClientLumaSharpenToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
                               IsCheckedChanged="OnSharpnessOptionChanged" />
               </Grid>
 
-              <Grid x:Name="SmoothJitterBufferRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
-                    ToolTip.Tip="On (Smooth): 1-frame adaptive Wi-Fi jitter buffer for ~0% reprojection. Off (Low Latency): drops ~11-12 ms latency at the cost of occasional Wi-Fi repeat stutters.">
-                <TextBlock Text="Smoothness (Jitter Buffer)" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ToggleSwitch x:Name="SmoothJitterBufferToggle" Grid.Column="1" IsChecked="True" OnContent="Smooth" OffContent="Low Lat"
-                              IsCheckedChanged="OnSmoothJitterBufferChanged" />
-              </Grid>
-
-              <Grid ColumnDefinitions="*,12,*">
-                <StackPanel x:Name="MotionReprojectionModeRow" Grid.Column="0" Spacing="4"
-                            ToolTip.Tip="Locks stream cadence to half the display refresh rate (e.g. 45 FPS @ 90 Hz) with 1.4x bits/frame when a GPU-bound game hovers below full refresh rate.">
-                  <TextBlock Classes="FieldLabel" Text="Motion Reprojection" />
-                  <ComboBox x:Name="MotionReprojectionModeCombo" Classes="StretchCombo" SelectedIndex="1"
-                            SelectionChanged="OnMotionReprojectionModeChanged">
-                    <ComboBoxItem Content="Off" Tag="Off" />
-                    <ComboBoxItem Content="Auto" Tag="Auto" />
-                    <ComboBoxItem Content="Always On" Tag="On" />
-                  </ComboBox>
-                </StackPanel>
-
-                <StackPanel x:Name="ReprojectionBackendRow" Grid.Column="2" Spacing="4"
-                            ToolTip.Tip="Headset-side motion reprojection backend when half-rate lock is active.">
-                  <TextBlock Classes="FieldLabel" Text="Reprojection Backend" />
-                  <ComboBox x:Name="ReprojectionBackendCombo" Classes="StretchCombo" SelectedIndex="0"
-                            SelectionChanged="OnReprojectionBackendChanged">
-                    <ComboBoxItem Content="Auto (Recommended)" Tag="Auto" />
-                    <ComboBoxItem Content="OpenXR SpaceWarp" Tag="OpenXrSpaceWarp" />
-                    <ComboBoxItem Content="Optical Flow" Tag="OpticalFlow" />
-                    <ComboBoxItem Content="Half-Rate Lock" Tag="HalfRateLock" />
-                  </ComboBox>
-                </StackPanel>
-              </Grid>
+              <StackPanel x:Name="MotionReprojectionModeRow" Spacing="4"
+                          ToolTip.Tip="Locks stream cadence to half the display refresh rate (e.g. 45 FPS @ 90 Hz) with 1.4x bits/frame when a GPU-bound game hovers below full refresh rate.">
+                <TextBlock Classes="FieldLabel" Text="Motion Reprojection" />
+                <ComboBox x:Name="MotionReprojectionModeCombo" Classes="StretchCombo" SelectedIndex="1"
+                          SelectionChanged="OnMotionReprojectionModeChanged">
+                  <ComboBoxItem Content="Off" Tag="Off" />
+                  <ComboBoxItem Content="Auto" Tag="Auto" />
+                  <ComboBoxItem Content="Always On" Tag="On" />
+                </ComboBox>
+              </StackPanel>
 
               <Grid x:Name="HudOverlayRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
                 <TextBlock Text="VR Performance Overlay" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
                 <ToggleSwitch x:Name="HudOverlayToggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"
                               IsCheckedChanged="OnHudOverlayChanged" />
               </Grid>
+            </StackPanel>
+          </Border>
 
-              <Grid x:Name="SteamVrDashboardTrayRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
-                    ToolTip.Tip="Adds a PyrolinkVR quick-settings icon to the bottom SteamVR dashboard tray while SteamVR is running.">
-                <TextBlock Text="SteamVR Dashboard Icon" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ToggleSwitch x:Name="SteamVrDashboardTrayToggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"
-                              IsCheckedChanged="OnSteamVrDashboardTrayChanged" />
+          <!-- Right Column: Foveated Streaming -->
+          <Border Grid.Column="2" Classes="Card" Padding="12,10" VerticalAlignment="Top">
+            <StackPanel Spacing="6">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Classes="SectionTitle" Text="// FOVEATED STREAMING" VerticalAlignment="Center" />
+                <Border x:Name="FoveatedResBadge" Grid.Column="1"
+                        Background="#071324" BorderBrush="#194262" BorderThickness="1"
+                        CornerRadius="5" Padding="8,2">
+                  <TextBlock x:Name="FoveatedResBadgeText"
+                             Text="Periph --  ·  Focus --"
+                             FontSize="11" FontWeight="SemiBold" Foreground="#7EA2C0"
+                             FontFamily="Consolas, Monospace" />
+                </Border>
+              </Grid>
+
+              <Grid x:Name="FoveatedStreamingRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                <TextBlock Text="Foveated Streaming" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                <ToggleSwitch x:Name="FoveatedStreamingToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off" />
+              </Grid>
+
+              <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto">
+                <StackPanel x:Name="PeriphRow" Grid.Row="0" Grid.Column="0" Classes="SettingRow" Margin="0,0,10,4">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="Peripheral Scale" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock x:Name="PeriphLabel" Grid.Column="1" Text="0.30" FontSize="12" FontWeight="SemiBold" Foreground="#E879F9" />
+                  </Grid>
+                  <Slider x:Name="PeriphSlider" Minimum="0.10" Maximum="1.00" Value="0.30" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                          ValueChanged="OnSliderChanged" />
+                  <Border x:Name="PeriphQualityStatusBadge" IsVisible="False" Background="#071B26" BorderBrush="#0E7490" BorderThickness="1"
+                          CornerRadius="4" Padding="6,2" Margin="0,2,0,0" HorizontalAlignment="Left">
+                    <TextBlock x:Name="PeriphQualityStatusBadgeText" Text="" FontSize="10" FontWeight="SemiBold" Foreground="#38BDF8" />
+                  </Border>
+                </StackPanel>
+
+                <StackPanel x:Name="FocusMultRow" Grid.Row="0" Grid.Column="1" Classes="SettingRow" Margin="0,0,0,4">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="Focus Multiplier" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock x:Name="FocusMultLabel" Grid.Column="1" Text="1.00" FontSize="12" FontWeight="SemiBold" Foreground="#E879F9" />
+                  </Grid>
+                  <Slider x:Name="FocusMultSlider" Minimum="0.25" Maximum="2.00" Value="1.00" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                          ValueChanged="OnSliderChanged" />
+                  <Border x:Name="FocusCapBadge" IsVisible="False" Background="#2B2111" BorderBrush="#B45309" BorderThickness="1"
+                          CornerRadius="4" Padding="6,2" Margin="0,2,0,0" HorizontalAlignment="Left">
+                    <TextBlock x:Name="FocusCapBadgeText" Text="" FontSize="10" FontWeight="SemiBold" Foreground="#FBBF24" />
+                  </Border>
+                </StackPanel>
+
+                <StackPanel x:Name="FocusXRow" Grid.Row="1" Grid.Column="0" Classes="SettingRow" Margin="0,0,10,0">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="Horiz Focus" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock x:Name="FocusXLabel" Grid.Column="1" Text="0.35" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                  </Grid>
+                  <Slider x:Name="FocusXSlider" Minimum="0.10" Maximum="0.90" Value="0.35" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                          ValueChanged="OnSliderChanged" />
+                </StackPanel>
+
+                <StackPanel x:Name="FocusYRow" Grid.Row="1" Grid.Column="1" Classes="SettingRow">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="Vert Focus" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock x:Name="FocusYLabel" Grid.Column="1" Text="0.35" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                  </Grid>
+                  <Slider x:Name="FocusYSlider" Minimum="0.10" Maximum="0.90" Value="0.35" TickFrequency="0.05" IsSnapToTickEnabled="True"
+                          ValueChanged="OnSliderChanged" />
+                </StackPanel>
               </Grid>
             </StackPanel>
           </Border>
 
-          <!-- Right Column: Foveated Streaming & Adaptation -->
-          <StackPanel Grid.Column="2" Spacing="8" VerticalAlignment="Top">
-            <Border Classes="Card" Padding="12,10">
-              <StackPanel Spacing="6">
-                <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Classes="SectionTitle" Text="// FOVEATED STREAMING" VerticalAlignment="Center" />
-                  <Border x:Name="FoveatedResBadge" Grid.Column="1"
-                          Background="#071324" BorderBrush="#194262" BorderThickness="1"
-                          CornerRadius="5" Padding="8,2">
-                    <TextBlock x:Name="FoveatedResBadgeText"
-                               Text="Periph --  ·  Focus --"
-                               FontSize="11" FontWeight="SemiBold" Foreground="#7EA2C0"
-                               FontFamily="Consolas, Monospace" />
-                  </Border>
-                </Grid>
-
-                <Grid x:Name="FoveatedStreamingRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                  <TextBlock Text="Foveated Streaming" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                  <ToggleSwitch x:Name="FoveatedStreamingToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off" />
-                </Grid>
-
-                <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto">
-                  <StackPanel x:Name="PeriphRow" Grid.Row="0" Grid.Column="0" Classes="SettingRow" Margin="0,0,10,4">
-                    <Grid ColumnDefinitions="*,Auto">
-                      <TextBlock Text="Peripheral Scale" FontSize="12" Foreground="#DCE2EC" />
-                      <TextBlock x:Name="PeriphLabel" Grid.Column="1" Text="0.30" FontSize="12" FontWeight="SemiBold" Foreground="#E879F9" />
-                    </Grid>
-                    <Slider x:Name="PeriphSlider" Minimum="0.10" Maximum="1.00" Value="0.30" TickFrequency="0.05" IsSnapToTickEnabled="True"
-                            ValueChanged="OnSliderChanged" />
-                  </StackPanel>
-
-                  <StackPanel x:Name="FocusMultRow" Grid.Row="0" Grid.Column="1" Classes="SettingRow" Margin="0,0,0,4">
-                    <Grid ColumnDefinitions="*,Auto">
-                      <TextBlock Text="Focus Multiplier" FontSize="12" Foreground="#DCE2EC" />
-                      <TextBlock x:Name="FocusMultLabel" Grid.Column="1" Text="1.00" FontSize="12" FontWeight="SemiBold" Foreground="#E879F9" />
-                    </Grid>
-                    <Slider x:Name="FocusMultSlider" Minimum="0.25" Maximum="2.00" Value="1.00" TickFrequency="0.05" IsSnapToTickEnabled="True"
-                            ValueChanged="OnSliderChanged" />
-                    <Border x:Name="FocusCapBadge" IsVisible="False" Background="#2B2111" BorderBrush="#B45309" BorderThickness="1"
-                            CornerRadius="4" Padding="6,2" Margin="0,2,0,0" HorizontalAlignment="Left">
-                      <TextBlock x:Name="FocusCapBadgeText" Text="" FontSize="10" FontWeight="SemiBold" Foreground="#FBBF24" />
-                    </Border>
-                  </StackPanel>
-
-                  <StackPanel x:Name="FocusXRow" Grid.Row="1" Grid.Column="0" Classes="SettingRow" Margin="0,0,10,0">
-                    <Grid ColumnDefinitions="*,Auto">
-                      <TextBlock Text="Horiz Focus" FontSize="12" Foreground="#DCE2EC" />
-                      <TextBlock x:Name="FocusXLabel" Grid.Column="1" Text="0.35" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
-                    </Grid>
-                    <Slider x:Name="FocusXSlider" Minimum="0.10" Maximum="0.90" Value="0.35" TickFrequency="0.05" IsSnapToTickEnabled="True"
-                            ValueChanged="OnSliderChanged" />
-                  </StackPanel>
-
-                  <StackPanel x:Name="FocusYRow" Grid.Row="1" Grid.Column="1" Classes="SettingRow">
-                    <Grid ColumnDefinitions="*,Auto">
-                      <TextBlock Text="Vert Focus" FontSize="12" Foreground="#DCE2EC" />
-                      <TextBlock x:Name="FocusYLabel" Grid.Column="1" Text="0.35" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
-                    </Grid>
-                    <Slider x:Name="FocusYSlider" Minimum="0.10" Maximum="0.90" Value="0.35" TickFrequency="0.05" IsSnapToTickEnabled="True"
-                            ValueChanged="OnSliderChanged" />
-                  </StackPanel>
-                </Grid>
-              </StackPanel>
-            </Border>
-
-            <Border Classes="Card" Padding="12,10">
-              <StackPanel Spacing="4">
-                <TextBlock Classes="SectionTitle" Text="// LINK ADAPTATION" Margin="0,0,0,2" />
-
-                <Grid x:Name="MotionBitrateRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                  <TextBlock Text="Motion Bitrate Scaling" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                  <ToggleSwitch x:Name="MotionBitrateToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
-                                IsCheckedChanged="OnMotionBitrateChanged" />
-                </Grid>
-
-                <Grid x:Name="DynamicPeriphRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                  <TextBlock Text="Dynamic Peripheral Resolution" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                  <ToggleSwitch x:Name="DynamicPeriphToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
-                                IsCheckedChanged="OnDynamicPeriphChanged" />
-                </Grid>
-              </StackPanel>
-            </Border>
-          </StackPanel>
-
         </Grid>
       </ScrollViewer>
 
-      <!-- Panel 2: Audio & System -->
+      <!-- Panel 2: Audio & Input -->
       <ScrollViewer x:Name="AudioSystemTabPanel"
                     IsVisible="False"
                     VerticalScrollBarVisibility="Auto"
@@ -449,140 +415,257 @@
                              Foreground="#8AA0B8" HorizontalAlignment="Right" VerticalAlignment="Center" />
                 </Grid>
               </StackPanel>
-              <Border Height="1" Background="#13293D" Margin="0,4,0,2" />
-              <TextBlock Classes="SectionTitle" Text="// CONTROLLER INPUT" Margin="0,0,0,2" />
-              <StackPanel x:Name="HapticsRow" Classes="SettingRow" Margin="0,2,0,0"
-                          ToolTip.Tip="Scales controller vibration strength (0% = Off, 100% = Default, 200% = Boost). Applies live.">
-                <Grid ColumnDefinitions="*,Auto">
-                  <TextBlock Text="Haptics Strength" FontSize="12" Foreground="#DCE2EC" />
-                  <TextBlock x:Name="HapticsLabel" Grid.Column="1" Text="100%" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
-                </Grid>
-                <Slider x:Name="HapticsSlider" Minimum="0" Maximum="200" Value="100" TickFrequency="5" IsSnapToTickEnabled="True"
-                        ValueChanged="OnSliderChanged" />
-              </StackPanel>
-              <Grid x:Name="HandTrackingRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0"
-                    ToolTip.ShowOnDisabled="True"
-                    ToolTip.Tip="Off: disabled (zero overhead). Controller Fingers Only: native capacitive fingers + OpenXR controller-hand passthrough. Hands + Controllers (Auto): automatic bare-hand tracker when controllers are set down (requires SteamVR restart to toggle).">
-                <TextBlock Classes="FieldLabel" Text="Hand Tracking" />
-                <ComboBox x:Name="HandTrackingCombo" Grid.Column="2" Classes="StretchCombo"
-                          SelectedIndex="0" SelectionChanged="OnHandTrackingModeChanged">
-                  <ComboBoxItem Content="Off" />
-                  <ComboBoxItem Content="Controller Fingers Only" />
-                  <ComboBoxItem Content="Hands + Controllers (Auto)" />
-                  <ComboBoxItem Content="Lighthouse + Camera Fingers"
-                                Tag="3"
-                                ToolTip.Tip="Uses headset cameras to add finger tracking to Lighthouse controllers (anti-cheat safe, vrserver-only)." />
-                </ComboBox>
-              </Grid>
-              <Border x:Name="HandTrackingRestartBanner"
-                      IsVisible="False"
-                      Margin="0,6,0,2"
-                      Padding="10,6"
-                      CornerRadius="6"
-                      Background="#2A2210"
-                      BorderBrush="#C89B3C"
-                      BorderThickness="1">
-                <TextBlock Text="Hand Tracking driver mode changed. Restart SteamVR to register/unregister virtual hand devices."
-                           TextWrapping="Wrap"
-                           FontSize="11"
-                           Foreground="#F5D78E" />
-              </Border>
-              <Grid x:Name="VoidHandColorRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0"
-                    ToolTip.ShowOnDisabled="True"
-                    ToolTip.Tip="Color &amp; material preset for the SteamVR void hands. Applies live with no SteamVR restart.">
-                <TextBlock Classes="FieldLabel" Text="Void Hand Color" />
-                <ComboBox x:Name="VoidHandColorCombo" Grid.Column="2" Classes="StretchCombo"
-                          SelectionChanged="OnVoidHandColorChanged">
-                  <ComboBox.ItemTemplate>
-                    <DataTemplate>
-                      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <Border Width="14" Height="14" CornerRadius="7"
-                                Background="{Binding SwatchBrush}"
-                                BorderBrush="#66FFFFFF" BorderThickness="1"
-                                VerticalAlignment="Center" />
-                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" />
-                      </StackPanel>
-                    </DataTemplate>
-                  </ComboBox.ItemTemplate>
-                </ComboBox>
-              </Grid>
             </StackPanel>
           </Border>
 
-          <Border Grid.Column="2" Classes="Card" Padding="12,10" VerticalAlignment="Top">
-            <StackPanel Spacing="5">
-              <TextBlock Classes="SectionTitle" Text="// SECURITY &amp; DIAGNOSTICS" Margin="0,0,0,2" />
-              <Grid x:Name="AutoApproveRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                <TextBlock Text="Auto-Approve LAN Pairing" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
-                <ToggleSwitch x:Name="AutoApproveToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Prompt" />
-              </Grid>
-              <Grid x:Name="LogLevelRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
-                <TextBlock Classes="FieldLabel" Text="Log Level" />
-                <ComboBox x:Name="LogLevelCombo" Grid.Column="2" Classes="StretchCombo" SelectedIndex="0"
-                          SelectionChanged="OnLogLevelChanged">
-                  <ComboBoxItem Content="Info" />
-                  <ComboBoxItem Content="Debug" />
-                </ComboBox>
-              </Grid>
-              <Border Height="1" Background="#13293D" Margin="0,4,0,2" />
-              <TextBlock Classes="SectionTitle" Text="// SESSION LOG BUNDLES" Margin="0,0,0,2" />
-              <Grid x:Name="CollectSessionLogsRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                <TextBlock Text="Collect Session Logs" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC"
-                           ToolTip.Tip="Write one folder per streaming session with the streamer, headset and SteamVR logs." />
-                <ToggleSwitch x:Name="CollectSessionLogsToggle" Grid.Column="1" IsChecked="True"
-                              OnContent="On" OffContent="Off" IsCheckedChanged="OnCollectSessionLogsChanged" />
-              </Grid>
-              <Grid x:Name="RedactSessionLogsRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                <TextBlock Text="Redact Session Logs" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC"
-                           ToolTip.Tip="Replace user names, Steam IDs, MAC addresses and IP addresses before writing a bundle." />
-                <ToggleSwitch x:Name="RedactSessionLogsToggle" Grid.Column="1" IsChecked="True"
-                              OnContent="On" OffContent="Off" IsCheckedChanged="OnRedactSessionLogsChanged" />
-              </Grid>
-              <Grid x:Name="AutoZipSessionLogsRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
-                <TextBlock Text="Zip Bundles Automatically" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC"
-                           ToolTip.Tip="Write a .zip next to every bundle. Off by default: the folder is easier to browse." />
-                <ToggleSwitch x:Name="AutoZipSessionLogsToggle" Grid.Column="1" IsChecked="False"
-                              OnContent="On" OffContent="Off" IsCheckedChanged="OnAutoZipSessionLogsChanged" />
-              </Grid>
-              <Grid x:Name="SessionLogRetentionRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
-                <TextBlock Classes="FieldLabel" Text="Keep Bundles"
-                           ToolTip.Tip="Older bundles are deleted once either limit is exceeded." />
-                <ComboBox x:Name="SessionLogRetentionCombo" Grid.Column="2" Classes="StretchCombo"
-                          SelectionChanged="OnSessionLogRetentionChanged">
-                  <ComboBoxItem Content="10" />
-                  <ComboBoxItem Content="20" />
-                  <ComboBoxItem Content="50" />
-                  <ComboBoxItem Content="100" />
-                </ComboBox>
-              </Grid>
-              <Grid x:Name="ClientLogSizeRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
-                <TextBlock Classes="FieldLabel" Text="Headset Log Size"
-                           ToolTip.Tip="How much of the headset's log to pull at the end of a session, from the end." />
-                <ComboBox x:Name="ClientLogSizeCombo" Grid.Column="2" Classes="StretchCombo"
-                          SelectionChanged="OnClientLogSizeChanged">
-                  <ComboBoxItem Content="256 KB" />
-                  <ComboBoxItem Content="512 KB" />
-                  <ComboBoxItem Content="1024 KB" />
-                </ComboBox>
-              </Grid>
-            </StackPanel>
-          </Border>
+          <StackPanel Grid.Column="2" Spacing="8" VerticalAlignment="Top">
+            <Border Classes="Card" Padding="12,10">
+              <StackPanel Spacing="6">
+                <TextBlock Classes="SectionTitle" Text="// CONTROLLER INPUT" Margin="0,0,0,2" />
+                <StackPanel x:Name="HapticsRow" Classes="SettingRow" Margin="0,2,0,0"
+                            ToolTip.Tip="Scales controller vibration strength (0% = Off, 100% = Default, 200% = Boost). Applies live.">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="Haptics Strength" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock x:Name="HapticsLabel" Grid.Column="1" Text="100%" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                  </Grid>
+                  <Slider x:Name="HapticsSlider" Minimum="0" Maximum="200" Value="100" TickFrequency="5" IsSnapToTickEnabled="True"
+                          ValueChanged="OnSliderChanged" />
+                </StackPanel>
+                <Grid x:Name="HandTrackingRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0"
+                      ToolTip.ShowOnDisabled="True"
+                      ToolTip.Tip="Off: disabled (zero overhead). Controller Fingers Only: native capacitive fingers + OpenXR controller-hand passthrough. Hands + Controllers (Auto): automatic bare-hand tracker when controllers are set down (requires SteamVR restart to toggle).">
+                  <TextBlock Classes="FieldLabel" Text="Hand Tracking" />
+                  <ComboBox x:Name="HandTrackingCombo" Grid.Column="2" Classes="StretchCombo"
+                            SelectedIndex="0" SelectionChanged="OnHandTrackingModeChanged">
+                    <ComboBoxItem Content="Off" />
+                    <ComboBoxItem Content="Controller Fingers Only" />
+                    <ComboBoxItem Content="Hands + Controllers (Auto)" />
+                    <ComboBoxItem Content="Lighthouse + Camera Fingers"
+                                  Tag="3"
+                                  ToolTip.Tip="Uses headset cameras to add finger tracking to Lighthouse controllers (anti-cheat safe, vrserver-only)." />
+                  </ComboBox>
+                </Grid>
+                <Border x:Name="HandTrackingRestartBanner"
+                        IsVisible="False"
+                        Margin="0,6,0,2"
+                        Padding="10,6"
+                        CornerRadius="6"
+                        Background="#2A2210"
+                        BorderBrush="#C89B3C"
+                        BorderThickness="1">
+                  <TextBlock Text="Hand Tracking driver mode changed. Restart SteamVR to register/unregister virtual hand devices."
+                             TextWrapping="Wrap"
+                             FontSize="11"
+                             Foreground="#F5D78E" />
+                </Border>
+                <Grid x:Name="VoidHandColorRow" ColumnDefinitions="130,8,*" Margin="0,4,0,0"
+                      ToolTip.ShowOnDisabled="True"
+                      ToolTip.Tip="Color &amp; material preset for the SteamVR void hands. Applies live with no SteamVR restart.">
+                  <TextBlock Classes="FieldLabel" Text="Void Hand Color" />
+                  <ComboBox x:Name="VoidHandColorCombo" Grid.Column="2" Classes="StretchCombo"
+                            SelectionChanged="OnVoidHandColorChanged">
+                    <ComboBox.ItemTemplate>
+                      <DataTemplate>
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                          <Border Width="14" Height="14" CornerRadius="7"
+                                  Background="{Binding SwatchBrush}"
+                                  BorderBrush="#66FFFFFF" BorderThickness="1"
+                                  VerticalAlignment="Center" />
+                          <TextBlock Text="{Binding Name}" VerticalAlignment="Center" />
+                        </StackPanel>
+                      </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                  </ComboBox>
+                </Grid>
+              </StackPanel>
+            </Border>
+
+            <!-- Compact Steam Game Launcher -->
+            <Border Classes="Card" Padding="12,10">
+              <StackPanel Spacing="8">
+                <TextBlock Classes="SectionTitle" Text="// LAUNCH INSTALLED STEAM GAME" />
+                <Grid ColumnDefinitions="*,Auto">
+                  <ComboBox x:Name="GameCombo" HorizontalAlignment="Stretch" Margin="0,0,10,0" />
+                  <Button x:Name="LaunchGameButton" Grid.Column="1" Content="Launch" Click="OnLaunchGameClick"
+                          Background="#7E22CE" Foreground="White" FontWeight="SemiBold" Padding="16,6" CornerRadius="6" />
+                </Grid>
+                <TextBlock Text="Tip: Start or connect your headset at any time while standby broadcasting is active; SteamVR will launch automatically."
+                           FontSize="11" Foreground="#7EA2C0" TextWrapping="Wrap" />
+              </StackPanel>
+            </Border>
+          </StackPanel>
         </Grid>
       </ScrollViewer>
 
-      <!-- Panel 2: Steam Game Launcher -->
-      <Border x:Name="GamesTabPanel" IsVisible="False" Classes="Card" Padding="14" VerticalAlignment="Top">
-        <StackPanel Spacing="10">
-          <TextBlock Classes="SectionTitle" Text="// LAUNCH INSTALLED STEAM GAME" />
-          <Grid ColumnDefinitions="*,Auto">
-            <ComboBox x:Name="GameCombo" HorizontalAlignment="Stretch" Margin="0,0,10,0" />
-            <Button x:Name="LaunchGameButton" Grid.Column="1" Content="Launch" Click="OnLaunchGameClick"
-                    Background="#7E22CE" Foreground="White" FontWeight="SemiBold" Padding="18,7" CornerRadius="6" />
+      <!-- Panel 3: Advanced (Codec, Latency, Link Adaptation & System Diagnostics) -->
+      <ScrollViewer x:Name="AdvancedTabPanel"
+                    IsVisible="False"
+                    VerticalScrollBarVisibility="Auto"
+                    HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Spacing="8" Margin="0,2,0,4">
+          <Border Classes="Card" Padding="12,7">
+            <Grid ColumnDefinitions="Auto,*,Auto">
+              <TextBlock Classes="SectionTitle" Text="// ADVANCED TUNING" VerticalAlignment="Center" Margin="0,0,10,0" />
+              <Border x:Name="AdvancedModifiedBadge" Grid.Column="1" HorizontalAlignment="Left"
+                      Background="#081322" BorderBrush="#194262" BorderThickness="1"
+                      CornerRadius="10" Padding="8,2" VerticalAlignment="Center">
+                <TextBlock x:Name="AdvancedModifiedText" Text="Defaults" FontSize="11" FontWeight="SemiBold" Foreground="#7EA2C0" />
+              </Border>
+              <Button x:Name="ResetAdvancedButton" Grid.Column="2" Content="Reset Advanced" Click="OnResetAdvancedClick"
+                      Background="#1E293B" Foreground="#FDA4AF" FontWeight="SemiBold"
+                      Padding="10,4" CornerRadius="6" FontSize="11.5" IsEnabled="False"
+                      ToolTip.Tip="Reset all Advanced codec, adaptation, and diagnostic settings to their defaults." />
+            </Grid>
+          </Border>
+
+          <Grid ColumnDefinitions="*,14,*" VerticalAlignment="Top">
+            <!-- Left Column: Codec & Latency -->
+            <Border Grid.Column="0" Classes="Card" Padding="12,10" VerticalAlignment="Top">
+              <StackPanel Spacing="6">
+                <TextBlock Classes="SectionTitle" Text="// CODEC &amp; LATENCY" Margin="0,0,0,2" />
+
+                <Grid x:Name="Chroma444Row" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Pyrowave 4:4:4 Focus Color" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="Chroma444Toggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                                IsCheckedChanged="OnChroma444Changed" />
+                </Grid>
+
+                <Grid x:Name="FocusCdf97Row" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Focus CDF 9/7 Wavelet (Higher Efficiency)" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="FocusCdf97Toggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"
+                                IsCheckedChanged="OnFocusCdf97Changed" />
+                </Grid>
+
+                <Grid x:Name="CompositorFilterRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Compositor Supersample + Sharpen" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="CompositorFilterToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                                IsCheckedChanged="OnSharpnessOptionChanged" />
+                </Grid>
+
+                <Grid x:Name="SmoothJitterBufferRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
+                      ToolTip.Tip="On (Smooth): 1-frame adaptive Wi-Fi jitter buffer for ~0% reprojection. Off (Low Latency): drops ~11-12 ms latency at the cost of occasional Wi-Fi repeat stutters.">
+                  <TextBlock Text="Smoothness (Jitter Buffer)" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="SmoothJitterBufferToggle" Grid.Column="1" IsChecked="True" OnContent="Smooth" OffContent="Low Lat"
+                                IsCheckedChanged="OnSmoothJitterBufferChanged" />
+                </Grid>
+
+                <StackPanel x:Name="ReprojectionBackendRow" Spacing="4"
+                            ToolTip.Tip="Headset-side motion reprojection backend when half-rate lock is active.">
+                  <TextBlock Classes="FieldLabel" Text="Reprojection Backend" />
+                  <ComboBox x:Name="ReprojectionBackendCombo" Classes="StretchCombo" SelectedIndex="0"
+                            SelectionChanged="OnReprojectionBackendChanged">
+                    <ComboBoxItem Content="Auto (Recommended)" Tag="Auto" />
+                    <ComboBoxItem Content="OpenXR SpaceWarp" Tag="OpenXrSpaceWarp" />
+                    <ComboBoxItem Content="Optical Flow" Tag="OpticalFlow" />
+                    <ComboBoxItem Content="Half-Rate Lock" Tag="HalfRateLock" />
+                  </ComboBox>
+                </StackPanel>
+
+                <StackPanel x:Name="FocusQualityRow" Classes="SettingRow" Margin="0,4,0,0"
+                            ToolTip.Tip="Caps Focus quantization quality so surplus bitrate flows to the Periphery or reduces Wi-Fi load. Drag to Max for unlimited Focus priority.">
+                  <Grid ColumnDefinitions="*,Auto">
+                    <TextBlock Text="Focus Quality Ceiling" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock x:Name="FocusQualityLabel" Grid.Column="1" Text="46.5 dB · Near-Lossless" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                  </Grid>
+                  <Slider x:Name="FocusQualitySlider" Minimum="41.0" Maximum="48.5" Value="46.5" TickFrequency="0.5" IsSnapToTickEnabled="True"
+                          ValueChanged="OnSliderChanged" />
+                  <Border x:Name="FocusQualityStatusBadge" IsVisible="False" Background="#071B26" BorderBrush="#0E7490" BorderThickness="1"
+                          CornerRadius="4" Padding="6,2" Margin="0,2,0,0" HorizontalAlignment="Left">
+                    <TextBlock x:Name="FocusQualityStatusBadgeText" Text="" FontSize="10" FontWeight="SemiBold" Foreground="#38BDF8" />
+                  </Border>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+
+            <!-- Right Column: Link Adaptation, System & Session Log Bundles -->
+            <Border Grid.Column="2" Classes="Card" Padding="12,10" VerticalAlignment="Top">
+              <StackPanel Spacing="5">
+                <TextBlock Classes="SectionTitle" Text="// LINK ADAPTATION &amp; SYSTEM" Margin="0,0,0,2" />
+
+                <Grid x:Name="MotionBitrateRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Motion Bitrate Scaling" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="MotionBitrateToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                                IsCheckedChanged="OnMotionBitrateChanged" />
+                </Grid>
+
+                <Grid x:Name="DynamicPeriphRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Dynamic Peripheral Resolution" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="DynamicPeriphToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                                IsCheckedChanged="OnDynamicPeriphChanged" />
+                </Grid>
+
+                <Grid x:Name="SteamVrDashboardTrayRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
+                      ToolTip.Tip="Adds a PyrolinkVR quick-settings icon to the bottom SteamVR dashboard tray while SteamVR is running.">
+                  <TextBlock Text="SteamVR Dashboard Icon" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="SteamVrDashboardTrayToggle" Grid.Column="1" IsChecked="False" OnContent="On" OffContent="Off"
+                                IsCheckedChanged="OnSteamVrDashboardTrayChanged" />
+                </Grid>
+
+                <Grid x:Name="AutoApproveRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Auto-Approve LAN Pairing" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC" />
+                  <ToggleSwitch x:Name="AutoApproveToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Prompt" />
+                </Grid>
+
+                <Grid x:Name="LogLevelRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
+                  <TextBlock Classes="FieldLabel" Text="Log Level" />
+                  <ComboBox x:Name="LogLevelCombo" Grid.Column="2" Classes="StretchCombo" SelectedIndex="0"
+                            SelectionChanged="OnLogLevelChanged">
+                    <ComboBoxItem Content="Info" />
+                    <ComboBoxItem Content="Debug" />
+                  </ComboBox>
+                </Grid>
+
+                <Border Height="1" Background="#13293D" Margin="0,4,0,2" />
+                <TextBlock Classes="SectionTitle" Text="// SESSION LOG BUNDLES" Margin="0,0,0,2" />
+
+                <Grid x:Name="CollectSessionLogsRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Collect Session Logs" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC"
+                             ToolTip.Tip="Write one folder per streaming session with the streamer, headset and SteamVR logs." />
+                  <ToggleSwitch x:Name="CollectSessionLogsToggle" Grid.Column="1" IsChecked="True"
+                                OnContent="On" OffContent="Off" IsCheckedChanged="OnCollectSessionLogsChanged" />
+                </Grid>
+
+                <Grid x:Name="RedactSessionLogsRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Redact Session Logs" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC"
+                             ToolTip.Tip="Replace user names, Steam IDs, MAC addresses and IP addresses before writing a bundle." />
+                  <ToggleSwitch x:Name="RedactSessionLogsToggle" Grid.Column="1" IsChecked="True"
+                                OnContent="On" OffContent="Off" IsCheckedChanged="OnRedactSessionLogsChanged" />
+                </Grid>
+
+                <Grid x:Name="AutoZipSessionLogsRow" Classes="SettingRow" ColumnDefinitions="*,Auto">
+                  <TextBlock Text="Zip Bundles Automatically" VerticalAlignment="Center" FontSize="12" Foreground="#DCE2EC"
+                             ToolTip.Tip="Write a .zip next to every bundle. Off by default: the folder is easier to browse." />
+                  <ToggleSwitch x:Name="AutoZipSessionLogsToggle" Grid.Column="1" IsChecked="False"
+                                OnContent="On" OffContent="Off" IsCheckedChanged="OnAutoZipSessionLogsChanged" />
+                </Grid>
+
+                <Grid x:Name="SessionLogRetentionRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
+                  <TextBlock Classes="FieldLabel" Text="Keep Bundles"
+                             ToolTip.Tip="Older bundles are deleted once either limit is exceeded." />
+                  <ComboBox x:Name="SessionLogRetentionCombo" Grid.Column="2" Classes="StretchCombo"
+                            SelectionChanged="OnSessionLogRetentionChanged">
+                    <ComboBoxItem Content="10" />
+                    <ComboBoxItem Content="20" />
+                    <ComboBoxItem Content="50" />
+                    <ComboBoxItem Content="100" />
+                  </ComboBox>
+                </Grid>
+
+                <Grid x:Name="ClientLogSizeRow" Classes="SettingRow" ColumnDefinitions="*,12,130">
+                  <TextBlock Classes="FieldLabel" Text="Headset Log Size"
+                             ToolTip.Tip="How much of the headset's log to pull at the end of a session, from the end." />
+                  <ComboBox x:Name="ClientLogSizeCombo" Grid.Column="2" Classes="StretchCombo"
+                            SelectionChanged="OnClientLogSizeChanged">
+                    <ComboBoxItem Content="256 KB" />
+                    <ComboBoxItem Content="512 KB" />
+                    <ComboBoxItem Content="1024 KB" />
+                  </ComboBox>
+                </Grid>
+              </StackPanel>
+            </Border>
           </Grid>
-          <TextBlock Text="Tip: Start or connect your headset at any time while standby broadcasting is active; SteamVR will launch automatically when a headset connects."
-                     FontSize="12" Foreground="#7EA2C0" TextWrapping="Wrap" />
         </StackPanel>
-      </Border>
+      </ScrollViewer>
 
       <!-- Panel 3: Live Logs & Session Bundles -->
       <Border x:Name="LogsTabPanel" IsVisible="False" Classes="Card" Padding="12" ClipToBounds="True">

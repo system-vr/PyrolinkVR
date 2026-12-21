@@ -379,6 +379,106 @@ public class MotionBitrateTests
     }
 
     [Fact]
+    public void BidirectionalHeadroomReclaim_ShiftsUnusedFocusHeadroomToPeriphWithoutOscillation()
+    {
+        const int periphCap = 120_000;
+        const int focusCap = 180_000;
+
+        // Focus finishes 16% under cap (84% utilization, e.g. CDF 9/7 hitting minRdoBucket) while Periphery is saturated.
+        float focusEma = 1.0f;
+        for (int i = 0; i < 30; i++)
+            focusEma = FoveatedGeometry.UpdateFocusCapUtilEma(focusEma, 151_200, 151_200, focusCap);
+        Assert.InRange(focusEma, 0.835f, 0.86f);
+
+        var (p1, f1) = FoveatedGeometry.ApplyBidirectionalHeadroomReclaim(periphCap, focusCap, periphCapUtilEma: 0.99f, focusCapUtilEma: focusEma);
+        Assert.Equal(periphCap + focusCap, p1 + f1);
+        Assert.True(p1 > periphCap + 10_000, $"Expected >10 KB shifted from Focus to Periphery, got {p1 - periphCap}");
+        Assert.Equal(0, p1 & 3);
+        Assert.Equal(0, f1 & 3);
+
+        // Extreme Focus under-cap (50%) is clamped at 45% * 0.85 = 38.25% of focusCap.
+        var (pMax, fMin) = FoveatedGeometry.ApplyBidirectionalHeadroomReclaim(periphCap, focusCap, periphCapUtilEma: 0.99f, focusCapUtilEma: 0.50f);
+        Assert.Equal(periphCap + focusCap, pMax + fMin);
+        Assert.InRange(pMax - periphCap, 65_000, (int)(focusCap * 0.45 * 0.85) + 4);
+
+        // When Focus is saturated and Periphery is under cap, shifts Periphery -> Focus as before.
+        var (p2, f2) = FoveatedGeometry.ApplyBidirectionalHeadroomReclaim(periphCap, focusCap, periphCapUtilEma: 0.90f, focusCapUtilEma: 0.99f);
+        Assert.Equal(periphCap + focusCap, p2 + f2);
+        Assert.True(f2 > focusCap + 5_000);
+
+        // When BOTH views are under cap, make no transfer (prevents oscillation & saves Wi-Fi airtime).
+        var (pBoth, fBoth) = FoveatedGeometry.ApplyBidirectionalHeadroomReclaim(periphCap, focusCap, periphCapUtilEma: 0.88f, focusCapUtilEma: 0.85f);
+        Assert.Equal(periphCap, pBoth);
+        Assert.Equal(focusCap, fBoth);
+
+        // Fast asymmetric expansion on Focus (alpha = 0.45) immediately protects center detail on busy frames,
+        // including when Focus saturates a lower post-reclaim active cap.
+        float expanded = FoveatedGeometry.UpdateFocusCapUtilEma(0.84f, 150_000, 150_000, focusCapBytes: 150_000, nominalFocusCapBytes: focusCap);
+        Assert.True(expanded - 0.84f > 0.065f);
+        // When Focus finishes cleanly under its active cap, utilization tracks nominalFocusCapBytes without oscillation.
+        float steady = FoveatedGeometry.UpdateFocusCapUtilEma(0.75f, 135_000, 135_000, focusCapBytes: 150_000, nominalFocusCapBytes: focusCap);
+        Assert.InRange(steady, 0.745f, 0.755f);
+    }
+
+    [Fact]
+    public void FocusQualityCeiling_MapsDbToMinRdoBucketAndTrimsClosedLoop()
+    {
+        Assert.Equal(44.5, FoveatedGeometry.SanitizeFocusQualityCeilingDb(44.4));
+        Assert.Equal(41.0, FoveatedGeometry.SanitizeFocusQualityCeilingDb(38.0));
+        Assert.True(FoveatedGeometry.IsUncappedFocusQuality(48.5));
+        Assert.True(FoveatedGeometry.IsUncappedFocusQuality(0.0));
+
+        Assert.Equal(20u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(48.5));
+        Assert.Equal(52u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(48.0));
+        Assert.Equal(55u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(44.5));
+        Assert.Equal(58u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(41.0));
+
+        // Above ceiling (+0.6 dB deadband) nudges bucket trim up (capped at +10); below ceiling (-0.5 dB) backs off (min -6).
+        Assert.Equal(1, FoveatedGeometry.UpdateFocusQualityBucketTrim(0, estPsnrEmaDb: 46.0, ceilingDb: 44.5));
+        Assert.Equal(10, FoveatedGeometry.UpdateFocusQualityBucketTrim(10, estPsnrEmaDb: 48.0, ceilingDb: 44.5));
+        Assert.Equal(-1, FoveatedGeometry.UpdateFocusQualityBucketTrim(0, estPsnrEmaDb: 43.2, ceilingDb: 44.5));
+        Assert.Equal(-6, FoveatedGeometry.UpdateFocusQualityBucketTrim(-6, estPsnrEmaDb: 40.0, ceilingDb: 44.5));
+        Assert.Equal(0, FoveatedGeometry.UpdateFocusQualityBucketTrim(0, estPsnrEmaDb: 44.6, ceilingDb: 44.5));
+        Assert.Equal(0, FoveatedGeometry.UpdateFocusQualityBucketTrim(3, estPsnrEmaDb: 49.0, ceilingDb: 48.5));
+
+        // Default Focus target is 46.5 dB and live FocusQualityStatus classifies target-met vs. bitrate-limited.
+        Assert.Equal(46.5, FoveatedGeometry.DefaultFocusQualityCeilingDb);
+        var reclaiming = FocusQualityStatus.Evaluate(estPsnrDb: 46.6, targetCeilingDb: 46.5, focusCapUtil: 0.70f);
+        Assert.Equal(FocusQualityMeetState.TargetMetReclaiming, reclaiming.State);
+        Assert.Contains("Target met (sharing surplus)", FocusQualityStatus.FormatBadgeText(reclaiming));
+
+        var met = FocusQualityStatus.Evaluate(estPsnrDb: 46.2, targetCeilingDb: 46.5, focusCapUtil: 0.98f);
+        Assert.Equal(FocusQualityMeetState.TargetMet, met.State);
+        Assert.Contains("Target met", FocusQualityStatus.FormatBadgeText(met));
+
+        var limited = FocusQualityStatus.Evaluate(estPsnrDb: 41.2, targetCeilingDb: 46.5, focusCapUtil: 1.00f);
+        Assert.Equal(FocusQualityMeetState.BitrateLimited, limited.State);
+        Assert.Contains("bitrate limited", FocusQualityStatus.FormatBadgeText(limited));
+
+        var uncapped = FocusQualityStatus.Evaluate(estPsnrDb: 48.1, targetCeilingDb: 48.5, focusCapUtil: 1.00f);
+        Assert.Equal(FocusQualityMeetState.Uncapped, uncapped.State);
+        Assert.Contains("Uncapped", FocusQualityStatus.FormatBadgeText(uncapped));
+
+        // Live PeripheralQualityStatus classifies High / Balanced / Compressed tiers cleanly.
+        var pUnknown = PeripheralQualityStatus.Evaluate(estPsnrDb: 0.0, periphCapUtil: 1.00f);
+        Assert.Equal(PeripheralQualityState.Unknown, pUnknown.State);
+        Assert.Null(PeripheralQualityStatus.FormatBadgeText(pUnknown));
+
+        var pHigh = PeripheralQualityStatus.Evaluate(estPsnrDb: 44.9, periphCapUtil: 1.00f);
+        Assert.Equal(PeripheralQualityState.High, pHigh.State);
+        Assert.Equal("Live 44.9 dB · High", PeripheralQualityStatus.FormatBadgeText(pHigh));
+
+        var pBal = PeripheralQualityStatus.Evaluate(estPsnrDb: 40.5, periphCapUtil: 1.00f);
+        Assert.Equal(PeripheralQualityState.Balanced, pBal.State);
+        Assert.Equal("Live 40.5 dB · Balanced", PeripheralQualityStatus.FormatBadgeText(pBal));
+
+        var pComp = PeripheralQualityStatus.Evaluate(estPsnrDb: 36.2, periphCapUtil: 1.00f);
+        Assert.Equal(PeripheralQualityState.Compressed, pComp.State);
+        Assert.Equal("Live 36.2 dB · Compressed", PeripheralQualityStatus.FormatBadgeText(pComp));
+        Assert.Contains("36.2 dB", PeripheralQualityStatus.FormatTooltip(pComp));
+    }
+
+    [Fact]
     public void UnifiedFramePacing_CapsTotalPaceAt30PctAndPreventsRunaway()
     {
         // Clean link (excessSpan=0, qDelay=0) at 80 Hz (12.5 ms): stays near minimum floor (~1.2 ms).
@@ -433,6 +533,65 @@ public class MotionBitrateTests
         // Lowering Focus resolution below failed pixel count allows recovery after 8.0 s clean.
         Assert.True(gov.Step(nowSec: 26.0, emaGpuDecodeMs: 2.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: loFocusPx));
         Assert.False(gov.Step(nowSec: 34.1, emaGpuDecodeMs: 2.5, emaGpuDrawMs: 2.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: loFocusPx));
+    }
+
+    [Fact]
+    public void ClientGpuGovernor_StepsDownFocusCdf97FirstAndLatchesFailedPixels()
+    {
+        var gov = new StreamerScheduling.ClientGpuGovernor();
+        gov.Reset(nowSec: 0.0);
+        const long wideFocusPx = 2290L * 1760L;
+        const long compactFocusPx = 1146L * 880L;
+
+        // Sustained GPU decode overload on wide 4:2:0 CDF 9/7 focus drops CDF 9/7 -> CDF 5/3 first
+        // without touching FocusMultiplier and latches the failed pixel count.
+        gov.Step(nowSec: 10.0, emaGpuDecodeMs: 8.8, emaGpuDrawMs: 3.1, waitPeriodRatio: 1.25, framePeriodMs: 12.5,
+            focusPixels: wideFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: true);
+        Assert.False(gov.Cdf97Overloaded);
+        gov.Step(nowSec: 12.6, emaGpuDecodeMs: 8.8, emaGpuDrawMs: 3.1, waitPeriodRatio: 1.25, framePeriodMs: 12.5,
+            focusPixels: wideFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: true);
+        Assert.True(gov.Cdf97Overloaded);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.StepDownCdf97, gov.LastAction);
+        Assert.Equal(wideFocusPx, gov.FailedCdf97FocusPixels);
+        Assert.True(double.IsPositiveInfinity(gov.FocusMultiplierCap));
+
+        // Staying at wideFocusPx with clean CDF 5/3 decode must NOT oscillate back to CDF 9/7.
+        gov.Step(nowSec: 16.0, emaGpuDecodeMs: 1.6, emaGpuDrawMs: 2.5, waitPeriodRatio: 1.0, framePeriodMs: 12.5,
+            focusPixels: wideFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: false);
+        gov.Step(nowSec: 26.0, emaGpuDecodeMs: 1.6, emaGpuDrawMs: 2.5, waitPeriodRatio: 1.0, framePeriodMs: 12.5,
+            focusPixels: wideFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: false);
+        Assert.True(gov.Cdf97Overloaded);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.None, gov.LastAction);
+
+        // Shrinking Focus below wideFocusPx with >= 8.0 s of clean headroom restores CDF 9/7.
+        gov.Step(nowSec: 27.0, emaGpuDecodeMs: 1.6, emaGpuDrawMs: 1.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5,
+            focusPixels: compactFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: false);
+        gov.Step(nowSec: 35.1, emaGpuDecodeMs: 1.6, emaGpuDrawMs: 1.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5,
+            focusPixels: compactFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: false);
+        Assert.False(gov.Cdf97Overloaded);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.RestoreCdf97, gov.LastAction);
+
+        // Explicit ResetCdf97Fallback clears the pixel latch cleanly.
+        gov.ResetCdf97Fallback();
+        Assert.Equal(long.MaxValue, gov.FailedCdf97FocusPixels);
+    }
+
+    [Fact]
+    public void ClientGpuGovernor_DoesNotDropCdf97OnPureWifiStallWithLowGpuLoad()
+    {
+        var gov = new StreamerScheduling.ClientGpuGovernor();
+        gov.Reset(nowSec: 0.0);
+        const long compactFocusPx = 1146L * 880L;
+
+        // Pure Wi-Fi stall (waitPeriodRatio = 1.25x) while GPU decode + draw are light (2.6 + 1.4 ms @ 80 Hz)
+        // must NOT step down CDF 9/7 or cascade into FocusMultiplier.
+        gov.Step(nowSec: 10.0, emaGpuDecodeMs: 2.6, emaGpuDrawMs: 1.4, waitPeriodRatio: 1.25, framePeriodMs: 12.5,
+            focusPixels: compactFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: true);
+        gov.Step(nowSec: 13.0, emaGpuDecodeMs: 2.6, emaGpuDrawMs: 1.4, waitPeriodRatio: 1.25, framePeriodMs: 12.5,
+            focusPixels: compactFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: true);
+        Assert.False(gov.Cdf97Overloaded);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.None, gov.LastAction);
+        Assert.True(double.IsPositiveInfinity(gov.FocusMultiplierCap));
     }
 
     [Fact]

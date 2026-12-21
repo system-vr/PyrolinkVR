@@ -80,7 +80,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "autostart"; Description: "Start {#AppName} when I sign in"; GroupDescription: "Startup:"
-Name: "firewall"; Description: "Add Windows Firewall inbound UDP rules (prompts for administrator)"; GroupDescription: "Network:"; Flags: unchecked
+Name: "firewall"; Description: "Add Windows Firewall inbound rules (UDP + Ethernet TCP; prompts for administrator)"; GroupDescription: "Network:"; Flags: unchecked
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -329,6 +329,9 @@ begin
     'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ' +
     'netsh advfirewall firewall delete rule name=''PyrolinkVR Stream (UDP 40220-40260)'' | Out-Null; ' +
     'netsh advfirewall firewall add rule name=''PyrolinkVR Stream (UDP 40220-40260)'' dir=in action=allow protocol=UDP localport=40220-40260 profile=private | Out-Null; ' +
+    'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ' +
+    'netsh advfirewall firewall delete rule name=''PyrolinkVR Wired Stream (TCP 40221-40222)'' | Out-Null; ' +
+    'netsh advfirewall firewall add rule name=''PyrolinkVR Wired Stream (TCP 40221-40222)'' dir=in action=allow protocol=TCP localport=40221-40222 profile=private | Out-Null; ' +
     'exit $LASTEXITCODE"';
 
   Result := ShellExec('runas', 'powershell.exe', Cmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);

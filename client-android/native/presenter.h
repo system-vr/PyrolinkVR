@@ -10,6 +10,7 @@
 #include <vulkan/vulkan.h>
 
 #include "pyrowave.h"
+#include "decode/decode_timing.h"
 
 #include <algorithm>
 #include <array>
@@ -63,7 +64,10 @@ public:
 
     void set_layout(Layout layout) { layout_ = layout; }
     void set_chroma444(bool chroma444) { chroma444_ = chroma444; }
+    void set_focus_cdf97(bool cdf97) { focus_cdf97_ = cdf97; }
     void set_ycocg(bool ycocg) { ycocg_ = ycocg; }
+    bool ycocg() const { return ycocg_; }
+    bool SetYCoCgLive(bool ycocg);
     void set_frame_period_ms(float period_ms) { if (period_ms > 1.0f && period_ms < 100.0f) frame_period_ms_ = period_ms; }
     void SetLumaSharpen(bool enabled) { luma_sharpen_.store(enabled, std::memory_order_relaxed); }
     bool luma_sharpen() const { return luma_sharpen_.load(std::memory_order_relaxed); }
@@ -145,7 +149,8 @@ public:
     bool SubmitAndWait();
 
     // Off-ring decode worker recording lifecycle (dedicated command pool, fence, and query pool).
-    bool BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out_cmd, uint64_t wait_draw_seq = 0, bool timed = true);
+    bool BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out_cmd, uint64_t wait_draw_seq = 0,
+                              bool timed = true, uint32_t frame_index = UINT32_MAX, bool is_final_submit = true);
     void CancelDecodeRecording();
     bool SubmitDecodeRecording();
     bool WaitForDecodePending();
@@ -178,11 +183,18 @@ public:
     /// so they attribute GPU time to the stage that actually used it. Valid after
     /// WaitForPending; zero when the device has no usable timestamp support.
     /// </remarks>
-    double gpu_decode_ms() const { return gpu_decode_ms_.load(std::memory_order_relaxed); }
+    // Critical-path decode latency added after the frame's final packet arrives (for HUD,
+    // phase lead, and total latency; excludes pre-decoded work overlapped with Wi-Fi RX).
+    double gpu_decode_latency_ms() const { return gpu_decode_latency_ms_.load(std::memory_order_relaxed); }
+    // Non-overlapping GPU interval-union decode busy time across a frame's submits (for
+    // ClientGpuGovernor, DVFS perf tiers, and GPU headroom gates).
+    double gpu_decode_busy_ms() const { return gpu_decode_busy_ms_.load(std::memory_order_relaxed); }
+    // Backward-compatible alias returning critical-path decode latency.
+    double gpu_decode_ms() const { return gpu_decode_latency_ms(); }
     double gpu_draw_ms() const { return gpu_draw_ms_; }
 
     // Bracket the decode with timestamps. No-ops when timestamps are unavailable.
-    void WriteDecodeStart(VkCommandBuffer cmd);
+    void WriteDecodeStart(VkCommandBuffer cmd, int start_view = 0, int view_count = -1);
     void WriteDecodeEnd(VkCommandBuffer cmd);
     // Marks start/end of eye draws (start is used on repeat frames that skip decode).
     void WriteDrawStart(VkCommandBuffer cmd);
@@ -253,7 +265,8 @@ public:
     bool view_uses_dual_chroma(int view) const {
         if (!dual_chroma_supported_ || fragment_path_) return false;
         const bool view_444 = chroma444_ && (layout_ != Layout::Foveated || view >= 2);
-        return !view_444;
+        const bool view_cdf97 = focus_cdf97_ && layout_ == Layout::Foveated && view >= 2;
+        return !view_444 && !view_cdf97;
     }
 
         // Diagnostic: reads back the centre pixel of an eye swapchain image, so the log proves
@@ -291,6 +304,7 @@ private:
     bool fragment_path_ = false;
     Layout layout_ = Layout::Mono;
     bool chroma444_ = false;
+    bool focus_cdf97_ = false;
     bool ycocg_ = false;
     float frame_period_ms_ = 12.5f;
     bool foveation_fdm_ = false;
@@ -445,6 +459,10 @@ private:
     bool decode_recording_timed_ = true;
     VkQueryPool decode_query_pool_ = VK_NULL_HANDLE;
     bool decode_slot_timed_[kDecodeSlots] = {};
+    uint32_t decode_slot_frame_[kDecodeSlots] = {};
+    bool decode_slot_final_[kDecodeSlots] = {};
+    double decode_slot_submit_ms_[kDecodeSlots] = {};
+    SplitDecodeTimingTracker decode_timing_tracker_{};
     bool WaitForDecodeSlot(int dslot);
     bool IsDecodeCmd(VkCommandBuffer cmd) const {
         for (int i = 0; i < kDecodeSlots; ++i) {
@@ -470,7 +488,8 @@ private:
     VkQueryPool query_pool_ = VK_NULL_HANDLE;
     float timestamp_period_ = 0.0f;
     bool timestamps_ok_ = false;
-    std::atomic<double> gpu_decode_ms_{0.0};
+    std::atomic<double> gpu_decode_latency_ms_{0.0};
+    std::atomic<double> gpu_decode_busy_ms_{0.0};
     std::atomic<bool> gpu_lost_{false};
     double gpu_draw_ms_ = 0.0;
     // Whether the frame being recorded actually decoded; a re-present has no decode span.

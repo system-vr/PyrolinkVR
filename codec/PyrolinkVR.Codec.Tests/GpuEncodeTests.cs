@@ -996,6 +996,75 @@ public class GpuEncodeTests
             encoder.EncodeGpuView(canvas, 0, 0, maximumBitstreamBytes: 16_384, packetBoundary: 1400));
     }
 
+    [Fact]
+    public void LogQuantCompact1_PerInstanceSetter_RoundTripsCleanlyAndAccountsZeroErrors()
+    {
+        using var device = CreateGpuDeviceOrLog();
+        if (device is null) return;
+
+        var luma = BuildLuma();
+        var cbcr = BuildInterleavedCbCr();
+
+        using var encV1 = CodecEncoder.Create(device, Width, Height, PyrowaveChromaSubsampling.Chroma420, PyrowaveWavelet.Cdf53);
+        using var decV1 = CodecDecoder.Create(device, Width, Height, PyrowaveChromaSubsampling.Chroma420, wavelet: PyrowaveWavelet.Cdf53);
+        decV1.SetWaveletProfile(1);
+        encV1.SetLogQuantCompact1(false);
+        decV1.SetLogQuantCompact1(false);
+        var frameV1 = encV1.Encode(luma, cbcr, maximumBitstreamBytes: 12_000, packetBoundary: 1400);
+        PushAll(decV1, frameV1);
+        Assert.True(decV1.IsFrameReady());
+        var (decLumaV1, _, _) = Decode(decV1);
+
+        using var encoder = CodecEncoder.Create(device, Width, Height, PyrowaveChromaSubsampling.Chroma420, PyrowaveWavelet.Cdf53);
+        using var decoder = CodecDecoder.Create(device, Width, Height, PyrowaveChromaSubsampling.Chroma420, wavelet: PyrowaveWavelet.Cdf53);
+        decoder.SetWaveletProfile(1);
+        encoder.SetLogQuantCompact1(true);
+        decoder.SetLogQuantCompact1(true);
+        var frame = encoder.Encode(luma, cbcr, maximumBitstreamBytes: 12_000, packetBoundary: 1400);
+        PushAll(decoder, frame);
+        Assert.True(decoder.IsFrameReady());
+        var (decLuma, _, _) = Decode(decoder);
+
+        double mse = 0.0;
+        for (var i = 0; i < luma.Length; i++)
+        {
+            var d = luma[i] - decLuma[i];
+            mse += d * d;
+        }
+        var psnr = mse <= 1e-9 ? 99.0 : 10.0 * Math.Log10(255.0 * 255.0 / (mse / luma.Length));
+        Assert.True(psnr > 38.0, $"Expected LogQuant + Compact1 GPU round-trip PSNR > 38 dB, got {psnr:F2} dB");
+        Assert.True(MeanAbsError(decLuma, decLumaV1) < 2.0, "LogQuant + Compact1 decoded pixels diverged from v1");
+        var account = new BitstreamAccount();
+        account.Add(frame.Bytes, logQuantCompact1: true);
+        Assert.Equal(0, account.ParseErrors);
+        Assert.True(account.LogQuantCompact1Blocks > 0);
+        Assert.True(account.Compact1Blocks + account.RawMultiBlocks > 0);
+        Assert.Equal(0, account.E2MultiBlocks);
+        Assert.True(BitstreamAccount.TryEstimateStreamLumaHfPsnrDb(frame.Bytes, out var estPsnr, out _, logQuantCompact1: true));
+        Assert.InRange(estPsnr, 20.0, 99.0);
+
+        // Also verify a tighter VR-density budget (~0.75 bpp) exercises Compact1 blocks cleanly.
+        var frameTight = encoder.Encode(luma, cbcr, maximumBitstreamBytes: 3_200, packetBoundary: 1400);
+        PushAll(decoder, frameTight);
+        Assert.True(decoder.IsFrameReady());
+        var (decTight, _, _) = Decode(decoder);
+        Assert.True(MeanAbsError(luma, decTight) < 10.0);
+        var acctTight = new BitstreamAccount();
+        acctTight.Add(frameTight.Bytes, logQuantCompact1: true);
+        Assert.Equal(0, acctTight.ParseErrors);
+        Assert.True(acctTight.Compact1Blocks > 0, "Expected Compact1 blocks at realistic VR bitrate");
+
+        // Also verify band-packed wavelet_dequant_packed_v2 (profile mode 3) matches unpacked decode.
+        using var decPacked = CodecDecoder.Create(device, Width, Height, PyrowaveChromaSubsampling.Chroma420, wavelet: PyrowaveWavelet.Cdf53);
+        decPacked.SetWaveletProfile(3);
+        decPacked.SetLogQuantCompact1(true);
+        PushAll(decPacked, frame);
+        Assert.True(decPacked.IsFrameReady());
+        var (decPackedLuma, _, _) = Decode(decPacked);
+        Assert.True(MeanAbsError(decLuma, decPackedLuma) < 1.5, "Band-packed LogQuant + Compact1 diverged from unpacked decode");
+
+        _output.WriteLine($"Fast 128-way LogQuant + Compact1 GPU round-trip: high={frame.Bytes.Length} B (v1={frameV1.Bytes.Length} B, PSNR={psnr:F2} dB), tight={frameTight.Bytes.Length} B (compact1={acctTight.Compact1Blocks}, raw={acctTight.RawMultiBlocks})");
+    }
     private static void PushAll(CodecDecoder decoder, EncodedFrame frame)
     {
         foreach (var packet in frame.Packets)

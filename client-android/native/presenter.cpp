@@ -155,7 +155,11 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
         }
         decode_fence_in_flight_[i] = false;
         decode_slot_timed_[i] = false;
+        decode_slot_frame_[i] = UINT32_MAX;
+        decode_slot_final_[i] = true;
+        decode_slot_submit_ms_[i] = 0.0;
     }
+    decode_timing_tracker_.Reset();
     decode_slot_ = 0;
     decode_recording_ = false;
     decode_recording_plane_slot_ = 0;
@@ -187,7 +191,9 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
         for (int i = 0; i < kFlightSlots; ++i) ring_slot_seq_[i] = 0;
         for (int i = 0; i < kPlaneSlots; ++i) slot_last_draw_seq_[i] = 0;
     }
-    gpu_decode_ms_.store(0.0, std::memory_order_relaxed);
+    gpu_decode_latency_ms_.store(0.0, std::memory_order_relaxed);
+    gpu_decode_busy_ms_.store(0.0, std::memory_order_relaxed);
+    decode_timing_tracker_.Reset();
     gpu_draw_ms_ = 0.0;
 
     // GPU timestamps, so decode and draw are attributed to the stage that used the GPU
@@ -224,8 +230,11 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
     return true;
 }
 
-void Presenter::WriteDecodeStart(VkCommandBuffer cmd) {
+void Presenter::WriteDecodeStart(VkCommandBuffer cmd, int start_view, int view_count) {
+    (void)start_view;
+    (void)view_count;
     if (IsDecodeCmd(cmd)) {
+        if (!decode_recording_timed_) return;
         decode_slot_timed_[decode_slot_] = true;
         if (timestamps_ok_ && decode_query_pool_ != VK_NULL_HANDLE) {
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, decode_query_pool_, decode_slot_ * 2);
@@ -240,6 +249,7 @@ void Presenter::WriteDecodeStart(VkCommandBuffer cmd) {
 
 void Presenter::WriteDecodeEnd(VkCommandBuffer cmd) {
     if (IsDecodeCmd(cmd)) {
+        if (!decode_recording_timed_) return;
         if (timestamps_ok_ && decode_query_pool_ != VK_NULL_HANDLE) {
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, decode_query_pool_, decode_slot_ * 2 + 1);
         }
@@ -286,10 +296,9 @@ void Presenter::ReadTimestamps(int slot) {
         return;
     }
     const double ns_per_tick = double(timestamp_period_);
-    if (ts[1] > ts[0])
-        gpu_decode_ms_.store(double(ts[1] - ts[0]) * ns_per_tick / 1e6, std::memory_order_relaxed);
-    else
-        gpu_decode_ms_.store(0.0, std::memory_order_relaxed);
+    const double inline_dec_ms = (ts[1] > ts[0]) ? (double(ts[1] - ts[0]) * ns_per_tick / 1e6) : 0.0;
+    gpu_decode_latency_ms_.store(inline_dec_ms, std::memory_order_relaxed);
+    gpu_decode_busy_ms_.store(inline_dec_ms, std::memory_order_relaxed);
     if (slot_drew_[slot] && ts[2] > ts[1]) gpu_draw_ms_ = double(ts[2] - ts[1]) * ns_per_tick / 1e6;
 }
 
@@ -302,8 +311,13 @@ void Presenter::ReadDecodeTimestamps(int dslot) {
     const VkResult r = vkGetQueryPoolResults(
         device_, decode_query_pool_, dslot * 2, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
     if (r == VK_SUCCESS && ts[1] > ts[0]) {
-        gpu_decode_ms_.store(double(ts[1] - ts[0]) * double(timestamp_period_) / 1e6,
-                             std::memory_order_relaxed);
+        FrameDecodeTimings timings{};
+        if (decode_timing_tracker_.RecordSample(
+                decode_slot_frame_[dslot], ts[0], ts[1], decode_slot_submit_ms_[dslot],
+                decode_slot_final_[dslot], double(timestamp_period_), timings)) {
+            gpu_decode_busy_ms_.store(timings.busy_ms, std::memory_order_relaxed);
+            gpu_decode_latency_ms_.store(timings.latency_ms, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -336,7 +350,8 @@ bool Presenter::CreatePlanes(std::string& error) {
             if (!CreateViewPlanes(s, v, vw, vh, usage, error)) return false;
         }
         const bool view_444 = chroma444_ && (layout_ != Layout::Foveated || v >= 2);
-        const bool dual = dual_chroma_supported_ && !fragment_path_ && !view_444;
+        const bool view_cdf97 = focus_cdf97_ && layout_ == Layout::Foveated && v >= 2;
+        const bool dual = dual_chroma_supported_ && !fragment_path_ && !view_444 && !view_cdf97;
         const uint32_t cw = view_444 ? vw : (vw / 2);
         const uint32_t ch = view_444 ? vh : (vh / 2);
         CLOG("presenter: view %d planes %ux%u + %s (%ux%u x%d slots), decode layout %d",
@@ -348,7 +363,8 @@ bool Presenter::CreatePlanes(std::string& error) {
 
 bool Presenter::CreateViewPlanes(int s, int v, uint32_t vw, uint32_t vh, VkImageUsageFlags usage, std::string& error) {
     const bool view_444 = chroma444_ && (layout_ != Layout::Foveated || v >= 2);
-    const bool dual = dual_chroma_supported_ && !fragment_path_ && !view_444;
+    const bool view_cdf97 = focus_cdf97_ && layout_ == Layout::Foveated && v >= 2;
+    const bool dual = dual_chroma_supported_ && !fragment_path_ && !view_444 && !view_cdf97;
     const uint32_t cw = view_444 ? vw : (vw / 2);
     const uint32_t ch = view_444 ? vh : (vh / 2);
     const uint32_t widths[3] = {vw, cw, cw};
@@ -593,8 +609,33 @@ bool Presenter::ResizeFoveatedViews(int start_view, uint32_t width, uint32_t hei
         std::lock_guard<std::mutex> dlk(draw_sync_mutex_);
         for (int s = 0; s < kPlaneSlots; s++) slot_last_draw_seq_[s] = 0;
     }
-    CLOG("presenter: resized %s views to %ux%u (x%d slots%s)", kind, cur_w, cur_h, kPlaneSlots,
-         start_view == 2 ? (chroma444_ ? ", 4:4:4" : ", 4:2:0") : "");
+    decode_timing_tracker_.Reset();
+    CLOG("presenter: resized %s views to %ux%u (x%d slots%s%s)", kind, cur_w, cur_h, kPlaneSlots,
+         start_view == 2 ? (chroma444_ ? ", 4:4:4" : ", 4:2:0") : "",
+         start_view == 2 ? (focus_cdf97_ ? ", CDF9/7" : ", CDF5/3") : "");
+    return true;
+}
+
+bool Presenter::SetYCoCgLive(bool ycocg) {
+    if (ycocg_ == ycocg) return true;
+    if (device_ == VK_NULL_HANDLE) {
+        ycocg_ = ycocg;
+        return true;
+    }
+    WaitForDecodePending();
+    if (queue_ != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> qlk(queue_mutex_);
+        vkQueueWaitIdle(queue_);
+    }
+    const bool prev = ycocg_;
+    ycocg_ = ycocg;
+    std::string err;
+    if (!RebuildGraphicsPipelines(err)) {
+        ycocg_ = prev;
+        CLOG("presenter: SetYCoCgLive(%s) rebuild failed: %s", ycocg ? "YCoCg" : "BT.709", err.c_str());
+        return false;
+    }
+    CLOG("presenter: switched color space -> %s (self-healed from frame header)", ycocg ? "YCoCg" : "BT.709");
     return true;
 }
 
@@ -1243,7 +1284,7 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
     // total GPU load (decode + draw) exceeds 45% of the frame period, and snap tiny values to 0
     // so the fragment shader takes the 1-tap fast path instead of 5 texture fetches.
     if (k_periph > 0.0f) {
-        const float gpu_util = float(gpu_decode_ms() + gpu_draw_ms_) / std::max(frame_period_ms_, 1.0f);
+        const float gpu_util = float(gpu_decode_busy_ms() + gpu_draw_ms_) / std::max(frame_period_ms_, 1.0f);
         const float cas_budget_scale = std::clamp((0.60f - gpu_util) / 0.15f, 0.0f, 1.0f);
         k_periph *= cas_budget_scale;
         if (k_periph < 0.04f) {
@@ -2017,7 +2058,8 @@ void Presenter::DrainDecodeFencesForShutdown() {
     }
 }
 
-bool Presenter::BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out_cmd, uint64_t wait_draw_seq, bool timed) {
+bool Presenter::BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out_cmd, uint64_t wait_draw_seq,
+                                     bool timed, uint32_t frame_index, bool is_final_submit) {
     out_cmd = VK_NULL_HANDLE;
     if (decode_recording_) { CLOG("presenter: BeginDecodeRecording already recording"); return false; }
     if (target_plane_slot < 0 || target_plane_slot >= kPlaneSlots) return false;
@@ -2037,6 +2079,9 @@ bool Presenter::BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out
     decode_recording_ = true;
     decode_recording_plane_slot_ = target_plane_slot;
     decode_slot_timed_[decode_slot_] = false;
+    decode_slot_frame_[decode_slot_] = frame_index;
+    decode_slot_final_[decode_slot_] = is_final_submit;
+    decode_slot_submit_ms_[decode_slot_] = 0.0;
     out_cmd = cmd;
     return true;
 }
@@ -2059,6 +2104,7 @@ bool Presenter::SubmitDecodeRecording() {
         CLOG("presenter: decode vkEndCommandBuffer failed (%d)", (int)er);
         return false;
     }
+    decode_slot_submit_ms_[decode_slot_] = SteadyNowMs();
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
@@ -2474,6 +2520,9 @@ void Presenter::Shutdown() {
         if (decode_fences_[i] != VK_NULL_HANDLE) { vkDestroyFence(device_, decode_fences_[i], nullptr); decode_fences_[i] = VK_NULL_HANDLE; }
         decode_fence_in_flight_[i] = false;
         decode_slot_timed_[i] = false;
+        decode_slot_frame_[i] = UINT32_MAX;
+        decode_slot_final_[i] = true;
+        decode_slot_submit_ms_[i] = 0.0;
         decode_cmds_[i] = VK_NULL_HANDLE;
     }
     decode_slot_ = 0;
@@ -2493,6 +2542,9 @@ void Presenter::Shutdown() {
     if (query_pool_ != VK_NULL_HANDLE) { vkDestroyQueryPool(device_, query_pool_, nullptr); query_pool_ = VK_NULL_HANDLE; }
     timestamps_ok_ = false;
     logged_query_fail_ = false;
+    decode_timing_tracker_.Reset();
+    gpu_decode_latency_ms_.store(0.0, std::memory_order_relaxed);
+    gpu_decode_busy_ms_.store(0.0, std::memory_order_relaxed);
     DestroyOpticalFlowResources();
     if (pipeline_focus_layer_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_layer_, nullptr); pipeline_focus_layer_ = VK_NULL_HANDLE; }
     if (pipeline_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_, nullptr); pipeline_focus_ = VK_NULL_HANDLE; }
@@ -2547,6 +2599,10 @@ void Presenter::Shutdown() {
     hud_upload_slot_ = -1;
     dual_chroma_supported_ = false;
     foveation_fdm_ = false;
+    chroma444_ = false;
+    focus_cdf97_ = false;
+    ycocg_ = false;
+    pipeline_focus_dual_chroma_ = false;
     device_ = VK_NULL_HANDLE;
 }
 

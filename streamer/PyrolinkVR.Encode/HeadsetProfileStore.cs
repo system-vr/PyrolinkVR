@@ -28,6 +28,7 @@ public sealed record HeadsetProfileSettings
     public int TargetFps { get; init; } = 0;
     public bool FoveatedStreaming { get; init; } = true;
     public bool Chroma444 { get; init; } = true;
+    public bool FocusCdf97 { get; init; } = false;
     public bool CompositorFilter { get; init; } = true;
     public bool ClientLumaSharpen { get; init; } = true;
     public bool SmoothJitterBuffer { get; init; } = true;
@@ -38,6 +39,8 @@ public sealed record HeadsetProfileSettings
     public double FocusMultiplier { get; init; } = 1.00;
     public double HorizontalFocusSection { get; init; } = 0.35;
     public double VerticalFocusSection { get; init; } = 0.35;
+    /// <summary>Focus quality ceiling in dB (41.0-48.0 dB in 0.5 dB steps, or 48.5 = Max/Uncapped; default 46.5 dB).</summary>
+    public double FocusQualityCeilingDb { get; init; } = FoveatedGeometry.DefaultFocusQualityCeilingDb;
     public string? AudioOutputDeviceId { get; init; }
     public AudioOutputMode AudioOutputMode { get; init; } = AudioOutputMode.HeadsetAndPc;
     public string? MicTargetDeviceId { get; init; }
@@ -99,6 +102,8 @@ public sealed record HeadsetProfileSettings
             FoveatedStreaming: VrMode && FoveatedStreaming,
             ViewSplit: split,
             Chroma444: Chroma444,
+            FocusCdf97: FocusCdf97,
+            FocusQualityCeilingDb: FoveatedGeometry.SanitizeFocusQualityCeilingDb(FocusQualityCeilingDb),
             EnableAudio: true,
             AudioOutputDeviceId: AudioOutputDeviceId,
             AudioOutputMode: AudioOutputMode,
@@ -121,6 +126,7 @@ public sealed record HeadsetProfileSettings
         TargetFps == other.TargetFps &&
         FoveatedStreaming == other.FoveatedStreaming &&
         Chroma444 == other.Chroma444 &&
+        FocusCdf97 == other.FocusCdf97 &&
         CompositorFilter == other.CompositorFilter &&
         ClientLumaSharpen == other.ClientLumaSharpen &&
         SmoothJitterBuffer == other.SmoothJitterBuffer &&
@@ -131,6 +137,7 @@ public sealed record HeadsetProfileSettings
         Math.Abs(FocusMultiplier - other.FocusMultiplier) < 1e-4 &&
         Math.Abs(HorizontalFocusSection - other.HorizontalFocusSection) < 1e-4 &&
         Math.Abs(VerticalFocusSection - other.VerticalFocusSection) < 1e-4 &&
+        Math.Abs(FoveatedGeometry.SanitizeFocusQualityCeilingDb(FocusQualityCeilingDb) - FoveatedGeometry.SanitizeFocusQualityCeilingDb(other.FocusQualityCeilingDb)) < 1e-4 &&
         string.Equals(AudioOutputDeviceId, other.AudioOutputDeviceId, StringComparison.Ordinal) &&
         AudioOutputMode == other.AudioOutputMode &&
         string.Equals(MicTargetDeviceId, other.MicTargetDeviceId, StringComparison.Ordinal) &&
@@ -328,6 +335,23 @@ public sealed class HeadsetProfileStore
     {
         if (string.IsNullOrWhiteSpace(profileKey)) return false;
         lock (_lock) return _defaults.ContainsKey(profileKey.Trim());
+    }
+
+    /// <summary>
+    /// Returns the distributed default settings for <paramref name="profileKey"/>,
+    /// falling back to the distributed <c>Default</c> profile and finally <see cref="HeadsetProfileSettings.Default"/>.
+    /// </summary>
+    public HeadsetProfileSettings GetDistributedDefault(string? profileKey)
+    {
+        lock (_lock)
+        {
+            var cleanKey = SanitizeKey(profileKey);
+            if (!string.IsNullOrEmpty(cleanKey) && _defaults.TryGetValue(cleanKey, out var exact) && exact is not null)
+                return exact;
+            if (_defaults.TryGetValue(DefaultKey, out var baseDefault) && baseDefault is not null)
+                return baseDefault;
+            return HeadsetProfileSettings.Default;
+        }
     }
 
     private ResolvedHeadsetProfile ResolveLocked(string key, bool fallbackToDefault)

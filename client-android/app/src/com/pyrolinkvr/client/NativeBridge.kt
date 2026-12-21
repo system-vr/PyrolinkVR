@@ -72,12 +72,21 @@ object NativeBridge {
     external fun nativeSetLogPath(path: String)
     external fun nativeSetIdentityKeyPath(path: String)
     external fun nativeSetTurnOffAnimation(off: Boolean)
+    external fun nativeSetEthernetHint(active: Boolean)
     external fun nativeUploadLogToHost(hostIp: String, port: Int, logPath: String): Boolean
 
     fun setTurnOffAnimation(off: Boolean) {
         if (!loaded) return
         try {
             nativeSetTurnOffAnimation(off)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
+    fun setEthernetHint(active: Boolean) {
+        if (!loaded) return
+        try {
+            nativeSetEthernetHint(active)
         } catch (_: UnsatisfiedLinkError) {
         }
     }

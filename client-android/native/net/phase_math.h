@@ -192,6 +192,34 @@ inline double ComputePostWakeGraceMs(double wait_period_ms, double s_ref_ms, dou
     return wait_eligible ? std::clamp(spare_ms, 0.8, max_grace) : 0.4;
 }
 
+// Partial peripheral frame flushing rescues lossy Wi-Fi UDP bursts where a trailing packet
+// was lost on the air. Over lossless in-order 48 KB Framed TCP (Direct USB 3 / Ethernet),
+// ripping a 4-8 chunk view out early permanently retires the frame before the final chunk
+// arrives (<1 ms later) and fails partial_periph's 75% block-ratio check (coarse early
+// blocks take more bytes per block than trailing fine blocks). Give Framed TCP the full
+// post-wake grace window to finish the intact frame instead.
+inline bool ShouldAllowPartialDeadlineFlush(bool is_foveated, bool have_decoded_frame,
+                                            bool reproj_active, bool use_framed_tcp) {
+    return is_foveated && have_decoded_frame && !reproj_active && !use_framed_tcp;
+}
+
+struct PartialDecodeReadyPolicy {
+    int num_pristine_bands = 0;
+    float minimum_packet_ratio = 0.05f;
+};
+
+// Readiness thresholds for PyroWave partial-frame rescues (called without an active_block_mask).
+// Because the encoder omits zero-energy 32x32 blocks in flat/neutral-chroma regions, passing
+// num_pristine_bands > 0 without a sideband mask false-fails almost every partial view. And
+// because early coarse wavelet blocks consume more bytes per block than trailing fine blocks,
+// a contiguous >= 75% peripheral fragment prefix typically holds ~45-60% of total_blocks,
+// so partial_periph uses minimum_packet_ratio = 0.35f instead of 0.75f.
+inline PartialDecodeReadyPolicy GetPartialDecodeReadyPolicy(bool is_periph) {
+    return is_periph
+        ? PartialDecodeReadyPolicy{/*num_pristine_bands=*/0, /*minimum_packet_ratio=*/0.35f}
+        : PartialDecodeReadyPolicy{/*num_pristine_bands=*/0, /*minimum_packet_ratio=*/0.05f};
+}
+
 // Computes the circular mean in [-period_ms/2, +period_ms/2] and circular standard deviation (ms)
 // of phase samples on the period circle, avoiding antipodal wrap cancellation.
 inline void ComputeCircularMeanAndStdMs(const double* samples, size_t count, double period_ms,

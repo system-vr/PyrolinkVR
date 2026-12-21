@@ -7,9 +7,9 @@ using System.Net.Sockets;
 namespace PyrolinkVR.Encode;
 
 /// <summary>
-/// Loopback-only TCP listener (<c>127.0.0.1:&lt;port&gt;</c>) for direct USB 3 connections
-/// tunneled via <c>adb reverse tcp:&lt;port&gt; tcp:&lt;port&gt;</c>. Never binds to LAN interfaces
-/// and never triggers Windows Firewall prompts.
+/// Framed TCP listener for Direct USB 3 (<c>127.0.0.1</c> via <c>adb reverse</c>) and
+/// private-LAN Ethernet adapters (<c>IPAddress.Any</c>, gated by private-LAN peer checks).
+/// Defaults to <see cref="IPAddress.Loopback"/> when <paramref name="bindAddress"/> is omitted.
 /// </summary>
 public sealed class FramedTcpListener : IDisposable
 {
@@ -17,10 +17,12 @@ public sealed class FramedTcpListener : IDisposable
     private bool _disposed;
 
     public int Port { get; }
+    public IPAddress BindAddress { get; }
 
-    public FramedTcpListener(int port)
+    public FramedTcpListener(int port, IPAddress? bindAddress = null)
     {
-        _listener = new TcpListener(IPAddress.Loopback, port);
+        BindAddress = bindAddress ?? IPAddress.Loopback;
+        _listener = new TcpListener(BindAddress, port);
         _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
         _listener.Start(backlog: 4);
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -99,6 +101,8 @@ public sealed class FramedTcpDatagramChannel : IDisposable
     private bool _disposed;
 
     public IPEndPoint RemoteEndPoint { get; }
+    public bool IsLoopbackPeer => IPAddress.IsLoopback(
+        RemoteEndPoint.Address.IsIPv4MappedToIPv6 ? RemoteEndPoint.Address.MapToIPv4() : RemoteEndPoint.Address);
     public bool IsClosed => _closed;
     public long DroppedVideoPackets => Interlocked.Read(ref _droppedVideoPackets);
     public int SendBufferSize => _socket.SendBufferSize;
@@ -117,6 +121,8 @@ public sealed class FramedTcpDatagramChannel : IDisposable
         _socket.NoDelay = true;
         _socket.SendBufferSize = Math.Max(16 * 1024, sendBufferSize);
         _socket.ReceiveBufferSize = 1 * 1024 * 1024;
+        // Bound blocking Receive() calls so a half-open cable pull can never wedge TrackingLoop.
+        _socket.ReceiveTimeout = 500;
 
         _writerThread = new Thread(WriterLoop)
         {
@@ -417,7 +423,16 @@ public sealed class FramedTcpDatagramChannel : IDisposable
             return false;
         }
 
-        int n = _socket.Receive(_rxBuf, _rxTail, _rxBuf.Length - _rxTail, SocketFlags.None);
+        int n;
+        try
+        {
+            n = _socket.Receive(_rxBuf, _rxTail, _rxBuf.Length - _rxTail, SocketFlags.None);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
+        {
+            timedOut = true;
+            return false;
+        }
         if (n <= 0) return false;
         _rxTail += n;
         return true;

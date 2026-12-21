@@ -236,4 +236,31 @@ public sealed class FramedTcpDatagramChannelTests
             Assert.Equal(FramedTcpDatagramChannel.ControlSendBufferBytes, ctrl.SendBufferSize);
         }
     }
+
+    [Fact]
+    public void Listener_BindsAnyForLanEthernet_AndRoundTrips48KbSuperFrame()
+    {
+        using var listener = new FramedTcpListener(0, IPAddress.Any);
+        Assert.Equal(IPAddress.Any, listener.BindAddress);
+
+        using var clientTcp = new TcpClient();
+        clientTcp.Connect(IPAddress.Loopback, listener.Port);
+        FramedTcpDatagramChannel? server = null;
+        var deadline = Environment.TickCount64 + 2000;
+        while (Environment.TickCount64 < deadline && !listener.TryAccept(out server))
+            Thread.Sleep(5);
+        Assert.NotNull(server);
+        Assert.True(server!.IsLoopbackPeer);
+        using var serverOwned = server;
+        using var client = new FramedTcpDatagramChannel(clientTcp);
+
+        var payload = new byte[PyrolinkVR.Transport.DatagramHeader.MaxFramedTcpPayloadSize];
+        Random.Shared.NextBytes(payload);
+        Assert.True(serverOwned.EnqueueSend(payload, isVideo: true));
+
+        var rx = new byte[FramedTcpDatagramChannel.MaxFrameSize];
+        int got = client.TryReceiveDatagram(rx, timeoutMs: 2000);
+        Assert.Equal(payload.Length, got);
+        Assert.Equal(payload, rx.AsSpan(0, got).ToArray());
+    }
 }

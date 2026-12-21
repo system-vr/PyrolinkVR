@@ -13,6 +13,7 @@ public sealed class LiveTuningTracker
     public double LastSentFocusMult { get; private set; }
     public double LastSentFocusX { get; private set; }
     public double LastSentFocusY { get; private set; }
+    public double LastSentFocusQualityCeilingDb { get; private set; } = FoveatedGeometry.DefaultFocusQualityCeilingDb;
     public string? LastSentAudioOutputId { get; private set; }
     public string? LastSentMicTargetId { get; private set; }
     public int LastSentMicGainDb { get; private set; } = 0;
@@ -27,6 +28,7 @@ public sealed class LiveTuningTracker
         LastSentFocusMult = Math.Round(settings.FocusMultiplier, 2);
         LastSentFocusX = Math.Round(settings.HorizontalFocusSection, 2);
         LastSentFocusY = Math.Round(settings.VerticalFocusSection, 2);
+        LastSentFocusQualityCeilingDb = FoveatedGeometry.SanitizeFocusQualityCeilingDb(settings.FocusQualityCeilingDb);
         LastSentAudioOutputId = NormalizeId(settings.AudioOutputDeviceId);
         LastSentMicTargetId = NormalizeId(settings.MicTargetDeviceId);
         LastSentMicGainDb = Math.Clamp(settings.MicGainDb, -12, 24);
@@ -97,6 +99,21 @@ public sealed class LiveTuningTracker
         }
         LastSentFocusY = fy;
         command = $"focus-y {fy.ToString("0.00", CultureInfo.InvariantCulture)}";
+        return true;
+    }
+
+    public bool TryCreateFocusQualityCommand(double sliderValue, out string command)
+    {
+        var db = FoveatedGeometry.SanitizeFocusQualityCeilingDb(sliderValue);
+        if (Math.Abs(db - LastSentFocusQualityCeilingDb) <= 1e-4)
+        {
+            command = string.Empty;
+            return false;
+        }
+        LastSentFocusQualityCeilingDb = db;
+        command = FoveatedGeometry.IsUncappedFocusQuality(db)
+            ? "focusqual max"
+            : $"focusqual {db.ToString("0.0", CultureInfo.InvariantCulture)}";
         return true;
     }
 

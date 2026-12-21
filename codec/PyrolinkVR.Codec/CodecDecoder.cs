@@ -78,6 +78,15 @@ public sealed class CodecDecoder : IDisposable
         NativeCheck.ThrowIfFailed(NativeMethods.DecoderSetWaveletProfile(_handle, mode), "pyrowave_decoder_set_wavelet_profile");
     }
 
+    /// <summary>
+    /// Selects LogQuant + Compact1 (3-mode GPU-parallel E1/E2) on this decoder instance.
+    /// </summary>
+    public void SetLogQuantCompact1(bool enable)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        NativeMethods.DecoderSetLogQuantCompact1(_handle, enable);
+    }
+
     /// <summary>Pushes one packet of the current frame.</summary>
     public unsafe void PushPacket(ReadOnlySpan<byte> packet)
     {

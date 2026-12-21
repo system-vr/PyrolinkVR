@@ -18,6 +18,10 @@ decoder/linear-payload-fallback.patch
 # 5. Encoder quality, RDO, foveation & throughput
 encoder/rdo-and-foveation.patch
 encoder/batch-and-ring-pipeline.patch
+encoder/conditional-replenishment.patch
 
-# Disabled / experimental (uncomment to test):
+# 6. LogQuant + Compact1 parallel packing wire format (applies on top of encoder patches)
+bitstream/logquant-compact1.patch
+
+# Disabled / experimental (uncomment to test; requires regenerating codec/overlay/shaders/slangmosh.hpp):
 # disabled/adreno-ssbo.patch

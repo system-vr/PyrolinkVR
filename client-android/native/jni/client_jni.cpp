@@ -102,6 +102,12 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeSetTurnOffAnimation(JNIEnv*, jobje
 }
 
 JNIEXPORT void JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeSetEthernetHint(JNIEnv*, jobject, jboolean active) {
+    if (!g_engine) g_engine = std::make_unique<pyrolinkvr::ClientEngine>();
+    g_engine->SetEthernetHint(active != JNI_FALSE);
+}
+
+JNIEXPORT void JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeSetWifiStats(JNIEnv*, jobject,
                                                            jint freqMhz, jint linkSpeedMbps) {
     if (g_engine) g_engine->SetWifiStats((int)freqMhz, (int)linkSpeedMbps);

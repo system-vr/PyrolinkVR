@@ -865,7 +865,9 @@ public static class StreamerScheduling
         EscalatePeripheral,
         RestoreChroma444,
         RestoreFocusMultiplier,
-        ClearPeripheralEscalation
+        ClearPeripheralEscalation,
+        StepDownCdf97,
+        RestoreCdf97
     }
 
     public struct ClientGpuGovernor
@@ -880,16 +882,19 @@ public static class StreamerScheduling
         private double _cleanStartSec;
         private long _failed444FocusPixels;
         private long _failed420FocusPixels;
+        private long _failedCdf97FocusPixels;
         private double _focusMultiplierCap;
         private long _lastHealthyFocusPixels;
         private long _candidateHealthyPixels;
         private double _candidateHealthyStartSec;
         private double _lastStepDownSec;
         public bool Overloaded { get; private set; }
+        public bool Cdf97Overloaded { get; private set; }
         public bool PeriphEscalationActive { get; private set; }
         public ClientGpuGovernorAction LastAction { get; private set; }
         public long Failed444FocusPixels => _failed444FocusPixels > 0 ? _failed444FocusPixels : long.MaxValue;
         public long Failed420FocusPixels => _failed420FocusPixels > 0 ? _failed420FocusPixels : long.MaxValue;
+        public long FailedCdf97FocusPixels => _failedCdf97FocusPixels > 0 ? _failedCdf97FocusPixels : long.MaxValue;
         public long LastHealthyFocusPixels => _lastHealthyFocusPixels;
         public double FocusMultiplierCap => _focusMultiplierCap > 0.0 ? _focusMultiplierCap : double.PositiveInfinity;
 
@@ -901,12 +906,14 @@ public static class StreamerScheduling
             _cleanStartSec = 0.0;
             _failed444FocusPixels = long.MaxValue;
             _failed420FocusPixels = long.MaxValue;
+            _failedCdf97FocusPixels = long.MaxValue;
             _focusMultiplierCap = 0.0;
             _lastHealthyFocusPixels = 0;
             _candidateHealthyPixels = 0;
             _candidateHealthyStartSec = 0.0;
             _lastStepDownSec = 0.0;
             Overloaded = false;
+            Cdf97Overloaded = false;
             PeriphEscalationActive = false;
             LastAction = ClientGpuGovernorAction.None;
         }
@@ -942,6 +949,15 @@ public static class StreamerScheduling
             LastAction = ClientGpuGovernorAction.None;
         }
 
+        public void ResetCdf97Fallback()
+        {
+            _overloadStartSec = 0.0;
+            _cleanStartSec = 0.0;
+            _failedCdf97FocusPixels = long.MaxValue;
+            Cdf97Overloaded = false;
+            LastAction = ClientGpuGovernorAction.None;
+        }
+
         public bool Step(
             double nowSec,
             double emaGpuDecodeMs,
@@ -951,7 +967,8 @@ public static class StreamerScheduling
             long focusPixels = 0,
             bool focusCurrently444 = true,
             double currentFocusMultiplier = 1.0,
-            double requestedFocusMultiplier = 1.0)
+            double requestedFocusMultiplier = 1.0,
+            bool focusCurrentlyCdf97 = false)
         {
             LastAction = ClientGpuGovernorAction.None;
             if (framePeriodMs <= 0.0 || !double.IsFinite(nowSec))
@@ -973,6 +990,8 @@ public static class StreamerScheduling
             var totalFrac = (dec + draw) / framePeriodMs;
             var ratio = (double.IsFinite(waitPeriodRatio) && waitPeriodRatio > 0.0) ? waitPeriodRatio : 1.0;
 
+            var gpuTimestampsAvailable = (dec > 0.0) || (draw > 0.0);
+            var hasCdf97GpuPressure = !gpuTimestampsAvailable || (dec > framePeriodMs * 0.36) || (totalFrac > 0.68);
             var isOverloadedNow = (totalFrac > 0.75) || (dec > framePeriodMs * 0.42) || (ratio > 1.15);
             var isCleanNow = (totalFrac <= 0.42) && (dec <= framePeriodMs * 0.32) && (ratio <= 1.05);
             var isHealthyForBudget = (totalFrac <= 0.72) && (ratio <= 1.05);
@@ -1007,9 +1026,28 @@ public static class StreamerScheduling
                 if (nowSec - _overloadStartSec >= 2.5)
                 {
                     _overloadStartSec = 0.0;
-                    if (focusCurrently444 && !Overloaded)
+                    if (focusCurrentlyCdf97 && !Cdf97Overloaded)
                     {
-                        // Step 1: Drop 4:4:4 -> 4:2:0 first (cuts focus GPU decode ~45%) and latch failed pixel count.
+                        // Only drop CDF 9/7 when GPU timestamps confirm real decode/draw pressure
+                        // (or are unavailable); pure Wi-Fi RTT stalls (ratio > 1.15 with low GPU load)
+                        // must not falsely knock compact Focus tiles off CDF 9/7 or cascade into FocusMultiplier.
+                        if (!hasCdf97GpuPressure)
+                            return Overloaded;
+
+                        // Step 1a: Drop Focus CDF 9/7 -> band-packed CDF 5/3 first (cuts wide-focus mobile GPU decode
+                        // by ~4-6x with zero resolution or chroma loss) and latch the failed focus pixel count.
+                        Cdf97Overloaded = true;
+                        if (focusPixels > 0)
+                        {
+                            var prev = _failedCdf97FocusPixels > 0 ? _failedCdf97FocusPixels : long.MaxValue;
+                            _failedCdf97FocusPixels = Math.Min(prev, focusPixels);
+                        }
+                        _lastStepDownSec = nowSec;
+                        LastAction = ClientGpuGovernorAction.StepDownCdf97;
+                    }
+                    else if (focusCurrently444 && !Overloaded)
+                    {
+                        // Step 1b: Drop 4:4:4 -> 4:2:0 (cuts focus GPU decode ~45%) and latch failed pixel count.
                         Overloaded = true;
                         if (focusPixels > 0)
                         {
@@ -1074,13 +1112,17 @@ public static class StreamerScheduling
                 _overloadStartSec = 0.0;
                 var failed420Limit = _failed420FocusPixels > 0 ? _failed420FocusPixels : long.MaxValue;
                 var failed444Limit = _failed444FocusPixels > 0 ? _failed444FocusPixels : long.MaxValue;
+                var failedCdf97Limit = _failedCdf97FocusPixels > 0 ? _failedCdf97FocusPixels : long.MaxValue;
                 var canRestoreFocus = !PeriphEscalationActive &&
                                       _focusMultiplierCap > 0.0 &&
                                       _focusMultiplierCap < requestedFocusMultiplier - 1e-3 &&
                                       (focusPixels <= 0 || focusPixels < failed420Limit);
+                var canRestore444 = Overloaded && (focusPixels <= 0 || focusPixels < failed444Limit);
+                var canRestoreCdf97 = Cdf97Overloaded && (focusPixels <= 0 || focusPixels < failedCdf97Limit);
                 var hasActiveStepDown = PeriphEscalationActive ||
-                                        (_focusMultiplierCap > 0.0 && _focusMultiplierCap < requestedFocusMultiplier - 1e-3) ||
-                                        Overloaded;
+                                        canRestoreFocus ||
+                                        canRestore444 ||
+                                        canRestoreCdf97;
                 var isFocusRestoreCleanNow = (totalFrac <= 0.62) && (ratio <= 1.08);
                 var cleanEnough = canRestoreFocus ? isFocusRestoreCleanNow : isCleanNow;
                 var requiredCleanHoldSec = canRestoreFocus ? FocusRestoreCleanHoldSec : 8.0;
@@ -1095,17 +1137,21 @@ public static class StreamerScheduling
                             PeriphEscalationActive = false;
                             LastAction = ClientGpuGovernorAction.ClearPeripheralEscalation;
                         }
-                        else if (_focusMultiplierCap > 0.0 && _focusMultiplierCap < requestedFocusMultiplier - 1e-3 &&
-                                 (focusPixels <= 0 || focusPixels < failed420Limit))
+                        else if (canRestoreFocus)
                         {
                             var restored = Math.Min(requestedFocusMultiplier, Math.Round(_focusMultiplierCap + 0.10, 2));
                             _focusMultiplierCap = restored >= requestedFocusMultiplier - 1e-3 ? 0.0 : restored;
                             LastAction = ClientGpuGovernorAction.RestoreFocusMultiplier;
                         }
-                        else if (Overloaded && (focusPixels <= 0 || focusPixels < failed444Limit))
+                        else if (canRestore444)
                         {
                             Overloaded = false;
                             LastAction = ClientGpuGovernorAction.RestoreChroma444;
+                        }
+                        else if (canRestoreCdf97)
+                        {
+                            Cdf97Overloaded = false;
+                            LastAction = ClientGpuGovernorAction.RestoreCdf97;
                         }
                     }
                 }

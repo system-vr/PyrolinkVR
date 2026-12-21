@@ -331,7 +331,8 @@ void WriteDeviceBlock(uint8_t* dst, const HandshakeDeviceProfile& p) {
     StoreU32(dst, kClientDeviceMagic);
     dst[4] = p.family;
     dst[5] = p.prefer_stage_space ? 1 : 0;
-    dst[6] = 0x01 | kClientCapYCoCg | kClientCapHostVersion;  // bit 0 = skip-view, bit 2 = YCoCg, bit 3 = VER1 host version trailer
+    dst[6] = static_cast<uint8_t>(0x01 | kClientCapYCoCg | kClientCapHostVersion | kClientCapHeaderYCoCg | kClientCapLogQuantCompact1 |
+                                  (p.is_wired_ethernet ? kClientCapWiredEthernet : 0));
     dst[7] = 0;
     WriteFixedCString(dst + 8, 32, p.manufacturer);
     WriteFixedCString(dst + 40, 48, p.model);

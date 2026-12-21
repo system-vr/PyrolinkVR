@@ -302,40 +302,40 @@ index fcaeb32..6308f6d 100644
 +	if (height >= 480 && level >= 3)
 +		csf *= 6.0f;
 +
-+	// Oblique-effect attenuation on finest-level diagonal (HH, band == 3) sub-band:
-+	// human vision is less sensitive to diagonal high-frequency noise than H/V edges.
-+	static const float hh_l0_csf = [] {
-+		if (const char *v = getenv("PYROWAVE_HH_CSF"))
-+		{
-+			char *end = nullptr;
-+			float parsed = strtof(v, &end);
-+			if (end != v && std::isfinite(parsed) && parsed >= 0.2f && parsed <= 1.5f)
-+				return parsed;
++	auto env_f = [](const char *k, float lo, float hi, float def) {
++		if (const char *v = getenv(k)) {
++			char *e = nullptr; float p = strtof(v, &e);
++			if (e != v && std::isfinite(p) && p >= lo && p <= hi) return p;
 +		}
-+		return 0.80f;
-+	}();
-+	if (height >= 480 && level == 0 && band == 3)
-+		csf *= hh_l0_csf;
-+
-+	// Default 4:2:0 chroma RDO weight: balanced between upstream 0.6f and previous 1.6f
-+	// so chroma stays clean without starving luma detail inside the per-view byte cap.
-+	static const float chroma_csf_420 = [] {
-+		if (const char *v = getenv("PYROWAVE_CHROMA_CSF"))
-+		{
-+			char *end = nullptr;
-+			float parsed = strtof(v, &end);
-+			if (end != v && std::isfinite(parsed) && parsed >= 0.1f && parsed <= 4.0f)
-+				return parsed;
-+		}
-+		return 0.95f;
-+	}();
++		return def;
++	};
++	// Oblique-effect attenuation on diagonal (HH, band == 3) sub-bands (L0=0.65, L1=0.82).
++	static const float hh_l0_csf = env_f("PYROWAVE_HH_CSF", 0.2f, 1.5f, 0.65f);
++	static const float hh_l1_csf = env_f("PYROWAVE_HH_L1_CSF", 0.2f, 1.5f, 0.82f);
++	if (height >= 480 && band == 3) {
++		if (level == 0) csf *= hh_l0_csf;
++		else if (level == 1) csf *= hh_l1_csf;
++	}
++	// Perceptual chroma RDO weights (4:2:0 default 0.72, 4:4:4 L0/L1 default 0.75).
++	static const float chroma_csf_420 = env_f("PYROWAVE_CHROMA_CSF", 0.1f, 4.0f, 0.72f);
++	static const float chroma_csf_444 = env_f("PYROWAVE_CHROMA444_CSF", 0.1f, 4.0f, 0.75f);
++	static const float chroma_csf_l2  = env_f("PYROWAVE_CHROMA_L2_CSF", 0.1f, 4.0f, 0.85f);
++	// Preserve crisp luma edges by discounting imperceptible high-frequency chroma noise
++	// across both 4:2:0 and 4:4:4 modes while keeping coarsest DC/LL bands untouched.
++	float chroma_scale = (chroma == ChromaSubsampling::Chroma420)
++		? (height >= 480 ? chroma_csf_420 : 0.6f)
++		: (height >= 480 && level <= 1 ? chroma_csf_444 : 1.0f);
++	if (height >= 480 && level == 2 && component != 0)
++		chroma_scale *= chroma_csf_l2;
  	// Heavily discount chroma quality.
  	if (component != 0 && level != DecompositionLevels - 1)
  	{
  		// Consider chroma a little more important if we're not subsampling.
  		if (chroma == ChromaSubsampling::Chroma420)
 -			csf *= 0.6f;
-+			csf *= (height >= 480 ? chroma_csf_420 : 0.6f);
++			csf *= chroma_scale;
++		else
++			csf *= chroma_scale;
  	}
  
  	// Due to filtering, distortion in lower bands will result in more noise power.
@@ -450,14 +450,14 @@ index fcaeb32..6308f6d 100644
 +				{
 +					if (component != 0)
 +					{
-+						// Stronger chroma HF dead-zone (level 0 + level 1) shifts bit budget toward luma sharpness.
++						// Stronger chroma HF dead-zone (L0=1.85x, L1=1.00x) + 4:4:4 L0 chroma RDO guard.
 +						if (level == 0)
-+							push.deadzone_bias = dz_base * 1.65f;
++							push.deadzone_bias = std::min(dz_base * 1.85f, 0.55f);
 +						else if (level == 1)
-+							push.deadzone_bias = dz_base * 0.75f;
++							push.deadzone_bias = std::min(dz_base * 1.00f, 0.36f);
 +						else
 +							push.deadzone_bias = 0.0f;
-+						float chroma_rdo = (spatial_roi.mode == 2) ? 0.82f : 0.90f;
++						float chroma_rdo = (spatial_roi.mode == 2) ? 0.78f : (chroma == ChromaSubsampling::Chroma444 && level == 0 ? 0.72f : 0.85f);
 +						push.rdo_distortion_scale *= chroma_rdo;
 +						push.rdo_skip_weight *= chroma_rdo;
 +					}

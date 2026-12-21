@@ -140,6 +140,9 @@ public interface IAudioRenderer : IDisposable
     /// <summary>Sets linear microphone gain in decibels (-12 dB to +24 dB).</summary>
     void SetGainDb(float gainDb) { }
 
+    /// <summary>Clears buffered jitter state and resyncs sequence tracking (e.g. on headset reconnect).</summary>
+    void Reset() { }
+
     /// <summary>Returns live microphone uplink statistics and smoothed peak level.</summary>
     MicAudioStats GetStats() => new(0, 0, 0, 0, -96.0f);
 }

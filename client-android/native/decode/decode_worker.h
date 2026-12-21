@@ -65,9 +65,11 @@ public:
         std::function<bool(uint32_t expected_frame_index)> pick_pending_periph0;
         std::function<bool(uint16_t& out_pw, uint16_t& out_ph,
                            uint16_t& out_fw, uint16_t& out_fh,
-                           bool& out_focus_444)> needs_foveated_resize;
+                           bool& out_focus_444, bool& out_focus_cdf97,
+                           bool& out_ycocg)> needs_foveated_resize;
         std::function<bool(uint16_t pw, uint16_t ph, uint16_t fw, uint16_t fh,
-                           bool focus_444)> resize_foveated_views;
+                           bool focus_444, bool focus_cdf97,
+                           bool ycocg)> resize_foveated_views;
         std::function<bool(uint32_t frame_index, VkCommandBuffer cmd, int plane_slot,
                            int start_view, int view_count,
                            double& out_push_ms, double& out_rec_ms,

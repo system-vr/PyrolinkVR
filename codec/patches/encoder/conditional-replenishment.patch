@@ -1,0 +1,428 @@
+# Conditional Replenishment (Item 4) -- Zero-Latency 32x32 Block SAD Mask -> RDO Attenuation
+# Uses pre-generated C++14 SPIR-V headers in codec/overlay/shaders/{block_sad_mask_spv.hpp,wavelet_quant_cr_spv.hpp}
+# with explicit Granite ResourceLayout structs (no spirv-cross required).
+# 100% intra-frame wire compatible (no decoder changes, zero black blocks).
+# Runs on peripheral views (spatial_roi.mode == 2) in both single-view encode() and foveated encode_batch().
+# Tuned static peripheral RDO attenuation: 0.18x (off by default to preserve stationary peripheral sharpness); opt-in via PYROWAVE_CONDITIONAL_REPLENISHMENT=1 (defaults: PYROWAVE_CR_ALL_VIEWS=0, PYROWAVE_CR_SAD_THRESHOLD=0.008, PYROWAVE_CR_REFRESH_MODULUS=24).
+diff --git a/shaders/block_sad_mask.comp b/shaders/block_sad_mask.comp
+new file mode 100644
+--- /dev/null
++++ b/shaders/block_sad_mask.comp
+@@ -0,0 +1,56 @@
++#version 450
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(set = 0, binding = 0) uniform sampler2D uCurrY;
++layout(set = 0, binding = 1) uniform sampler2D uPrevY;
++layout(set = 0, binding = 2) writeonly buffer ActiveBlockMask {
++    uint words[];
++} active_mask;
++
++layout(push_constant) uniform Registers {
++    uvec2 resolution;        // luma plane width, height
++    uvec2 blocks_32x32;      // (w + 31) / 32, (h + 31) / 32
++    uint frame_index;        // monotonically increasing
++    uint refresh_modulus;    // e.g. 24 (force intra-refresh 1/24th of blocks per frame)
++    float sad_threshold;     // normalized mean abs diff threshold, e.g. 0.008 (~2.0 LSB in 8-bit)
++    uint force_full_refresh; // 1 on resize, head-turn velocity spike, or packet loss feedback
++} reg;
++
++shared float s_sad[64];
++
++void main() {
++    uvec2 blk = gl_WorkGroupID.xy;
++    if (blk.x >= reg.blocks_32x32.x || blk.y >= reg.blocks_32x32.y)
++        return;
++
++    uint block_idx = blk.y * reg.blocks_32x32.x + blk.x;
++    uint lane = gl_LocalInvocationIndex;
++
++    float local_sad = 0.0;
++    uvec2 base = blk * 32u + gl_LocalInvocationID.xy * 4u;
++    for (uint dy = 0u; dy < 4u; dy += 2u) {
++        for (uint dx = 0u; dx < 4u; dx += 2u) {
++            uvec2 p = min(base + uvec2(dx, dy), reg.resolution - 1u);
++            vec2 uv = (vec2(p) + 0.5) / vec2(reg.resolution);
++            local_sad += abs(textureLod(uCurrY, uv, 0.0).r - textureLod(uPrevY, uv, 0.0).r);
++        }
++    }
++    s_sad[lane] = local_sad * 0.25;
++    barrier();
++
++    for (uint s = 32u; s > 0u; s >>= 1u) {
++        if (lane < s) s_sad[lane] += s_sad[lane + s];
++        barrier();
++    }
++
++    if (lane == 0u) {
++        float mean_sad = s_sad[0] / 64.0;
++        bool rolling_refresh = (reg.refresh_modulus > 0u) &&
++                               (((block_idx + reg.frame_index) % reg.refresh_modulus) == 0u);
++        bool is_active = (reg.force_full_refresh != 0u) || rolling_refresh || (mean_sad >= reg.sad_threshold);
++        if (is_active) {
++            atomicOr(active_mask.words[block_idx >> 5u], 1u << (block_idx & 31u));
++        }
++    }
++}
+diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
+--- a/shaders/wavelet_quant.comp
++++ b/shaders/wavelet_quant.comp
+@@ -58,6 +58,11 @@
+     layout(offset = 0) uint counter;
+     layout(offset = 8) uint8_t data[];
+ } payload_data;
++
++layout(set = 0, binding = 4) readonly buffer ActiveBlockMask
++{
++    uint words[];
++} active_mask;
+ 
+ #include "dwt_swizzle.h"
+ 
+@@ -418,6 +423,21 @@
+         vec2 block_center_uv = (vec2(ivec2(gl_WorkGroupID.xy) * 32 + 8 * ivec2(block_x, block_y)) + vec2(4.0)) * registers.inv_resolution;
+         bool zero_core = false;
+         float roi_scale = compute_roi_scale(block_center_uv, zero_core);
++        // Bit 3: Conditional Replenishment RDO attenuation for static 32x32 luma blocks.
++        // roi_pad2 packs (blocks_x & 0xFFFF) | ((blocks_y & 0xFFFF) << 16).
++        // Never zeroes coefficients (100% intra-frame wire compatible; zero black blocks).
++        if ((registers.mask_flags & 8) != 0 && registers.roi_pad2 != 0)
++        {
++            uvec2 cr_blocks = uvec2(uint(registers.roi_pad2) & 0xFFFFu, uint(registers.roi_pad2) >> 16u);
++            if (cr_blocks.x > 0u && cr_blocks.y > 0u)
++            {
++                uvec2 cr_blk = uvec2(clamp(block_center_uv, vec2(0.0), vec2(0.9999)) * vec2(cr_blocks));
++                uint cr_idx = cr_blk.y * cr_blocks.x + cr_blk.x;
++                bool cr_active = (active_mask.words[cr_idx >> 5u] & (1u << (cr_idx & 31u))) != 0u;
++                if (!cr_active)
++                    roi_scale = max(roi_scale * 0.18, 0.01);
++            }
++        }
+         mat2x4 block_texels = zero_core ? mat2x4(0.0) : mat2x4(scaled_texels0, scaled_texels1);
+         encode_payload(block_index, block_texels, roi_scale);
+     }
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -1665,7 +1665,7 @@
+ 		auto info = ImageCreateInfo::immutable_2d_image(
+ 			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
+ 		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+-		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+ 
+ 		encoder->scaler_planes[0] = encoder->device->create_image(info);
+ 
+@@ -1838,7 +1838,7 @@
+ 			auto info = ImageCreateInfo::immutable_2d_image(
+ 				enc->width, enc->height, scaling_infos[k].intermediate_plane_format);
+ 			info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+-			info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++			info.usage |= VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+ 			enc->scaler_planes[0] = device->create_image(info);
+ 			if (enc->chroma == ChromaSubsampling::Chroma420)
+ 			{
+@@ -2273,7 +2273,7 @@
+ 	{
+ 		auto pinfo = ImageCreateInfo::immutable_2d_image(encoder->width, encoder->height, VK_FORMAT_R8_UNORM);
+ 		pinfo.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+-		pinfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++		pinfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+ 		encoder->scaler_planes[0] = device->create_image(pinfo);
+ 		if (encoder->chroma == ChromaSubsampling::Chroma420)
+ 		{
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -6,8 +6,11 @@
+ #include "image.hpp"
+ #include "math.hpp"
+ #include "pyrowave_common.hpp"
++#include "shaders/block_sad_mask_spv.hpp"
++#include "shaders/wavelet_quant_cr_spv.hpp"
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ 
+ namespace PyroWave
+ {
+@@ -141,6 +144,7 @@
+ 	bool resolve_rdo_dispatch(CommandBuffer &cmd, size_t target_payload_size);
+ 	bool block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+ 	bool block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
++	void run_conditional_replenishment(CommandBuffer &cmd, const ViewBuffers &views);
+ 
+ 	float get_noise_power_normalized_quant_resolution(int level, int component, int band) const;
+ 	float get_wavelet_band_resolution_ratio(int level, int component, int band) const;
+@@ -170,6 +174,20 @@
+ 	float quant_resolution_table[DecompositionLevels][NumComponents][4] = {};
+ 	float rdo_distortion_scale_table[DecompositionLevels][NumComponents][4] = {};
+ 	float rdo_skip_weight_table[DecompositionLevels][NumComponents][4] = {};
++
++	// Conditional Replenishment (zero-latency 32x32 block SAD mask -> RDO attenuation)
++	Program *block_sad_mask_prog = nullptr;
++	Program *wavelet_quant_cr_prog = nullptr;
++	ImageHandle cr_prev_y;
++	BufferHandle cr_active_mask;
++	uint32_t cr_frame_index = 0;
++	uint32_t cr_blocks_x = 0;
++	uint32_t cr_blocks_y = 0;
++	uint32_t cr_width = 0;
++	uint32_t cr_height = 0;
++	bool cr_has_prev = false;
++	bool cr_ready = false;
++	bool cr_logged_init = false;
+ };
+ 
+ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
+@@ -589,7 +607,10 @@
+ 
+ bool Encoder::Impl::quant_dispatch(CommandBuffer &cmd, float quant_scale)
+ {
+-	cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
++	if (cr_ready && wavelet_quant_cr_prog)
++		cmd.set_program(wavelet_quant_cr_prog);
++	else
++		cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
+ 
+ 	cmd.set_specialization_constant_mask(0);
+ 	if (device->supports_subgroup_size_log2(true, 3, 7))
+@@ -706,6 +727,16 @@
+ 					: 0;
+ 				if (adaptive_dz_enabled && component == 0 && level == 0 && band >= 1 && push.deadzone_bias > 0.0f)
+ 					push.mask_flags |= 4;
++				// Bit 3: Conditional Replenishment RDO attenuation for static 32x32 blocks (non-LL only).
++				if (cr_ready && !(level == DecompositionLevels - 1 && band == 0))
++				{
++					push.mask_flags |= 8;
++					push.roi_pad2 = int((cr_blocks_x & 0xFFFFu) | ((cr_blocks_y & 0xFFFFu) << 16u));
++				}
++				else
++				{
++					push.roi_pad2 = 0;
++				}
+ 				push.roi_rect = apply_roi
+ 					? vec4(spatial_roi.rect[0], spatial_roi.rect[1], spatial_roi.rect[2], spatial_roi.rect[3])
+ 					: vec4(0.0f);
+@@ -730,6 +761,8 @@
+ 				cmd.set_storage_buffer(0, 1, *meta_buffer);
+ 				cmd.set_storage_buffer(0, 2, *block_stat_buffer);
+ 				cmd.set_storage_buffer(0, 3, *payload_data);
++				if (cr_ready && cr_active_mask)
++					cmd.set_storage_buffer(0, 4, *cr_active_mask);
+ 
+ 				cmd.dispatch(blocks_x, blocks_y, 1);
+ 			}
+@@ -1461,9 +1494,201 @@
+ 	return encode_quant_and_coding(cmd, buffers, quant_scale);
+ }
+ 
++void Encoder::Impl::run_conditional_replenishment(CommandBuffer &cmd, const ViewBuffers &views)
++{
++	static const bool cr_env_enabled = [] {
++		const char *v = getenv("PYROWAVE_CONDITIONAL_REPLENISHMENT");
++		return v && v[0] == '1';
++	}();
++	static const float cr_sad_threshold = [] {
++		const char *v = getenv("PYROWAVE_CR_SAD_THRESHOLD");
++		if (v && *v)
++		{
++			char *end = nullptr;
++			float parsed = strtof(v, &end);
++			if (end != v && std::isfinite(parsed) && parsed >= 0.0f && parsed <= 1.0f)
++				return parsed;
++		}
++		return 0.008f;
++	}();
++	static const uint32_t cr_refresh_modulus = [] {
++		const char *v = getenv("PYROWAVE_CR_REFRESH_MODULUS");
++		if (v && *v)
++		{
++			int parsed = atoi(v);
++			if (parsed >= 0 && parsed <= 256)
++				return uint32_t(parsed);
++		}
++		return uint32_t(24);
++	}();
++
++	static const bool cr_all_views = [] {
++		const char *v = getenv("PYROWAVE_CR_ALL_VIEWS");
++		return v && v[0] == '1';
++	}();
++
++	cr_ready = false;
++	if (!cr_env_enabled || !views.planes[0] || (!cr_all_views && spatial_roi.mode != 2))
++		return;
++
++	const ImageView &curr_y_view = *views.planes[0];
++	const Image &curr_y_img = curr_y_view.get_image();
++	const uint32_t w = curr_y_img.get_width();
++	const uint32_t h = curr_y_img.get_height();
++	if (w < 64 || h < 64)
++		return;
++
++	if (!block_sad_mask_prog)
++	{
++		// Serialized Granite ResourceLayout (v7, 348 B) matching slangmosh.hpp:
++		// sets[0]: sampled_image={0,1}, storage_buffer={2}, fp_mask={0,1}, array_size[0..2]=1, push=32 B.
++		uint32_t cr_refl[87] = {};
++		cr_refl[0] = 0x00520047u;
++		cr_refl[1] = 0x00070041u;
++		cr_refl[2] = (1u << 0) | (1u << 1);
++		cr_refl[5] = (1u << 2);
++		cr_refl[12] = (1u << 0) | (1u << 1);
++		cr_refl[14] = 0x00010101u;
++		cr_refl[84] = 32u;
++		ResourceLayout cr_layout = {};
++		cr_layout.unserialize(reinterpret_cast<const uint8_t *>(cr_refl), sizeof(cr_refl));
++		block_sad_mask_prog = device->request_program(
++			ConditionalReplenishment::kBlockSadMaskSpv,
++			ConditionalReplenishment::kBlockSadMaskSpvSize,
++			&cr_layout);
++	}
++	if (!wavelet_quant_cr_prog && shaders.wavelet_quant_fp16)
++	{
++		// Serialized Granite ResourceLayout (v7, 348 B) matching wavelet_quant_fp16 + SSBO binding 4:
++		// sets[0]: sampled_image={0}, storage_buffer={1..4}, fp_mask={0}, array_size[0..4]=1, push=96 B, spec=0x2.
++		uint32_t q_refl[87] = {};
++		q_refl[0] = 0x00520047u;
++		q_refl[1] = 0x00070041u;
++		q_refl[2] = (1u << 0);
++		q_refl[5] = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
++		q_refl[12] = (1u << 0);
++		q_refl[14] = 0x01010101u;
++		q_refl[15] = 0x00000001u;
++		q_refl[84] = 96u;
++		q_refl[85] = 0x2u;
++		ResourceLayout q_layout = {};
++		q_layout.unserialize(reinterpret_cast<const uint8_t *>(q_refl), sizeof(q_refl));
++		wavelet_quant_cr_prog = device->request_program(
++			ConditionalReplenishment::kWaveletQuantCrFp16Spv,
++			ConditionalReplenishment::kWaveletQuantCrFp16SpvSize,
++			&q_layout);
++	}
++	if (!block_sad_mask_prog || !wavelet_quant_cr_prog)
++	{
++		EncoderStageMeasure::GpuStageTimer stage_cr_fail;
++		stage_cr_fail.begin(cmd, "CR init failed");
++		stage_cr_fail.end("CR_INIT_FAIL");
++		return;
++	}
++
++	const uint32_t bx = (w + 31u) / 32u;
++	const uint32_t by = (h + 31u) / 32u;
++	if (!cr_prev_y || cr_width != w || cr_height != h)
++	{
++		ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(w, h, curr_y_img.get_format());
++		info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++		cr_prev_y = device->create_image(info);
++		if (!cr_prev_y)
++			return;
++		device->set_name(*cr_prev_y, "cr-prev-y");
++
++		BufferCreateInfo binfo = {};
++		const uint32_t total_blocks = bx * by;
++		const uint32_t word_count = (total_blocks + 31u) / 32u;
++		binfo.size = std::max<size_t>(16u, size_t(word_count) * sizeof(uint32_t));
++		binfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++		binfo.domain = BufferDomain::Device;
++		cr_active_mask = device->create_buffer(binfo);
++		if (!cr_active_mask)
++			return;
++		device->set_name(*cr_active_mask, "cr-active-block-mask");
++
++		cr_width = w;
++		cr_height = h;
++		cr_blocks_x = bx;
++		cr_blocks_y = by;
++		cr_has_prev = false;
++
++		if (!cr_logged_init)
++		{
++			cr_logged_init = true;
++			LOGI("Conditional replenishment enabled (%ux%u, %ux%u blocks, modulus=%u, sad=%.4f)\n",
++			     w, h, bx, by, cr_refresh_modulus, cr_sad_threshold);
++		}
++	}
++
++	struct CrPush
++	{
++		uvec2 resolution;
++		uvec2 blocks_32x32;
++		uint32_t frame_index;
++		uint32_t refresh_modulus;
++		float sad_threshold;
++		uint32_t force_full_refresh;
++	} push = {};
++	push.resolution = uvec2(w, h);
++	push.blocks_32x32 = uvec2(bx, by);
++	push.frame_index = cr_frame_index++;
++	push.refresh_modulus = cr_refresh_modulus;
++	push.sad_threshold = cr_sad_threshold;
++	push.force_full_refresh = cr_has_prev ? 0u : 1u;
++
++	if (!cr_has_prev)
++	{
++		// Transition prev_y to SHADER_READ_ONLY_OPTIMAL before first shader read (force_full_refresh=1 ignores contents).
++		cmd.image_barrier(*cr_prev_y, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++		                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	}
++
++	cmd.fill_buffer(*cr_active_mask, 0);
++	cmd.barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
++
++	EncoderStageMeasure::GpuStageTimer stage_cr;
++	stage_cr.begin(cmd, "Conditional replenishment SAD mask");
++	cmd.set_program(block_sad_mask_prog);
++	cmd.push_constants(&push, 0, sizeof(push));
++	cmd.set_texture(0, 0, curr_y_view, *border_sampler);
++	cmd.set_texture(0, 1, cr_prev_y->get_view(), *border_sampler);
++	cmd.set_storage_buffer(0, 2, *cr_active_mask);
++	cmd.dispatch(bx, by, 1);
++	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	stage_cr.end("CR");
++
++	// Update prev_y reference for the next frame.
++	cmd.image_barrier(*cr_prev_y, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
++	                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++	cmd.image_barrier(curr_y_img, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
++	                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++	cmd.copy_image(*cr_prev_y, curr_y_img, { 0, 0, 0 }, { 0, 0, 0 }, { w, h, 1 },
++	               { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 });
++	cmd.image_barrier(curr_y_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
++	                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++	cmd.image_barrier(*cr_prev_y, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++	                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++
++	cr_has_prev = true;
++	cr_ready = true;
++}
++
+ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers)
+ {
+ 	sequence_count = (sequence_count + 1) & SequenceCountMask;
++
++	run_conditional_replenishment(cmd, views);
+ 
+ 	cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+ 	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+@@ -1547,6 +1772,9 @@
+ 
+ 	auto *device = encoders[0]->impl->device;
+ 
++	for (size_t k = 0; k < count; k++)
++		encoders[k]->impl->run_conditional_replenishment(cmd, views[k]);
++
+ 	cmd.begin_barrier_batch();
+ 	for (size_t k = 0; k < count; k++)
+ 	{

@@ -1,0 +1,1246 @@
+# PyroWave LogQuant + Compact1 (Fast 128-Way Parallel) -- LogQuant (0.5*2^(code/8)) + Compact1 via compact1_ballot
+# Requires pre-compiled SPIR-V headers under codec/overlay/shaders/logquant_compact1/*_spv.hpp.
+# Generate them on Windows with: .\scripts\compile-logquant-compact1-spv.ps1
+# Controlled per-instance via pyrowave_{encoder,decoder}_set_logquant_compact1(); env PYROWAVE_LOGQUANT_COMPACT1=0|1 overrides.
+diff --git a/shaders/block_packing_v2.comp b/shaders/block_packing_v2.comp
+new file mode 100644
+--- /dev/null
++++ b/shaders/block_packing_v2.comp
+@@ -0,0 +1,399 @@
++#version 450
++// PyroWave LogQuant + Compact1 (Fast 128-Way Parallel) — LogQuant + Compact1 via compact1_ballot
++// 32x32 packet layout:
++//   [0..7]   8 B standard v1 header (word0: ballot|words<<16|seq<<28, word1: quant|block_index<<8)
++//   [8..9]   2 B compact1_ballot (u16 subset of ballot: bit i = 1 iff 8x8 block i uses Compact1 2 B header)
++//   [10..]   Per-active-8x8 headers in ballot order (O(1) offset = 10 + 3*a_before - c_before):
++//              Compact1 (2 B): [act_mask, qscale]
++//              RawMulti (3 B): [cw_lo, cw_hi, qbits | (qscale << 4)]
++//   [pay..]  Raw magnitude bitplanes (identical to v1)
++//   [sgn..]  Packed sign bits (identical to v1)
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_shuffle_relative : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_KHR_shader_subgroup_clustered : require
++#extension GL_KHR_shader_subgroup_vote : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_8bit_storage : require
++
++#include "constants.h"
++
++layout(local_size_x = 64) in;
++
++struct BlockMeta
++{
++    uint code_word;
++    uint offset;
++};
++
++struct BitstreamPacket
++{
++    uint offset;
++    uint num_words;
++};
++
++layout(set = 0, binding = 0) writeonly buffer BitstreamPayload
++{
++    uint data[];
++} bitstream_data;
++
++layout(set = 0, binding = 0) writeonly buffer BitstreamPayload16Bit
++{
++    uint16_t data[];
++} bitstream_data_16b;
++
++layout(set = 0, binding = 0) writeonly buffer BitstreamPayload8Bit
++{
++    uint8_t data[];
++} bitstream_data_8b;
++
++layout(set = 0, binding = 1) writeonly buffer BitstreamMeta
++{
++    BitstreamPacket packets[];
++} bitstream_meta;
++
++layout(set = 0, binding = 2) readonly buffer SSBOMeta
++{
++    BlockMeta meta[];
++} block_meta;
++
++layout(set = 0, binding = 3) buffer Payloads
++{
++    layout(offset = 4) uint bitstream_payload_counter;
++    layout(offset = 8) uint8_t data[];
++} payload_data;
++
++struct QuantStats
++{
++    float16_t square_error;
++    uint16_t payload_cost;
++};
++
++struct BlockStats
++{
++    uint num_planes;
++    QuantStats errors[15];
++};
++
++layout(set = 0, binding = 4) readonly buffer SSBOBlockStats
++{
++    BlockStats stats[];
++} block_stats;
++
++layout(set = 0, binding = 5) readonly buffer RateControlQuant
++{
++    int data[];
++} quant_data;
++
++layout(push_constant) uniform Registers
++{
++    ivec2 resolution;
++    ivec2 resolution_32x32_blocks;
++    ivec2 resolution_8x8_blocks;
++    uint quant_resolution_code;
++    uint sequence_code;
++    int block_offset_32x32;
++    int block_stride_32x32;
++    int block_offset_8x8;
++    int block_stride_8x8;
++} registers;
++
++uint quantize_code_word(uint control_word, int quant)
++{
++    if (quant != 0 && control_word != 0)
++    {
++        int q_bits = int(bitfieldExtract(control_word, Q_PLANES_OFFSET, Q_PLANES_BITS));
++        int sub_quant = min(q_bits, quant);
++        q_bits -= sub_quant;
++        quant -= sub_quant;
++
++        if (quant != 0)
++        {
++            quant = min(quant, 3);
++
++            uint plane0 = control_word & 0x5555u;
++            uint plane1 = (control_word & 0xaaaau) >> 1;
++            uint plane2 = plane0 & plane1;
++
++            do
++            {
++                plane0 = plane1;
++                plane1 = plane2;
++                plane2 = 0;
++                quant--;
++            } while (quant != 0);
++
++            plane0 &= ~plane1;
++
++            uint new_control_word = plane0 | (plane1 << 1);
++            control_word = bitfieldInsert(control_word, new_control_word, 0, 16);
++        }
++
++        control_word = bitfieldInsert(control_word, uint(q_bits), Q_PLANES_OFFSET, Q_PLANES_BITS);
++    }
++
++    return control_word;
++}
++
++uint modify_quant_code(uint code, int quant)
++{
++    int e = int(bitfieldExtract(code, 3, 5));
++    e = max(e - quant, 0);
++    code = bitfieldInsert(code, e, 3, 5);
++    return code;
++}
++
++uint compress_cw_to_act_mask(uint cw)
++{
++    cw &= 0x5555u;
++    cw = (cw | (cw >> 1u)) & 0x3333u;
++    cw = (cw | (cw >> 2u)) & 0x0f0fu;
++    cw = (cw | (cw >> 4u)) & 0x00ffu;
++    return cw;
++}
++
++uint compute_required_8x8_size(uint control_word)
++{
++    uint q_bits = bitfieldExtract(control_word, Q_PLANES_OFFSET, Q_PLANES_BITS);
++    uint lsbs = control_word & 0x5555u;
++    uint msbs = control_word & 0xaaaau;
++    msbs |= (msbs >> 1u);
++    return bitCount(lsbs) + bitCount(msbs) + q_bits * 8u;
++}
++
++uint inclusive_add_clustered16(uint v)
++{
++    for (uint i = 1u; i < 16u; i *= 2u)
++    {
++        uint up = subgroupShuffleUp(v, i);
++        v += (gl_SubgroupInvocationID & 15u) >= i ? up : 0u;
++    }
++    return v;
++}
++
++uint copy_bytes(inout uint dst_offset, uint src_offset, uint count)
++{
++    uint mask = 0u;
++    for (uint i = 0u; i < count; i++)
++    {
++        uint payload = uint(payload_data.data[src_offset + i]);
++        mask |= payload;
++        bitstream_data_8b.data[dst_offset++] = uint8_t(payload);
++    }
++    return mask;
++}
++
++shared uint shared_sign_bank[4][1024 / 32];
++uint pending_sign_write = 0u;
++uint pending_sign_mask = 0u;
++
++void append_sign_plane(uint bank, inout uint local_sign_offset, uint sign_mask, uint significant_mask)
++{
++    while (significant_mask != 0u)
++    {
++        int bit = findLSB(significant_mask);
++        significant_mask &= significant_mask - 1u;
++        int out_bit = int(local_sign_offset & 31u);
++        pending_sign_write = bitfieldInsert(pending_sign_write, bitfieldExtract(sign_mask, bit, 1), out_bit, 1);
++        pending_sign_mask = bitfieldInsert(pending_sign_mask, 1u, out_bit, 1);
++
++        if (out_bit == 31)
++        {
++            if (pending_sign_mask == ~0u)
++            {
++                shared_sign_bank[bank][local_sign_offset >> 5u] = pending_sign_write;
++            }
++            else
++            {
++                atomicAnd(shared_sign_bank[bank][local_sign_offset >> 5u], ~pending_sign_mask);
++                atomicOr(shared_sign_bank[bank][local_sign_offset >> 5u], pending_sign_write & pending_sign_mask);
++            }
++            pending_sign_mask = 0u;
++        }
++        local_sign_offset++;
++    }
++}
++
++void flush_sign_plane(uint bank, uint local_sign_offset)
++{
++    if (pending_sign_mask != 0u)
++    {
++        atomicAnd(shared_sign_bank[bank][local_sign_offset >> 5u], ~pending_sign_mask);
++        atomicOr(shared_sign_bank[bank][local_sign_offset >> 5u], pending_sign_write & pending_sign_mask);
++        pending_sign_mask = 0u;
++    }
++}
++
++void main()
++{
++    uint index = gl_SubgroupInvocationID + gl_SubgroupSize * gl_SubgroupID;
++    uint linear_block_32x32_index = index >> 4u;
++    ivec2 block32x32_index = 2 * ivec2(gl_WorkGroupID.xy);
++    block32x32_index.x += int(bitfieldExtract(index, 4, 1));
++    block32x32_index.y += int(bitfieldExtract(index, 5, 1));
++    ivec2 local_block_index = ivec2(bitfieldExtract(index, 0, 2), bitfieldExtract(index, 2, 2));
++    ivec2 block8x8_index = 4 * block32x32_index + local_block_index;
++
++    BlockMeta meta;
++    int quant = 0;
++
++    bool in_range_8x8 = all(lessThan(block8x8_index, registers.resolution_8x8_blocks));
++    bool in_range_32x32 = all(lessThan(block32x32_index, registers.resolution_32x32_blocks));
++    uint num_bits_for_q = 0u;
++
++    if (in_range_32x32)
++    {
++        int block_index = registers.block_offset_32x32 +
++            registers.block_stride_32x32 * block32x32_index.y +
++            block32x32_index.x;
++        quant = quant_data.data[block_index];
++    }
++
++    if (in_range_8x8)
++    {
++        int block_index = registers.block_offset_8x8 +
++            registers.block_stride_8x8 * block8x8_index.y +
++            block8x8_index.x;
++        meta = block_meta.meta[block_index];
++        uint num_planes = block_stats.stats[block_index].num_planes;
++        if (quant < int(num_planes))
++            num_bits_for_q = uint(block_stats.stats[block_index].errors[quant].payload_cost);
++    }
++    else
++    {
++        meta = BlockMeta(0u, 0u);
++    }
++
++    uint code_word = quantize_code_word(meta.code_word, quant);
++    uint out_q_bits = bitfieldExtract(code_word, Q_PLANES_OFFSET, Q_PLANES_BITS);
++    bool active_code_word = (code_word & 0xffffu) != 0u && num_bits_for_q != 0u;
++    bool is_compact1 = active_code_word && (out_q_bits == 0u) && ((code_word & 0xaaaau) == 0u);
++
++    uvec4 code_word_ballot = subgroupBallot(active_code_word);
++    uint local_ballot = gl_SubgroupSize >= 64u && linear_block_32x32_index >= 2u ? code_word_ballot.y : code_word_ballot.x;
++    local_ballot = gl_SubgroupSize >= 32u ? bitfieldExtract(local_ballot, int(16u * (linear_block_32x32_index & 1u)), 16) : local_ballot;
++
++    uvec4 c1_ballot_vec = subgroupBallot(is_compact1);
++    uint compact1_ballot = gl_SubgroupSize >= 64u && linear_block_32x32_index >= 2u ? c1_ballot_vec.y : c1_ballot_vec.x;
++    compact1_ballot = gl_SubgroupSize >= 32u ? bitfieldExtract(compact1_ballot, int(16u * (linear_block_32x32_index & 1u)), 16) : compact1_ballot;
++
++    uint raw_bits_for_q = is_compact1 ? (num_bits_for_q + 8u) : num_bits_for_q;
++    uint required_plane_bytes = active_code_word ? compute_required_8x8_size(code_word) : 0u;
++    uint required_sign_bits = active_code_word ? (raw_bits_for_q - required_plane_bytes * 8u) : 0u;
++
++    uint total_active = bitCount(local_ballot);
++    uint total_compact1 = bitCount(compact1_ballot);
++    uint total_hdr_bytes = 3u * total_active - total_compact1;
++
++    uint total_plane_bytes = subgroupClusteredAdd(required_plane_bytes, 16);
++    uint local_planes_offset = inclusive_add_clustered16(required_plane_bytes) - required_plane_bytes;
++
++    uint total_sign_bits_scan = inclusive_add_clustered16(required_sign_bits);
++    uint local_sign_offset = total_sign_bits_scan - required_sign_bits;
++    uint total_sign_bits = subgroupShuffle(total_sign_bits_scan, gl_SubgroupInvocationID | 15u);
++    uint total_sign_bytes = (total_sign_bits + 7u) >> 3u;
++
++    const uint HeaderAndMaskBytes = 10u;
++    uint payload_total_bytes = (local_ballot != 0u)
++        ? (HeaderAndMaskBytes + total_hdr_bytes + total_plane_bytes + total_sign_bytes)
++        : 0u;
++    uint payload_total_words = (payload_total_bytes + 3u) >> 2u;
++
++    bool writes_header =
++        all(lessThan(block32x32_index, registers.resolution_32x32_blocks)) && (index & 15u) == 15u;
++
++    uint global_payload_offset = 0u;
++    if (writes_header && payload_total_words != 0u)
++        global_payload_offset = atomicAdd(payload_data.bitstream_payload_counter, payload_total_words);
++    global_payload_offset = subgroupShuffle(global_payload_offset, gl_SubgroupInvocationID | 15u);
++
++    if (writes_header)
++    {
++        uint block_index = registers.block_offset_32x32 +
++            block32x32_index.y * registers.block_stride_32x32 + block32x32_index.x;
++
++        if (payload_total_words != 0u)
++        {
++            bitstream_data.data[global_payload_offset + 0u] =
++                local_ballot | (payload_total_words << 16u) | (registers.sequence_code << 28u);
++            bitstream_data.data[global_payload_offset + 1u] =
++                modify_quant_code(registers.quant_resolution_code, quant) | (block_index << 8u);
++            bitstream_data_16b.data[2u * global_payload_offset + 4u] = uint16_t(compact1_ballot);
++        }
++
++        bitstream_meta.packets[block_index] = BitstreamPacket(global_payload_offset, payload_total_words);
++    }
++
++    uint base_byte = 4u * global_payload_offset;
++    uint global_planes_offset = base_byte + HeaderAndMaskBytes + total_hdr_bytes + local_planes_offset;
++    uint global_sign_offset = base_byte + HeaderAndMaskBytes + total_hdr_bytes + total_plane_bytes;
++
++    if (active_code_word)
++    {
++        uint local_linear = uint(local_block_index.y * 4 + local_block_index.x);
++        uint a_before = bitCount(bitfieldExtract(local_ballot, 0, int(local_linear)));
++        uint c_before = bitCount(bitfieldExtract(compact1_ballot, 0, int(local_linear)));
++        uint global_hdr_offset = base_byte + HeaderAndMaskBytes + 3u * a_before - c_before;
++
++        if (is_compact1)
++        {
++            uint act_mask = compress_cw_to_act_mask(code_word);
++            uint qscale = bitfieldExtract(code_word, QUANT_SCALE_OFFSET, QUANT_SCALE_BITS);
++            bitstream_data_8b.data[global_hdr_offset + 0u] = uint8_t(act_mask);
++            bitstream_data_8b.data[global_hdr_offset + 1u] = uint8_t(qscale);
++        }
++        else
++        {
++            bitstream_data_8b.data[global_hdr_offset + 0u] = uint8_t(code_word & 0xffu);
++            bitstream_data_8b.data[global_hdr_offset + 1u] = uint8_t((code_word >> 8u) & 0xffu);
++            bitstream_data_8b.data[global_hdr_offset + 2u] = uint8_t((code_word >> 16u) & 0xffu);
++        }
++
++        uint in_q_bits = bitfieldExtract(meta.code_word, Q_PLANES_OFFSET, Q_PLANES_BITS);
++        uint input_offset = meta.offset;
++        uint output_offset = global_planes_offset;
++
++        for (int bit_offset = 0; bit_offset < 16; bit_offset += 2)
++        {
++            uint out_planes = bitfieldExtract(code_word, bit_offset, 2) + out_q_bits;
++            uint in_planes = bitfieldExtract(meta.code_word, bit_offset, 2) + in_q_bits;
++            if (in_planes != 0u)
++                in_planes++;
++
++            uint sign_plane = uint(payload_data.data[input_offset]);
++
++            if (out_planes != 0u)
++            {
++                uint significant_mask = copy_bytes(output_offset, input_offset + 1u, out_planes);
++                append_sign_plane(linear_block_32x32_index, local_sign_offset, sign_plane, significant_mask);
++            }
++
++            input_offset += in_planes;
++        }
++
++        flush_sign_plane(linear_block_32x32_index, local_sign_offset);
++    }
++
++    subgroupBarrier();
++
++    // Copy out shared sign planes.
++    for (uint i = index & 15u; i < total_sign_bytes / 4u; i += 16u)
++    {
++        uint sign_word = shared_sign_bank[linear_block_32x32_index][i];
++        uint offset_8b = global_sign_offset + 4u * i;
++        bitstream_data_8b.data[offset_8b + 0u] = uint8_t(sign_word >> 0u);
++        bitstream_data_8b.data[offset_8b + 1u] = uint8_t(sign_word >> 8u);
++        bitstream_data_8b.data[offset_8b + 2u] = uint8_t(sign_word >> 16u);
++        bitstream_data_8b.data[offset_8b + 3u] = uint8_t(sign_word >> 24u);
++    }
++
++    for (uint i = (total_sign_bytes & ~3u) + (index & 15u); i < total_sign_bytes; i += 16u)
++    {
++        uint sign_word = shared_sign_bank[linear_block_32x32_index][i >> 2u];
++        uint offset_8b = global_sign_offset + i;
++        bitstream_data_8b.data[offset_8b] = uint8_t(sign_word >> (8u * (i & 3u)));
++    }
++}
+diff --git a/shaders/wavelet_dequant_v2.comp b/shaders/wavelet_dequant_v2.comp
+new file mode 100644
+--- /dev/null
++++ b/shaders/wavelet_dequant_v2.comp
+@@ -0,0 +1,395 @@
++#version 450
++// PyroWave LogQuant + Compact1 (Fast 128-Way Parallel) — LogQuant + Compact1 via compact1_ballot
++// Zero serial bit-readers, single header pass, full 128-way parallel decode on Adreno & desktop GPUs.
++// Compile with:
++//   -DSTORAGE_MODE=0|1|2 -DLOGQUANT_COMPACT1=1               (unpacked RGBA/R16F)
++//   -DSTORAGE_MODE=0|1|2 -DLOGQUANT_COMPACT1=1 -DBAND_PACKED=1 (band-packed RGBA16F quad iDWT fast path)
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_vote : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_shuffle_relative : require
++#extension GL_EXT_samplerless_texture_functions : require
++
++#if STORAGE_MODE == 0
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_EXT_shader_16bit_storage : require
++#endif
++
++layout(local_size_x = 128) in;
++
++layout(set = 0, binding = 0) writeonly uniform image2DArray uDequantImg;
++
++layout(set = 0, binding = 1) readonly buffer PayloadOffsets
++{
++    uint data[];
++} payload_offsets;
++
++#if STORAGE_MODE == 0
++layout(set = 0, binding = 2) readonly buffer Payloads
++{
++    uint data[];
++} payload_data_u32;
++
++layout(set = 0, binding = 2) readonly buffer Payloads16
++{
++    uint16_t data[];
++} payload_data_u16;
++
++layout(set = 0, binding = 2) readonly buffer Payloads8
++{
++    uint8_t data[];
++} payload_data_u8;
++#elif STORAGE_MODE == 1
++layout(set = 0, binding = 2) uniform usamplerBuffer PayloadU32;
++layout(set = 0, binding = 3) uniform usamplerBuffer PayloadU16;
++layout(set = 0, binding = 4) uniform usamplerBuffer PayloadU8;
++#else
++layout(set = 0, binding = 2) uniform utexture2D PayloadU32;
++layout(set = 0, binding = 3) uniform utexture2D PayloadU16;
++layout(set = 0, binding = 4) uniform utexture2D PayloadU8;
++#endif
++
++#include "dwt_swizzle.h"
++#include "dwt_quant_scale.h"
++#include "constants.h"
++
++layout(push_constant) uniform Registers
++{
++    ivec2 resolution;
++    int output_layer;
++    int block_offset_32x32;
++    int block_stride_32x32;
++} registers;
++
++uint fetch_u8(uint coord)
++{
++#if STORAGE_MODE == 0
++    return uint(payload_data_u8.data[coord]);
++#elif STORAGE_MODE == 1
++    return texelFetch(PayloadU8, int(coord)).x;
++#else
++    uint x = bitfieldExtract(coord, 0, 12);
++    uint y = bitfieldExtract(coord, 12, 20);
++    return texelFetch(PayloadU8, ivec2(x, y), 0).x;
++#endif
++}
++
++uint fetch_u16(uint coord)
++{
++#if STORAGE_MODE == 0
++    return uint(payload_data_u16.data[coord]);
++#elif STORAGE_MODE == 1
++    return texelFetch(PayloadU16, int(coord)).x;
++#else
++    uint x = bitfieldExtract(coord, 0, 11);
++    uint y = bitfieldExtract(coord, 11, 21);
++    return texelFetch(PayloadU16, ivec2(x, y), 0).x;
++#endif
++}
++
++uint fetch_u32(uint coord)
++{
++#if STORAGE_MODE == 0
++    return payload_data_u32.data[coord];
++#elif STORAGE_MODE == 1
++    return texelFetch(PayloadU32, int(coord)).x;
++#else
++    uint x = bitfieldExtract(coord, 0, 10);
++    uint y = bitfieldExtract(coord, 10, 22);
++    return texelFetch(PayloadU32, ivec2(x, y), 0).x;
++#endif
++}
++
++uint expand_act_mask_to_cw(uint m)
++{
++    m = (m | (m << 4u)) & 0x0f0fu;
++    m = (m | (m << 2u)) & 0x3333u;
++    m = (m | (m << 1u)) & 0x5555u;
++    return m;
++}
++
++uint compute_raw_byte_cost(uint control_word, uint q_bits)
++{
++    uint lsbs = control_word & 0x5555u;
++    uint msbs = control_word & 0xaaaau;
++    msbs |= (msbs >> 1u);
++    return bitCount(lsbs) + bitCount(msbs) + q_bits * 8u;
++}
++
++mat2x4 decode_raw_payload(uint code_word, uint q_bits, uint offset, uint block_index)
++{
++    if (code_word == 0u && q_bits == 0u)
++        return mat2x4(vec4(0.0), vec4(0.0));
++
++    int bit_offset = 2 * int(block_index);
++    uint lsbs = code_word & 0x5555u;
++    uint msbs = code_word & 0xaaaau;
++    msbs |= (msbs >> 1u);
++
++    uint byte_offset =
++        bitCount(bitfieldExtract(lsbs, 0, bit_offset)) +
++        bitCount(bitfieldExtract(msbs, 0, bit_offset)) +
++        q_bits * block_index + offset;
++
++    uint local_control_word = bitfieldExtract(code_word, bit_offset, 2);
++    int decoded_abs[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
++    int plane_iterations = int(q_bits + local_control_word);
++
++    for (int q = plane_iterations - 1; q >= 0; q--)
++    {
++        uint payload = fetch_u8(byte_offset++);
++        for (int b = 0; b < 8; b++)
++        {
++            int decoded = int(bitfieldExtract(payload, b, 1));
++            decoded_abs[b] = bitfieldInsert(decoded_abs[b], decoded, q, 1);
++        }
++    }
++
++    mat2x4 m;
++    for (int i = 0; i < 4; i++)
++    {
++        for (int j = 0; j < 2; j++)
++        {
++            float v = float(decoded_abs[i * 2 + j]);
++            if (v != 0.0)
++                v += 0.5;
++            m[j][i] = v;
++        }
++    }
++    return m;
++}
++
++void store_subblock(ivec2 sub_coord, mat2x4 v)
++{
++#ifdef BAND_PACKED
++    ivec2 quad = sub_coord >> 1;
++    imageStore(uDequantImg, ivec3(quad, registers.output_layer), vec4(v[0][0], v[0][1], v[1][0], v[1][1]));
++    imageStore(uDequantImg, ivec3(quad + ivec2(1, 0), registers.output_layer), vec4(v[0][2], v[0][3], v[1][2], v[1][3]));
++#else
++    for (int j = 0; j < 2; j++)
++        for (int i = 0; i < 4; i++)
++            imageStore(uDequantImg, ivec3(sub_coord + ivec2(i, j), registers.output_layer), vec4(v[j][i]));
++#endif
++}
++
++shared uint shared_sign_offset;
++shared uint shared_cw[16];
++shared uint shared_qbits[16];
++shared uint shared_qscale[16];
++shared uint shared_plane_offsets[16];
++shared uint shared_plane_costs[16];
++shared uint shared_sign_scan[128 / 4];
++
++const int MaxScaleExp = 4;
++
++float decode_quant(uint quant_code)
++{
++    int e = MaxScaleExp - int(quant_code >> 3);
++    int m = int(quant_code) & 0x7;
++    return (1.0 / (8.0 * 1024.0 * 1024.0)) * float((8 + m) * (1 << (20 + e)));
++}
++
++uint scan_subgroups(uint v)
++{
++    for (uint i = 1u; i < gl_NumSubgroups; i *= 2u)
++    {
++        uint up = subgroupShuffleUp(v, i);
++        v += gl_SubgroupInvocationID >= i ? up : 0u;
++    }
++    return v;
++}
++
++void scan_subgroups_fallback(uint local_index)
++{
++    barrier();
++    bool active_lane = local_index < gl_NumSubgroups;
++    uint v = active_lane ? shared_sign_scan[local_index] : 0u;
++    for (uint i = 1u; i < gl_NumSubgroups; i *= 2u)
++    {
++        uint up = 0u;
++        bool do_work = local_index >= i && active_lane;
++        if (do_work)
++            up = shared_sign_scan[local_index - i];
++        barrier();
++        if (do_work)
++        {
++            v += up;
++            shared_sign_scan[local_index] = v;
++        }
++        barrier();
++    }
++}
++
++void main()
++{
++    uint local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
++
++    int block_index_32x32 = int(registers.block_offset_32x32 +
++        gl_WorkGroupID.y * registers.block_stride_32x32 +
++        gl_WorkGroupID.x);
++
++    uint block_local_index = bitfieldExtract(local_index, 0, 3);
++    uint block_x = bitfieldExtract(local_index, 3, 2);
++    uint block_y = bitfieldExtract(local_index, 5, 2);
++    uint linear_block = block_y * 4u + block_x;
++
++    ivec2 local_coord = unswizzle8x8(block_local_index << 3u);
++    ivec2 coord = ivec2(gl_WorkGroupID.xy) * 32 + 8 * ivec2(block_x, block_y) + local_coord;
++
++    uint offset_u32 = payload_offsets.data[block_index_32x32];
++
++    if (offset_u32 == ~0u)
++    {
++        store_subblock(coord, mat2x4(vec4(0.0), vec4(0.0)));
++        return;
++    }
++
++    uint base_byte = offset_u32 * 4u;
++    uint ballot = fetch_u16(offset_u32 * 2u);
++    uint q_code = fetch_u8(base_byte + 4u);
++    uint compact1_ballot = fetch_u16(offset_u32 * 2u + 4u);
++    uint pay_base = base_byte + 10u + 3u * bitCount(ballot) - bitCount(compact1_ballot);
++
++    // Single pass (lanes 0..15): O(1) header lookup via compact1_ballot + prefix sum for plane offsets.
++    if (local_index < 16u)
++    {
++        uint byte_cost = 0u;
++        uint cw = 0u;
++        uint qb = 0u;
++        uint qs = ENCODE_QUANT_IDENTITY;
++
++        if (bitfieldExtract(ballot, int(local_index), 1) != 0u)
++        {
++            uint a_before = bitCount(bitfieldExtract(ballot, 0, int(local_index)));
++            uint c_before = bitCount(bitfieldExtract(compact1_ballot, 0, int(local_index)));
++            uint ho = base_byte + 10u + 3u * a_before - c_before;
++
++            if (bitfieldExtract(compact1_ballot, int(local_index), 1) != 0u)
++            {
++                uint am = fetch_u8(ho + 0u);
++                qs = fetch_u8(ho + 1u) & 0xfu;
++                cw = expand_act_mask_to_cw(am);
++                qb = 0u;
++                byte_cost = bitCount(am);
++            }
++            else
++            {
++                uint b0 = fetch_u8(ho + 0u);
++                uint b1 = fetch_u8(ho + 1u);
++                uint b2 = fetch_u8(ho + 2u);
++                cw = b0 | (b1 << 8u);
++                qb = b2 & 0xfu;
++                qs = (b2 >> 4u) & 0xfu;
++                byte_cost = compute_raw_byte_cost(cw, qb);
++            }
++        }
++
++        shared_cw[local_index] = cw;
++        shared_qbits[local_index] = qb;
++        shared_qscale[local_index] = qs;
++        shared_plane_costs[local_index] = byte_cost;
++
++        if (gl_SubgroupSize >= 16u)
++        {
++            uint pcur = pay_base + subgroupInclusiveAdd(byte_cost);
++            if (local_index == 15u)
++                shared_sign_offset = 8u * pcur;
++            shared_plane_offsets[local_index] = pcur - byte_cost;
++        }
++    }
++
++    if (gl_SubgroupSize < 16u)
++    {
++        barrier();
++        if (local_index == 0u)
++        {
++            uint accum = pay_base;
++            for (int k = 0; k < 16; k++)
++            {
++                shared_plane_offsets[k] = accum;
++                accum += shared_plane_costs[k];
++            }
++            shared_sign_offset = 8u * accum;
++        }
++    }
++
++    barrier();
++
++    mat2x4 v = mat2x4(vec4(0.0), vec4(0.0));
++    int significant_count = 0;
++
++    if (bitfieldExtract(ballot, int(linear_block), 1) != 0u)
++    {
++        uint cw = shared_cw[linear_block];
++        uint qb = shared_qbits[linear_block];
++        uint qs = shared_qscale[linear_block];
++
++        float q = decode_quant(q_code);
++        float inv_scale = q * decode_quant_scale(qs);
++
++        v = decode_raw_payload(cw, qb, shared_plane_offsets[linear_block], block_local_index);
++
++        for (int j = 0; j < 2; j++)
++            for (int i = 0; i < 4; i++)
++                significant_count += int(v[j][i] != 0.0);
++
++        v *= inv_scale;
++    }
++
++    // Shared sign-bit scan across all 128 lanes.
++    int significant_scan = subgroupInclusiveAdd(significant_count);
++    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u)
++        shared_sign_scan[gl_SubgroupID] = uint(significant_scan);
++
++    if (gl_NumSubgroups <= 8u)
++    {
++        barrier();
++        if (gl_SubgroupSize <= 32u)
++        {
++            if (local_index < gl_NumSubgroups)
++                shared_sign_scan[local_index] = subgroupInclusiveAdd(shared_sign_scan[local_index]);
++        }
++        else
++        {
++            if (local_index < gl_NumSubgroups)
++                shared_sign_scan[local_index] = scan_subgroups(shared_sign_scan[local_index]);
++        }
++        barrier();
++    }
++    else
++    {
++        scan_subgroups_fallback(local_index);
++    }
++
++    if (significant_count > 0)
++    {
++        uint sign_offset = shared_sign_offset + uint(significant_scan - significant_count);
++        if (gl_SubgroupID != 0u)
++            sign_offset += shared_sign_scan[gl_SubgroupID - 1u];
++
++        uint sign_word = fetch_u32((sign_offset >> 5u) + 0u);
++        uint sign_word_upper = fetch_u32((sign_offset >> 5u) + 1u);
++        uint masked_sign_offset = sign_offset & 31u;
++        if (masked_sign_offset != 0u)
++        {
++            sign_word >>= masked_sign_offset;
++            sign_word |= sign_word_upper << (32u - masked_sign_offset);
++        }
++
++        int sign_counter = 0;
++        for (int i = 0; i < 4; i++)
++        {
++            for (int j = 0; j < 2; j++)
++            {
++                if (v[j][i] != 0.0)
++                {
++                    v[j][i] *= 1.0 - 2.0 * float(bitfieldExtract(sign_word, sign_counter, 1));
++                    sign_counter++;
++                }
++            }
++        }
++    }
++
++    store_subblock(coord, v);
++}
+diff --git a/pyrowave.h b/pyrowave.h
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -636,6 +636,11 @@
+ PYROWAVE_PUBLIC_API void
+ pyrowave_encoder_set_ycocg(pyrowave_encoder encoder, bool enable);
+ 
++// Selects LogQuant + Compact1 (3-mode GPU-parallel E1/E2) per encoder instance.
++// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
++PYROWAVE_PUBLIC_API void
++pyrowave_encoder_set_logquant_compact1(pyrowave_encoder encoder, bool enable);
++
+ // Implementation ensures GPU is idle before destroying objects.
+ PYROWAVE_PUBLIC_API void
+ pyrowave_encoder_destroy(pyrowave_encoder encoder);
+@@ -667,6 +672,11 @@
+ // this rect early-out without writing pixels. Pass all zeros to disable.
+ PYROWAVE_PUBLIC_API void
+ pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y);
++
++// Selects LogQuant + Compact1 (3-mode GPU-parallel E1/E2) per decoder instance.
++// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
++PYROWAVE_PUBLIC_API void
++pyrowave_decoder_set_logquant_compact1(pyrowave_decoder decoder, bool enable);
+ 
+ // Fragment path is optimized for typical mobile GPUs which have weak compute support.
+ // iDWT is instead computed entirely in traditional render passes and fragment shaders.
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -53,4 +53,6 @@
+ 	pyrowave_encoder_warmup
+ 	pyrowave_encoder_set_efficiency_tuning
+ 	pyrowave_encoder_set_ycocg
++	pyrowave_encoder_set_logquant_compact1
++	pyrowave_decoder_set_logquant_compact1
+ 
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -101,6 +101,7 @@
+ 
+ 	void set_spatial_roi(const SpatialRoi &roi);
+ 	void set_efficiency_tuning(const EfficiencyTuning &tuning);
++	void set_logquant_compact1(bool enable);
+ 	void reset_sequence();
+ 
+ private:
+diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
+--- a/pyrowave_decoder.hpp
++++ b/pyrowave_decoder.hpp
+@@ -28,6 +28,7 @@
+ 	bool init(Vulkan::Device *device, int width, int height,
+ 	          ChromaSubsampling chroma, bool fragment_path = false, bool legall53 = false);
+ 	bool set_wavelet_profile(int mode);
++	void set_logquant_compact1(bool enable);
+ 
+ 	static bool device_prefers_fragment_path(Vulkan::Device &device);
+ 
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -2259,6 +2259,13 @@
+ 	encoder->scaler_stage2.set_ycocg(enable);
+ }
+ 
++void pyrowave_encoder_set_logquant_compact1(pyrowave_encoder encoder, bool enable)
++{
++	if (!encoder)
++		return;
++	encoder->encoder.set_logquant_compact1(enable);
++}
++
+ pyrowave_result
+ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+ {
+@@ -2508,6 +2515,13 @@
+ 	if (!decoder)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 	return decoder->decoder.set_wavelet_profile(mode) ? PYROWAVE_SUCCESS : PYROWAVE_ERROR_NOT_IMPLEMENTED;
++}
++
++void pyrowave_decoder_set_logquant_compact1(pyrowave_decoder decoder, bool enable)
++{
++	if (!decoder)
++		return;
++	decoder->decoder.set_logquant_compact1(enable);
+ }
+ 
+ void pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y)
+diff --git a/shaders/dwt_quant_scale.h b/shaders/dwt_quant_scale.h
+--- a/shaders/dwt_quant_scale.h
++++ b/shaders/dwt_quant_scale.h
+@@ -3,6 +3,22 @@
+ #ifndef DWT_QUANT_SCALE_H_
+ #define DWT_QUANT_SCALE_H_
+ 
++#ifdef LOGQUANT_COMPACT1
++// Log-spaced 16-entry quant scale covering [0.50, ~1.834] with uniform 9.05% steps
++// and exact identity (1.0) at ENCODE_QUANT_IDENTITY = 8.
++float decode_quant_scale(uint code)
++{
++	return 0.5 * exp2(float(code) * 0.125);
++}
++
++const uint ENCODE_QUANT_IDENTITY = 8;
++
++uint encode_quant_scale(float scale)
++{
++	float s = clamp(scale, 0.5, 1.834008);
++	return clamp(uint(ceil(log2(s * 2.0) * 8.0 - 1e-6)), 0u, 15u);
++}
++#else
+ float decode_quant_scale(uint code)
+ {
+ 	// Minimum scale: 0.25
+@@ -17,5 +33,6 @@
+ 	// Round the quant scale FP up so that the quantizer scale effectively rounds down.
+ 	return uint(ceil((scale - 0.25) * 8.0));
+ }
++#endif
+ 
+ #endif
+diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
+--- a/shaders/wavelet_quant.comp
++++ b/shaders/wavelet_quant.comp
+@@ -223,7 +223,25 @@
+     }
+ 
+     result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
+-    result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
++    int sub_planes = max(result.encode_cost_early - 1, 0);
++    int raw_plane_bytes = subgroupClusteredAdd(sub_planes, 8);
++    int raw_late_bits = 8 * raw_plane_bytes + int(wave8_num_significants);
++#ifdef LOGQUANT_COMPACT1
++    if (raw_late_bits == 0)
++    {
++        result.encode_cost_late_bits = 0;
++    }
++    else
++    {
++        int max_sub_planes = subgroupClusteredMax(sub_planes, 8);
++        // Compact1 (2 B header vs 3 B) saves exactly 8 bits; raw_late_bits >= 9 for any active block.
++        result.encode_cost_late_bits = (max_sub_planes == 1 && result.quality_planes == 0)
++            ? (raw_late_bits - 8)
++            : raw_late_bits;
++    }
++#else
++    result.encode_cost_late_bits = raw_late_bits;
++#endif
+     return result;
+ }
+ 
+diff --git a/shaders/analyze_rate_control.comp b/shaders/analyze_rate_control.comp
+--- a/shaders/analyze_rate_control.comp
++++ b/shaders/analyze_rate_control.comp
+@@ -206,7 +206,12 @@
+             // Need to encode a header.
+             // We can eliminate 32x32 blocks if everything decodes to 0.
+             if (cost != 0)
++#ifdef LOGQUANT_COMPACT1
++                // 64b v1 header + 16b compact1_ballot + up to 7b sign-byte rounding (+1b margin)
++                cost += 88;
++#else
+                 cost += 64;
++#endif
+ 
+             // Each packet is aligned to 4 bytes for practical reasons.
+             shared_rate_cost[i] = (cost + 31) >> 5;
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -8,6 +8,9 @@
+ #include "pyrowave_common.hpp"
+ #include "shaders/block_sad_mask_spv.hpp"
+ #include "shaders/wavelet_quant_cr_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_quant_v2_fp16_spv.hpp"
++#include "shaders/logquant_compact1/analyze_rate_control_v2_spv.hpp"
++#include "shaders/logquant_compact1/block_packing_v2_spv.hpp"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
+@@ -188,7 +191,92 @@
+ 	bool cr_has_prev = false;
+ 	bool cr_ready = false;
+ 	bool cr_logged_init = false;
++
++	// LogQuant + Compact1 (LogQuant + 3-mode GPU-parallel E1/E2; per-instance setter with PYROWAVE_LOGQUANT_COMPACT1 env override)
++	Program *wavelet_quant_v2_prog = nullptr;
++	Program *analyze_rate_control_v2_prog = nullptr;
++	Program *block_packing_v2_prog = nullptr;
++	bool logquant_compact1_enabled = false;
++	bool logquant_compact1_init_tried = false;
++	bool is_logquant_compact1_enabled() const;
++	bool ensure_logquant_compact1_programs();
+ };
++
++static int logquant_compact1_env_override()
++{
++	const char *v = getenv("PYROWAVE_LOGQUANT_COMPACT1");
++	if (v && v[0] == '0') return 0;
++	if (v && v[0] == '1') return 1;
++	return -1;
++}
++
++bool Encoder::Impl::is_logquant_compact1_enabled() const
++{
++	const int ov = logquant_compact1_env_override();
++	return ov >= 0 ? (ov != 0) : logquant_compact1_enabled;
++}
++
++void Encoder::set_logquant_compact1(bool enable)
++{
++	impl->logquant_compact1_enabled = enable;
++}
++
++bool Encoder::Impl::ensure_logquant_compact1_programs()
++{
++	if (!is_logquant_compact1_enabled())
++		return false;
++	if (!logquant_compact1_init_tried)
++	{
++		logquant_compact1_init_tried = true;
++		// wavelet_quant_v2_fp16 layout (v7, 348 B): sampled_image={0}, storage_buffer={1..4}, fp_mask={0}, array_size[0..4]=1, push=96 B, spec=0x2.
++		uint32_t qv2_refl[87] = {};
++		qv2_refl[0] = 0x00520047u;
++		qv2_refl[1] = 0x00070041u;
++		qv2_refl[2] = (1u << 0);
++		qv2_refl[5] = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
++		qv2_refl[12] = (1u << 0);
++		qv2_refl[14] = 0x01010101u;
++		qv2_refl[15] = 0x00000001u;
++		qv2_refl[84] = 96u;
++		qv2_refl[85] = 0x2u;
++		ResourceLayout qv2_layout = {};
++		qv2_layout.unserialize(reinterpret_cast<const uint8_t *>(qv2_refl), sizeof(qv2_refl));
++		wavelet_quant_v2_prog = device->request_program(
++			LogQuantCompact1Shaders::kWaveletQuantV2Fp16Spv,
++			LogQuantCompact1Shaders::kWaveletQuantV2Fp16SpvSize,
++			&qv2_layout);
++
++		// block_packing_v2 layout (v7, 348 B): storage_buffer={0..5}, array_size[0..5]=1, push=48 B.
++		uint32_t bp2_refl[87] = {};
++		bp2_refl[0] = 0x00520047u;
++		bp2_refl[1] = 0x00070041u;
++		bp2_refl[5] = 0x3fu;
++		bp2_refl[14] = 0x01010101u;
++		bp2_refl[15] = 0x00000101u;
++		bp2_refl[84] = 48u;
++		ResourceLayout bp2_layout = {};
++		bp2_layout.unserialize(reinterpret_cast<const uint8_t *>(bp2_refl), sizeof(bp2_refl));
++		block_packing_v2_prog = device->request_program(
++			LogQuantCompact1Shaders::kBlockPackingV2Spv,
++			LogQuantCompact1Shaders::kBlockPackingV2SpvSize,
++			&bp2_layout);
++
++		// analyze_rate_control_v2 layout (v7, 348 B): storage_buffer={0,1}, array_size[0..1]=1, push=44 B.
++		uint32_t arc2_refl[87] = {};
++		arc2_refl[0] = 0x00520047u;
++		arc2_refl[1] = 0x00070041u;
++		arc2_refl[5] = 0x3u;
++		arc2_refl[14] = 0x00000101u;
++		arc2_refl[84] = 44u;
++		ResourceLayout arc2_layout = {};
++		arc2_layout.unserialize(reinterpret_cast<const uint8_t *>(arc2_refl), sizeof(arc2_refl));
++		analyze_rate_control_v2_prog = device->request_program(
++			LogQuantCompact1Shaders::kAnalyzeRateControlV2Spv,
++			LogQuantCompact1Shaders::kAnalyzeRateControlV2SpvSize,
++			&arc2_layout);
++	}
++	return wavelet_quant_v2_prog && analyze_rate_control_v2_prog && block_packing_v2_prog;
++}
+ 
+ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
+ {
+@@ -361,7 +449,7 @@
+ 
+ bool Encoder::Impl::block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+ {
+-	cmd.set_program(shaders.block_packing);
++	cmd.set_program(ensure_logquant_compact1_programs() ? block_packing_v2_prog : shaders.block_packing);
+ 	cmd.set_storage_buffer(0, 0, *buffers.bitstream.buffer, buffers.bitstream.offset, buffers.bitstream.size);
+ 	cmd.set_storage_buffer(0, 1, *buffers.meta.buffer, buffers.meta.offset, buffers.meta.size);
+ 	cmd.set_storage_buffer(0, 2, *meta_buffer);
+@@ -516,7 +604,7 @@
+ 
+ bool Encoder::Impl::analyze_rdo_dispatch(CommandBuffer &cmd)
+ {
+-	cmd.set_program(shaders.analyze_rate_control);
++	cmd.set_program(ensure_logquant_compact1_programs() ? analyze_rate_control_v2_prog : shaders.analyze_rate_control);
+ 
+ 	if (device->supports_subgroup_size_log2(true, 4, 6))
+ 	{
+@@ -607,7 +695,10 @@
+ 
+ bool Encoder::Impl::quant_dispatch(CommandBuffer &cmd, float quant_scale)
+ {
+-	if (cr_ready && wavelet_quant_cr_prog)
++	const bool use_b2 = ensure_logquant_compact1_programs();
++	if (use_b2)
++		cmd.set_program(wavelet_quant_v2_prog);
++	else if (cr_ready && wavelet_quant_cr_prog)
+ 		cmd.set_program(wavelet_quant_cr_prog);
+ 	else
+ 		cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
+@@ -763,6 +854,8 @@
+ 				cmd.set_storage_buffer(0, 3, *payload_data);
+ 				if (cr_ready && cr_active_mask)
+ 					cmd.set_storage_buffer(0, 4, *cr_active_mask);
++				else if (use_b2)
++					cmd.set_storage_buffer(0, 4, *meta_buffer);
+ 
+ 				cmd.dispatch(blocks_x, blocks_y, 1);
+ 			}
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -6,6 +6,12 @@
+ #include "image.hpp"
+ #include "math.hpp"
+ #include "pyrowave_common.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_v2_m0_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_v2_m1_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_v2_m2_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m0_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m1_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m2_spv.hpp"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
+@@ -160,6 +166,12 @@
+ 	int select_dequant_payload_mode() const;
+ 	void bind_dequant_payload(CommandBuffer &cmd, int storage_mode);
+ 	void dequant_dispatch_level(CommandBuffer &cmd, DequantizerPushData &push, int storage_mode, int level);
++	Program *wavelet_dequant_v2_prog[3] = {};
++	Program *wavelet_dequant_packed_v2_prog[3] = {};
++public: bool logquant_compact1_enabled = false; private:
++	bool logquant_compact1_init_tried = false;
++	bool is_logquant_compact1_enabled() const;
++	Program *get_dequant_v2_program(int storage_mode, bool packed);
+ 
+ public:
+ 	bool idwt_validate(const ViewBuffers &views) const
+@@ -544,11 +556,91 @@
+ 	}
+ }
+ 
++bool Decoder::Impl::is_logquant_compact1_enabled() const
++{
++	const char *v = getenv("PYROWAVE_LOGQUANT_COMPACT1");
++	if (v && v[0] == '0') return false;
++	if (v && v[0] == '1') return true;
++	return logquant_compact1_enabled;
++}
++
++void Decoder::set_logquant_compact1(bool enable)
++{
++	impl->logquant_compact1_enabled = enable;
++}
++
++Program *Decoder::Impl::get_dequant_v2_program(int storage_mode, bool packed)
++{
++	if (!is_logquant_compact1_enabled() || storage_mode < 0 || storage_mode > 2)
++		return nullptr;
++	if (!logquant_compact1_init_tried)
++	{
++		logquant_compact1_init_tried = true;
++		const uint32_t *unpacked_spv[3] = {
++			LogQuantCompact1Shaders::kWaveletDequantV2M0Spv,
++			LogQuantCompact1Shaders::kWaveletDequantV2M1Spv,
++			LogQuantCompact1Shaders::kWaveletDequantV2M2Spv,
++		};
++		const size_t unpacked_sz[3] = {
++			LogQuantCompact1Shaders::kWaveletDequantV2M0SpvSize,
++			LogQuantCompact1Shaders::kWaveletDequantV2M1SpvSize,
++			LogQuantCompact1Shaders::kWaveletDequantV2M2SpvSize,
++		};
++		const uint32_t *packed_spv[3] = {
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M0Spv,
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M1Spv,
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M2Spv,
++		};
++		const size_t packed_sz[3] = {
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M0SpvSize,
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M1SpvSize,
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M2SpvSize,
++		};
++		for (int sm = 0; sm < 3; sm++)
++		{
++			uint32_t refl[87] = {};
++			refl[0] = 0x00520047u;
++			refl[1] = 0x00070041u;
++			refl[3] = 0x1u;
++			refl[12] = 0x1u;
++			refl[84] = 20u;
++			if (sm == 0)
++			{
++				refl[5] = 0x6u;
++				refl[14] = 0x00010101u;
++			}
++			else if (sm == 1)
++			{
++				refl[5] = 0x2u;
++				refl[7] = 0x1cu;
++				refl[14] = 0x01010101u;
++				refl[15] = 0x1u;
++			}
++			else
++			{
++				refl[5] = 0x2u;
++				refl[11] = 0x1cu;
++				refl[14] = 0x01010101u;
++				refl[15] = 0x1u;
++			}
++			ResourceLayout layout = {};
++			layout.unserialize(reinterpret_cast<const uint8_t *>(refl), sizeof(refl));
++			wavelet_dequant_v2_prog[sm] = device->request_program(unpacked_spv[sm], unpacked_sz[sm], &layout);
++			wavelet_dequant_packed_v2_prog[sm] = device->request_program(packed_spv[sm], packed_sz[sm], &layout);
++		}
++	}
++	return packed ? wavelet_dequant_packed_v2_prog[storage_mode] : wavelet_dequant_v2_prog[storage_mode];
++}
++
+ void Decoder::Impl::dequant_dispatch_level(CommandBuffer &cmd, DequantizerPushData &push, int storage_mode, int level)
+ {
+-	cmd.set_program((band_packed && level < kPackedLevelCount)
+-	                ? shaders.wavelet_dequant_packed[storage_mode]
+-	                : shaders.wavelet_dequant[storage_mode]);
++	const bool use_packed = (band_packed && level < kPackedLevelCount);
++	Program *v2_prog = get_dequant_v2_program(storage_mode, use_packed);
++	cmd.set_program(v2_prog
++	                ? v2_prog
++	                : (use_packed
++	                   ? shaders.wavelet_dequant_packed[storage_mode]
++	                   : shaders.wavelet_dequant[storage_mode]));
+ 	push.resolution.x = wavelet_img_high_res->get_width(level);
+ 	push.resolution.y = wavelet_img_high_res->get_height(level);
+ 	const uint32_t wg_x = (push.resolution.x + 31) / 32;

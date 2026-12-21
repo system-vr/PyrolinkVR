@@ -250,6 +250,7 @@ class VrActivity : Activity() {
             if (inLobby) {
                 updateWifiLockForTransport(isWiredStreaming = false)
                 if (shouldPollTelemetry) {
+                    NativeBridge.setEthernetHint(isEthernetActive())
                     lastWifiTelemetryMs = nowElapsedMs
                     runCatching {
                         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -270,7 +271,9 @@ class VrActivity : Activity() {
             } else if (shouldPollTelemetry) {
                 lastWifiTelemetryMs = nowElapsedMs
                 val isLoopbackUsb = activeConnectHost == "127.0.0.1" || activeConnectHost == "localhost"
-                val isWiredStreaming = isLoopbackUsb || isEthernetActive()
+                val ethActive = isEthernetActive()
+                NativeBridge.setEthernetHint(ethActive)
+                val isWiredStreaming = isLoopbackUsb || ethActive
                 updateWifiLockForTransport(isWiredStreaming)
                 if (!isWiredStreaming) {
                     runCatching {
@@ -363,6 +366,7 @@ class VrActivity : Activity() {
         val turnOffAnimation = prefs.getBoolean(KEY_TURN_OFF_ANIMATION, false)
         if (NativeBridge.ensureLoaded(this)) {
             NativeBridge.setTurnOffAnimation(turnOffAnimation)
+            NativeBridge.setEthernetHint(isEthernetActive())
         }
         val isYvr = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".lowercase().let {
             it.contains("yvr") || it.contains("pfd") || it.contains("dream")
@@ -400,6 +404,7 @@ class VrActivity : Activity() {
                     .putInt(KEY_REFRESH_HZ, hz)
                     .putInt(KEY_FLOOR_CM, floorCm)
                     .commit()
+                NativeBridge.setEthernetHint(isEthernetActive())
                 NativeBridge.log(this, "in-VR connecting to $host (res=$resH hz=$hz floorCm=$floorCm)")
                 lobbyUi?.setStatus("CONNECTING TO $host...", isError = false)
                 lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }

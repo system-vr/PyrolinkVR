@@ -94,6 +94,7 @@ public:
 
     void SetFloorTargetCm(int cm) { floor_target_cm_ = cm; xr_.set_floor_target_cm(cm); }
     void SetYvrDeviceHint(bool is_yvr) { xr_.set_yvr_device_hint(is_yvr); }
+    void SetEthernetHint(bool active) { ethernet_hint_.store(active, std::memory_order_relaxed); }
     void SetWifiStats(int freq_mhz, int link_mbps) {
         wifi_freq_mhz_.store(freq_mhz, std::memory_order_relaxed);
         wifi_link_mbps_.store(link_mbps, std::memory_order_relaxed);
@@ -147,7 +148,8 @@ private:
     void AssertCodecThread(const char* caller) const;
     bool CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::string& error);
     bool NeedsFoveatedResize(int required_views, uint16_t& out_pw, uint16_t& out_ph,
-                             uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444) const;
+                             uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444, bool& out_focus_cdf97,
+                             bool& out_ycocg) const;
     bool ResizeFoveatedPair(int start_view, uint32_t new_w, uint32_t new_h, std::string& error,
                             bool force_recreate = false);
     bool HasReadyFrame();
@@ -195,6 +197,9 @@ private:
     // transport
     int sock_ = -1;
     bool use_usb_tcp_ = false;
+    bool is_wired_ethernet_ = false;
+    bool eth_tcp_timed_out_ = false;
+    std::atomic<bool> ethernet_hint_{false};
     FramedTcpSocket usb_tcp_;
     FramedTcpSocket usb_ctrl_tcp_;
     SessionKeys keys_{};
@@ -212,10 +217,16 @@ private:
     uint8_t periph_pct_ = 30;
     uint8_t focus_mult_pct_ = 100;
     std::atomic<bool> chroma444_{false};
+    std::atomic<bool> focus_cdf97_{false};
     bool use_ycocg_ = false;
+    bool use_logquant_compact1_ = false;
+    static constexpr uint16_t kCodedWidthColorFlagPresent = 0x8000u;
+    static constexpr uint16_t kCodedWidthYCoCgFlag = 0x4000u;
+    static constexpr uint16_t kCodedWidthMask = 0x3FFFu;
     static constexpr uint16_t kCodedHeightChroma444Flag = 0x8000u;
     static constexpr uint16_t kCodedHeightSkipFlag = 0x4000u;
-    static constexpr uint16_t kCodedHeightMask = 0x3FFFu;
+    static constexpr uint16_t kCodedHeightCdf97Flag = 0x2000u;
+    static constexpr uint16_t kCodedHeightMask = 0x1FFFu;
     bool compositor_filter_ = true;
     bool compositor_quality_ = true;
     int comp_gov_tier_ = 0; // 0=QUALITY, 1=NORMAL, 2=off

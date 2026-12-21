@@ -209,7 +209,8 @@ void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, 
     hs.repeat_pc_percent = inputs.rt_repeat_pc_percent;
     hs.repeat_load_percent = inputs.rt_repeat_load_percent;
     hs.frames_dropped = inputs.rt_frames_dropped;
-    hs.decoding_ms = presenter.gpu_decode_ms() > 0.0 ? presenter.gpu_decode_ms() : inputs.rt_decode_ms;
+    const double dec_lat_ms = presenter.gpu_decode_latency_ms();
+    hs.decoding_ms = dec_lat_ms > 0.0 ? dec_lat_ms : inputs.rt_decode_ms;
 
     {
         std::lock_guard<std::mutex> lk(pc_stat_mutex_);

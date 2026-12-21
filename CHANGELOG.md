@@ -4,6 +4,22 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.117
+
+Full Conditional Replenishment GPU RDO attenuation pipeline, LogQuant + Compact1 (`bitstream/logquant-compact1.patch`) enabled and verified, and a simplified Streamer UI with an `Advanced` tab and live 5-card quality telemetry strip.
+
+- **Conditional Replenishment Pipeline (`codec/patches/series`, `codec/patches/encoder/conditional-replenishment.patch`, `codec/overlay/shaders/block_sad_mask_spv.hpp`, `codec/overlay/shaders/wavelet_quant_cr_spv.hpp`):**
+  - Enabled and integrated Conditional Replenishment end-to-end as a 100% wire-compatible encoder-side GPU RDO attenuation pass (`0.35×` on static non-LL 32×32 blocks, full `1.0×` on changed or rolling-refresh blocks) with zero decoder changes.
+  - Fixed `block_sad_mask.comp` GLSL 450 compilation (removed unused `GL_KHR_shader_subgroup_arithmetic`, renamed reserved `active` → `is_active`), generated C++14-compatible SPIR-V headers, and passed explicit Granite `ResourceLayout` structs in `pyrowave_encoder.cpp` for `GRANITE_SHIPPING` builds without `spirv-cross` reflection.
+  - Added runtime toggles: `PYROWAVE_CONDITIONAL_REPLENISHMENT` (default `1`), `PYROWAVE_CR_SAD_THRESHOLD` (default `0.006`), and `PYROWAVE_CR_REFRESH_MODULUS` (default `16`).
+- **LogQuant + Compact1 Enabled & Verified (`codec/patches/series`, `codec/patches/bitstream/logquant-compact1.patch`):**
+  - Activated `bitstream/logquant-compact1.patch` (LogQuant + Compact1 parallel packing) in the codec patch series and rebuilt both PC and Android native codec binaries cleanly.
+  - Aligned naming from `Bitstream v2` / `PYROWAVE_BITSTREAM_V2` to `LogQuant + Compact1` / `PYROWAVE_LOGQUANT_COMPACT1` across the codec patch, overlay shaders, C API, C# bindings, streamer, Android client, tests, and docs.
+  - Verified PC GPU encode/decode round-trip conformance (`GpuEncodeTests` / `CodecInteropTests`): **37/37 passed** with both `PYROWAVE_LOGQUANT_COMPACT1=1` and `PYROWAVE_LOGQUANT_COMPACT1=0`.
+- **Simplified Streamer UI & Live Quality Telemetry Strip (`MainWindow.axaml`, `MainWindow.axaml.cs`):**
+  - Consolidated navigation to 4 tabs (`Visuals` | `Audio & Input` | `Advanced` | `Logs`) by moving low-level codec/latency, link adaptation, system, and session-log bundle settings to a new **Advanced** tab with a `Defaults` / `Modified` indicator (amber dot on the tab button) and a **Reset Advanced** button, and folding the Steam game launcher into `Audio & Input`.
+  - Expanded the top telemetry strip to 5 cards by adding a **`QUALITY`** card showing live `F / P dB` (Focus & Peripheral PSNR) with independent green/teal/amber/red color coding and tooltips, plus live status color feedback on `BITRATE` (ABR throttling), `ENCODE` (GPU latency / CPU fallback), and `DRIVER / CAP` (frame budget usage).
+
 ## 0.116
 
 `Lighthouse + Camera Fingers` mode inside `vrserver.exe` (with synchronous `Activate()` registration, finger-only controller-locked rigging, splay damping, dynamic controller suppression, and per-finger capacitive sensor priority), ABR × motion bitrate double-cut fix with peripheral starvation protection, wide-FOV constant-pixel-area resolution caps (`5440` base / `6656` published), `150%` linear `Auto` resolution with live preview, and pure megapixel lobby resolution controls with a Custom Resolution modal on both Android and Linux / Steam Frame.

@@ -43,8 +43,12 @@ constexpr int kHandshakeDeviceExtra = 216;           // magic(4)+family(1)+stage
 constexpr uint8_t kClientCapMotionReprojection = 0x02; // DEV1 reserved capability byte (+6) bit 1
 constexpr uint8_t kClientCapYCoCg = 0x04;              // DEV1 reserved capability byte (+6) bit 2
 constexpr uint8_t kClientCapHostVersion = 0x08;        // DEV1 reserved capability byte (+6) bit 3 ('VER1' reply trailer)
+constexpr uint8_t kClientCapHeaderYCoCg = 0x10;        // DEV1 reserved capability byte (+6) bit 4 (per-frame YCoCg flag in FoveatedViewHeader.coded_width)
+constexpr uint8_t kClientCapLogQuantCompact1 = 0x20;        // DEV1 reserved capability byte (+6) bit 5 (Fast 128-way LogQuant + Compact1)
+constexpr uint8_t kClientCapWiredEthernet = 0x40;      // DEV1 reserved capability byte (+6) bit 6 (client connected via wired Ethernet adapter)
 constexpr uint32_t kHostVersionMagic = 0x31524556u;    // 'VER1' little-endian (4B magic + 1B len + UTF-8)
 constexpr size_t kMaxHostVersionBytes = 32;
+constexpr uint8_t kHostFlagLogQuantCompact1 = 0x02;         // RoleHostReply extra_flags bit 1 (host uses LogQuant + Compact1)
 constexpr uint8_t kHostFlagYCoCg = 0x80;               // RoleHostReply extra_flags bit 7
 constexpr int kHandshakeIdn1Extra = 100;             // 'IDN1'(4) + ed25519_pk(32) + sig(64)
 constexpr uint32_t kClientMaxRectMagic = 0x3158414Du; // 'MAX1' little-endian
@@ -170,6 +174,7 @@ struct HandshakeOptics {
 struct HandshakeDeviceProfile {
     uint8_t family = 0; // Matches ControllerFamily in pyrolinkvr.fbs
     bool prefer_stage_space = false;
+    bool is_wired_ethernet = false;
     char manufacturer[32]{};
     char model[48]{};
     char device[32]{};

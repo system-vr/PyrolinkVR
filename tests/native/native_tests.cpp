@@ -8,6 +8,7 @@
 #include "transport.h"
 #include "hud/hud_controller.h"
 #include "xr_perf_policy.h"
+#include "decode/decode_timing.h"
 #include "xr_refresh_policy.h"
 #include "platform_linux.h"
 #include "openvr_hand_skeleton_ref.h"
@@ -714,6 +715,24 @@ void test_partial_prefix_and_pyrowave_trim() {
     // Append a 10-word (40B) block truncated to only 20B -> must trim back to 48B.
     push_hdr(10, false); bs.resize(bs.size() + 12, 0xCC); // 20B of a 40B block (total = 68)
     CHECK(TrimPyrowaveBitstreamToCompleteBlocks(bs.data(), bs.size()) == 48);
+
+    // Partial deadline flushing stays enabled for lossy foveated UDP, but is disabled for
+    // lossless 48 KB Framed TCP (Direct USB 3 / Ethernet) and half-rate reprojection.
+    CHECK(ShouldAllowPartialDeadlineFlush(/*is_foveated=*/true, /*have_decoded=*/true, /*reproj=*/false, /*framed_tcp=*/false));
+    CHECK(!ShouldAllowPartialDeadlineFlush(/*is_foveated=*/true, /*have_decoded=*/true, /*reproj=*/false, /*framed_tcp=*/true));
+    CHECK(!ShouldAllowPartialDeadlineFlush(/*is_foveated=*/true, /*have_decoded=*/true, /*reproj=*/true, /*framed_tcp=*/false));
+    CHECK(!ShouldAllowPartialDeadlineFlush(/*is_foveated=*/false, /*have_decoded=*/true, /*reproj=*/false, /*framed_tcp=*/false));
+    CHECK(!ShouldAllowPartialDeadlineFlush(/*is_foveated=*/true, /*have_decoded=*/false, /*reproj=*/false, /*framed_tcp=*/false));
+
+    // Wi-Fi UDP partial_periph rescue must not require pristine bands without a sideband mask
+    // (zero-energy blocks are omitted by the encoder) and must align its block-count ratio
+    // (0.35f) with TryFlushPartialFrameLocked's 75% contiguous byte prefix.
+    const PartialDecodeReadyPolicy periph_pol = GetPartialDecodeReadyPolicy(/*is_periph=*/true);
+    CHECK(periph_pol.num_pristine_bands == 0);
+    CHECK_NEAR(periph_pol.minimum_packet_ratio, 0.35f, 1e-6);
+    const PartialDecodeReadyPolicy focus_pol = GetPartialDecodeReadyPolicy(/*is_periph=*/false);
+    CHECK(focus_pol.num_pristine_bands == 0);
+    CHECK_NEAR(focus_pol.minimum_packet_ratio, 0.05f, 1e-6);
     g_passed++;
 }
 
@@ -1272,6 +1291,13 @@ void test_version_normalization_and_ver1_handshake() {
     std::vector<uint8_t> hello(kHandshakeSize + kHandshakeDeviceExtra, 0);
     WriteHandshakeWithDevice(hello.data(), pk, 90, 2000, dev);
     CHECK((hello[kHandshakeSize + 6] & kClientCapHostVersion) != 0);
+    CHECK((hello[kHandshakeSize + 6] & kClientCapHeaderYCoCg) != 0);
+    CHECK((hello[kHandshakeSize + 6] & kClientCapLogQuantCompact1) != 0);
+    CHECK((hello[kHandshakeSize + 6] & kClientCapWiredEthernet) == 0);
+
+    dev.is_wired_ethernet = true;
+    WriteHandshakeWithDevice(hello.data(), pk, 90, 2000, dev);
+    CHECK((hello[kHandshakeSize + 6] & kClientCapWiredEthernet) != 0);
 
     ++g_passed;
 }
@@ -1795,6 +1821,69 @@ void test_compute_safe_eye_target_wide_fov_and_standard() {
     ++g_passed;
 }
 
+static void test_split_decode_timing_union_and_critical_path() {
+    using pyrolinkvr::DecodeTimingSample;
+    using pyrolinkvr::FrameDecodeTimings;
+    using pyrolinkvr::SplitDecodeTimingTracker;
+    constexpr double kNsPerTick = 1000.0; // 1 tick = 1 us -> 1000 ticks = 1.0 ms
+
+    // 1. Normal overlapped foveated frame (Focus [0..2.4ms] @ sub=0, PeriphL [2.4..3.6ms] @ sub=2.0,
+    //    PeriphR [4.2..5.4ms] @ sub=4.2): busy = 4.8ms, critical-path latency = 1.2ms (tail only).
+    {
+        SplitDecodeTimingTracker tr;
+        FrameDecodeTimings out{};
+        CHECK(!tr.RecordSample(100,    0, 2400, 100.0, false, kNsPerTick, out));
+        CHECK(!tr.RecordSample(100, 2400, 3600, 102.0, false, kNsPerTick, out));
+        CHECK( tr.RecordSample(100, 4200, 5400, 104.2, true,  kNsPerTick, out));
+        CHECK(std::fabs(out.busy_ms - 4.8) < 1e-6);
+        CHECK(std::fabs(out.latency_ms - 1.2) < 1e-6);
+    }
+
+    // 2. Overloaded wide CDF 9/7 frame (Focus [0..9.0ms] @ sub=0, PeriphL [9.0..10.1ms] @ sub=2.0,
+    //    PeriphR [10.1..11.2ms] @ sub=4.0): busy = 11.2ms, critical-path latency = 7.2ms (overhang + tail).
+    {
+        SplitDecodeTimingTracker tr;
+        FrameDecodeTimings out{};
+        CHECK(!tr.RecordSample(101,     0,  9000, 200.0, false, kNsPerTick, out));
+        CHECK(!tr.RecordSample(101,  9000, 10100, 202.0, false, kNsPerTick, out));
+        CHECK( tr.RecordSample(101, 10100, 11200, 204.0, true,  kNsPerTick, out));
+        CHECK(std::fabs(out.busy_ms - 11.2) < 1e-6);
+        CHECK(std::fabs(out.latency_ms - 7.2) < 1e-6);
+    }
+
+    // 3. Multi-queue concurrent hardware: Focus [0..3.0ms] and PeriphL [1.0..2.5ms] overlap on GPU;
+    //    interval union busy_ms is 3.0 + 1.0 = 4.0ms (not naive sum 5.5ms!), latency_ms = 1.0ms.
+    {
+        SplitDecodeTimingTracker tr;
+        FrameDecodeTimings out{};
+        CHECK(!tr.RecordSample(102,    0, 3000, 300.0, false, kNsPerTick, out));
+        CHECK(!tr.RecordSample(102, 1000, 2500, 301.0, false, kNsPerTick, out));
+        CHECK( tr.RecordSample(102, 4000, 5000, 304.0, true,  kNsPerTick, out));
+        CHECK(std::fabs(out.busy_ms - 4.0) < 1e-6);
+        CHECK(std::fabs(out.latency_ms - 1.0) < 1e-6);
+    }
+
+    // 4. Focus-only fast path (Stage 1a only, then next frame arrives): publishes cleanly on rollover.
+    {
+        SplitDecodeTimingTracker tr;
+        FrameDecodeTimings out{};
+        CHECK(!tr.RecordSample(103, 0, 2100, 400.0, false, kNsPerTick, out));
+        CHECK( tr.RecordSample(104, 5000, 7000, 412.5, false, kNsPerTick, out));
+        CHECK(std::fabs(out.busy_ms - 2.1) < 1e-6);
+        CHECK(std::fabs(out.latency_ms - 2.1) < 1e-6);
+    }
+
+    // 5. Standalone non-overlapped single submit: busy == latency == duration.
+    {
+        SplitDecodeTimingTracker tr;
+        FrameDecodeTimings out{};
+        CHECK(tr.RecordSample(UINT32_MAX, 1000, 4300, 500.0, true, kNsPerTick, out));
+        CHECK(std::fabs(out.busy_ms - 3.3) < 1e-6);
+        CHECK(std::fabs(out.latency_ms - 3.3) < 1e-6);
+    }
+    ++g_passed;
+}
+
 int main() {
     test_device_traits();
     test_controller_selection_isolates_headsets();
@@ -1827,6 +1916,7 @@ int main() {
     test_lighthouse_capacitive_priority_and_optical_fallback();
     test_lighthouse_reset_slots_clears_stale_handles();
     test_compute_safe_eye_target_wide_fov_and_standard();
+    test_split_decode_timing_union_and_critical_path();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

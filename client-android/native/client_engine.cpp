@@ -10,6 +10,9 @@
 #include <jni.h>
 #endif
 #include <arpa/inet.h>
+#ifndef _WIN32
+#include <ifaddrs.h>
+#endif
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -42,6 +45,56 @@ namespace {
 
 double NowMs() { return SteadyNowMs(); }
 int64_t NowNs() { return SteadyNowNs(); }
+
+bool IsEthernetInterfaceName(const char* name) {
+    if (!name || name[0] == '\0') return false;
+    return std::strncmp(name, "eth", 3) == 0 ||
+           std::strncmp(name, "en", 2) == 0 ||
+           std::strncmp(name, "usb", 3) == 0 ||
+           std::strncmp(name, "rndis", 5) == 0 ||
+           std::strncmp(name, "ncm", 3) == 0;
+}
+
+// Queries the kernel routing table (sends zero packets) to find which local interface
+// reaches host_ip, handling dual-homed headsets where Wi-Fi stays active alongside USB Ethernet.
+bool ProbeRouteIsEthernet(const std::string& host_ip, int port, std::string& out_iface, bool& out_has_route) {
+    out_iface.clear();
+    out_has_route = false;
+#ifdef _WIN32
+    (void)host_ip; (void)port;
+    return false;
+#else
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(static_cast<uint16_t>(port > 0 ? port : kDefaultHandshakePort));
+    if (inet_pton(AF_INET, host_ip.c_str(), &dst.sin_addr) != 1) return false;
+
+    int probe = socket(AF_INET, SOCK_DGRAM, 0);
+    if (probe < 0) return false;
+    sockaddr_in local{};
+    socklen_t local_len = sizeof(local);
+    const bool ok = (connect(probe, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) == 0) &&
+                    (getsockname(probe, reinterpret_cast<sockaddr*>(&local), &local_len) == 0);
+    close(probe);
+    if (!ok || local.sin_family != AF_INET) return false;
+    out_has_route = true;
+
+    ifaddrs* ifas = nullptr;
+    if (getifaddrs(&ifas) != 0 || !ifas) return false;
+    bool is_eth = false;
+    for (ifaddrs* it = ifas; it != nullptr; it = it->ifa_next) {
+        if (!it->ifa_name || !it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+        const auto* a = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
+        if (a->sin_addr.s_addr == local.sin_addr.s_addr) {
+            out_iface = it->ifa_name;
+            is_eth = IsEthernetInterfaceName(it->ifa_name);
+            break;
+        }
+    }
+    freeifaddrs(ifas);
+    return is_eth;
+#endif
+}
 
 // Client log transfer. Must match StreamerScheduling.LogChunkHeaderSize and
 // StreamerScheduling.MaxLogChunkBytes on the streamer side.
@@ -246,6 +299,8 @@ void ClientEngine::CleanupStreamSessionResources() {
     usb_tcp_.Close();
     usb_ctrl_tcp_.Close();
     use_usb_tcp_ = false;
+    is_wired_ethernet_ = false;
+    eth_tcp_timed_out_ = false;
     keys_.ClearCryptoStates();
 }
 
@@ -277,6 +332,9 @@ ClientStats ClientEngine::GetStats() const {
 }
 
 void ClientEngine::ResetStreamSessionState() {
+    use_ycocg_ = false;
+    chroma444_.store(false, std::memory_order_relaxed);
+    focus_cdf97_.store(false, std::memory_order_relaxed);
     PublishFoveatedGeometry(0, 0, 0, 0);
     for (auto& s : slots_) {
         s.frame_index = UINT32_MAX;
@@ -662,6 +720,8 @@ bool ClientEngine::OpenSessionSocket(const std::string& host_ip, int port) {
     if (partial_wake_fd_ < 0) {
         partial_wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     }
+    is_wired_ethernet_ = false;
+    eth_tcp_timed_out_ = false;
     if (host_ip == "127.0.0.1") {
         use_usb_tcp_ = true;
         if (!usb_tcp_.Connect(host_ip.c_str(), static_cast<uint16_t>(port), 1500)) {
@@ -675,6 +735,33 @@ bool ClientEngine::OpenSessionSocket(const std::string& host_ip, int port) {
         CLOG("transport: connected over Direct USB 3 framed TCP to 127.0.0.1:%d", port);
     } else {
         use_usb_tcp_ = false;
+        std::string route_iface;
+        bool has_route = false;
+        const bool route_eth = ProbeRouteIsEthernet(host_ip, port, route_iface, has_route);
+        const bool hint_eth = ethernet_hint_.load(std::memory_order_relaxed);
+        // Trust the kernel egress interface when resolved; only consult the Kotlin hint when
+        // a valid IP route exists (has_route) yet getifaddrs could not name the interface.
+        // Never fall back to a stale hint_eth while the Ethernet cable is unplugged (has_route=0).
+        const bool wired_eth = route_eth || (has_route && route_iface.empty() && hint_eth);
+        is_wired_ethernet_ = wired_eth;
+        if (wired_eth) {
+            const double tcp_t0 = NowMs();
+            if (usb_tcp_.Connect(host_ip.c_str(), static_cast<uint16_t>(port), 400)) {
+                use_usb_tcp_ = true;
+                if (usb_ctrl_tcp_.Connect(host_ip.c_str(), static_cast<uint16_t>(port + 1), 200)) {
+                    CLOG("transport: Ethernet control channel connected to %s:%d", host_ip.c_str(), port + 1);
+                }
+                CLOG("transport: connected over Ethernet framed TCP to %s:%d (iface=%s, hint=%d)",
+                     host_ip.c_str(), port, route_iface.empty() ? "unknown" : route_iface.c_str(), (int)hint_eth);
+            } else {
+                eth_tcp_timed_out_ = (NowMs() - tcp_t0) >= 200.0;
+                CLOG("transport: Ethernet framed TCP %s:%d unavailable (iface=%s, hint=%d, timed_out=%d); falling back to Wired UDP",
+                     host_ip.c_str(), port, route_iface.empty() ? "unknown" : route_iface.c_str(),
+                     (int)hint_eth, (int)eth_tcp_timed_out_);
+            }
+        }
+    }
+    if (!use_usb_tcp_) {
         // --- handshake socket (also receives video) ---
         sock_ = socket(AF_INET, SOCK_DGRAM, 0);
         if (sock_ < 0) { ReportSessionFailure("socket() failed"); return false; }
@@ -701,6 +788,9 @@ bool ClientEngine::OpenSessionSocket(const std::string& host_ip, int port) {
         local.sin_port = 0;
         if (bind(sock_, (sockaddr*)&local, sizeof(local)) < 0) {
             ReportSessionFailure("bind() failed"); return false;
+        }
+        if (is_wired_ethernet_) {
+            CLOG("transport: using Wired UDP fallback to %s:%d", host_ip.c_str(), port);
         }
     }
 
@@ -873,6 +963,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
         HandshakeDeviceProfile p{};
         p.family = family_to_wire(tr.controller_family);
         p.prefer_stage_space = tr.prefer_stage_space;
+        p.is_wired_ethernet = is_wired_ethernet_;
         auto copy_str = [](char* dst, size_t n, const std::string& src) {
             std::memset(dst, 0, n);
             if (!src.empty() && n > 1) {
@@ -942,6 +1033,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
     bool got_reply = false;
     double deadline = NowMs() + 60000.0;
     double last_send_ms = 0.0;
+    double last_eth_tcp_probe_ms = is_wired_ethernet_ ? NowMs() : 0.0;
     int hello_attempts = 0;
     bool tcp_closed = false;
     bool mtu_probe_ok = false;
@@ -952,6 +1044,47 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
         PumpVortexAudio();
         const double now = NowMs();
         if (now - last_send_ms >= 250.0) {
+            // Re-probe Ethernet egress during handshake retries so a USB-C Ethernet adapter that
+            // finishes link-up / DHCP after OpenSessionSocket() upgrades cleanly to Framed TCP
+            // (or Wired UDP if TCP is firewalled) before any Wi-Fi UDP ClientHello reaches the PC.
+            if (!use_usb_tcp_ && !pairing_pending && host_ip != "127.0.0.1") {
+                std::string route_iface;
+                bool has_route = false;
+                const bool route_eth = ProbeRouteIsEthernet(host_ip, port, route_iface, has_route);
+                const bool hint_eth = ethernet_hint_.load(std::memory_order_relaxed);
+                const bool wired_eth = route_eth || (has_route && route_iface.empty() && hint_eth);
+                if (wired_eth != is_wired_ethernet_) {
+                    is_wired_ethernet_ = wired_eth;
+                    rebuild_hello();
+                    if (wired_eth) {
+                        eth_tcp_timed_out_ = false;
+                        last_eth_tcp_probe_ms = 0.0;
+                        CLOG("transport: Ethernet route active during handshake (iface=%s, hint=%d)",
+                             route_iface.empty() ? "unknown" : route_iface.c_str(), (int)hint_eth);
+                    }
+                }
+                if (is_wired_ethernet_ && !eth_tcp_timed_out_ &&
+                    (last_eth_tcp_probe_ms == 0.0 || (now - last_eth_tcp_probe_ms) >= 1500.0)) {
+                    const double tcp_t0 = NowMs();
+                    last_eth_tcp_probe_ms = tcp_t0;
+                    if (usb_tcp_.Connect(host_ip.c_str(), static_cast<uint16_t>(port), 300)) {
+                        use_usb_tcp_ = true;
+                        if (usb_ctrl_tcp_.Connect(host_ip.c_str(), static_cast<uint16_t>(port + 1), 150)) {
+                            CLOG("transport: Ethernet control channel connected to %s:%d", host_ip.c_str(), port + 1);
+                        }
+                        if (sock_ >= 0) {
+                            close(sock_);
+                            sock_ = -1;
+                        }
+                        CLOG("transport: upgraded handshake to Ethernet framed TCP to %s:%d (iface=%s, hint=%d)",
+                             host_ip.c_str(), port, route_iface.empty() ? "unknown" : route_iface.c_str(), (int)hint_eth);
+                    } else if ((NowMs() - tcp_t0) >= 200.0) {
+                        eth_tcp_timed_out_ = true;
+                        CLOG("transport: Ethernet framed TCP %s:%d timed out during handshake (iface=%s); staying on Wired UDP",
+                             host_ip.c_str(), port, route_iface.empty() ? "unknown" : route_iface.c_str());
+                    }
+                }
+            }
             if (use_usb_tcp_) {
                 if (!usb_tcp_.SendDatagram(hello, hello_len)) {
                     tcp_closed = true;
@@ -1043,6 +1176,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                     focus_mult_pct_ = fm;
                     chroma444_ = c444;
                     use_ycocg_ = (extra_flags & kHostFlagYCoCg) != 0;
+                    use_logquant_compact1_ = (extra_flags & kHostFlagLogQuantCompact1) != 0;
                     // Bit 4 (0x10) marks extended sharpness bits present; legacy hosts default to compositor filter on.
                     if ((extra_flags & 0x10u) != 0) {
                         compositor_filter_ = (extra_flags & 0x04u) != 0;
@@ -1052,8 +1186,8 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                         client_luma_sharpen_ = true;
                     }
                     // Bit 6 (0x40) marks jitter-buffer mode bit present (bit 5 = 0x20: smooth); legacy hosts default to smooth.
-                    // Over lossless Direct USB TCP, force zero jitter buffer for lowest latency.
-                    smooth_jitter_buffer_ = use_usb_tcp_
+                    // Over lossless Direct USB TCP or wired Ethernet (TCP / Wired UDP), force zero jitter buffer.
+                    smooth_jitter_buffer_ = (use_usb_tcp_ || is_wired_ethernet_)
                         ? false
                         : ((extra_flags & 0x40u) != 0 ? ((extra_flags & 0x20u) != 0) : true);
                     low_latency_mode_.store(!smooth_jitter_buffer_, std::memory_order_relaxed);
@@ -1136,6 +1270,8 @@ bool ClientEngine::InitStreamingPipeline() {
         : (layout_ == kLayoutSideBySide ? Presenter::Layout::SideBySide : Presenter::Layout::Mono);
     presenter_.set_layout(pres_layout);
     presenter_.set_chroma444(chroma444_);
+    focus_cdf97_.store(false, std::memory_order_relaxed);
+    presenter_.set_focus_cdf97(false);
     presenter_.set_ycocg(use_ycocg_);
     const float init_hz = xr_.refresh_hz();
     last_presenter_hz_ = (init_hz >= 50.0f && init_hz <= 240.0f) ? init_hz : 0.0f;
@@ -1146,10 +1282,11 @@ bool ClientEngine::InitStreamingPipeline() {
     comp_gov_hot_windows_ = 0;
     comp_gov_cool_windows_ = 0;
     xr_.SetCompositionLayerFilter(compositor_filter_, /*quality=*/true);
-    CLOG("sharpness: compositor_filter=%s client_luma_sharpen=%s color=%s",
+    CLOG("sharpness: compositor_filter=%s client_luma_sharpen=%s color=%s bitstream=%s",
          compositor_filter_ ? "on" : "off",
          client_luma_sharpen_ ? "on" : "off",
-         use_ycocg_ ? "YCoCg" : "BT.709");
+         use_ycocg_ ? "YCoCg" : "BT.709",
+         use_logquant_compact1_ ? "LogQuant+Compact1" : "standard");
     presenter_.set_foveation_fdm(xr_.has_foveation_fdm());
     presenter_.set_direct_fdm(xr_.has_nonsub_fdm());
     presenter_.set_optical_flow_enabled(xr_.IsSpaceWarpSupported() || xr_.device_traits().controller_family != "SteamFrame");
@@ -1211,7 +1348,7 @@ bool ClientEngine::InitStreamingPipeline() {
     }
     CLOG("vortex: post-handshake codec=%.0fms pres=%.0fms warm=%.0fms", codec_ms, pres_ms, warm_ms);
 
-    feedback_.SetUsbTransport(use_usb_tcp_);
+    feedback_.SetUsbTransport(use_usb_tcp_ || is_wired_ethernet_);
     tracking_.Init(sock_, peer_, keys_, use_usb_tcp_ ? (usb_ctrl_tcp_.IsOpen() ? &usb_ctrl_tcp_ : &usb_tcp_) : nullptr);
     CLOG("tracking uplink ready");
     LogSetStage("InitStreamingPipeline:Complete");
@@ -1334,17 +1471,18 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
         // Only split Stage-1b (periph0) into a separate Vulkan submit when GPU decode is heavy
         // (> 18% of frame period); lighter peripheral views batch cheaper with periph1 in 1 submit.
         const double period_ms = 1000.0 / std::max(30.0, double(xr_.refresh_hz()));
-        const double gpu_dec = presenter_.gpu_decode_ms();
+        const double gpu_dec = presenter_.gpu_decode_busy_ms();
         if (gpu_dec > 0.0 && gpu_dec <= period_ms * 0.18) return false;
         return PickPendingPeriph0(expected_frame);
     };
     worker_ops.needs_foveated_resize = [this, required_views](uint16_t& pw, uint16_t& ph,
                                                               uint16_t& fw, uint16_t& fh,
-                                                              bool& focus_444) {
-        return NeedsFoveatedResize(required_views, pw, ph, fw, fh, focus_444);
+                                                              bool& focus_444, bool& focus_cdf97,
+                                                              bool& ycocg) {
+        return NeedsFoveatedResize(required_views, pw, ph, fw, fh, focus_444, focus_cdf97, ycocg);
     };
     worker_ops.resize_foveated_views = [this](uint16_t pw, uint16_t ph, uint16_t fw, uint16_t fh,
-                                              bool focus_444) {
+                                              bool focus_444, bool focus_cdf97, bool ycocg) {
         std::string resize_err;
         if (pw > 0 && ph > 0 && (pw != periph_w_ || ph != periph_h_)) {
             if (!ResizeFoveatedPair(0, pw, ph, resize_err)) {
@@ -1354,21 +1492,37 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
             jitter_ctrl_.SetWarmupFrames(std::max<uint64_t>(16, uint64_t(1.0 * std::max(60.0f, xr_.refresh_hz()))));
         }
         const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+        const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
         const bool focus_chroma_changed = (focus_444 != cur_444);
-        if (fw > 0 && fh > 0 && (fw != focus_w_ || fh != focus_h_ || focus_chroma_changed)) {
+        const bool focus_wavelet_changed = (focus_cdf97 != cur_cdf97);
+        if (fw > 0 && fh > 0 && (fw != focus_w_ || fh != focus_h_ || focus_chroma_changed || focus_wavelet_changed)) {
             if (focus_chroma_changed) {
                 chroma444_.store(focus_444, std::memory_order_relaxed);
                 presenter_.set_chroma444(focus_444);
             }
-            if (!ResizeFoveatedPair(2, fw, fh, resize_err, /*force_recreate=*/focus_chroma_changed)) {
+            if (focus_wavelet_changed) {
+                focus_cdf97_.store(focus_cdf97, std::memory_order_relaxed);
+                presenter_.set_focus_cdf97(focus_cdf97);
+            }
+            if (!ResizeFoveatedPair(2, fw, fh, resize_err, /*force_recreate=*/focus_chroma_changed || focus_wavelet_changed)) {
                 if (focus_chroma_changed) {
                     chroma444_.store(cur_444, std::memory_order_relaxed);
                     presenter_.set_chroma444(cur_444);
                 }
-                CLOG("foveated focus resize to %ux%u (%s) failed: %s",
-                     fw, fh, focus_444 ? "4:4:4" : "4:2:0", resize_err.c_str());
+                if (focus_wavelet_changed) {
+                    focus_cdf97_.store(cur_cdf97, std::memory_order_relaxed);
+                    presenter_.set_focus_cdf97(cur_cdf97);
+                }
+                CLOG("foveated focus resize to %ux%u (%s, %s) failed: %s",
+                     fw, fh, focus_444 ? "4:4:4" : "4:2:0", focus_cdf97 ? "CDF9/7" : "CDF5/3", resize_err.c_str());
                 return false;
             }
+        }
+        if (ycocg != presenter_.ycocg()) {
+            if (!presenter_.SetYCoCgLive(ycocg)) {
+                return false;
+            }
+            use_ycocg_ = ycocg;
         }
         PublishFoveatedGeometry(static_cast<uint16_t>(focus_w_),
                                 static_cast<uint16_t>(focus_h_),
@@ -1533,6 +1687,7 @@ bool ClientEngine::InitCodec(std::string& error) {
                 error = "decoder set_wavelet_profile(" + std::to_string(profile_mode) + ") failed"; return false;
             }
         }
+        pyrowave_decoder_set_logquant_compact1(decoders_[0], use_logquant_compact1_);
         bitstream_.reserve((size_t)canvas_width_ * canvas_height_ * 3);
         decode_views_[0].reserve((size_t)canvas_width_ * canvas_height_ * 3);
     }
@@ -1546,6 +1701,7 @@ bool ClientEngine::CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::str
         decoders_[v] = nullptr;
     }
     const bool view_444 = chroma444_ && v >= 2;
+    const bool view_cdf97 = focus_cdf97_.load(std::memory_order_relaxed) && v >= 2;
     const int profile_mode = (use_dual_chroma_ && !view_444) ? 4 : 3;
     const int fallback_mode = (use_dual_chroma_ && !view_444) ? 2 : 1;
     pyrowave_decoder_create_info di{};
@@ -1554,13 +1710,13 @@ bool ClientEngine::CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::str
     di.height = (int)h;
     di.chroma = view_444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
     di.fragment_path = false;
-    di.wavelet = PYROWAVE_WAVELET_CDF53;
+    di.wavelet = view_cdf97 ? PYROWAVE_WAVELET_CDF97 : PYROWAVE_WAVELET_CDF53;
     const pyrowave_result r = pyrowave_decoder_create(&di, &decoders_[v]);
     if (r != PYROWAVE_SUCCESS) {
         error = "foveated decoder create failed (" + std::to_string((int)r) + ")";
         return false;
     }
-    if (pyrowave_decoder_set_wavelet_profile(decoders_[v], profile_mode) != PYROWAVE_SUCCESS) {
+    if (!view_cdf97 && pyrowave_decoder_set_wavelet_profile(decoders_[v], profile_mode) != PYROWAVE_SUCCESS) {
         if (pyrowave_decoder_set_wavelet_profile(decoders_[v], fallback_mode) == PYROWAVE_SUCCESS) {
             CLOG("foveated decoder %d: set_wavelet_profile(%d) unavailable, fell back to mode %d", v, profile_mode, fallback_mode);
         } else if (fallback_mode != 1 && pyrowave_decoder_set_wavelet_profile(decoders_[v], 1) == PYROWAVE_SUCCESS) {
@@ -1570,6 +1726,7 @@ bool ClientEngine::CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::str
             return false;
         }
     }
+    pyrowave_decoder_set_logquant_compact1(decoders_[v], use_logquant_compact1_);
     decode_views_[v].reserve((size_t)w * h * 3);
     return true;
 }
@@ -1594,8 +1751,9 @@ bool ClientEngine::ResizeFoveatedPair(int start_view, uint32_t new_w, uint32_t n
     }
     cur_w = new_w;
     cur_h = new_h;
-    CLOG("foveated: resized %s decoders+planes -> %ux%u%s", kind, cur_w, cur_h,
-         start_view == 2 ? (chroma444_.load(std::memory_order_relaxed) ? " (4:4:4)" : " (4:2:0)") : "");
+    CLOG("foveated: resized %s decoders+planes -> %ux%u%s%s", kind, cur_w, cur_h,
+         start_view == 2 ? (chroma444_.load(std::memory_order_relaxed) ? " (4:4:4" : " (4:2:0") : "",
+         start_view == 2 ? (focus_cdf97_.load(std::memory_order_relaxed) ? ", CDF9/7)" : ", CDF5/3)") : "");
     return true;
 }
 
@@ -1670,6 +1828,10 @@ bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
         }
         inflight_diag_.store(packed, std::memory_order_relaxed);
     }
+    // Lossless 48 KB Framed TCP delivers chunks strictly in order with zero packet loss:
+    // keep inflight_diag_ fresh for repeat diagnostics, but never partially flush or retire
+    // an in-flight TCP frame whose final chunk is still arriving.
+    if (use_usb_tcp_) return false;
     int best_idx = -1;
     uint64_t best_seq = 0;
     bool best_focus_only = false;
@@ -1759,15 +1921,21 @@ bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
                 copied <= size_t(kFoveatedViewHeaderSize + 16)) {
                 return false;
             }
-            // Never partial-flush across a resolution or chroma resize.
-            const uint16_t vw = read_u16(slot.staged.views[k].data() + 8);
+            // Never partial-flush across a resolution, chroma, or color-space change.
+            const uint16_t raw_vw = read_u16(slot.staged.views[k].data() + 8);
+            const uint16_t vw = raw_vw & kCodedWidthMask;
             const uint16_t raw_vh = read_u16(slot.staged.views[k].data() + 10);
             const uint16_t vh = raw_vh & kCodedHeightMask;
+            if ((raw_vw & kCodedWidthColorFlagPresent) != 0 &&
+                (((raw_vw & kCodedWidthYCoCgFlag) != 0) != presenter_.ycocg())) {
+                return false;
+            }
             if (k < 2) {
                 if (vw != periph_w_ || vh != periph_h_) return false;
             } else {
                 const bool v444 = (raw_vh & kCodedHeightChroma444Flag) != 0;
-                if (vw != focus_w_ || vh != focus_h_ || v444 != cur_444) return false;
+                const bool vcdf97 = (raw_vh & kCodedHeightCdf97Flag) != 0;
+                if (vw != focus_w_ || vh != focus_h_ || v444 != cur_444 || vcdf97 != focus_cdf97_.load(std::memory_order_relaxed)) return false;
             }
             const size_t trimmed = TrimPyrowaveBitstreamToCompleteBlocks(
                 slot.staged.views[k].data() + kFoveatedViewHeaderSize,
@@ -1956,10 +2124,15 @@ void ClientEngine::ReceiveLoop() {
                     const int r = usb_tcp_.RecvDatagram(
                         rx_slab.data() + (size_t)got * kDatagramBufSize, kDatagramBufSize, 0);
                     if (r < 0) {
-                        CLOG("usb tcp: connection closed by peer; exiting session");
+                        CLOG("%s tcp: connection closed by peer; exiting session",
+                             is_wired_ethernet_ ? "ethernet" : "usb");
                         {
                             std::lock_guard<std::mutex> lk(exit_mutex_);
-                            if (exit_error_.empty()) exit_error_ = "disconnected: USB connection closed";
+                            if (exit_error_.empty()) {
+                                exit_error_ = is_wired_ethernet_
+                                    ? "disconnected: Ethernet TCP connection closed"
+                                    : "disconnected: USB connection closed";
+                            }
                         }
                         running_.store(false);
                         return;
@@ -2013,6 +2186,32 @@ void ClientEngine::ReceiveLoop() {
 #endif
                 const uint8_t* buffer = rx_slab.data() + (size_t)m * kDatagramBufSize;
                 const sockaddr_in& from = rx_addrs[m];
+                // Learn or migrate the streamer UDP video endpoint on ANY authenticated datagram
+                // (Control, Ping, Audio, or Video) so poses start immediately even when SteamVR
+                // is in standby and only Control packets (LOGL/SHRP) arrive after reconnect.
+                auto adopt_udp_peer = [&]() {
+                    if (use_usb_tcp_) return;
+                    if (video_peer_known_.load() &&
+                        from.sin_port == peer_.sin_port &&
+                        from.sin_addr.s_addr == peer_.sin_addr.s_addr) {
+                        return;
+                    }
+                    std::lock_guard<std::mutex> lk(ready_mutex_);
+                    const bool first_peer = !video_peer_known_.load();
+                    peer_ = from;
+                    if (first_peer) {
+                        feedback_.SetUsbTransport(use_usb_tcp_ || is_wired_ethernet_);
+                        tracking_.Init(sock_, peer_, keys_, nullptr);
+                        video_peer_known_.store(true);
+                    } else {
+                        tracking_.UpdatePeerAddress(peer_);
+                    }
+                    char addr[INET_ADDRSTRLEN] = {};
+                    inet_ntop(AF_INET, &from.sin_addr, addr, sizeof(addr));
+                    CLOG("tracking: streamer video endpoint %s:%u (%s)",
+                         addr, (unsigned)ntohs(from.sin_port),
+                         first_peer ? "poses go here, not the handshake port" : "migrated authenticated peer");
+                };
 
             DatagramHeader header;
             if (!DatagramHeader::TryRead(buffer, (size_t)n, header)) { rx_rejected_++; continue; }
@@ -2028,6 +2227,7 @@ void ClientEngine::ReceiveLoop() {
                 if (OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
                                  plaintext, plaintext_len)) {
                     control_replay_window_.Commit(header.sequence);
+                    adopt_udp_peer();
                     if (plaintext_len >= 3 && memcmp(plaintext, "BYE", 3) == 0) {
                         CLOG("received BYE from streamer; exiting session");
                         clean_bye_received_.store(true);
@@ -2101,6 +2301,7 @@ void ClientEngine::ReceiveLoop() {
                     OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
                                  plaintext, plaintext_len) &&
                     plaintext_len >= 8) {
+                    adopt_udp_peer();
                     uint64_t sent_us = 0;
                     std::memcpy(&sent_us, plaintext, 8);
                     const uint64_t now_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -2137,6 +2338,7 @@ void ClientEngine::ReceiveLoop() {
                 if (OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
                                  plaintext, plaintext_len) &&
                     plaintext_len > 8) {
+                    adopt_udp_peer();
                     const uint32_t sample_rate =
                         uint32_t(plaintext[0]) | (uint32_t(plaintext[1]) << 8) |
                         (uint32_t(plaintext[2]) << 16) | (uint32_t(plaintext[3]) << 24);
@@ -2196,24 +2398,7 @@ void ClientEngine::ReceiveLoop() {
                 rx_rejected_++;
                 continue;
             }
-            if (!use_usb_tcp_ && (!video_peer_known_.load() || from.sin_port != peer_.sin_port ||
-                from.sin_addr.s_addr != peer_.sin_addr.s_addr)) {
-                std::lock_guard<std::mutex> lk(ready_mutex_);
-                const bool first_peer = !video_peer_known_.load();
-                peer_ = from;
-                if (first_peer) {
-                    feedback_.SetUsbTransport(use_usb_tcp_);
-    tracking_.Init(sock_, peer_, keys_, use_usb_tcp_ ? (usb_ctrl_tcp_.IsOpen() ? &usb_ctrl_tcp_ : &usb_tcp_) : nullptr);
-                    video_peer_known_.store(true);
-                } else {
-                    tracking_.UpdatePeerAddress(peer_);
-                }
-                char addr[INET_ADDRSTRLEN] = {};
-                inet_ntop(AF_INET, &from.sin_addr, addr, sizeof(addr));
-                CLOG("tracking: streamer video endpoint %s:%u (%s)",
-                     addr, (unsigned)ntohs(from.sin_port),
-                     first_peer ? "poses go here, not the handshake port" : "migrated authenticated peer");
-            }
+            adopt_udp_peer();
             rx_datagrams_++;
             const double pkt_now_ms = batch_now_ms;
             last_video_ms_.store(pkt_now_ms);
@@ -2348,22 +2533,33 @@ void ClientEngine::ReceiveLoop() {
                 slot.staged.view_bytes[2] >= (size_t)kFoveatedViewHeaderSize &&
                 slot.staged.view_bytes[3] >= (size_t)kFoveatedViewHeaderSize) {
                 auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
-                const uint16_t fw2 = read_u16(slot.staged.views[2].data() + 8);
+                const uint16_t raw_fw2 = read_u16(slot.staged.views[2].data() + 8);
                 const uint16_t raw_fh2 = read_u16(slot.staged.views[2].data() + 10);
-                const uint16_t fw3 = read_u16(slot.staged.views[3].data() + 8);
+                const uint16_t raw_fw3 = read_u16(slot.staged.views[3].data() + 8);
                 const uint16_t raw_fh3 = read_u16(slot.staged.views[3].data() + 10);
+                const uint16_t fw2 = raw_fw2 & kCodedWidthMask;
+                const uint16_t fw3 = raw_fw3 & kCodedWidthMask;
                 const uint16_t fh2 = raw_fh2 & kCodedHeightMask;
                 const uint16_t fh3 = raw_fh3 & kCodedHeightMask;
                 const bool f444_2 = (raw_fh2 & kCodedHeightChroma444Flag) != 0;
                 const bool f444_3 = (raw_fh3 & kCodedHeightChroma444Flag) != 0;
+                const bool fcdf97_2 = (raw_fh2 & kCodedHeightCdf97Flag) != 0;
+                const bool fcdf97_3 = (raw_fh3 & kCodedHeightCdf97Flag) != 0;
                 const bool fskip_2 = (raw_fh2 & kCodedHeightSkipFlag) != 0;
                 const bool fskip_3 = (raw_fh3 & kCodedHeightSkipFlag) != 0;
+                const bool cur_ycocg = presenter_.ycocg();
+                const bool color_ok_2 = (raw_fw2 & kCodedWidthColorFlagPresent) == 0 ||
+                                        (((raw_fw2 & kCodedWidthYCoCgFlag) != 0) == cur_ycocg);
+                const bool color_ok_3 = (raw_fw3 & kCodedWidthColorFlagPresent) == 0 ||
+                                        (((raw_fw3 & kCodedWidthYCoCgFlag) != 0) == cur_ycocg);
                 const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+                const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
                 const auto fov_geom = LoadFoveatedGeometry();
-                if (!fskip_2 && !fskip_3 &&
+                if (!fskip_2 && !fskip_3 && color_ok_2 && color_ok_3 &&
                     fw2 == fov_geom.focus_w && fh2 == fov_geom.focus_h &&
                     fw3 == fov_geom.focus_w && fh3 == fov_geom.focus_h &&
-                    f444_2 == cur_444 && f444_3 == cur_444) {
+                    f444_2 == cur_444 && f444_3 == cur_444 &&
+                    fcdf97_2 == cur_cdf97 && fcdf97_3 == cur_cdf97) {
                     slot.focus_staged = true;
                     const double now_focus_ms = NowMs();
                     slot.focus_ready_ms = now_focus_ms;
@@ -2388,11 +2584,14 @@ void ClientEngine::ReceiveLoop() {
                 slot.focus_staged && !slot.periph0_staged && slot.view_copied[0] && !slot.view_copied[1] &&
                 slot.staged.view_bytes[0] >= (size_t)kFoveatedViewHeaderSize) {
                 auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
-                const uint16_t pw0 = read_u16(slot.staged.views[0].data() + 8);
+                const uint16_t raw_pw0 = read_u16(slot.staged.views[0].data() + 8);
+                const uint16_t pw0 = raw_pw0 & kCodedWidthMask;
                 const uint16_t raw_ph0 = read_u16(slot.staged.views[0].data() + 10);
                 const uint16_t ph0 = raw_ph0 & kCodedHeightMask;
                 const bool pskip0 = (raw_ph0 & kCodedHeightSkipFlag) != 0;
-                if (!pskip0 && pw0 == periph_w_ && ph0 == periph_h_) {
+                const bool pcolor_ok = (raw_pw0 & kCodedWidthColorFlagPresent) == 0 ||
+                                       (((raw_pw0 & kCodedWidthYCoCgFlag) != 0) == presenter_.ycocg());
+                if (!pskip0 && pcolor_ok && pw0 == periph_w_ && ph0 == periph_h_) {
                     slot.periph0_staged = true;
                     {
                         std::lock_guard<std::mutex> lk(ready_mutex_);
@@ -2625,6 +2824,33 @@ bool ClientEngine::PickPendingFocus(uint32_t& out_frame_index, double& out_focus
     if (!pending_focus_.valid || pending_focus_.frame_index == decoded_frame_) {
         return false;
     }
+    // Guard Stage-1 overlapped Focus pre-decode against any pending extent, chroma, wavelet,
+    // or YCoCg color-space change so NeedsFoveatedResize() always reconfigures pipelines first.
+    if (pending_focus_.view_bytes[0] < (size_t)kFoveatedViewHeaderSize ||
+        pending_focus_.view_bytes[1] < (size_t)kFoveatedViewHeaderSize) {
+        pending_focus_.valid = false;
+        return false;
+    }
+    auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
+    const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+    const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
+    const bool cur_ycocg = presenter_.ycocg();
+    for (int f = 0; f < 2; ++f) {
+        const uint16_t raw_cw = read_u16(pending_focus_.views[f].data() + 8);
+        const uint16_t raw_ch = read_u16(pending_focus_.views[f].data() + 10);
+        const uint16_t cw = raw_cw & kCodedWidthMask;
+        const uint16_t ch = raw_ch & kCodedHeightMask;
+        const bool want_444 = (raw_ch & kCodedHeightChroma444Flag) != 0;
+        const bool want_cdf97 = (raw_ch & kCodedHeightCdf97Flag) != 0;
+        const bool want_skip = (raw_ch & kCodedHeightSkipFlag) != 0;
+        const bool color_mismatch = (raw_cw & kCodedWidthColorFlagPresent) != 0 &&
+                                    (((raw_cw & kCodedWidthYCoCgFlag) != 0) != cur_ycocg);
+        if (want_skip || cw != focus_w_ || ch != focus_h_ ||
+            want_444 != cur_444 || want_cdf97 != cur_cdf97 || color_mismatch) {
+            pending_focus_.valid = false;
+            return false;
+        }
+    }
     out_frame_index = pending_focus_.frame_index;
     out_focus_ready_ms = pending_focus_.focus_ready_ms;
     focus_decode_is_partial_ = false;
@@ -2651,10 +2877,15 @@ bool ClientEngine::PickPendingPeriph0(uint32_t expected_frame_index) {
 }
 
 bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uint16_t& out_ph,
-                                       uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444) const {
+                                       uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444, bool& out_focus_cdf97,
+                                       bool& out_ycocg) const {
     out_pw = 0; out_ph = 0; out_fw = 0; out_fh = 0;
     const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+    const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
+    const bool cur_ycocg = presenter_.ycocg();
     out_focus_444 = cur_444;
+    out_focus_cdf97 = cur_cdf97;
+    out_ycocg = cur_ycocg;
     if (layout_ != kLayoutFoveated || required_views != 4) return false;
     auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
     bool need = false;
@@ -2663,12 +2894,22 @@ bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uin
             decode_view_bytes_[start_v + 1] < (size_t)kFoveatedViewHeaderSize) {
             continue;
         }
-        const uint16_t cw0 = read_u16(decode_views_[start_v].data() + 8);
+        const uint16_t raw_cw0 = read_u16(decode_views_[start_v].data() + 8);
         const uint16_t raw_ch0 = read_u16(decode_views_[start_v].data() + 10);
-        const uint16_t cw1 = read_u16(decode_views_[start_v + 1].data() + 8);
+        const uint16_t raw_cw1 = read_u16(decode_views_[start_v + 1].data() + 8);
         const uint16_t raw_ch1 = read_u16(decode_views_[start_v + 1].data() + 10);
+        const uint16_t cw0 = raw_cw0 & kCodedWidthMask;
+        const uint16_t cw1 = raw_cw1 & kCodedWidthMask;
         const uint16_t ch0 = raw_ch0 & kCodedHeightMask;
         const uint16_t ch1 = raw_ch1 & kCodedHeightMask;
+        if ((raw_cw0 & kCodedWidthColorFlagPresent) != 0 && (raw_cw1 & kCodedWidthColorFlagPresent) != 0) {
+            const bool want_ycocg0 = (raw_cw0 & kCodedWidthYCoCgFlag) != 0;
+            const bool want_ycocg1 = (raw_cw1 & kCodedWidthYCoCgFlag) != 0;
+            if (want_ycocg0 == want_ycocg1 && want_ycocg0 != cur_ycocg) {
+                out_ycocg = want_ycocg0;
+                need = true;
+            }
+        }
         const uint32_t cur_w = (start_v == 0) ? periph_w_ : focus_w_;
         const uint32_t cur_h = (start_v == 0) ? periph_h_ : focus_h_;
         if (start_v == 0) {
@@ -2679,9 +2920,12 @@ bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uin
         } else {
             const bool want_444_0 = (raw_ch0 & kCodedHeightChroma444Flag) != 0;
             const bool want_444_1 = (raw_ch1 & kCodedHeightChroma444Flag) != 0;
-            if (cw0 >= 2 && ch0 >= 2 && cw0 == cw1 && ch0 == ch1 && want_444_0 == want_444_1 &&
-                (cw0 != cur_w || ch0 != cur_h || want_444_0 != cur_444)) {
-                out_fw = cw0; out_fh = ch0; out_focus_444 = want_444_0;
+            const bool want_cdf97_0 = (raw_ch0 & kCodedHeightCdf97Flag) != 0;
+            const bool want_cdf97_1 = (raw_ch1 & kCodedHeightCdf97Flag) != 0;
+            if (cw0 >= 2 && ch0 >= 2 && cw0 == cw1 && ch0 == ch1 &&
+                want_444_0 == want_444_1 && want_cdf97_0 == want_cdf97_1 &&
+                (cw0 != cur_w || ch0 != cur_h || want_444_0 != cur_444 || want_cdf97_0 != cur_cdf97)) {
+                out_fw = cw0; out_fh = ch0; out_focus_444 = want_444_0; out_focus_cdf97 = want_cdf97_0;
                 need = true;
             }
         }
@@ -2788,15 +3032,12 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
                                      layout_ == kLayoutFoveated && v < 2);
         const bool partial_focus = (layout_ == kLayoutFoveated && v >= 2 &&
                                     (use_focus_staging ? focus_decode_is_partial_ : decode_view_is_partial_));
-        const bool is_ready = partial_periph
+        const PartialDecodeReadyPolicy partial_policy = GetPartialDecodeReadyPolicy(/*is_periph=*/partial_periph);
+        const bool is_ready = (partial_periph || partial_focus)
             ? pyrowave_decoder_decode_is_ready_with_sideband(
                   decoders_[v], /*allow_partial_frame=*/true,
-                  /*num_pristine_bands=*/2, /*minimum_packet_ratio=*/0.75f, nullptr, 0)
-            : (partial_focus
-                ? pyrowave_decoder_decode_is_ready_with_sideband(
-                      decoders_[v], /*allow_partial_frame=*/true,
-                      /*num_pristine_bands=*/0, /*minimum_packet_ratio=*/0.05f, nullptr, 0)
-                : pyrowave_decoder_decode_is_ready(decoders_[v], /*allow_partial_frame=*/true));
+                  partial_policy.num_pristine_bands, partial_policy.minimum_packet_ratio, nullptr, 0)
+            : pyrowave_decoder_decode_is_ready(decoders_[v], /*allow_partial_frame=*/true);
         if (pushed != PYROWAVE_SUCCESS || !is_ready) {
             CLOG("view %d push/ready failed (%d, partial=%d/%d) for frame %u (%zu bytes)",
                  v, (int)pushed, partial_periph ? 1 : 0, partial_focus ? 1 : 0, frame_index, len);
@@ -2809,7 +3050,7 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
     static thread_local bool logged_first_worker_decode = false;
     const bool log_first = !logged_first_worker_decode;
     if (log_first) CLOG("first frame: starting decode (%d views)", n_views);
-    presenter_.WriteDecodeStart(cmd);
+    presenter_.WriteDecodeStart(cmd, sv, n_views);
     presenter_.RecordBeforeDecode(cmd, sv, n_views);
 
     pyrowave_device_set_command_buffer(codec_device_, cmd);
@@ -3041,7 +3282,7 @@ void ClientEngine::ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {    
     const bool luma = (flags & 0x02u) != 0;
     const bool quality = (flags & 0x04u) != 0;
     if ((flags & 0x10u) != 0) {
-        const bool smooth = use_usb_tcp_ ? false : ((flags & 0x08u) != 0);
+        const bool smooth = (use_usb_tcp_ || is_wired_ethernet_) ? false : ((flags & 0x08u) != 0);
         if (smooth != smooth_jitter_buffer_) {
             smooth_jitter_buffer_ = smooth;
             low_latency_mode_.store(!smooth, std::memory_order_relaxed);
@@ -3981,7 +4222,7 @@ void ClientEngine::SendSessionPingsAndFeedback() {
     feedback_.MaybeSend(fb_now, sock_, peer_, keys_, xr_.refresh_hz(),
                         (uint32_t)last_sent_pose_id_,
                         frames_superseded_.load(), rt_frames_dropped_, fec_repairs_total_.load(),
-                        float(presenter_.gpu_decode_ms()),
+                        float(presenter_.gpu_decode_busy_ms()),
                         float(ping_min_rtt_ms_.load(std::memory_order_relaxed)),
                         use_usb_tcp_ ? (usb_ctrl_tcp_.IsOpen() ? &usb_ctrl_tcp_ : &usb_tcp_) : nullptr,
                         float(presenter_.gpu_draw_ms()),
@@ -4087,8 +4328,8 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     bool consume_waited = false;
     const double last_vid = last_video_ms_.load();
     const double wait_period_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
-    const double post_gpu_ms = (presenter_.gpu_decode_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
-        ? (presenter_.gpu_decode_ms() * 0.75 + presenter_.gpu_draw_ms())
+    const double post_gpu_ms = (presenter_.gpu_decode_busy_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
+        ? (presenter_.gpu_decode_busy_ms() * 0.75 + presenter_.gpu_draw_ms())
         : wait_period_ms * 0.30;
     const bool client_gpu_overload_repeat =
         (current_repeat_run_ > 0 &&
@@ -4130,7 +4371,8 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     // and 1/3-vsync beat judder).
     const bool is_reproj_hold_vsync = (reproj_active_ && have_decoded_frame_ && reproj_repeat_streak_ == 0);
     const bool decode_paused_hold = decode_worker_.IsPaused() && have_decoded_frame_;
-    const bool allow_partial_deadline = (layout_ == kLayoutFoveated && have_decoded_frame_ && !reproj_active_);
+    const bool allow_partial_deadline = ShouldAllowPartialDeadlineFlush(
+        layout_ == kLayoutFoveated, have_decoded_frame_, reproj_active_, use_usb_tcp_);
     const double partial_budget_ms = (allow_partial_deadline && grace_wait_ms > 2.2)
         ? std::clamp(spare_ms * 0.25, 1.2, wait_period_ms * 0.20)
         : 0.0;
@@ -4155,6 +4397,11 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
                                              /*allow_near_miss_wait=*/true, &partial_waited,
                                              slack_headroom, wait_period_ms, &planned_hold);
         if (partial_waited) consume_waited = true;
+    } else if (!consumed && use_usb_tcp_ && layout_ == kLayoutFoveated && have_decoded_frame_ &&
+               !planned_hold && !repeat_in_flight) {
+        // Refresh inflight_diag_ asynchronously for [diag repeat] without blocking or
+        // retiring the assembling Framed TCP frame (TryFlushPartialFrameLocked returns false).
+        RequestPartialFrameFlush();
     }
     if (consumed) {
         natural_wake_slack_ms_ = UpdateNaturalWakeSlackMs(
@@ -4465,7 +4712,7 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         // signed_lead_ms already measures DecodeWorker GPU-submit completion relative to the
         // crystal-locked wakeup anchor; add only any GPU duration exceeding safe compositor slack.
         (void)picked_decode_wall_ms;
-        const double gpu_total_ms = presenter_.gpu_decode_ms() + presenter_.gpu_draw_ms();
+        const double gpu_total_ms = presenter_.gpu_decode_latency_ms() + presenter_.gpu_draw_ms();
         const double wake_slack_ref_ms = (natural_wake_slack_ms_ > 0.0) ? natural_wake_slack_ms_ : xr_.wake_slack_ms();
         const double compositor_pad_ms = std::max(2.0, period_ms * 0.25);
         const double gpu_spill_ms = (wake_slack_ref_ms > 0.0 && gpu_total_ms > 0.0)
@@ -4508,10 +4755,10 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             const double tnow = NowMs();
             if (trace_anchor || (trace_anomaly && (tnow - last_trace_log_ms_) >= 250.0)) {
                 last_trace_log_ms_ = tnow;
-                CLOG("[diag cl-trace] wire=%u pose=%llu rx=%.2f gap=%.2f decW=%.2f gpu=%.2f/%.2f lead=%.2f rtt=%.1f buf=%d",
+                CLOG("[diag cl-trace] wire=%u pose=%llu rx=%.2f gap=%.2f decW=%.2f gpu=%.2f/%.2f busy=%.2f lead=%.2f rtt=%.1f buf=%d",
                      out_frame_index, (unsigned long long)displayed_pose_id_,
                      picked_rx_span_ms, picked_pkt_gap_max_ms, picked_decode_wall_ms,
-                     presenter_.gpu_decode_ms(), presenter_.gpu_draw_ms(),
+                     presenter_.gpu_decode_latency_ms(), presenter_.gpu_draw_ms(), presenter_.gpu_decode_busy_ms(),
                      has_lead ? signed_lead_ms : 0.0, delivery_rtt, jitter_ctrl_.target_extra_depth);
             }
         }
@@ -4826,7 +5073,7 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
     const double wait_ms = xr_.wait_ms();
     if (wait_ms > wait_ms_max_) wait_ms_max_ = wait_ms;
     if (present_ms > present_ms_max_) present_ms_max_ = present_ms;
-    const double cur_gpu_dec = presenter_.gpu_decode_ms();
+    const double cur_gpu_dec = presenter_.gpu_decode_latency_ms();
     const double cur_gpu_draw = presenter_.gpu_draw_ms();
     if (cur_gpu_dec > gpu_decode_max_ms_) gpu_decode_max_ms_ = cur_gpu_dec;
     if (cur_gpu_draw > gpu_draw_max_ms_) gpu_draw_max_ms_ = cur_gpu_draw;
@@ -4904,8 +5151,8 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
              rt_repeat_link_percent_, rt_repeat_pc_percent_, rt_repeat_load_percent_);
         CLOG("  cpu: push %.2f  prep %.2f  rec_dec %.2f  acq %.2f  rec_eye %.2f  sub %.2f  end %.2f ms",
              push_ms, prep_ms, decode_ms, acquire_ms, rec_eye_ms, submit_ms, endframe_ms);
-        CLOG("  gpu: decode %.2f  draw %.2f ms | new frames %llu, repeats %llu, dropped %llu | dgram %llu rej %llu audio %llu(ur %llu,buf %dms)",
-             presenter_.gpu_decode_ms(), presenter_.gpu_draw_ms(),
+        CLOG("  gpu: decode %.2f  draw %.2f ms (busy %.2f ms) | new frames %llu, repeats %llu, dropped %llu | dgram %llu rej %llu audio %llu(ur %llu,buf %dms)",
+             presenter_.gpu_decode_latency_ms(), presenter_.gpu_draw_ms(), presenter_.gpu_decode_busy_ms(),
              (unsigned long long)rt_frames_decoded_,
              (unsigned long long)rt_frames_repeated_,
              (unsigned long long)rt_frames_dropped_,

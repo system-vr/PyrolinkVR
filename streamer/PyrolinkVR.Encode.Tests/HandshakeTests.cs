@@ -554,6 +554,28 @@ public class HandshakeTests
         BringUpHandshake.Write(hostReplyOn, BringUpHandshake.RoleHostReply, own.PublicKey,
             3840, 2160, BringUpHandshake.LayoutFoveated, ycocg: true);
         Assert.Equal(BringUpHandshake.HostFlagYCoCg, hostReplyOn[BringUpHandshake.Size + 4] & BringUpHandshake.HostFlagYCoCg);
+        Assert.Equal(0, hostReplyOn[BringUpHandshake.Size + 4] & BringUpHandshake.HostFlagLogQuantCompact1);
+
+        // LogQuant + Compact1 (DEV1 +6 bit 5) and Wired Ethernet (DEV1 +6 bit 6) capabilities round-trip cleanly.
+        raw[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + 6] =
+            (byte)(BringUpHandshake.ClientCapSkipFrames | BringUpHandshake.ClientCapYCoCg | BringUpHandshake.ClientCapLogQuantCompact1);
+        Assert.True(BringUpHandshake.TryRead(
+            raw, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out var v2Dev));
+        Assert.True(v2Dev!.Value.SupportsLogQuantCompact1);
+        Assert.False(v2Dev!.Value.SupportsWiredEthernet);
+
+        raw[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + 6] =
+            (byte)(BringUpHandshake.ClientCapSkipFrames | BringUpHandshake.ClientCapYCoCg | BringUpHandshake.ClientCapHeaderYCoCg | BringUpHandshake.ClientCapLogQuantCompact1 | BringUpHandshake.ClientCapWiredEthernet);
+        Assert.True(BringUpHandshake.TryRead(
+            raw, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out var ethDev));
+        Assert.True(ethDev!.Value.SupportsWiredEthernet);
+        Assert.True(ethDev!.Value.SupportsHeaderYCoCg);
+        var hostReplyV2 = new byte[BringUpHandshake.Size + BringUpHandshake.FoveatedStreamingExtraSize];
+        BringUpHandshake.Write(hostReplyV2, BringUpHandshake.RoleHostReply, own.PublicKey,
+            3840, 2160, BringUpHandshake.LayoutFoveated, ycocg: true, logQuantCompact1: true);
+        Assert.Equal(BringUpHandshake.HostFlagLogQuantCompact1, hostReplyV2[BringUpHandshake.Size + 4] & BringUpHandshake.HostFlagLogQuantCompact1);
 
         // Foveated header bit 14 (skip) and bit 15 (chroma444) round-trip cleanly alongside 14-bit heights.
         Span<byte> hdr = stackalloc byte[FoveatedGeometry.FoveatedViewHeaderSize];
@@ -570,6 +592,22 @@ public class HandshakeTests
         Assert.Equal((ushort)1536, decodedH);
         Assert.False(c444);
         Assert.True(skip);
+        var rawWLegacy = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(8, 2));
+        Assert.Equal((ushort)1546, FoveatedGeometry.DecodeCodedWidth(rawWLegacy, out var hasColorLegacy, out var ycocgLegacy));
+        Assert.False(hasColorLegacy);
+        Assert.False(ycocgLegacy);
+
+        FoveatedGeometry.WriteFoveatedHeader(hdr, 0, 0, 1718, 1320, 1718, 1320, ycocg: true);
+        var rawWYCoCg = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(8, 2));
+        Assert.Equal((ushort)1718, FoveatedGeometry.DecodeCodedWidth(rawWYCoCg, out var hasColorOn, out var ycocgOn));
+        Assert.True(hasColorOn);
+        Assert.True(ycocgOn);
+
+        FoveatedGeometry.WriteFoveatedHeader(hdr, 0, 0, 1718, 1320, 1718, 1320, ycocg: false);
+        var rawWBt709 = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(hdr.Slice(8, 2));
+        Assert.Equal((ushort)1718, FoveatedGeometry.DecodeCodedWidth(rawWBt709, out var hasColorOff, out var ycocgOff));
+        Assert.True(hasColorOff);
+        Assert.False(ycocgOff);
     }
 
     [Fact]

@@ -74,6 +74,8 @@ public sealed partial class MainWindow : Window
     private int _activeFocusWidth;
     private int _activeFocusHeight;
     private FocusResolutionStatus _latestFocusStatus;
+    private FocusQualityStatus _latestFocusQualityStatus;
+    private PeripheralQualityStatus _latestPeriphQualityStatus;
     private bool _activeFoveatedStreaming;
 
     public MainWindow()
@@ -458,6 +460,11 @@ public sealed partial class MainWindow : Window
             if (_liveTuning.TryCreateFocusYCommand(FocusYSlider.Value, out var cmd))
                 _session.ApplyLiveCommand(cmd, out _);
         }
+        else if (ReferenceEquals(sender, FocusQualitySlider) && FocusQualityRow.IsEnabled)
+        {
+            if (_liveTuning.TryCreateFocusQualityCommand(FocusQualitySlider.Value, out var cmd))
+                _session.ApplyLiveCommand(cmd, out _);
+        }
         else if (ReferenceEquals(sender, HapticsSlider) && HapticsRow.IsEnabled)
         {
             if (_liveTuning.TryCreateHapticsCommand(HapticsSlider.Value, out var cmd))
@@ -675,6 +682,16 @@ public sealed partial class MainWindow : Window
         _session.ApplyLiveCommand(on ? "chroma444 on" : "chroma444 off", out _);
     }
 
+    private void OnFocusCdf97Changed(object? sender, RoutedEventArgs e)
+    {
+        if (FocusCdf97Toggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = FocusCdf97Toggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "focuscdf97 on" : "focuscdf97 off", out _);
+    }
+
     private void OnLogLevelChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (LogLevelCombo is null || _initializing) return;
@@ -724,6 +741,7 @@ public sealed partial class MainWindow : Window
         var updated = change(_globalSettings.Load());
         _globalSettings.Save(updated);
         _session.GlobalSettings = updated;
+        UpdateAdvancedModifiedIndicator();
     }
 
     private void OnCollectSessionLogsChanged(object? sender, RoutedEventArgs e)
@@ -800,6 +818,7 @@ public sealed partial class MainWindow : Window
             <= 512 => 1,
             _ => 2,
         };
+        UpdateAdvancedModifiedIndicator();
     }
 
     private static string FormatHapticsLabel(int percent) =>
@@ -815,6 +834,8 @@ public sealed partial class MainWindow : Window
         FocusMultLabel.Text = $"{FocusMultSlider.Value:0.00}×";
         FocusXLabel.Text = FocusXSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
         FocusYLabel.Text = FocusYSlider.Value.ToString("0.00", CultureInfo.InvariantCulture);
+        if (FocusQualityLabel is not null && FocusQualitySlider is not null)
+            FocusQualityLabel.Text = FormatFocusQualityLabel(FocusQualitySlider.Value);
         if (HapticsLabel is not null)
             HapticsLabel.Text = FormatHapticsLabel((int)Math.Round(HapticsSlider.Value));
         if (MicGainLabel is not null)
@@ -823,6 +844,17 @@ public sealed partial class MainWindow : Window
             MicGainLabel.Text = $"{g:+#;-#;0} dB";
         }
         UpdateFoveatedResolutionBadge();
+    }
+
+    private static string FormatFocusQualityLabel(double sliderValue)
+    {
+        var db = FoveatedGeometry.SanitizeFocusQualityCeilingDb(sliderValue);
+        if (FoveatedGeometry.IsUncappedFocusQuality(db))
+            return "Max · Uncapped";
+        var tier = db >= 46.5 ? "Near-Lossless"
+            : db >= 43.5 ? "Balanced"
+            : "Periph Boost";
+        return string.Create(CultureInfo.InvariantCulture, $"{db:0.0} dB · {tier}");
     }
 
     private void UpdateMicLevelMeter()
@@ -909,6 +941,154 @@ public sealed partial class MainWindow : Window
                 FocusCapBadge.IsVisible = false;
             }
         }
+        UpdateFocusQualityStatusBadge();
+        UpdatePeriphQualityStatusBadge();
+        UpdateTelemetryQualityCard();
+    }
+
+    private void UpdateFocusQualityStatusBadge()
+    {
+        if (FocusQualityStatusBadge is null || FocusQualityStatusBadgeText is null) return;
+        if (!_activeFoveatedStreaming || _latestFocusQualityStatus.State == FocusQualityMeetState.Unknown)
+        {
+            FocusQualityStatusBadge.IsVisible = false;
+            return;
+        }
+        var targetDb = FocusQualitySlider is not null
+            ? FoveatedGeometry.SanitizeFocusQualityCeilingDb(FocusQualitySlider.Value)
+            : _latestFocusQualityStatus.TargetCeilingDb;
+        var liveQual = FocusQualityStatus.Evaluate(
+            _latestFocusQualityStatus.EstimatedPsnrDb, targetDb, _latestFocusQualityStatus.FocusCapUtil);
+        var badgeText = FocusQualityStatus.FormatBadgeText(liveQual);
+        if (badgeText is null)
+        {
+            FocusQualityStatusBadge.IsVisible = false;
+            return;
+        }
+        var (bgHex, borderHex, fgHex) = liveQual.State switch
+        {
+            FocusQualityMeetState.BitrateLimited => ("#2B2111", "#B45309", "#FBBF24"),
+            FocusQualityMeetState.TargetMetReclaiming => ("#06281E", "#059669", "#34D399"),
+            FocusQualityMeetState.TargetMet => ("#06281E", "#0D9488", "#2DD4BF"),
+            _ => ("#071B26", "#0E7490", "#38BDF8"),
+        };
+        FocusQualityStatusBadge.Background = Brush.Parse(bgHex);
+        FocusQualityStatusBadge.BorderBrush = Brush.Parse(borderHex);
+        FocusQualityStatusBadgeText.Foreground = Brush.Parse(fgHex);
+        FocusQualityStatusBadgeText.Text = badgeText;
+        Avalonia.Controls.ToolTip.SetTip(FocusQualityStatusBadge, FocusQualityStatus.FormatTooltip(liveQual));
+        FocusQualityStatusBadge.IsVisible = true;
+    }
+
+    private void UpdatePeriphQualityStatusBadge()
+    {
+        if (PeriphQualityStatusBadge is null || PeriphQualityStatusBadgeText is null) return;
+        if (!_activeFoveatedStreaming || _latestPeriphQualityStatus.State == PeripheralQualityState.Unknown)
+        {
+            PeriphQualityStatusBadge.IsVisible = false;
+            return;
+        }
+        var badgeText = PeripheralQualityStatus.FormatBadgeText(_latestPeriphQualityStatus);
+        if (badgeText is null)
+        {
+            PeriphQualityStatusBadge.IsVisible = false;
+            return;
+        }
+        var (bgHex, borderHex, fgHex) = _latestPeriphQualityStatus.State switch
+        {
+            PeripheralQualityState.High => ("#06281E", "#059669", "#34D399"),
+            PeripheralQualityState.Balanced => ("#06281E", "#0D9488", "#2DD4BF"),
+            PeripheralQualityState.Compressed => ("#2B2111", "#B45309", "#FBBF24"),
+            _ => ("#071B26", "#0E7490", "#38BDF8"),
+        };
+        PeriphQualityStatusBadge.Background = Brush.Parse(bgHex);
+        PeriphQualityStatusBadge.BorderBrush = Brush.Parse(borderHex);
+        PeriphQualityStatusBadgeText.Foreground = Brush.Parse(fgHex);
+        PeriphQualityStatusBadgeText.Text = badgeText;
+        Avalonia.Controls.ToolTip.SetTip(PeriphQualityStatusBadge, PeripheralQualityStatus.FormatTooltip(_latestPeriphQualityStatus));
+        PeriphQualityStatusBadge.IsVisible = true;
+    }
+
+    private void UpdateTelemetryQualityCard()
+    {
+        if (StatQualityCard is null || StatQualityEmpty is null || StatQualityValues is null ||
+            StatFocusDb is null || StatPeriphDb is null)
+            return;
+
+        bool hasFocus = _activeFoveatedStreaming && _latestFocusQualityStatus.State != FocusQualityMeetState.Unknown;
+        bool hasPeriph = _activeFoveatedStreaming && _latestPeriphQualityStatus.State != PeripheralQualityState.Unknown;
+        if (!hasFocus && !hasPeriph)
+        {
+            StatQualityEmpty.IsVisible = true;
+            StatQualityValues.IsVisible = false;
+            StatQualityCard.BorderBrush = Brush.Parse("#0E7490");
+            Avalonia.Controls.ToolTip.SetTip(StatQualityCard, "Live Focus (F) and Peripheral (P) quantization quality in dB (PSNR estimate).");
+            return;
+        }
+
+        int worstSeverity = 0; // 0=green, 1=teal, 2=amber, 3=red
+        var tipLines = new List<string>(2);
+
+        if (hasFocus)
+        {
+            var targetDb = FocusQualitySlider is not null
+                ? FoveatedGeometry.SanitizeFocusQualityCeilingDb(FocusQualitySlider.Value)
+                : _latestFocusQualityStatus.TargetCeilingDb;
+            var liveQual = FocusQualityStatus.Evaluate(
+                _latestFocusQualityStatus.EstimatedPsnrDb, targetDb, _latestFocusQualityStatus.FocusCapUtil);
+            StatFocusDb.Text = $"F {liveQual.EstimatedPsnrDb:F1}";
+            var (fgHex, sev) = liveQual.EstimatedPsnrDb < 40.0
+                ? ("#F87171", 3)
+                : (liveQual.State == FocusQualityMeetState.BitrateLimited || liveQual.EstimatedPsnrDb < 43.0)
+                    ? ("#FBBF24", 2)
+                    : (liveQual.State is FocusQualityMeetState.TargetMetReclaiming or FocusQualityMeetState.TargetMet || liveQual.EstimatedPsnrDb >= 45.0)
+                        ? ("#34D399", 0)
+                        : ("#2DD4BF", 1);
+            StatFocusDb.Foreground = Brush.Parse(fgHex);
+            worstSeverity = Math.Max(worstSeverity, sev);
+            var tip = FocusQualityStatus.FormatTooltip(liveQual);
+            if (!string.IsNullOrEmpty(tip)) tipLines.Add($"Focus: {tip}");
+        }
+        else
+        {
+            StatFocusDb.Text = "F --";
+            StatFocusDb.Foreground = Brush.Parse("#7EA2C0");
+        }
+
+        if (hasPeriph)
+        {
+            var periph = _latestPeriphQualityStatus;
+            StatPeriphDb.Text = $"P {periph.EstimatedPsnrDb:F1}";
+            var (fgHex, sev) = periph.EstimatedPsnrDb < 36.0
+                ? ("#F87171", 3)
+                : periph.State == PeripheralQualityState.Compressed
+                    ? ("#FBBF24", 2)
+                    : periph.State == PeripheralQualityState.High
+                        ? ("#34D399", 0)
+                        : ("#2DD4BF", 1);
+            StatPeriphDb.Foreground = Brush.Parse(fgHex);
+            worstSeverity = Math.Max(worstSeverity, sev);
+            var tip = PeripheralQualityStatus.FormatTooltip(periph);
+            if (!string.IsNullOrEmpty(tip)) tipLines.Add($"Peripheral: {tip}");
+        }
+        else
+        {
+            StatPeriphDb.Text = "P --";
+            StatPeriphDb.Foreground = Brush.Parse("#7EA2C0");
+        }
+
+        StatQualityCard.BorderBrush = Brush.Parse(worstSeverity switch
+        {
+            3 => "#DC2626",
+            2 => "#B45309",
+            1 => "#0D9488",
+            _ => "#059669",
+        });
+        Avalonia.Controls.ToolTip.SetTip(
+            StatQualityCard,
+            tipLines.Count > 0 ? string.Join("\n", tipLines) : "Live Focus (F) and Peripheral (P) quantization quality in dB.");
+        StatQualityEmpty.IsVisible = false;
+        StatQualityValues.IsVisible = true;
     }
 
     private bool _isStopping;
@@ -1056,7 +1236,12 @@ public sealed partial class MainWindow : Window
                 _activeFocusWidth = status.FoveatedFocusWidth;
                 _activeFocusHeight = status.FoveatedFocusHeight;
                 _latestFocusStatus = status.FocusStatus;
-                SetRunningState(true, status.IsUsbTransport ? "Streaming · USB" : "Streaming · Wi-Fi", streamingActive: true);
+                var transportLabel = status.IsUsbTransport
+                    ? "Streaming · USB"
+                    : status.IsEthernetTransport
+                        ? "Streaming · Ethernet"
+                        : "Streaming · Wi-Fi";
+                SetRunningState(true, transportLabel, streamingActive: true);
                 StatusDot.Fill = Brush.Parse("#29B6F6");
                 UpdateFoveatedResolutionBadge();
                 break;
@@ -1088,21 +1273,50 @@ public sealed partial class MainWindow : Window
         _activeFocusWidth = 0;
         _activeFocusHeight = 0;
         _latestFocusStatus = default;
+        _latestFocusQualityStatus = default;
+        _latestPeriphQualityStatus = default;
         if (FocusCapBadge is not null) FocusCapBadge.IsVisible = false;
+        if (FocusQualityStatusBadge is not null) FocusQualityStatusBadge.IsVisible = false;
+        if (PeriphQualityStatusBadge is not null) PeriphQualityStatusBadge.IsVisible = false;
+        UpdateTelemetryQualityCard();
         UpdateFoveatedResolutionBadge();
     }
 
     private void ApplyTelemetry(HostTelemetrySnapshot snap)
     {
         StatFps.Text = $"{snap.Fps:F1} fps";
+
+        bool abrThrottled = snap.ActiveAbrMbps < snap.ConfiguredMbps - 5.0;
         StatMbps.Text = Math.Abs(snap.ActiveAbrMbps - snap.ConfiguredMbps) > 5.0
             ? $"{snap.MeanMbps:F0} Mbps (ABR {snap.ActiveAbrMbps:F0})"
             : $"{snap.MeanMbps:F0} Mbps";
+        StatMbps.Foreground = Brush.Parse(abrThrottled ? "#FBBF24" : "#E879F9");
+        if (StatBitrateCard is not null)
+            StatBitrateCard.BorderBrush = Brush.Parse(abrThrottled ? "#B45309" : "#6B21A8");
+
         StatEnc.Text = snap.UsesGpuEncode ? $"{snap.EncodeMs:F1} ms" : $"{snap.EncodeMs:F1} ms [CPU]";
-        StatEnc.Foreground = snap.UsesGpuEncode
-            ? Avalonia.Media.Brushes.White
-            : Avalonia.Media.SolidColorBrush.Parse("#F59E0B");
-        StatDriver.Text = snap.IsVr ? $"{snap.DriverMs:F1} ms" : $"{snap.CaptureMs:F1} ms";
+        var (encFg, encBorder) = !snap.UsesGpuEncode
+            ? ("#FBBF24", "#B45309")
+            : snap.EncodeMs > 6.0
+                ? ("#F87171", "#DC2626")
+                : snap.EncodeMs >= 3.5
+                    ? ("#FBBF24", "#B45309")
+                    : ("#34D399", "#059669");
+        StatEnc.Foreground = Brush.Parse(encFg);
+        if (StatEncodeCard is not null)
+            StatEncodeCard.BorderBrush = Brush.Parse(encBorder);
+
+        double waitMs = snap.IsVr ? snap.DriverMs : snap.CaptureMs;
+        double frameBudgetMs = snap.Fps > 1.0 ? 1000.0 / snap.Fps : 11.1;
+        StatDriver.Text = $"{waitMs:F1} ms";
+        var (drvFg, drvBorder) = waitMs > frameBudgetMs * 0.95
+            ? ("#F87171", "#DC2626")
+            : waitMs > frameBudgetMs * 0.80
+                ? ("#FBBF24", "#B45309")
+                : ("#F0F6FA", "#6B21A8");
+        StatDriver.Foreground = Brush.Parse(drvFg);
+        if (StatDriverCard is not null)
+            StatDriverCard.BorderBrush = Brush.Parse(drvBorder);
         if (snap.FoveatedPeriphWidth > 0 && snap.FoveatedFocusWidth > 0)
         {
             _activeFoveatedStreaming = true;
@@ -1111,6 +1325,8 @@ public sealed partial class MainWindow : Window
             _activeFocusWidth = snap.FoveatedFocusWidth;
             _activeFocusHeight = snap.FoveatedFocusHeight;
             _latestFocusStatus = snap.FocusStatus;
+            _latestFocusQualityStatus = snap.FocusQuality;
+            _latestPeriphQualityStatus = snap.PeripheralQuality;
             UpdateLabels();
         }
         if (snap.HeadsetBatteryPercent <= 100 && !string.IsNullOrEmpty(_baseStatusText))
@@ -1186,7 +1402,7 @@ public sealed partial class MainWindow : Window
     {
         SettingsTabPanel.IsVisible = tag == "settings";
         AudioSystemTabPanel.IsVisible = tag == "audio";
-        GamesTabPanel.IsVisible = tag == "games";
+        AdvancedTabPanel.IsVisible = tag == "advanced";
         LogsTabPanel.IsVisible = tag == "logs";
         if (tag == "logs") RefreshBundleList();
 
@@ -1194,7 +1410,7 @@ public sealed partial class MainWindow : Window
         {
             (SettingsTabButton, tag == "settings"),
             (AudioSystemTabButton, tag == "audio"),
-            (GamesTabButton, tag == "games"),
+            (AdvancedTabButton, tag == "advanced"),
             (LogsTabButton, tag == "logs"),
         };
         foreach (var (btn, active) in tabs)
@@ -1508,8 +1724,15 @@ public sealed partial class MainWindow : Window
         {
             StatFps.Text = "-- fps";
             StatMbps.Text = "-- Mbps";
+            StatMbps.Foreground = Brush.Parse("#E879F9");
+            if (StatBitrateCard is not null) StatBitrateCard.BorderBrush = Brush.Parse("#6B21A8");
             StatEnc.Text = "-- ms";
+            StatEnc.Foreground = Brush.Parse("#F0F6FA");
+            if (StatEncodeCard is not null) StatEncodeCard.BorderBrush = Brush.Parse("#0E7490");
             StatDriver.Text = "-- ms";
+            StatDriver.Foreground = Brush.Parse("#F0F6FA");
+            if (StatDriverCard is not null) StatDriverCard.BorderBrush = Brush.Parse("#6B21A8");
+            UpdateTelemetryQualityCard();
             if (!running) PairingBanner.IsVisible = false;
         }
     }
@@ -1693,6 +1916,7 @@ public sealed partial class MainWindow : Window
         VrModeRow.IsEnabled = false;
         FoveatedStreamingRow.IsEnabled = editableSettings;
         Chroma444Row.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        FocusCdf97Row.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         CompositorFilterRow.IsEnabled = !autoWaiting;
         ClientLumaSharpenRow.IsEnabled = !autoWaiting;
         var isWiredStreaming = running && streamingActive &&
@@ -1744,6 +1968,8 @@ public sealed partial class MainWindow : Window
         FocusMultRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         FocusXRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         FocusYRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        if (FocusQualityRow is not null)
+            FocusQualityRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         AudioOutputRow.IsEnabled = canLiveTune;
         MicTargetRow.IsEnabled = canLiveTune;
         MicGainRow.IsEnabled = canLiveTune;
@@ -1927,6 +2153,7 @@ public sealed partial class MainWindow : Window
             VrModeToggle.IsChecked = true;
             FoveatedStreamingToggle.IsChecked = s.FoveatedStreaming;
             Chroma444Toggle.IsChecked = s.Chroma444;
+            FocusCdf97Toggle.IsChecked = s.FocusCdf97;
             CompositorFilterToggle.IsChecked = s.CompositorFilter;
             ClientLumaSharpenToggle.IsChecked = s.ClientLumaSharpen;
             SmoothJitterBufferToggle.IsChecked = s.SmoothJitterBuffer;
@@ -1940,6 +2167,8 @@ public sealed partial class MainWindow : Window
             FocusMultSlider.Value = Math.Clamp(s.FocusMultiplier, FocusMultSlider.Minimum, FocusMultSlider.Maximum);
             FocusXSlider.Value = Math.Clamp(s.HorizontalFocusSection, FocusXSlider.Minimum, FocusXSlider.Maximum);
             FocusYSlider.Value = Math.Clamp(s.VerticalFocusSection, FocusYSlider.Minimum, FocusYSlider.Maximum);
+            if (FocusQualitySlider is not null)
+                FocusQualitySlider.Value = Math.Clamp(FoveatedGeometry.SanitizeFocusQualityCeilingDb(s.FocusQualityCeilingDb), FocusQualitySlider.Minimum, FocusQualitySlider.Maximum);
             MicGainSlider.Value = Math.Clamp(s.MicGainDb, MicGainSlider.Minimum, MicGainSlider.Maximum);
             HapticsSlider.Value = Math.Clamp(s.HapticsStrengthPercent, HapticsSlider.Minimum, HapticsSlider.Maximum);
             var sanitizedHandMode = HeadsetProfileSettings.SanitizeHandTrackingMode(s.HandTrackingMode);
@@ -2000,6 +2229,8 @@ public sealed partial class MainWindow : Window
             _session.ApplyLiveCommand(focusXCmd, out _);
         if (FocusYRow.IsEnabled && _liveTuning.TryCreateFocusYCommand(next.VerticalFocusSection, out var focusYCmd))
             _session.ApplyLiveCommand(focusYCmd, out _);
+        if (FocusQualityRow is not null && FocusQualityRow.IsEnabled && _liveTuning.TryCreateFocusQualityCommand(next.FocusQualityCeilingDb, out var focusQualCmd))
+            _session.ApplyLiveCommand(focusQualCmd, out _);
 
         if (_liveTuning.TryCreateAudioOutputCommand(next.AudioOutputDeviceId, out var audioOutCmd))
             _session.ApplyLiveCommand(audioOutCmd, out _);
@@ -2034,6 +2265,8 @@ public sealed partial class MainWindow : Window
             _session.ApplyLiveCommand(next.DynamicPeripheralScale ? "dynperiph on" : "dynperiph off", out _);
         if (previous.Chroma444 != next.Chroma444)
             _session.ApplyLiveCommand(next.Chroma444 ? "chroma444 on" : "chroma444 off", out _);
+        if (previous.FocusCdf97 != next.FocusCdf97)
+            _session.ApplyLiveCommand(next.FocusCdf97 ? "focuscdf97 on" : "focuscdf97 off", out _);
     }
 
     private void UpdateProfileBadge()
@@ -2078,6 +2311,125 @@ public sealed partial class MainWindow : Window
         var hasDefault = _profiles.HasDistributedDefault(targetKey);
         ResetProfileButton.Content = hasDefault || !hasCustom ? "Reset Default" : "Delete";
         ResetProfileButton.IsEnabled = !isAutoWaiting && (hasCustom || dirty);
+        UpdateAdvancedModifiedIndicator();
+    }
+
+    private void UpdateAdvancedModifiedIndicator()
+    {
+        if (AdvancedModifiedDot is null || AdvancedModifiedText is null ||
+            AdvancedModifiedBadge is null || ResetAdvancedButton is null)
+            return;
+
+        var defProfile = _profiles.GetDistributedDefault(ActiveProfileTargetKey);
+        var defGlobal = new GlobalStreamerSettings();
+        var curGlobal = _session.GlobalSettings ?? _globalSettings.Load();
+        bool effectiveSmooth = _savedProfileSmoothBeforeWired ?? (SmoothJitterBufferToggle.IsChecked == true);
+        double curFocusDb = FocusQualitySlider is not null
+            ? FoveatedGeometry.SanitizeFocusQualityCeilingDb(FocusQualitySlider.Value)
+            : defProfile.FocusQualityCeilingDb;
+
+        bool profileAdvancedDiff =
+            (Chroma444Toggle.IsChecked == true) != defProfile.Chroma444 ||
+            (FocusCdf97Toggle.IsChecked == true) != defProfile.FocusCdf97 ||
+            (CompositorFilterToggle.IsChecked == true) != defProfile.CompositorFilter ||
+            effectiveSmooth != defProfile.SmoothJitterBuffer ||
+            (MotionBitrateToggle.IsChecked == true) != defProfile.MotionBitrateScaling ||
+            (DynamicPeriphToggle.IsChecked == true) != defProfile.DynamicPeripheralScale ||
+            Math.Abs(curFocusDb - defProfile.FocusQualityCeilingDb) > 0.05 ||
+            (AutoApproveToggle.IsChecked == true) != defProfile.AutoApprovePairing;
+
+        bool globalAdvancedDiff =
+            curGlobal.ReprojectionBackend != defGlobal.ReprojectionBackend ||
+            curGlobal.ShowInSteamVrDashboard != defGlobal.ShowInSteamVrDashboard ||
+            curGlobal.LogLevel != defGlobal.LogLevel ||
+            curGlobal.AutoCollectSessionLogs != defGlobal.AutoCollectSessionLogs ||
+            curGlobal.RedactSessionLogs != defGlobal.RedactSessionLogs ||
+            curGlobal.AutoZipSessionLogs != defGlobal.AutoZipSessionLogs ||
+            curGlobal.SessionLogRetentionCount != defGlobal.SessionLogRetentionCount ||
+            curGlobal.ClientLogMaxKb != defGlobal.ClientLogMaxKb;
+
+        bool modified = profileAdvancedDiff || globalAdvancedDiff;
+        AdvancedModifiedDot.IsVisible = modified;
+        AdvancedModifiedText.Text = modified ? "Modified" : "Defaults";
+        AdvancedModifiedText.Foreground = Brush.Parse(modified ? "#FDE68A" : "#7EA2C0");
+        AdvancedModifiedBadge.BorderBrush = Brush.Parse(modified ? "#F59E0B" : "#194262");
+        ResetAdvancedButton.IsEnabled = modified && !IsAutoWaitingLocked();
+    }
+
+    private void OnResetAdvancedClick(object? sender, RoutedEventArgs e)
+    {
+        if (IsAutoWaitingLocked()) return;
+
+        var previous = _session.IsRunning ? CaptureUiSettings() : null;
+        var defProfile = _profiles.GetDistributedDefault(ActiveProfileTargetKey);
+        var defGlobal = new GlobalStreamerSettings();
+
+        _applyingProfile = true;
+        _initializing = true;
+        try
+        {
+            Chroma444Toggle.IsChecked = defProfile.Chroma444;
+            FocusCdf97Toggle.IsChecked = defProfile.FocusCdf97;
+            CompositorFilterToggle.IsChecked = defProfile.CompositorFilter;
+            if (_savedProfileSmoothBeforeWired is not null)
+                _savedProfileSmoothBeforeWired = defProfile.SmoothJitterBuffer;
+            else
+                SmoothJitterBufferToggle.IsChecked = defProfile.SmoothJitterBuffer;
+            MotionBitrateToggle.IsChecked = defProfile.MotionBitrateScaling;
+            DynamicPeriphToggle.IsChecked = defProfile.DynamicPeripheralScale;
+            if (FocusQualitySlider is not null)
+                FocusQualitySlider.Value = Math.Clamp(defProfile.FocusQualityCeilingDb, FocusQualitySlider.Minimum, FocusQualitySlider.Maximum);
+            AutoApproveToggle.IsChecked = defProfile.AutoApprovePairing;
+
+            ReprojectionBackendCombo.SelectedIndex = (int)defGlobal.ReprojectionBackend;
+            SteamVrDashboardTrayToggle.IsChecked = defGlobal.ShowInSteamVrDashboard;
+            LogLevelCombo.SelectedIndex = defGlobal.LogLevel == StreamerLogLevel.Debug ? 1 : 0;
+            CollectSessionLogsToggle.IsChecked = defGlobal.AutoCollectSessionLogs;
+            RedactSessionLogsToggle.IsChecked = defGlobal.RedactSessionLogs;
+            AutoZipSessionLogsToggle.IsChecked = defGlobal.AutoZipSessionLogs;
+            SessionLogRetentionCombo.SelectedIndex = defGlobal.SessionLogRetentionCount switch
+            {
+                <= 10 => 0,
+                <= 20 => 1,
+                <= 50 => 2,
+                _ => 3,
+            };
+            ClientLogSizeCombo.SelectedIndex = defGlobal.ClientLogMaxKb switch
+            {
+                <= 256 => 0,
+                <= 512 => 1,
+                _ => 2,
+            };
+            UpdateLabels();
+        }
+        finally
+        {
+            _applyingProfile = false;
+            _initializing = false;
+        }
+
+        UpdateGlobalSettings(s => s with
+        {
+            ReprojectionBackend = defGlobal.ReprojectionBackend,
+            ShowInSteamVrDashboard = defGlobal.ShowInSteamVrDashboard,
+            LogLevel = defGlobal.LogLevel,
+            AutoCollectSessionLogs = defGlobal.AutoCollectSessionLogs,
+            RedactSessionLogs = defGlobal.RedactSessionLogs,
+            AutoZipSessionLogs = defGlobal.AutoZipSessionLogs,
+            SessionLogRetentionCount = defGlobal.SessionLogRetentionCount,
+            ClientLogMaxKb = defGlobal.ClientLogMaxKb,
+        });
+        _session.SetReprojectionBackend(defGlobal.ReprojectionBackend);
+        _session.SetLogLevel(defGlobal.LogLevel);
+        if (Avalonia.Application.Current is App app)
+            app.SetSteamVrDashboardEnabled(defGlobal.ShowInSteamVrDashboard);
+
+        RefreshLatestSessionConfig();
+        if (_session.IsRunning && previous is not null)
+            PushLiveProfileDeltas(previous, CaptureUiSettings());
+
+        UpdateProfileBadge();
+        ApplyControlLockState();
     }
 
     private static void WriteHandTrackingDriverConfig(HandTrackingMode mode)
@@ -2102,6 +2454,7 @@ public sealed partial class MainWindow : Window
         TargetFps = (int)Math.Round(FpsSlider.Value),
         FoveatedStreaming = FoveatedStreamingToggle.IsChecked == true,
         Chroma444 = Chroma444Toggle.IsChecked == true,
+        FocusCdf97 = FocusCdf97Toggle.IsChecked == true,
         CompositorFilter = CompositorFilterToggle.IsChecked == true,
         ClientLumaSharpen = ClientLumaSharpenToggle.IsChecked == true,
         SmoothJitterBuffer = SmoothJitterBufferToggle.IsChecked == true,
@@ -2112,6 +2465,9 @@ public sealed partial class MainWindow : Window
         FocusMultiplier = Math.Round(FocusMultSlider.Value, 2),
         HorizontalFocusSection = Math.Round(FocusXSlider.Value, 2),
         VerticalFocusSection = Math.Round(FocusYSlider.Value, 2),
+        FocusQualityCeilingDb = FocusQualitySlider is not null
+            ? FoveatedGeometry.SanitizeFocusQualityCeilingDb(FocusQualitySlider.Value)
+            : FoveatedGeometry.DefaultFocusQualityCeilingDb,
         AudioOutputDeviceId = (AudioOutputCombo.SelectedItem as ComboChoice)?.Id,
         AudioOutputMode = _selectedAudioOutputMode,
         MicTargetDeviceId = (MicTargetCombo.SelectedItem as ComboChoice)?.Id,
