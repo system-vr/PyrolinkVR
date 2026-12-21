@@ -1468,10 +1468,12 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
     };
     worker_ops.pick_pending_periph0 = [this, required_views](uint32_t expected_frame) {
         if (layout_ != kLayoutFoveated || required_views != 4) return false;
-        // Only split Stage-1b (periph0) into a separate Vulkan submit when GPU decode is heavy
-        // (> 18% of frame period); lighter peripheral views batch cheaper with periph1 in 1 submit.
+        // Only split Stage-1b (periph0) into a separate Vulkan submit when peripheral decode itself
+        // is heavy (> 1.6 MP per eye and tail decode > 18% of frame period); lighter peripheral
+        // views (e.g. Quest 3 746x806) batch much cheaper with periph1 in 1 submit.
+        if ((uint64_t)periph_w_ * (uint64_t)periph_h_ <= 1280ull * 1280ull) return false;
         const double period_ms = 1000.0 / std::max(30.0, double(xr_.refresh_hz()));
-        const double gpu_dec = presenter_.gpu_decode_busy_ms();
+        const double gpu_dec = presenter_.gpu_decode_latency_ms();
         if (gpu_dec > 0.0 && gpu_dec <= period_ms * 0.18) return false;
         return PickPendingPeriph0(expected_frame);
     };
@@ -4328,15 +4330,21 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     bool consume_waited = false;
     const double last_vid = last_video_ms_.load();
     const double wait_period_ms = xr_.refresh_hz() > 0.0f ? (1000.0 / double(xr_.refresh_hz())) : 12.5;
-    const double post_gpu_ms = (presenter_.gpu_decode_busy_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
+    // Total GPU busy time feeds DVFS perf tiers so clocks stay boosted when decode+draw is heavy.
+    const double dvfs_gpu_ms = (presenter_.gpu_decode_busy_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
         ? (presenter_.gpu_decode_busy_ms() * 0.75 + presenter_.gpu_draw_ms())
+        : wait_period_ms * 0.30;
+    // Post-wake grace budget only needs to reserve remaining post-arrival tail decode latency + draw
+    // (pre-decoded focus views already ran during Wi-Fi RX; using busy_ms here starves grace_wait_ms).
+    const double post_gpu_ms = (presenter_.gpu_decode_latency_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
+        ? (presenter_.gpu_decode_latency_ms() * 0.75 + presenter_.gpu_draw_ms())
         : wait_period_ms * 0.30;
     const bool client_gpu_overload_repeat =
         (current_repeat_run_ > 0 &&
          last_repeat_cause_ == RepeatCause::Load &&
          !reproj_active_);
     xr_.UpdateAdaptivePerformance(
-        /*is_streaming=*/true, post_gpu_ms, wait_period_ms,
+        /*is_streaming=*/true, dvfs_gpu_ms, wait_period_ms,
         client_gpu_overload_repeat, static_cast<uint64_t>(NowMs()));
     const double s_cur = xr_.wake_slack_ms();
     const double s_ref = (natural_wake_slack_ms_ > 0.0)

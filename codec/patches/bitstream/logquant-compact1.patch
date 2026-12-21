@@ -410,7 +410,7 @@ diff --git a/shaders/wavelet_dequant_v2.comp b/shaders/wavelet_dequant_v2.comp
 new file mode 100644
 --- /dev/null
 +++ b/shaders/wavelet_dequant_v2.comp
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,398 @@
 +#version 450
 +// PyroWave LogQuant + Compact1 (Fast 128-Way Parallel) — LogQuant + Compact1 via compact1_ballot
 +// Zero serial bit-readers, single header pass, full 128-way parallel decode on Adreno & desktop GPUs.
@@ -455,12 +455,12 @@ new file mode 100644
 +} payload_data_u8;
 +#elif STORAGE_MODE == 1
 +layout(set = 0, binding = 2) uniform usamplerBuffer PayloadU32;
-+layout(set = 0, binding = 3) uniform usamplerBuffer PayloadU16;
-+layout(set = 0, binding = 4) uniform usamplerBuffer PayloadU8;
++layout(set = 0, binding = 3) uniform mediump usamplerBuffer PayloadU16;
++layout(set = 0, binding = 4) uniform mediump usamplerBuffer PayloadU8;
 +#else
 +layout(set = 0, binding = 2) uniform utexture2D PayloadU32;
-+layout(set = 0, binding = 3) uniform utexture2D PayloadU16;
-+layout(set = 0, binding = 4) uniform utexture2D PayloadU8;
++layout(set = 0, binding = 3) uniform mediump utexture2D PayloadU16;
++layout(set = 0, binding = 4) uniform mediump utexture2D PayloadU8;
 +#endif
 +
 +#include "dwt_swizzle.h"
@@ -545,18 +545,21 @@ new file mode 100644
 +        bitCount(bitfieldExtract(msbs, 0, bit_offset)) +
 +        q_bits * block_index + offset;
 +
++    uint payload = fetch_u8(byte_offset);
 +    uint local_control_word = bitfieldExtract(code_word, bit_offset, 2);
 +    int decoded_abs[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
 +    int plane_iterations = int(q_bits + local_control_word);
 +
 +    for (int q = plane_iterations - 1; q >= 0; q--)
 +    {
-+        uint payload = fetch_u8(byte_offset++);
 +        for (int b = 0; b < 8; b++)
 +        {
 +            int decoded = int(bitfieldExtract(payload, b, 1));
 +            decoded_abs[b] = bitfieldInsert(decoded_abs[b], decoded, q, 1);
 +        }
++        byte_offset++;
++        if (q > 0)
++            payload = fetch_u8(byte_offset);
 +    }
 +
 +    mat2x4 m;
@@ -587,11 +590,8 @@ new file mode 100644
 +}
 +
 +shared uint shared_sign_offset;
-+shared uint shared_cw[16];
-+shared uint shared_qbits[16];
-+shared uint shared_qscale[16];
++shared uint shared_block_hdr[16];
 +shared uint shared_plane_offsets[16];
-+shared uint shared_plane_costs[16];
 +shared uint shared_sign_scan[128 / 4];
 +
 +const int MaxScaleExp = 4;
@@ -698,10 +698,7 @@ new file mode 100644
 +            }
 +        }
 +
-+        shared_cw[local_index] = cw;
-+        shared_qbits[local_index] = qb;
-+        shared_qscale[local_index] = qs;
-+        shared_plane_costs[local_index] = byte_cost;
++        shared_block_hdr[local_index] = cw | (qb << 16u) | (qs << 20u);
 +
 +        if (gl_SubgroupSize >= 16u)
 +        {
@@ -709,6 +706,10 @@ new file mode 100644
 +            if (local_index == 15u)
 +                shared_sign_offset = 8u * pcur;
 +            shared_plane_offsets[local_index] = pcur - byte_cost;
++        }
++        else
++        {
++            shared_plane_offsets[local_index] = byte_cost;
 +        }
 +    }
 +
@@ -720,8 +721,9 @@ new file mode 100644
 +            uint accum = pay_base;
 +            for (int k = 0; k < 16; k++)
 +            {
++                uint c = shared_plane_offsets[k];
 +                shared_plane_offsets[k] = accum;
-+                accum += shared_plane_costs[k];
++                accum += c;
 +            }
 +            shared_sign_offset = 8u * accum;
 +        }
@@ -734,9 +736,10 @@ new file mode 100644
 +
 +    if (bitfieldExtract(ballot, int(linear_block), 1) != 0u)
 +    {
-+        uint cw = shared_cw[linear_block];
-+        uint qb = shared_qbits[linear_block];
-+        uint qs = shared_qscale[linear_block];
++        uint hdr = shared_block_hdr[linear_block];
++        uint cw = hdr & 0xffffu;
++        uint qb = bitfieldExtract(hdr, 16, 4);
++        uint qs = bitfieldExtract(hdr, 20, 4);
 +
 +        float q = decode_quant(q_code);
 +        float inv_scale = q * decode_quant_scale(qs);

@@ -565,9 +565,9 @@
                             ToolTip.Tip="Caps Focus quantization quality so surplus bitrate flows to the Periphery or reduces Wi-Fi load. Drag to Max for unlimited Focus priority.">
                   <Grid ColumnDefinitions="*,Auto">
                     <TextBlock Text="Focus Quality Ceiling" FontSize="12" Foreground="#DCE2EC" />
-                    <TextBlock x:Name="FocusQualityLabel" Grid.Column="1" Text="46.5 dB · Near-Lossless" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
+                    <TextBlock x:Name="FocusQualityLabel" Grid.Column="1" Text="46.5 dB · Balanced" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
                   </Grid>
-                  <Slider x:Name="FocusQualitySlider" Minimum="41.0" Maximum="48.5" Value="46.5" TickFrequency="0.5" IsSnapToTickEnabled="True"
+                  <Slider x:Name="FocusQualitySlider" Minimum="41.0" Maximum="60.0" Value="46.5" TickFrequency="0.5" IsSnapToTickEnabled="True"
                           ValueChanged="OnSliderChanged" />
                   <Border x:Name="FocusQualityStatusBadge" IsVisible="False" Background="#071B26" BorderBrush="#0E7490" BorderThickness="1"
                           CornerRadius="4" Padding="6,2" Margin="0,2,0,0" HorizontalAlignment="Left">

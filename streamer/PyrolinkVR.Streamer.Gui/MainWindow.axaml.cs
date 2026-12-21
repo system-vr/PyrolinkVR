@@ -851,8 +851,9 @@ public sealed partial class MainWindow : Window
         var db = FoveatedGeometry.SanitizeFocusQualityCeilingDb(sliderValue);
         if (FoveatedGeometry.IsUncappedFocusQuality(db))
             return "Max · Uncapped";
-        var tier = db >= 46.5 ? "Near-Lossless"
-            : db >= 43.5 ? "Balanced"
+        var tier = db >= 55.0 ? "Near-Lossless"
+            : db >= 50.0 ? "High"
+            : db >= 45.0 ? "Balanced"
             : "Periph Boost";
         return string.Create(CultureInfo.InvariantCulture, $"{db:0.0} dB · {tier}");
     }
@@ -1037,11 +1038,11 @@ public sealed partial class MainWindow : Window
             var liveQual = FocusQualityStatus.Evaluate(
                 _latestFocusQualityStatus.EstimatedPsnrDb, targetDb, _latestFocusQualityStatus.FocusCapUtil);
             StatFocusDb.Text = $"F {liveQual.EstimatedPsnrDb:F1}";
-            var (fgHex, sev) = liveQual.EstimatedPsnrDb < 40.0
+            var (fgHex, sev) = liveQual.EstimatedPsnrDb < 42.0
                 ? ("#F87171", 3)
-                : (liveQual.State == FocusQualityMeetState.BitrateLimited || liveQual.EstimatedPsnrDb < 43.0)
+                : (liveQual.State == FocusQualityMeetState.BitrateLimited || liveQual.EstimatedPsnrDb < 47.0)
                     ? ("#FBBF24", 2)
-                    : (liveQual.State is FocusQualityMeetState.TargetMetReclaiming or FocusQualityMeetState.TargetMet || liveQual.EstimatedPsnrDb >= 45.0)
+                    : (liveQual.State is FocusQualityMeetState.TargetMetReclaiming or FocusQualityMeetState.TargetMet || liveQual.EstimatedPsnrDb >= 52.0)
                         ? ("#34D399", 0)
                         : ("#2DD4BF", 1);
             StatFocusDb.Foreground = Brush.Parse(fgHex);

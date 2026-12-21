@@ -990,11 +990,14 @@ public static class StreamerScheduling
             var totalFrac = (dec + draw) / framePeriodMs;
             var ratio = (double.IsFinite(waitPeriodRatio) && waitPeriodRatio > 0.0) ? waitPeriodRatio : 1.0;
 
+            // Client reports gpu_decode_busy_ms() (non-overlapping union of all 4 split-decode submits per frame),
+            // which runs partly in parallel with packet arrival before present/draw. Thresholds are calibrated
+            // for full-frame busy_ms + draw_ms so healthy 90 Hz headsets (wait ~ 1.00x) are not falsely clamped.
             var gpuTimestampsAvailable = (dec > 0.0) || (draw > 0.0);
-            var hasCdf97GpuPressure = !gpuTimestampsAvailable || (dec > framePeriodMs * 0.36) || (totalFrac > 0.68);
-            var isOverloadedNow = (totalFrac > 0.75) || (dec > framePeriodMs * 0.42) || (ratio > 1.15);
-            var isCleanNow = (totalFrac <= 0.42) && (dec <= framePeriodMs * 0.32) && (ratio <= 1.05);
-            var isHealthyForBudget = (totalFrac <= 0.72) && (ratio <= 1.05);
+            var hasCdf97GpuPressure = !gpuTimestampsAvailable || (dec > framePeriodMs * 0.50) || (totalFrac > 0.84);
+            var isOverloadedNow = (totalFrac > 0.92) || (dec > framePeriodMs * 0.62) || (ratio > 1.15);
+            var isCleanNow = (totalFrac <= 0.68) && (dec <= framePeriodMs * 0.48) && (ratio <= 1.05);
+            var isHealthyForBudget = (totalFrac <= 0.88) && (ratio <= 1.05);
 
             if (isHealthyForBudget && focusPixels > 0)
             {

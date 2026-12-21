@@ -58,7 +58,7 @@ public sealed class LiveTuningTrackerTests
         Assert.True(tracker.TryCreateFocusQualityCommand(44.5, out var fqCmd));
         Assert.Equal("focusqual 44.5", fqCmd);
         Assert.False(tracker.TryCreateFocusQualityCommand(44.5, out _));
-        Assert.True(tracker.TryCreateFocusQualityCommand(48.5, out var fqMaxCmd));
+        Assert.True(tracker.TryCreateFocusQualityCommand(60.0, out var fqMaxCmd));
         Assert.Equal("focusqual max", fqMaxCmd);
 
         Assert.True(tracker.TryCreateAudioOutputCommand(edited.AudioOutputDeviceId, out var outCmd));

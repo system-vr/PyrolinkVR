@@ -736,12 +736,13 @@ public static class FoveatedGeometry
 
     public const double MinFocusQualityCeilingDb = 41.0;
     public const double DefaultFocusQualityCeilingDb = 46.5;
-    public const double MaxCappedFocusQualityCeilingDb = 48.0;
-    public const double UncappedFocusQualityCeilingDb = 48.5;
+    public const double DefaultEyeTrackedFocusQualityCeilingDb = 52.0;
+    public const double MaxCappedFocusQualityCeilingDb = 59.5;
+    public const double UncappedFocusQualityCeilingDb = 60.0;
 
     /// <summary>
     /// Sanitizes the user's Focus quality ceiling target into 0.5 dB steps across
-    /// [41.0, 48.0] dB, or <see cref="UncappedFocusQualityCeilingDb"/> (48.5 = Max / Uncapped).
+    /// [41.0, 59.5] dB, or <see cref="UncappedFocusQualityCeilingDb"/> (60.0 = Max / Uncapped).
     /// </summary>
     public static double SanitizeFocusQualityCeilingDb(double db)
     {
@@ -757,19 +758,21 @@ public static class FoveatedGeometry
     /// <summary>
     /// Maps a Focus quality ceiling (dB) to its open-loop baseline <c>minRdoBucket</c> in the
     /// active PyroWave L0/L1 RDO bucket band (<c>60 + 2*log2(dD/dWords)</c>):
-    /// 20 = Max/Uncapped, 52 = 48.0 dB, 55 = 44.5 dB Balanced, 58 = 41.0 dB Periph Boost.
+    /// 20 = Max/Uncapped (60.0 dB), 34 = 59.5 dB Near-Lossless, 44 = 52.0 dB High,
+    /// 51 = 46.5 dB Balanced, 58 = 41.0 dB Periph Boost.
     /// </summary>
     public static uint ComputeBaseFocusMinRdoBucket(double ceilingDb)
     {
         var clean = SanitizeFocusQualityCeilingDb(ceilingDb);
         if (clean >= UncappedFocusQualityCeilingDb - 1e-4)
             return 20u;
-        var bucket = (int)Math.Round(52.0 + (MaxCappedFocusQualityCeilingDb - clean) * (6.0 / 7.0));
-        return (uint)Math.Clamp(bucket, 50, 62);
+        var span = MaxCappedFocusQualityCeilingDb - MinFocusQualityCeilingDb;
+        var bucket = (int)Math.Round(34.0 + (MaxCappedFocusQualityCeilingDb - clean) * (24.0 / span));
+        return (uint)Math.Clamp(bucket, 30, 62);
     }
 
     /// <summary>
-    /// Computes one closed-loop step of the Focus <c>minRdoBucket</c> trim (clamped to [-6, +10])
+    /// Computes one closed-loop step of the Focus <c>minRdoBucket</c> trim (clamped to [-8, +10])
     /// from the measured Focus luma HF PSNR EMA. Nudges up when Focus exceeds its ceiling so
     /// surplus budget flows to Periphery, and backs off immediately when scenes get busier.
     /// </summary>
@@ -779,10 +782,10 @@ public static class FoveatedGeometry
         if (clean >= UncappedFocusQualityCeilingDb - 1e-4 || !double.IsFinite(estPsnrEmaDb) || estPsnrEmaDb <= 0.0)
             return 0;
         if (estPsnrEmaDb > clean + 0.6)
-            return Math.Clamp(currentTrim + 1, -6, 10);
+            return Math.Clamp(currentTrim + 1, -8, 10);
         if (estPsnrEmaDb < clean - 0.5)
-            return Math.Clamp(currentTrim - 1, -6, 10);
-        return Math.Clamp(currentTrim, -6, 10);
+            return Math.Clamp(currentTrim - 1, -8, 10);
+        return Math.Clamp(currentTrim, -8, 10);
     }
 
     public const ushort CodedWidthColorFlagPresent = 0x8000;

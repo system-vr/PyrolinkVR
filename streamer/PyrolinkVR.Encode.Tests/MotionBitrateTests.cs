@@ -425,21 +425,23 @@ public class MotionBitrateTests
     {
         Assert.Equal(44.5, FoveatedGeometry.SanitizeFocusQualityCeilingDb(44.4));
         Assert.Equal(41.0, FoveatedGeometry.SanitizeFocusQualityCeilingDb(38.0));
-        Assert.True(FoveatedGeometry.IsUncappedFocusQuality(48.5));
+        Assert.True(FoveatedGeometry.IsUncappedFocusQuality(60.0));
+        Assert.False(FoveatedGeometry.IsUncappedFocusQuality(48.5));
         Assert.True(FoveatedGeometry.IsUncappedFocusQuality(0.0));
 
-        Assert.Equal(20u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(48.5));
-        Assert.Equal(52u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(48.0));
-        Assert.Equal(55u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(44.5));
+        Assert.Equal(20u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(60.0));
+        Assert.Equal(34u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(59.5));
+        Assert.Equal(44u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(52.0));
+        Assert.Equal(51u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(46.5));
         Assert.Equal(58u, FoveatedGeometry.ComputeBaseFocusMinRdoBucket(41.0));
 
-        // Above ceiling (+0.6 dB deadband) nudges bucket trim up (capped at +10); below ceiling (-0.5 dB) backs off (min -6).
+        // Above ceiling (+0.6 dB deadband) nudges bucket trim up (capped at +10); below ceiling (-0.5 dB) backs off (min -8).
         Assert.Equal(1, FoveatedGeometry.UpdateFocusQualityBucketTrim(0, estPsnrEmaDb: 46.0, ceilingDb: 44.5));
         Assert.Equal(10, FoveatedGeometry.UpdateFocusQualityBucketTrim(10, estPsnrEmaDb: 48.0, ceilingDb: 44.5));
         Assert.Equal(-1, FoveatedGeometry.UpdateFocusQualityBucketTrim(0, estPsnrEmaDb: 43.2, ceilingDb: 44.5));
-        Assert.Equal(-6, FoveatedGeometry.UpdateFocusQualityBucketTrim(-6, estPsnrEmaDb: 40.0, ceilingDb: 44.5));
+        Assert.Equal(-8, FoveatedGeometry.UpdateFocusQualityBucketTrim(-8, estPsnrEmaDb: 40.0, ceilingDb: 44.5));
         Assert.Equal(0, FoveatedGeometry.UpdateFocusQualityBucketTrim(0, estPsnrEmaDb: 44.6, ceilingDb: 44.5));
-        Assert.Equal(0, FoveatedGeometry.UpdateFocusQualityBucketTrim(3, estPsnrEmaDb: 49.0, ceilingDb: 48.5));
+        Assert.Equal(0, FoveatedGeometry.UpdateFocusQualityBucketTrim(3, estPsnrEmaDb: 60.5, ceilingDb: 60.0));
 
         // Default Focus target is 46.5 dB and live FocusQualityStatus classifies target-met vs. bitrate-limited.
         Assert.Equal(46.5, FoveatedGeometry.DefaultFocusQualityCeilingDb);
@@ -455,7 +457,7 @@ public class MotionBitrateTests
         Assert.Equal(FocusQualityMeetState.BitrateLimited, limited.State);
         Assert.Contains("bitrate limited", FocusQualityStatus.FormatBadgeText(limited));
 
-        var uncapped = FocusQualityStatus.Evaluate(estPsnrDb: 48.1, targetCeilingDb: 48.5, focusCapUtil: 1.00f);
+        var uncapped = FocusQualityStatus.Evaluate(estPsnrDb: 58.5, targetCeilingDb: 60.0, focusCapUtil: 1.00f);
         Assert.Equal(FocusQualityMeetState.Uncapped, uncapped.State);
         Assert.Contains("Uncapped", FocusQualityStatus.FormatBadgeText(uncapped));
 
@@ -520,10 +522,10 @@ public class MotionBitrateTests
         const long loFocusPx = 1280L * 1280L;
 
         // 1.4 s of overload (past 8.0 s startup grace) does not trigger yet.
-        Assert.False(gov.Step(nowSec: 10.0, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
-        Assert.False(gov.Step(nowSec: 11.4, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
+        Assert.False(gov.Step(nowSec: 10.0, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
+        Assert.False(gov.Step(nowSec: 11.4, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
         // Crossing 2.5 s triggers overload and latches hiFocusPx.
-        Assert.True(gov.Step(nowSec: 12.6, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
+        Assert.True(gov.Step(nowSec: 12.6, emaGpuDecodeMs: 8.0, emaGpuDrawMs: 4.0, waitPeriodRatio: 1.0, framePeriodMs: 12.5, focusPixels: hiFocusPx));
         Assert.Equal(hiFocusPx, gov.Failed444FocusPixels);
 
         // Even after 10 s of clean headroom at the SAME hiFocusPx, governor stays latched (no 13s stutter loop).
@@ -590,6 +592,23 @@ public class MotionBitrateTests
         gov.Step(nowSec: 13.0, emaGpuDecodeMs: 2.6, emaGpuDrawMs: 1.4, waitPeriodRatio: 1.25, framePeriodMs: 12.5,
             focusPixels: compactFocusPx, focusCurrently444: false, currentFocusMultiplier: 1.0, requestedFocusMultiplier: 1.0, focusCurrentlyCdf97: true);
         Assert.False(gov.Cdf97Overloaded);
+        Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.None, gov.LastAction);
+        Assert.True(double.IsPositiveInfinity(gov.FocusMultiplierCap));
+    }
+
+    [Fact]
+    public void ClientGpuGovernor_DoesNotClampLocked90HzHeadsetOnFullFrameBusyDecode()
+    {
+        var gov = new StreamerScheduling.ClientGpuGovernor();
+        gov.Reset(nowSec: 0.0);
+        const long q3FocusPx = 1774L * 2688L;
+
+        // Quest 3 @ 90 Hz (11.11 ms): full-frame gpu_decode_busy_ms=5.5 ms + draw=4.5 ms (totalFrac=0.90)
+        // while holding locked 90 FPS (wait=1.00x) must NOT falsely clamp FocusMultiplier.
+        gov.Step(nowSec: 10.0, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 4.5, waitPeriodRatio: 1.00, framePeriodMs: 11.11,
+            focusPixels: q3FocusPx, focusCurrently444: false, currentFocusMultiplier: 0.95, requestedFocusMultiplier: 0.95);
+        gov.Step(nowSec: 15.0, emaGpuDecodeMs: 5.5, emaGpuDrawMs: 4.5, waitPeriodRatio: 1.00, framePeriodMs: 11.11,
+            focusPixels: q3FocusPx, focusCurrently444: false, currentFocusMultiplier: 0.95, requestedFocusMultiplier: 0.95);
         Assert.Equal(StreamerScheduling.ClientGpuGovernorAction.None, gov.LastAction);
         Assert.True(double.IsPositiveInfinity(gov.FocusMultiplierCap));
     }

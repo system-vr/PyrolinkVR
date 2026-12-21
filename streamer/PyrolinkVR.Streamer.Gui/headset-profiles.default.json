@@ -25,6 +25,7 @@
     "FocusMultiplier": 1.0,
     "HorizontalFocusSection": 0.2,
     "VerticalFocusSection": 0.2,
+    "FocusQualityCeilingDb": 52.0,
     "AudioOutputDeviceId": null,
     "MicTargetDeviceId": null,
     "AutoApprovePairing": false
@@ -70,6 +71,7 @@
     "FocusMultiplier": 1.0,
     "HorizontalFocusSection": 0.22,
     "VerticalFocusSection": 0.22,
+    "FocusQualityCeilingDb": 52.0,
     "AudioOutputDeviceId": null,
     "MicTargetDeviceId": null,
     "AutoApprovePairing": false
@@ -175,6 +177,7 @@
     "FocusMultiplier": 1.0,
     "HorizontalFocusSection": 0.2,
     "VerticalFocusSection": 0.2,
+    "FocusQualityCeilingDb": 52.0,
     "AudioOutputDeviceId": null,
     "MicTargetDeviceId": null,
     "AutoApprovePairing": false
@@ -190,6 +193,7 @@
     "FocusMultiplier": 1.0,
     "HorizontalFocusSection": 0.2,
     "VerticalFocusSection": 0.2,
+    "FocusQualityCeilingDb": 52.0,
     "AudioOutputDeviceId": null,
     "MicTargetDeviceId": null,
     "AutoApprovePairing": false
@@ -205,6 +209,7 @@
     "FocusMultiplier": 1.0,
     "HorizontalFocusSection": 0.2,
     "VerticalFocusSection": 0.2,
+    "FocusQualityCeilingDb": 52.0,
     "AudioOutputDeviceId": null,
     "MicTargetDeviceId": null,
     "AutoApprovePairing": false
