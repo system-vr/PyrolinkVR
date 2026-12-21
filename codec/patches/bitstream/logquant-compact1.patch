@@ -410,7 +410,7 @@ diff --git a/shaders/wavelet_dequant_v2.comp b/shaders/wavelet_dequant_v2.comp
 new file mode 100644
 --- /dev/null
 +++ b/shaders/wavelet_dequant_v2.comp
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,401 @@
 +#version 450
 +// PyroWave LogQuant + Compact1 (Fast 128-Way Parallel) — LogQuant + Compact1 via compact1_ballot
 +// Zero serial bit-readers, single header pass, full 128-way parallel decode on Adreno & desktop GPUs.
@@ -545,10 +545,13 @@ new file mode 100644
 +        bitCount(bitfieldExtract(msbs, 0, bit_offset)) +
 +        q_bits * block_index + offset;
 +
-+    uint payload = fetch_u8(byte_offset);
 +    uint local_control_word = bitfieldExtract(code_word, bit_offset, 2);
-+    int decoded_abs[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
 +    int plane_iterations = int(q_bits + local_control_word);
++    if (plane_iterations <= 0)
++        return mat2x4(vec4(0.0), vec4(0.0));
++
++    uint payload = fetch_u8(byte_offset);
++    int decoded_abs[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
 +
 +    for (int q = plane_iterations - 1; q >= 0; q--)
 +    {
@@ -816,7 +819,7 @@ diff --git a/pyrowave.h b/pyrowave.h
  PYROWAVE_PUBLIC_API void
  pyrowave_encoder_set_ycocg(pyrowave_encoder encoder, bool enable);
  
-+// Selects LogQuant + Compact1 (3-mode GPU-parallel E1/E2) per encoder instance.
++// Selects LogQuant + Compact1 (128-way parallel packing) per encoder instance.
 +// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
 +PYROWAVE_PUBLIC_API void
 +pyrowave_encoder_set_logquant_compact1(pyrowave_encoder encoder, bool enable);
@@ -829,7 +832,7 @@ diff --git a/pyrowave.h b/pyrowave.h
  PYROWAVE_PUBLIC_API void
  pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y);
 +
-+// Selects LogQuant + Compact1 (3-mode GPU-parallel E1/E2) per decoder instance.
++// Selects LogQuant + Compact1 (128-way parallel packing) per decoder instance.
 +// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
 +PYROWAVE_PUBLIC_API void
 +pyrowave_decoder_set_logquant_compact1(pyrowave_decoder decoder, bool enable);
@@ -996,7 +999,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  	bool cr_ready = false;
  	bool cr_logged_init = false;
 +
-+	// LogQuant + Compact1 (LogQuant + 3-mode GPU-parallel E1/E2; per-instance setter with PYROWAVE_LOGQUANT_COMPACT1 env override)
++	// LogQuant + Compact1 (128-way parallel packing; per-instance setter with PYROWAVE_LOGQUANT_COMPACT1 env override)
 +	Program *wavelet_quant_v2_prog = nullptr;
 +	Program *analyze_rate_control_v2_prog = nullptr;
 +	Program *block_packing_v2_prog = nullptr;

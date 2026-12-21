@@ -6,18 +6,26 @@ carry the full auto-generated change lists; the entries below are the curated hi
 
 ## 0.117
 
-Full Conditional Replenishment GPU RDO attenuation pipeline, LogQuant + Compact1 (`bitstream/logquant-compact1.patch`) enabled and verified, and a simplified Streamer UI with an `Advanced` tab and live 5-card quality telemetry strip.
+LogQuant + Compact1 128-way parallel bitstream (`bitstream/logquant-compact1.patch`), Conditional Replenishment GPU RDO attenuation pipeline, Ethernet 48 KB Framed TCP + Wired UDP fallback, reconnect self-healing, Quest 3 90 Hz `ClientGpuGovernor` & split-decode timing fixes, expanded `41–60 dB` Focus Quality ceiling (`52.0 dB` eye-tracked default), and a simplified Streamer UI with an `Advanced` tab and live 5-card quality telemetry strip.
 
+- **LogQuant + Compact1 Parallel Bitstream (`codec/patches/series`, `codec/patches/bitstream/logquant-compact1.patch`, `codec/overlay/shaders/logquant_compact1/`, `scripts/compile-logquant-compact1-spv.ps1`):**
+  - Enabled `bitstream/logquant-compact1.patch` (log-spaced quant scale `0.5 * 2^(code/8)` + `Compact1` 2-byte headers via `compact1_ballot`) with live handshake negotiation (`kClientCapLogQuantCompact1` / `kHostFlagLogQuantCompact1`) and `PYROWAVE_LOGQUANT_COMPACT1=0|1` override.
+  - Optimized `wavelet_dequant_v2.comp` for Adreno 740 (`mediump` payload samplers, packed shared block headers, eager payload prefetch, and empty 4×2 sub-block early-out before `fetch_u8` — measured ~10% faster dequant than standard on Quest 3).
+  - Verified PC GPU encode/decode round-trip conformance (`PyrolinkVR.Codec.Tests`): **50/50 passed**.
 - **Conditional Replenishment Pipeline (`codec/patches/series`, `codec/patches/encoder/conditional-replenishment.patch`, `codec/overlay/shaders/block_sad_mask_spv.hpp`, `codec/overlay/shaders/wavelet_quant_cr_spv.hpp`):**
-  - Enabled and integrated Conditional Replenishment end-to-end as a 100% wire-compatible encoder-side GPU RDO attenuation pass (`0.35×` on static non-LL 32×32 blocks, full `1.0×` on changed or rolling-refresh blocks) with zero decoder changes.
-  - Fixed `block_sad_mask.comp` GLSL 450 compilation (removed unused `GL_KHR_shader_subgroup_arithmetic`, renamed reserved `active` → `is_active`), generated C++14-compatible SPIR-V headers, and passed explicit Granite `ResourceLayout` structs in `pyrowave_encoder.cpp` for `GRANITE_SHIPPING` builds without `spirv-cross` reflection.
-  - Added runtime toggles: `PYROWAVE_CONDITIONAL_REPLENISHMENT` (default `1`), `PYROWAVE_CR_SAD_THRESHOLD` (default `0.006`), and `PYROWAVE_CR_REFRESH_MODULUS` (default `16`).
-- **LogQuant + Compact1 Enabled & Verified (`codec/patches/series`, `codec/patches/bitstream/logquant-compact1.patch`):**
-  - Activated `bitstream/logquant-compact1.patch` (LogQuant + Compact1 parallel packing) in the codec patch series and rebuilt both PC and Android native codec binaries cleanly.
-  - Aligned naming from `Bitstream v2` / `PYROWAVE_BITSTREAM_V2` to `LogQuant + Compact1` / `PYROWAVE_LOGQUANT_COMPACT1` across the codec patch, overlay shaders, C API, C# bindings, streamer, Android client, tests, and docs.
-  - Verified PC GPU encode/decode round-trip conformance (`GpuEncodeTests` / `CodecInteropTests`): **37/37 passed** with both `PYROWAVE_LOGQUANT_COMPACT1=1` and `PYROWAVE_LOGQUANT_COMPACT1=0`.
-- **Simplified Streamer UI & Live Quality Telemetry Strip (`MainWindow.axaml`, `MainWindow.axaml.cs`):**
-  - Consolidated navigation to 4 tabs (`Visuals` | `Audio & Input` | `Advanced` | `Logs`) by moving low-level codec/latency, link adaptation, system, and session-log bundle settings to a new **Advanced** tab with a `Defaults` / `Modified` indicator (amber dot on the tab button) and a **Reset Advanced** button, and folding the Steam game launcher into `Audio & Input`.
+  - Integrated Conditional Replenishment end-to-end as a 100% wire-compatible encoder-side GPU RDO attenuation pass (`0.18×` on static non-LL 32×32 blocks, full `1.0×` on changed or rolling-refresh blocks) with zero decoder changes.
+  - Off by default to preserve stationary peripheral sharpness; opt-in via `PYROWAVE_CONDITIONAL_REPLENISHMENT=1`, with `PYROWAVE_CR_SAD_THRESHOLD` (default `0.008`) and `PYROWAVE_CR_REFRESH_MODULUS` (default `24`).
+- **Ethernet 48 KB Framed TCP, Reconnect Self-Healing & Partial-Periphery Fixes (`BringUpHandshake.cs`, `BringUpStreamer.cs`, `HostSessionService.cs`, `FramedTcpDatagramChannel.cs`, `MicJitterBuffer.cs`, `client_engine.cpp`, `installer/`):**
+  - Added wired Ethernet `48 KB` Framed TCP transport with automatic Wired UDP fallback and Windows installer firewall rule for TCP `40221–40222`.
+  - Hardened reconnect self-healing across `TrackingLoop`, UDP standby peer-learning, per-frame YCoCg header flags (`ClientCapHeaderYCoCg`), `MicJitterBuffer` resync, `ProbeAndHandshake` Ethernet upgrades, and Framed TCP / Wi-Fi UDP partial-periphery drop handling.
+- **Quest 3 90 Hz GPU Governor Calibration & Split-Decode Timing Fixes (`StreamerScheduling.cs`, `decode_timing.h`, `presenter.cpp`, `client_engine.cpp`):**
+  - Recalibrated `ClientGpuGovernor` thresholds for full-frame `gpu_decode_busy_ms()` (`totalFrac > 0.92`, `dec > 0.62×`, `isCleanNow <= 0.68`) so locked 90 Hz headsets are not falsely clamped.
+  - Separated `dvfs_gpu_ms` (`gpu_decode_busy_ms()`) from `post_gpu_ms` (`gpu_decode_latency_ms()`) in `client_engine.cpp` so post-wake grace waits aren't starved, and gated `PickPendingPeriph0` to keep light peripheral views (`<= 1.6 MP/eye`) batched into 1 submit.
+- **Expanded Focus Quality Ceiling (`FoveatedGeometry.cs`, `headset-profiles.default.json`, `MainWindow.axaml`, `MainWindow.axaml.cs`):**
+  - Expanded the Focus Quality Ceiling slider from `41.0–48.5 dB` to **`41.0–60.0 dB`** (`0.5 dB` steps, `60.0` = `Max · Uncapped`) with a smooth RDO bucket curve (`58 → 34`, `20` uncapped) and calibrated tier labels (`Periph Boost`, `Balanced`, `High`, `Near-Lossless`, `Max · Uncapped`).
+  - Set default Focus Quality Ceiling to **`52.0 dB` (`High`)** for eye-tracked headsets (`PlayForDreamMR`, `QuestPro`, `PicoSpacePro`, `SamsungGalaxyXR`, `SteamFrame`) while keeping **`46.5 dB` (`Balanced`)** for non-eye-tracked headsets.
+- **Simplified Streamer UI & Live Quality Telemetry Strip (`MainWindow.axaml`, `MainWindow.axaml.cs`, `HeadsetProfileStore.cs`):**
+  - Consolidated navigation to 4 tabs (`Visuals` | `Audio & Input` | `Advanced` | `Logs`) by moving low-level codec/latency, link adaptation, system, and session-log bundle settings to a new **Advanced** tab with a `Defaults` / `Modified` indicator (amber dot on the tab button) and profile-aware **Reset Advanced** button, and folding the Steam game launcher into `Audio & Input`.
   - Expanded the top telemetry strip to 5 cards by adding a **`QUALITY`** card showing live `F / P dB` (Focus & Peripheral PSNR) with independent green/teal/amber/red color coding and tooltips, plus live status color feedback on `BITRATE` (ABR throttling), `ENCODE` (GPU latency / CPU fallback), and `DRIVER / CAP` (frame budget usage).
 
 ## 0.116

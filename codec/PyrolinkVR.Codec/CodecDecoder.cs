@@ -79,7 +79,7 @@ public sealed class CodecDecoder : IDisposable
     }
 
     /// <summary>
-    /// Selects LogQuant + Compact1 (3-mode GPU-parallel E1/E2) on this decoder instance.
+    /// Selects LogQuant + Compact1 (128-way parallel packing) on this decoder instance.
     /// </summary>
     public void SetLogQuantCompact1(bool enable)
     {

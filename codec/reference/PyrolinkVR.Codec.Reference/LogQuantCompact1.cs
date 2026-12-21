@@ -3,26 +3,26 @@ using System.Numerics;
 namespace PyrolinkVR.Codec.Reference;
 
 /// <summary>
-/// Per-4x2 sub-block entropy mode selector for PyroWave LogQuant + Compact1 (E2).
+/// Archived offline per-4x2 sub-block entropy mode selector prototype (not used on the active GPU wire path,
+/// which uses 128-way parallel <c>Compact1</c> via <c>compact1_ballot</c>; see <c>docs/bitstream-logquant-compact1-spec.md</c>).
 /// </summary>
 public enum SubBlockEntropyMode : byte
 {
-    /// <summary>Raw bitplanes + sign bits (identical to Bitstream v1; worst-case fallback).</summary>
+    /// <summary>Raw bitplanes + sign bits (identical to standard PyroWave; worst-case fallback).</summary>
     RawBitplanes = 0,
 
-    /// <summary>8-bit significance bitmap + Elias-gamma positive magnitudes + sign bits.</summary>
+    /// <summary>Archived prototype: 8-bit significance bitmap + Elias-gamma positive magnitudes + sign bits.</summary>
     EliasGamma = 1,
 
-    /// <summary>8-bit significance bitmap + Golomb-Rice (k = 1) positive magnitudes + sign bits.</summary>
+    /// <summary>Archived prototype: 8-bit significance bitmap + Golomb-Rice (k = 1) positive magnitudes + sign bits.</summary>
     Rice1 = 2,
 }
 
 /// <summary>
-/// Bit-exact reference implementation of PyroWave LogQuant + Compact1:
+/// Reference helpers for PyroWave LogQuant + archived offline entropy prototype:
 /// <list type="bullet">
-///   <item>Log-spaced per-8x8 quant scale: <c>0.5 * 2^(code / 8.0)</c> (exact <c>1.0</c> at <c>code = 8</c>).</item>
-///   <item>E1 compact side info: 8-bit sub-block activity mask + 4-bit qscale + 4-bit basePlanes + 2-bit plane delta per active sub-block.</item>
-///   <item>E2 adaptive per-sub-block coding: 2-bit mode selector choosing min-bit among Raw, Elias-Gamma, and Rice-1.</item>
+///   <item><b>Normative (active wire spec):</b> Log-spaced per-8x8 quant scale <c>0.5 * 2^(code / 8.0)</c> (exact <c>1.0</c> at <c>code = 8</c>) via <see cref="DecodeQuantScale"/> / <see cref="EncodeQuantScale"/>.</item>
+///   <item><b>Archived prototype (not on GPU wire path):</b> <see cref="EncodeBlock8x8"/> / <see cref="DecodeBlock8x8"/> implement an earlier serial Elias-Gamma / Rice-1 experiment superseded by GPU-parallel <c>Compact1</c> (<c>compact1_ballot</c>).</item>
 /// </list>
 /// </summary>
 public static class LogQuantCompact1

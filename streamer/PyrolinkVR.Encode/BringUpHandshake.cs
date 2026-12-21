@@ -108,7 +108,7 @@ public static class BringUpHandshake
     public const byte ClientCapHostVersion = 0x08;
     /// <summary>Bit 4 of <c>DEV1</c> reserved capability byte (+6): client parses per-frame YCoCg color-space bits in <c>FoveatedViewHeader.coded_width</c>.</summary>
     public const byte ClientCapHeaderYCoCg = 0x10;
-    /// <summary>Bit 5 of <c>DEV1</c> reserved capability byte (+6): client supports fast 128-way PyroWave LogQuant + Compact1 (LogQuant + Compact1).</summary>
+    /// <summary>Bit 5 of <c>DEV1</c> reserved capability byte (+6): client supports fast 128-way PyroWave LogQuant + Compact1 parallel packing.</summary>
     public const byte ClientCapLogQuantCompact1 = 0x20;
     /// <summary>Bit 6 of <c>DEV1</c> reserved capability byte (+6): client is connected over a wired Ethernet adapter.</summary>
     public const byte ClientCapWiredEthernet = 0x40;
@@ -116,7 +116,7 @@ public static class BringUpHandshake
     public const int HostVersionMagic = 0x31524556;
     /// <summary>Maximum UTF-8 byte length of the streamer version string in a <c>'VER1'</c> trailer.</summary>
     public const int MaxHostVersionBytes = 32;
-    /// <summary>Bit 1 of <see cref="RoleHostReply"/> extra flags byte: host encodes video planes with LogQuant + Compact1 (LogQuant + E1/E2).</summary>
+    /// <summary>Bit 1 of <see cref="RoleHostReply"/> extra flags byte: host encodes video planes with LogQuant + Compact1 parallel packing.</summary>
     public const byte HostFlagLogQuantCompact1 = 0x02;
     /// <summary>Bit 7 of <see cref="RoleHostReply"/> extra flags byte: host encodes video planes in full-range YCoCg.</summary>
     public const byte HostFlagYCoCg = 0x80;

@@ -165,7 +165,7 @@ public sealed class CodecEncoder : IDisposable
     }
 
     /// <summary>
-    /// Selects LogQuant + Compact1 (3-mode GPU-parallel E1/E2) on this encoder instance.
+    /// Selects LogQuant + Compact1 (128-way parallel packing) on this encoder instance.
     /// Must match the bitstream version negotiated with the client during handshake.
     /// </summary>
     public void SetLogQuantCompact1(bool enable)

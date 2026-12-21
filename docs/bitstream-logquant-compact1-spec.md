@@ -1,4 +1,4 @@
-# PyroWave LogQuant + Compact1 — LogQuant + Compact1 Specification
+# PyroWave LogQuant + Compact1 Specification
 
 Normative specification for the active PyroWave LogQuant + Compact1 wire format implemented in `codec/patches/bitstream/logquant-compact1.patch`, with precompiled SPIR-V headers under `codec/overlay/shaders/logquant_compact1/`.
 
