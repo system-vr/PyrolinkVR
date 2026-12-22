@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="#demo">Demo</a> &middot;
   <a href="#supported-headsets">Supported Headsets</a> &middot;
   <a href="#key-features">Key Features</a> &middot;
   <a href="#installation">Installation</a> &middot;
@@ -17,6 +18,12 @@
   <a href="./docs/troubleshooting.md">Troubleshooting</a> &middot;
   <a href="./CHANGELOG.md">Changelog</a>
 </p>
+
+## Demo
+
+https://github.com/user-attachments/assets/61db372e-f863-414e-9988-72567125683d
+
+> **Note:** The in-headset clips above were recorded directly on the headset while streaming, which adds minor extra GPU/memory load and slightly elevates reported latency compared to normal play.
 
 ## Supported Headsets
 
