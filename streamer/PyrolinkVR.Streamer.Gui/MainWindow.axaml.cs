@@ -1799,6 +1799,8 @@ public sealed partial class MainWindow : Window
     }
 
     private bool? _savedProfileSmoothBeforeWired;
+    private const string SmoothJitterBufferDefaultTooltip =
+        "Smooth: allows an adaptive +1-frame Wi-Fi jitter buffer to absorb wireless hiccups for ~0% stutters (+11-12.5 ms latency when active). Low Lat: disables buffering for lowest latency at the cost of occasional Wi-Fi repeats. Locked to Low Lat on wired USB/Ethernet. Applies live.";
     private AudioOutputMode _selectedAudioOutputMode = AudioOutputMode.HeadsetAndPc;
 
     private void ApplyAudioOutputModeUi(AudioOutputMode mode)
@@ -1876,7 +1878,7 @@ public sealed partial class MainWindow : Window
         else
         {
             SmoothJitterBufferRow.IsEnabled = !IsAutoWaitingLocked();
-            ToolTip.SetTip(SmoothJitterBufferRow, null);
+            ToolTip.SetTip(SmoothJitterBufferRow, SmoothJitterBufferDefaultTooltip);
             if (_savedProfileSmoothBeforeWired is bool saved)
             {
                 _savedProfileSmoothBeforeWired = null;
@@ -1943,7 +1945,7 @@ public sealed partial class MainWindow : Window
         else
         {
             SmoothJitterBufferRow.IsEnabled = !autoWaiting;
-            ToolTip.SetTip(SmoothJitterBufferRow, null);
+            ToolTip.SetTip(SmoothJitterBufferRow, SmoothJitterBufferDefaultTooltip);
             if (_savedProfileSmoothBeforeWired is bool saved)
             {
                 _savedProfileSmoothBeforeWired = null;

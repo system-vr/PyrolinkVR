@@ -4,6 +4,16 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.118
+
+CDF 9/7 FP32 iDWT lifting precision fix to eliminate FP16 DC drift, plus expanded Streamer UI tooltips and live `Smoothness (Jitter Buffer)` tooltip restoration.
+
+- **CDF 9/7 FP32 iDWT Lifting Fix (`codec/patches/decoder/perf-and-packed-decode.patch`):**
+  - Enforced minimum precision level `1` (`std::max(1, Configuration::get().get_precision())`) when dispatching `shaders.idwt` so FP32 lifting is used instead of FP16, eliminating DC drift on CDF 9/7 decoding.
+- **Streamer UI Tooltip Polish (`MainWindow.axaml`, `MainWindow.axaml.cs`):**
+  - Added and expanded descriptive tooltips across Streamer UI settings in `MainWindow.axaml`.
+  - Restored `SmoothJitterBufferDefaultTooltip` on `SmoothJitterBufferRow` after exiting wired USB/Ethernet mode instead of clearing the tooltip to `null`.
+
 ## 0.117
 
 LogQuant + Compact1 128-way parallel bitstream (`bitstream/logquant-compact1.patch`), Conditional Replenishment GPU RDO attenuation pipeline, Ethernet 48 KB Framed TCP + Wired UDP fallback, reconnect self-healing, Quest 3 90 Hz `ClientGpuGovernor` & split-decode timing fixes, expanded `41–60 dB` Focus Quality ceiling (`52.0 dB` eye-tracked default), and a simplified Streamer UI with an `Advanced` tab and live 5-card quality telemetry strip.

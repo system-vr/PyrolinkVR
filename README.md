@@ -1,9 +1,35 @@
-# PyrolinkVR
+<p align="center">
+  <img src="logo/pyrolinkvr_logo_tile_256.png" alt="PyrolinkVR logo" width="140" />
+</p>
 
-Low-latency PC-VR over Wi-Fi to standalone headsets, with a GPU wavelet codec (Pyrowave) tuned for aggressive eye-tracked foveation.
+<h1 align="center">PyrolinkVR</h1>
 
-Targets: **Play For Dream MR**, with native **Windows** and
-**Linux** PC streamers, SteamVR drivers, and OpenXR eye/face-tracking layers.
+<p align="center">
+  Low-latency PC-VR over <strong>Wi-Fi, Ethernet, or Direct USB 3</strong> to standalone headsets, powered by a GPU wavelet codec (<strong>PyroWave</strong>) tuned for aggressive eye-tracked foveation.
+</p>
+
+<p align="center">
+  <a href="#supported-headsets">Supported Headsets</a> &middot;
+  <a href="#key-features">Key Features</a> &middot;
+  <a href="#installation">Installation</a> &middot;
+  <a href="#status">Status</a> &middot;
+  <a href="#building-from-source">Building</a> &middot;
+  <a href="./docs/troubleshooting.md">Troubleshooting</a> &middot;
+  <a href="./CHANGELOG.md">Changelog</a>
+</p>
+
+## Supported Headsets
+
+- **Primary target:** **Play For Dream MR** (active development and tuning target), with native **Windows** and **Linux** PC streamers, SteamVR drivers, and OpenXR eye/face-tracking layers.
+- **Confirmed working:** **Meta Quest 3**, **Meta Quest Pro** (with eye and face tracking), and **Steam Frame** (native Linux `arm64` client).
+- **Built-in profiles (expected to work):** Meta Quest 3S, Quest 2, Quest 1, Pico 4 / 4 Ultra / Neo 3 / Space Pro, Samsung Galaxy XR, and HTC Vive Focus — plus any standalone OpenXR headset running Android 10+.
+
+## Key Features
+
+- **Flexible transports:** 5/6 GHz Wi-Fi UDP (paced XOR-FEC, DSCP QoS, delay-based ABR, and optional adaptive 1-frame jitter buffer), **Direct USB 3** (`adb reverse` 48 KB Framed TCP), and **Private-LAN Ethernet** (48 KB Framed TCP with automatic Wired UDP fallback and live unplug/replug recovery).
+- **Foveated GPU wavelet streaming (PyroWave):** Dual-layer eye-tracked or fixed foveation, **LogQuant + Compact1** parallel packing, full-range **YCoCg**, optional **4:4:4 Focus Color**, **CDF 5/3** (default) and **CDF 9/7** focus wavelets, and live **Focus Quality Ceiling** (`41–60 dB`).
+- **Eye, face & hand tracking:** OpenXR implicit eye/face/hand passthrough layer, automatic loopback-only **VRChat OSC** eye/blink forwarding (`127.0.0.1:9000`), and **Lighthouse + Camera Fingers** mode (`vrserver`-only, anti-cheat safe).
+- **Audio, reprojection & dashboard:** 3-way audio routing (`Headset Only` / `Headset + PC` / `PC Only`), headset mic uplink with live gain and soft-knee limiter, headset-side motion reprojection (`Auto` / `OpenXR SpaceWarp` / `Optical Flow` / `Half-Rate Lock`), and a desktop dashboard with live telemetry, per-headset profiles, and session log bundles.
 
 ## Installation
 
@@ -101,9 +127,9 @@ bash scripts/test-linux-driver.sh
 bash scripts/test-linux-portal.sh
 ```
 
-### Standalone Headset Client (`pyrolinkvr-<version>-android.apk`)
+### Android Headset Client (`pyrolinkvr-<version>-android.apk`)
 
-Download `pyrolinkvr-<version>-android.apk` from Releases (or build locally with
+For Play For Dream MR, Meta Quest, Pico, Samsung Galaxy XR, and other OpenXR Android 10+ headsets — download `pyrolinkvr-<version>-android.apk` from Releases (or build locally with
 `.\scripts\build-client.ps1` / `bash scripts/build-client.sh`), enable Developer Mode / USB
 debugging on your headset, and install via ADB:
 
@@ -113,6 +139,18 @@ adb install -r pyrolinkvr-<version>-android.apk
 
 Launch **PyrolinkVR** on the headset while the PC streamer is running on the same LAN.
 
+- **Direct USB 3:** Plug in a USB 3 cable with USB debugging enabled — the streamer sets up `adb reverse` (`tcp:40221` + control `tcp:40222`) automatically and connects over 48 KB Framed TCP.
+- **USB-C Ethernet:** Plug in a USB-C Ethernet adapter on the same private LAN — the headset automatically upgrades to 48 KB Framed TCP (falling back to Wired UDP if TCP ports `40221–40222` are blocked).
+
+### Steam Frame Client (`pyrolinkvr-<version>-steamframe-arm64.zip`)
+
+For **Steam Frame** (`arm64` Linux), download and extract `pyrolinkvr-<version>-steamframe-arm64.zip` on the headset and launch the wrapper script (from Desktop Mode or added as a non-Steam shortcut):
+
+```bash
+chmod +x pyrolinkvr-frame.sh
+./pyrolinkvr-frame.sh
+```
+
 ### Eye & Face Tracking (Local OSC)
 
 During VR sessions, the streamer forwards headset eye-gaze and blink tracking over **loopback-only** UDP (`127.0.0.1:9000`, never broadcast to the LAN or internet) so VRChat native OSC eye tracking works out of the box without extra bridge software. This is enabled by default in VR sessions and can be toggled off live via the streamer console command `osc off` (or `osc on`).
@@ -121,22 +159,22 @@ During VR sessions, the streamer forwards headset eye-gaze and blink tracking ov
 
 The end-to-end path runs across **Windows** and **Linux**: desktop capture (DXGI/GDI on
 Windows; Wayland ScreenCast Portal/PipeWire DMA-BUF and X11 on Linux) and SteamVR direct-mode
-VR capture (D3D11 on Windows; Vulkan on Linux), GPU wavelet encoding, paced XOR-FEC UDP
-transport with DSCP QoS, X25519/AES-GCM pairing, bidirectional audio, and eye/face-tracked
+VR capture (D3D11 on Windows; Vulkan on Linux), GPU wavelet encoding (PyroWave with LogQuant + Compact1 and YCoCg), paced XOR-FEC UDP and 48 KB Framed TCP
+transports, X25519/AES-GCM pairing, bidirectional audio, and eye/face/hand-tracked
 OpenXR passthrough.
 
 **Working and tested:**
 
 | Area | What exists |
 |---|---|
-| Protocol | Schema with C#↔C++ round-trip conformance, verified in both directions |
-| Transport | Datagram header, XOR FEC (including burst-adapted group sizes), replay window, fragment reassembly with decode-while-streaming frontier |
-| Session security | X25519 → HKDF → AES-GCM with per-channel replay protection; LAN discovery + pairing |
+| Protocol | Schema with C#↔C++ round-trip conformance, verified in both directions ([datagram-header.md](./docs/datagram-header.md)) |
+| Transport | Paced XOR-FEC UDP with DSCP QoS and burst-adapted groups; 48 KB Framed TCP (Direct USB 3 & Ethernet) with dual-port control (`40222`); replay window and fragment reassembly with decode-while-streaming frontier |
+| Session security | X25519 → HKDF → AES-GCM with per-channel replay protection; LAN discovery + Ed25519 identity pairing |
 | Codec reference | CDF 9/7 wavelet + dead-zone quantiser reference model, golden-checksummed ([reference/](./codec/reference)) |
-| Codec native | Pyrowave (CDF 5/3 / LeGall 5/3 wavelet in production with the `wavelet profile` compute iDWT; CDF 9/7 also supported) builds reproducibly from the pin (`scripts\build-codec.ps1` / `scripts/build-codec.sh`) with CPU-staging, Windows D3D11 zero-copy, and Linux DMA-BUF / `OPAQUE_FD` zero-copy |
-| Streamer | Frame pipeline (capture → convert → budget → encode), paced UDP sender with high-resolution timer, DSCP/QoS marking, delay-based ABR with motion scaling, WASAPI & PipeWire audio, D3D11 & Vulkan SteamVR driver bridges, OpenXR implicit eye/face layer, Avalonia tray/window dashboard |
-| Client | Android/OpenXR client: foveated-streaming Vulkan decode, present path with newest-frame selection, telemetry HUD, lobby, network speed test |
-| Installers | Inno Setup (`PyrolinkVR-<version>-setup.exe`), Debian package (`pyrolinkvr_<version>_amd64.deb`), rootless `.run` (`pyrolinkvr-<version>-linux-x64.run`), Windows & Linux portable archives (`.zip` / `.tar.gz`), Android APK (`pyrolinkvr-<version>-android.apk`), and tag-triggered GitHub Releases (`.github/workflows/release.yml`) |
+| Codec native | PyroWave (`CDF 5/3` / LeGall 5/3 default + optional `CDF 9/7` focus wavelet, `LogQuant + Compact1` parallel packing, full-range `YCoCg`) builds reproducibly from the pin (`scripts\build-codec.ps1` / `scripts/build-codec.sh`) with CPU-staging, Windows D3D11 zero-copy, and Linux DMA-BUF / `OPAQUE_FD` zero-copy |
+| Streamer | Frame pipeline (capture → convert → budget → encode), paced UDP & Framed TCP senders, DSCP/QoS marking, delay-based ABR with motion scaling, WASAPI & PipeWire 3-way audio, D3D11 & Vulkan SteamVR driver bridges, OpenXR implicit eye/face/hand layer, Avalonia tray/window dashboard |
+| Clients | Android/OpenXR client (`client-android/`) and native Steam Frame `arm64` Linux client (`client-linux/`): foveated-streaming Vulkan decode, newest-frame present path, motion reprojection, telemetry HUD, lobby, network speed test |
+| Installers | Inno Setup (`PyrolinkVR-<version>-setup.exe`), Debian package (`pyrolinkvr_<version>_amd64.deb`), rootless `.run` (`pyrolinkvr-<version>-linux-x64.run`), Windows & Linux portable archives (`.zip` / `.tar.gz`), Android APK (`pyrolinkvr-<version>-android.apk`), Steam Frame archive (`pyrolinkvr-<version>-steamframe-arm64.zip`), and tag-triggered GitHub Releases (`.github/workflows/release.yml`) |
 | Model | Bandwidth/latency arithmetic verified as executable assertions in `PyrolinkVR.Protocol.Tests` |
 
 Managed tests, the native interop tests, and the protocol conformance harnesses run in CI
@@ -154,6 +192,8 @@ Managed tests, the native interop tests, and the protocol conformance harnesses 
 | [codec/](./codec) | GPU wavelet codec (Pyrowave): [interface contract](./codec/interface-contract.md), C# binding, [conformance notes](./codec/conformance/README.md) |
 | [streamer/](./streamer) | PC streamer: [rate-control design](./streamer/rate-control.md), frame pipeline (`WireFrameIndex`, `FoveatedGeometry`, `StreamerScheduling`), paced transport, [SteamVR bridge](./streamer/vrbridge/README.md), audio, dashboard |
 | [client-android/](./client-android) | Sideloaded Android/OpenXR client: [present-path design](./client-android/present-path.md), OpenXR session, Vulkan presenter, HUD, lobby, speed test, feedback loop |
+| [client-linux/](./client-linux) | Native Linux / Steam Frame (`arm64`) OpenXR client, launcher wrapper, and lobby UI |
+| [docs/](./docs) | Specifications & guides: [wire & datagram spec](./docs/datagram-header.md), [LogQuant + Compact1 spec](./docs/bitstream-logquant-compact1-spec.md), [dependency pins](./docs/dependency-pins.md), [troubleshooting](./docs/troubleshooting.md) |
 | [tests/](./tests) | Native client unit tests (fragment assembler, wire handling, device traits, eye reprojection) |
 | [scripts/](./scripts) | Build, native-test, and integrity verification helpers |
 | [tools/](./tools) | Developer utilities |
@@ -177,10 +217,11 @@ check [docs/troubleshooting.md](./docs/troubleshooting.md) first.
 | Target | Script |
 |---|---|
 | Native codec (Windows/Linux) | `scripts\build-codec.ps1` / `scripts/build-codec.sh` |
-| Codec for android-arm64 | `scripts\build-codec-android.sh` (or `build-codec-android.ps1`) |
+| Codec for android-arm64 | `scripts/build-codec-android.sh` (or `scripts\build-codec-android.ps1`) |
 | SteamVR driver + OpenXR layer | `scripts\build-driver.ps1` / `scripts/build-driver.sh` |
 | C# solutions | `dotnet build` on `PyrolinkVR.sln`; Linux-only work via `PyrolinkVR.Linux.slnf` |
-| Android client APK | `scripts\build-client.sh` (or `scripts\build-client.ps1`) |
+| Android client APK | `scripts/build-client.sh` (or `scripts\build-client.ps1`) |
+| Steam Frame client (`arm64` Linux) | `scripts/build-client-frame.sh` (or `scripts\build-frame-docker.ps1` on Windows) |
 | Windows installer / portable zip | `scripts\build-installer.ps1` / `scripts\build-portable.ps1` |
 | Linux `.deb` / `.run` / portable | `scripts\build-deb.sh`, `scripts\build-linux-installer.sh`, `scripts\build-linux-portable.sh` |
 

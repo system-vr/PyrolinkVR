@@ -1282,7 +1282,8 @@ index 61d99c5..d3b95f9 100644
 -		return idwt_wavelet_pass(cmd, views);
  	if (!views.planes[0] || !views.planes[1] || !views.planes[2])
  		return false;
- 	cmd.set_program(shaders.idwt[Configuration::get().get_precision()]);
+-	cmd.set_program(shaders.idwt[Configuration::get().get_precision()]);
++	cmd.set_program(shaders.idwt[std::max(1, Configuration::get().get_precision())]); // FP32 lifting avoids FP16 DC drift on CDF 9/7
  	cmd.enable_subgroup_size_control(false);
  
 -	auto start_idwt = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
