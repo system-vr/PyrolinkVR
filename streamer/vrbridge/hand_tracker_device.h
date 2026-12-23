@@ -216,6 +216,7 @@ public:
             stub_bool("/input/y/touch");
         }
         vr::VRDriverInput()->CreateHapticComponent(c, "/output/haptic", &haptic_);
+        LighthouseFingerOverlay::Instance().RegisterOwnHapticHandle(haptic_);
 
         std::array<vr::VRBoneTransform_t, 31> grip_limit{};
         init_valve_rest_skeleton(grip_limit, right_);

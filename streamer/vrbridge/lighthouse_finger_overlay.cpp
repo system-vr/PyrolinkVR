@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -45,6 +46,8 @@ constexpr size_t kCreateSkeletonVTableIndex = 5;
 constexpr size_t kUpdateSkeletonVTableIndex = 6;
 constexpr size_t kVTableSpanSlots = 7;
 constexpr size_t kTrackedDeviceAddedVTableIndex = 0;
+constexpr size_t kPollNextEventVTableIndex = 5;
+constexpr size_t kHostVTableSpanSlots = 6;
 constexpr size_t kDriverActivateVTableIndex = 0;
 constexpr uint64_t kOpticalFreshnessUs = 150000ULL; // 150 ms
 constexpr uint64_t kDeviceScanIntervalUs = 500000ULL; // 500 ms
@@ -54,6 +57,11 @@ using TrackedDeviceAddedFn = bool (*)(
     const char* pchDeviceSerialNumber,
     vr::ETrackedDeviceClass eDeviceClass,
     vr::ITrackedDeviceServerDriver* pDriver);
+
+using PollNextEventFn = bool (*)(
+    vr::IVRServerDriverHost* self,
+    vr::VREvent_t* pEvent,
+    uint32_t uncbVREvent);
 
 using DriverActivateFn = vr::EVRInitError (*)(
     vr::ITrackedDeviceServerDriver* self,
@@ -119,6 +127,11 @@ struct DriverInputVTableOriginals {
     UpdateSkeletonFn orig_update_skeleton = nullptr;
 };
 
+struct HostVTableOriginals {
+    TrackedDeviceAddedFn orig_tracked_device_added = nullptr;
+    PollNextEventFn orig_poll_next_event = nullptr;
+};
+
 struct OverlayState {
     std::mutex mu;
     bool hook_installed = false;
@@ -151,17 +164,22 @@ struct OverlayState {
     vr::IVRServerDriverHost* driver_host = nullptr;
     void** host_vtable = nullptr;
     TrackedDeviceAddedFn orig_tracked_device_added = nullptr;
+    PollNextEventFn orig_poll_next_event = nullptr;
+    std::map<void**, HostVTableOriginals> hooked_host_vtables;
     std::map<void**, DriverActivateFn> hooked_driver_vtables;
     std::map<vr::ITrackedDeviceServerDriver*, std::string> pending_driver_serials;
 
     std::atomic<bool> enabled{false};
+    std::atomic<int> external_haptics_strength_pct{100};
     std::atomic<bool> external_controller_present[2]{{false}, {false}};
     LighthouseHandSlot hands[2]{}; // 0 = left, 1 = right
     std::atomic<vr::VRInputComponentHandle_t> lighthouse_left_handle{vr::k_ulInvalidInputComponentHandle};
     std::atomic<vr::VRInputComponentHandle_t> lighthouse_right_handle{vr::k_ulInvalidInputComponentHandle};
     std::set<vr::PropertyContainerHandle_t> own_containers;
+    std::set<vr::VRInputComponentHandle_t> own_haptic_handles;
     bool logged_left_attach = false;
     bool logged_right_attach = false;
+    bool logged_external_haptics = false;
     uint64_t last_device_scan_us = 0;
     OpticalHandSlot optical[2]{}; // 0 = left, 1 = right
 };
@@ -613,9 +631,11 @@ bool Hook_TrackedDeviceAdded(
     vr::ITrackedDeviceServerDriver* pDriver) {
     OverlayState& st = GetState();
     TrackedDeviceAddedFn orig = nullptr;
+    void** self_vt = (self != nullptr) ? *reinterpret_cast<void***>(self) : nullptr;
     {
         std::lock_guard<std::mutex> lock(st.mu);
-        orig = st.orig_tracked_device_added;
+        auto it = st.hooked_host_vtables.find(self_vt);
+        orig = (it != st.hooked_host_vtables.end()) ? it->second.orig_tracked_device_added : st.orig_tracked_device_added;
     }
     if (!orig) {
         return false;
@@ -631,7 +651,8 @@ bool Hook_TrackedDeviceAdded(
     }
 
     const bool ok = orig(self, pchDeviceSerialNumber, eDeviceClass, pDriver);
-    if (IsExternalControllerIdentity(nullptr, pchDeviceSerialNumber)) {
+    if (st.enabled.load(std::memory_order_acquire) &&
+        IsExternalControllerIdentity(nullptr, pchDeviceSerialNumber)) {
         std::ostringstream dmsg;
         dmsg << "pyrolinkvr: lighthouse-fingers TrackedDeviceAdded serial="
              << (pchDeviceSerialNumber ? pchDeviceSerialNumber : "<null>")
@@ -676,6 +697,96 @@ bool Hook_TrackedDeviceAdded(
         }
     }
     return ok;
+}
+
+bool Hook_PollNextEvent(
+    vr::IVRServerDriverHost* self,
+    vr::VREvent_t* pEvent,
+    uint32_t uncbVREvent) {
+    OverlayState& st = GetState();
+    PollNextEventFn orig = nullptr;
+    void** self_vt = (self != nullptr) ? *reinterpret_cast<void***>(self) : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        auto it = st.hooked_host_vtables.find(self_vt);
+        orig = (it != st.hooked_host_vtables.end()) ? it->second.orig_poll_next_event : st.orig_poll_next_event;
+    }
+    if (!orig) {
+        return false;
+    }
+
+    const int strength_pct = st.external_haptics_strength_pct.load(std::memory_order_acquire);
+    constexpr uint32_t kMinHapticEventSize =
+        static_cast<uint32_t>(offsetof(vr::VREvent_t, data) + sizeof(vr::VREvent_HapticVibration_t));
+    if (strength_pct == 100 || pEvent == nullptr || uncbVREvent < kMinHapticEventSize) {
+        return orig(self, pEvent, uncbVREvent);
+    }
+
+    while (orig(self, pEvent, uncbVREvent)) {
+        if (pEvent->eventType != vr::VREvent_Input_HapticVibration) {
+            return true;
+        }
+        // Copy out/in via memcpy because VREvent_t is 4-byte packed on Linux/macOS.
+        vr::VREvent_HapticVibration_t hv{};
+        std::memcpy(&hv, &pEvent->data.hapticVibration, sizeof(hv));
+        bool is_own = false;
+        bool should_log = false;
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            if ((hv.containerHandle != vr::k_ulInvalidPropertyContainer &&
+                 st.own_containers.find(hv.containerHandle) != st.own_containers.end()) ||
+                (hv.componentHandle != vr::k_ulInvalidInputComponentHandle &&
+                 st.own_haptic_handles.find(hv.componentHandle) != st.own_haptic_handles.end())) {
+                is_own = true;
+            } else if (!st.logged_external_haptics) {
+                st.logged_external_haptics = true;
+                should_log = true;
+            }
+        }
+        if (is_own) {
+            // Leave PyrolinkVR's own headset controllers untouched here; BringUpStreamer
+            // scales them once in PumpHaptics() before sending over the network.
+            return true;
+        }
+        const float raw_amp = hv.fAmplitude;
+        float scaled_amp = 0.0f;
+        const bool keep = ScaleExternalHapticAmplitude(raw_amp, strength_pct, scaled_amp);
+        if (should_log) {
+            std::ostringstream msg;
+            msg << "pyrolinkvr: external controller haptics scaling active (strength="
+                << strength_pct << "%, raw=" << raw_amp << ", scaled=" << scaled_amp
+                << (keep ? "" : ", suppressed") << ")";
+            log(msg.str());
+        }
+        if (!keep) {
+            continue;
+        }
+        hv.fAmplitude = scaled_amp;
+        std::memcpy(&pEvent->data.hapticVibration, &hv, sizeof(hv));
+        return true;
+    }
+    return false;
+}
+
+void ResetSlotsLocked(OverlayState& st) {
+    st.hands[0] = LighthouseHandSlot{};
+    st.hands[1] = LighthouseHandSlot{};
+    st.external_controller_present[0].store(false, std::memory_order_release);
+    st.external_controller_present[1].store(false, std::memory_order_release);
+    st.pending_driver_serials.clear();
+    st.sensor_bindings.clear();
+    st.pending_sensors.clear();
+    st.own_containers.clear();
+    st.own_haptic_handles.clear();
+    st.external_haptics_strength_pct.store(100, std::memory_order_release);
+    st.lighthouse_left_handle.store(vr::k_ulInvalidInputComponentHandle, std::memory_order_release);
+    st.lighthouse_right_handle.store(vr::k_ulInvalidInputComponentHandle, std::memory_order_release);
+    st.logged_left_attach = false;
+    st.logged_right_attach = false;
+    st.logged_external_haptics = false;
+    st.last_device_scan_us = 0;
+    st.optical[0] = OpticalHandSlot{};
+    st.optical[1] = OpticalHandSlot{};
 }
 
 void RecomputeHandSensorsLocked(OverlayState& st, int side) {
@@ -1038,6 +1149,16 @@ bool IsExternalControllerIdentity(const char* tracking_system, const char* seria
     return true;
 }
 
+bool ScaleExternalHapticAmplitude(float raw_amplitude, int strength_percent, float& out_amplitude) {
+    const int clamped = std::clamp(strength_percent, 0, 200);
+    if (clamped == 0 || !IsFiniteFloat(raw_amplitude) || raw_amplitude <= 0.0f) {
+        out_amplitude = 0.0f;
+        return false;
+    }
+    out_amplitude = std::clamp(raw_amplitude * (static_cast<float>(clamped) / 100.0f), 0.0f, 1.0f);
+    return out_amplitude > 0.0f;
+}
+
 void BuildNeutralControllerSkeleton(bool is_right, vr::VRBoneTransform_t out_bones[31]) {
     if (out_bones == nullptr) {
         return;
@@ -1162,8 +1283,9 @@ void RefineOpticalFingerPose(vr::VRBoneTransform_t bones[31]) {
         return q;
     };
 
-    // Thumb (2..4): keep natural 3D opposition, mild flexion gain.
-    for (uint32_t b = 2; b <= 4; ++b) {
+    // Thumb distal joints (3..4): mild flexion gain. Leave bones[2] (finger_thumb_0) untouched
+    // because it is parented directly to wrist and carries a large hand-asymmetric basis rotation.
+    for (uint32_t b = 3; b <= 4; ++b) {
         bones[b].orientation = refine_joint(bones[b].orientation, 0.85f, 1.12f, 0.03f, 1.15f);
     }
     // Index, Middle, Ring, Pinky: strongly dampen proximal splay (0.30x) and apply curl gain.
@@ -1425,7 +1547,7 @@ void LighthouseFingerOverlay::UninstallHook() {
     st.enabled.store(false, std::memory_order_release);
 }
 
-bool LighthouseFingerOverlay::InstallHostHook(vr::IVRServerDriverHost* driver_host) {
+bool LighthouseFingerOverlay::InstallHostHook(vr::IVRServerDriverHost* driver_host, vr::IVRDriverContext* driver_ctx) {
     if (driver_host == nullptr) {
         return false;
     }
@@ -1435,42 +1557,69 @@ bool LighthouseFingerOverlay::InstallHostHook(vr::IVRServerDriverHost* driver_ho
         return true;
     }
 
-    void** host_vtable = *reinterpret_cast<void***>(driver_host);
-    if (host_vtable == nullptr) {
-        return false;
-    }
+    auto hook_one_host_vtable = [&](void** vt, const char* iface_name) -> bool {
+        if (vt == nullptr) return false;
+        if (st.hooked_host_vtables.find(vt) != st.hooked_host_vtables.end()) {
+            return true;
+        }
+        unsigned long old_prot = 0;
+        if (!SetVTableWritableSpan(&vt[0], kHostVTableSpanSlots, true, &old_prot)) {
+            return false;
+        }
+        HostVTableOriginals orig{};
+        orig.orig_tracked_device_added =
+            reinterpret_cast<TrackedDeviceAddedFn>(vt[kTrackedDeviceAddedVTableIndex]);
+        orig.orig_poll_next_event =
+            reinterpret_cast<PollNextEventFn>(vt[kPollNextEventVTableIndex]);
+        vt[kTrackedDeviceAddedVTableIndex] = reinterpret_cast<void*>(&Hook_TrackedDeviceAdded);
+        vt[kPollNextEventVTableIndex] = reinterpret_cast<void*>(&Hook_PollNextEvent);
+        SetVTableWritableSpan(&vt[0], kHostVTableSpanSlots, false, &old_prot);
+        st.hooked_host_vtables[vt] = orig;
+        std::ostringstream msg;
+        msg << "pyrolinkvr: lighthouse-fingers hooked " << iface_name << " vtable (TrackedDeviceAdded + PollNextEvent)";
+        log(msg.str());
+        return true;
+    };
 
-    unsigned long old_prot = 0;
-    if (!SetVTableWritableSpan(&host_vtable[kTrackedDeviceAddedVTableIndex], 1, true, &old_prot)) {
+    void** host_vtable = *reinterpret_cast<void***>(driver_host);
+    if (!hook_one_host_vtable(host_vtable, "IVRServerDriverHost_006")) {
         log("pyrolinkvr: lighthouse-fingers failed to make IVRServerDriverHost vtable writable");
         return false;
     }
 
+    const auto& primary_orig = st.hooked_host_vtables[host_vtable];
     st.driver_host = driver_host;
     st.host_vtable = host_vtable;
-    st.orig_tracked_device_added =
-        reinterpret_cast<TrackedDeviceAddedFn>(host_vtable[kTrackedDeviceAddedVTableIndex]);
-    host_vtable[kTrackedDeviceAddedVTableIndex] = reinterpret_cast<void*>(&Hook_TrackedDeviceAdded);
-    SetVTableWritableSpan(&host_vtable[kTrackedDeviceAddedVTableIndex], 1, false, &old_prot);
+    st.orig_tracked_device_added = primary_orig.orig_tracked_device_added;
+    st.orig_poll_next_event = primary_orig.orig_poll_next_event;
+
+    (void)driver_ctx;
 
     st.host_hook_installed = true;
-    log("pyrolinkvr: lighthouse-fingers IVRServerDriverHost::TrackedDeviceAdded hook installed");
     return true;
 }
 
 void LighthouseFingerOverlay::UninstallHostHook() {
     OverlayState& st = GetState();
     std::lock_guard<std::mutex> lock(st.mu);
-    if (!st.host_hook_installed || st.host_vtable == nullptr) {
+    if (!st.host_hook_installed) {
         return;
     }
 
-    unsigned long old_prot = 0;
-    if (SetVTableWritableSpan(&st.host_vtable[kTrackedDeviceAddedVTableIndex], 1, true, &old_prot)) {
-        st.host_vtable[kTrackedDeviceAddedVTableIndex] =
-            reinterpret_cast<void*>(st.orig_tracked_device_added);
-        SetVTableWritableSpan(&st.host_vtable[kTrackedDeviceAddedVTableIndex], 1, false, &old_prot);
+    for (const auto& entry : st.hooked_host_vtables) {
+        void** vt = entry.first;
+        const auto& orig = entry.second;
+        if (vt == nullptr) continue;
+        unsigned long old_prot = 0;
+        if (SetVTableWritableSpan(&vt[0], kHostVTableSpanSlots, true, &old_prot)) {
+            vt[kTrackedDeviceAddedVTableIndex] = reinterpret_cast<void*>(orig.orig_tracked_device_added);
+            vt[kPollNextEventVTableIndex] = reinterpret_cast<void*>(orig.orig_poll_next_event);
+            SetVTableWritableSpan(&vt[0], kHostVTableSpanSlots, false, &old_prot);
+        }
     }
+    st.hooked_host_vtables.clear();
+    st.orig_tracked_device_added = nullptr;
+    st.orig_poll_next_event = nullptr;
 
     for (const auto& entry : st.hooked_driver_vtables) {
         void** drv_vtable = entry.first;
@@ -1495,27 +1644,13 @@ void LighthouseFingerOverlay::UninstallHostHook() {
     st.host_hook_installed = false;
     st.driver_host = nullptr;
     st.host_vtable = nullptr;
-    ResetSlots();
+    ResetSlotsLocked(st);
 }
 
 void LighthouseFingerOverlay::ResetSlots() {
     OverlayState& st = GetState();
     std::lock_guard<std::mutex> lock(st.mu);
-    st.hands[0] = LighthouseHandSlot{};
-    st.hands[1] = LighthouseHandSlot{};
-    st.external_controller_present[0].store(false, std::memory_order_release);
-    st.external_controller_present[1].store(false, std::memory_order_release);
-    st.pending_driver_serials.clear();
-    st.sensor_bindings.clear();
-    st.pending_sensors.clear();
-    st.own_containers.clear();
-    st.lighthouse_left_handle.store(vr::k_ulInvalidInputComponentHandle, std::memory_order_release);
-    st.lighthouse_right_handle.store(vr::k_ulInvalidInputComponentHandle, std::memory_order_release);
-    st.logged_left_attach = false;
-    st.logged_right_attach = false;
-    st.last_device_scan_us = 0;
-    st.optical[0] = OpticalHandSlot{};
-    st.optical[1] = OpticalHandSlot{};
+    ResetSlotsLocked(st);
 }
 
 void LighthouseFingerOverlay::SetEnabled(bool enabled) {
@@ -1524,6 +1659,14 @@ void LighthouseFingerOverlay::SetEnabled(bool enabled) {
 
 bool LighthouseFingerOverlay::IsEnabled() const {
     return GetState().enabled.load(std::memory_order_acquire);
+}
+
+void LighthouseFingerOverlay::SetExternalHapticsStrengthPercent(int strength_percent) {
+    GetState().external_haptics_strength_pct.store(std::clamp(strength_percent, 0, 200), std::memory_order_release);
+}
+
+int LighthouseFingerOverlay::ExternalHapticsStrengthPercent() const {
+    return GetState().external_haptics_strength_pct.load(std::memory_order_acquire);
 }
 
 bool LighthouseFingerOverlay::HasDiscoveredExternalController(int side) const {
@@ -1672,6 +1815,15 @@ void LighthouseFingerOverlay::RegisterOwnContainer(vr::PropertyContainerHandle_t
     OverlayState& st = GetState();
     std::lock_guard<std::mutex> lock(st.mu);
     st.own_containers.insert(container);
+}
+
+void LighthouseFingerOverlay::RegisterOwnHapticHandle(vr::VRInputComponentHandle_t handle) {
+    if (handle == vr::k_ulInvalidInputComponentHandle) {
+        return;
+    }
+    OverlayState& st = GetState();
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.own_haptic_handles.insert(handle);
 }
 
 } // namespace pyrolinkvr::bridge

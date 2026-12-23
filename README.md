@@ -21,7 +21,7 @@
 
 ## Demo
 
-https://github.com/user-attachments/assets/61db372e-f863-414e-9988-72567125683d
+https://github.com/user-attachments/assets/26e6de7f-81f3-4db0-9e44-75cf5ca568ea
 
 > **Note:** The in-headset clips above were recorded directly on the headset while streaming, which adds minor extra GPU/memory load and slightly elevates reported latency compared to normal play.
 

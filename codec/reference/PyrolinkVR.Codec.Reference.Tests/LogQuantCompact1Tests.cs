@@ -25,6 +25,27 @@ public class LogQuantCompact1Tests
     }
 
     [Fact]
+    public void ComputeQuantScale_EliminatesLowAmplitudeDeadbandAndNeverOverflows()
+    {
+        // Sub-unit peaks keep identity scale.
+        LogQuantCompact1.ComputeQuantScale(0.75, out var subCode, out var subScale);
+        Assert.Equal(LogQuantCompact1.IdentityQuantScaleCode, subCode);
+        Assert.Equal(1.0, subScale, 12);
+
+        // Previously 1.0..1.25 collapsed to e=0 (target=0.75) and zeroed the entire 8x8 block.
+        foreach (double mw in new[] { 1.0, 1.05, 1.15, 1.24, 1.25, 1.9375, 2.06, 2.07, 4.06, 4.07, 31.9, 512.0, 4095.9 })
+        {
+            LogQuantCompact1.ComputeQuantScale(mw, out var code, out var scale);
+            Assert.InRange(code, 0, 15);
+            double scaled = mw * scale;
+            Assert.True(scaled >= 1.0, $"mw={mw} collapsed below 1.0 (scaled={scaled}, code={code})");
+            int expectedPlanes = Math.Max(1, Math.ILogB(mw - 0.0625) + 1);
+            Assert.True(Math.Floor(scaled) < (1 << expectedPlanes),
+                $"mw={mw} overflowed {expectedPlanes} bitplane(s): scaled={scaled}, code={code}");
+        }
+    }
+
+    [Fact]
     public void EncodeDecodeBlock8x8_RoundTripsLosslesslyAcrossEdgeCases()
     {
         var cases = new (int[] Coeffs, int QScale)[]

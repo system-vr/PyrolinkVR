@@ -53,6 +53,25 @@ public static class LogQuantCompact1
     }
 
     /// <summary>
+    /// Mirrors <c>compute_quant_scale()</c> in <c>shaders/wavelet_quant.comp</c> under <c>LOGQUANT_COMPACT1</c>:
+    /// eliminates the <c>1.0..1.25</c> zero-out deadband (<c>e &gt;= 1</c>) and tightens headroom to <c>0.0625</c>.
+    /// </summary>
+    public static void ComputeQuantScale(double maxWaveTexels, out int quantCode, out double quantScale)
+    {
+        if (!double.IsFinite(maxWaveTexels) || maxWaveTexels < 1.0)
+        {
+            quantCode = IdentityQuantScaleCode;
+            quantScale = 1.0;
+            return;
+        }
+        var x = maxWaveTexels - 0.0625;
+        var e = Math.Max(1, Math.ILogB(x) + 1);
+        var targetMax = (double)(1 << e) - 0.0625;
+        quantCode = EncodeQuantScale(maxWaveTexels / targetMax);
+        quantScale = 1.0 / DecodeQuantScale(quantCode);
+    }
+
+    /// <summary>
     /// Encodes one 8x8 quantized wavelet block (64 signed integer coefficients, arranged as 8 sub-blocks
     /// of 8 coefficients) using LogQuant + Compact1 E1 + E2 coding.
     /// </summary>

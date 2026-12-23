@@ -41,6 +41,7 @@ public sealed class FocusStabilizer
     private bool _hasLiveGazeState;
     private double _gazeLostSec;
     private bool _lastFrameSnapped;
+    private bool _isInSaccadeFlight;
     private bool _isHoldingBlink;
     private bool _hasPrevRaw;
     private double _prevRawLX;
@@ -93,6 +94,9 @@ public sealed class FocusStabilizer
     /// <summary>Whether the last adaptive update snapped immediately for a saccade.</summary>
     public bool LastFrameSnapped => _lastFrameSnapped;
 
+    /// <summary>Whether the eye is actively in high-velocity saccade flight (not yet decelerating/landing).</summary>
+    public bool IsInSaccadeFlight => _isInSaccadeFlight;
+
     /// <summary>Whether the stabilizer is currently holding the last gaze across a brief blink.</summary>
     public bool IsHoldingBlink => _isHoldingBlink;
 
@@ -119,6 +123,7 @@ public sealed class FocusStabilizer
         _hasLiveGazeState = false;
         _gazeLostSec = 0;
         _lastFrameSnapped = false;
+        _isInSaccadeFlight = false;
         _isHoldingBlink = false;
         _hasPrevRaw = false;
         _prevRawLX = 0;
@@ -246,6 +251,7 @@ public sealed class FocusStabilizer
         var want = requested.Clamped();
         var dt = Math.Clamp(dtSec, 0.002, 0.100);
         _lastFrameSnapped = false;
+        _isInSaccadeFlight = false;
         _isHoldingBlink = false;
         IsHoldingPostBlinkSettle = false;
         StartedPostBlinkSettleThisFrame = false;
@@ -422,6 +428,7 @@ public sealed class FocusStabilizer
                                saccadeLeadSec > 0 &&
                                rawSpeed >= saccadeSpeedNdcPerSec &&
                                rawSpeed >= _prevRawSpeed * 0.65;
+        _isInSaccadeFlight = inSaccadeFlight;
         _prevRawLX = reqLX;
         _prevRawLY = reqLY;
         _prevRawRX = reqRX;

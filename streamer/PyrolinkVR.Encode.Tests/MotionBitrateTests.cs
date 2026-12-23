@@ -396,10 +396,10 @@ public class MotionBitrateTests
         Assert.Equal(0, p1 & 3);
         Assert.Equal(0, f1 & 3);
 
-        // Extreme Focus under-cap (50%) is clamped at 45% * 0.85 = 38.25% of focusCap.
-        var (pMax, fMin) = FoveatedGeometry.ApplyBidirectionalHeadroomReclaim(periphCap, focusCap, periphCapUtilEma: 0.99f, focusCapUtilEma: 0.50f);
+        // Extreme Focus under-cap (25%) is clamped at 65% * 0.85 = 55.25% of focusCap.
+        var (pMax, fMin) = FoveatedGeometry.ApplyBidirectionalHeadroomReclaim(periphCap, focusCap, periphCapUtilEma: 0.99f, focusCapUtilEma: 0.25f);
         Assert.Equal(periphCap + focusCap, pMax + fMin);
-        Assert.InRange(pMax - periphCap, 65_000, (int)(focusCap * 0.45 * 0.85) + 4);
+        Assert.InRange(pMax - periphCap, 95_000, (int)(focusCap * 0.65 * 0.85) + 4);
 
         // When Focus is saturated and Periphery is under cap, shifts Periphery -> Focus as before.
         var (p2, f2) = FoveatedGeometry.ApplyBidirectionalHeadroomReclaim(periphCap, focusCap, periphCapUtilEma: 0.90f, focusCapUtilEma: 0.99f);
@@ -1055,5 +1055,17 @@ public class MotionBitrateTests
         Assert.Equal(68, BringUpStreamer.ComputeFocusCeilingPct(0.80, 500.0, 500.0));
         Assert.Equal(58, BringUpStreamer.ComputeFocusCeilingPct(0.80, 300.0, 500.0));
         Assert.Equal(58, BringUpStreamer.ComputeFocusCeilingPct(1.00, 500.0, 500.0));
+    }
+
+    [Fact]
+    public void SaccadeSuppressionBucketOffset_AppliesOnlyInFlightOrBlinkAndClearsOnLanding()
+    {
+        Assert.Equal(0, FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(false, false, false, false));
+        Assert.Equal(12, FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(true, false, false, false));
+        Assert.Equal(8, FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(true, false, false, true));
+        Assert.Equal(14, FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(false, true, false, false));
+        Assert.Equal(10, FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(false, true, false, true));
+        // Post-blink eyelid-lift settle holds the tile while the eye is opening: keep full quality.
+        Assert.Equal(0, FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(false, true, true, false));
     }
 }

@@ -710,7 +710,7 @@ public static class FoveatedGeometry
     /// - When Focus is near cap (&gt;= 95%) and Periphery has unused headroom, shifts surplus Periphery -&gt; Focus.
     /// - When Periphery is near cap (&gt;= 94%) and Focus finishes consistently under cap (e.g. hitting its
     ///   quality ceiling early), shifts up to 85% of Focus's surplus (after a 4% safety cushion, capped at
-    ///   45% * 85% = 38.25% of <paramref name="focusCapBytes"/>) from Focus -&gt; Periphery.
+    ///   65% * 85% = 55.25% of <paramref name="focusCapBytes"/>) from Focus -&gt; Periphery.
     /// - When both views are under cap, makes no transfer to prevent oscillation and preserve Wi-Fi headroom.
     /// </summary>
     public static (int PeriphCap, int FocusCap) ApplyBidirectionalHeadroomReclaim(
@@ -724,7 +724,7 @@ public static class FoveatedGeometry
 
         if (periphCapUtilEma >= 0.94f && focusCapBytes > 4096)
         {
-            var focusUnusedFrac = Math.Clamp(1.0f - focusCapUtilEma - 0.04f, 0.0f, 0.45f);
+            var focusUnusedFrac = Math.Clamp(1.0f - focusCapUtilEma - 0.04f, 0.0f, 0.65f);
             var maxReclaim = Math.Max(0, focusCapBytes - 4096);
             var reclaimBytes = Math.Min((int)(focusCapBytes * focusUnusedFrac * 0.85f), maxReclaim) & ~3;
             if (reclaimBytes > 1024)
@@ -786,6 +786,21 @@ public static class FoveatedGeometry
         if (estPsnrEmaDb < clean - 0.5)
             return Math.Clamp(currentTrim - 1, -8, 10);
         return Math.Clamp(currentTrim, -8, 10);
+    }
+
+    /// <summary>Returns a transient Focus <c>minRdoBucket</c> offset during active saccade flight or
+    /// closed-eyelid blinks (physiological saccadic suppression), snapping immediately back to 0 on landing.</summary>
+    public static int ComputeSaccadeSuppressionBucketOffset(
+        bool isInSaccadeFlight,
+        bool isHoldingBlink,
+        bool isHoldingPostBlinkSettle,
+        bool isUncapped)
+    {
+        if (isHoldingBlink && !isHoldingPostBlinkSettle)
+            return isUncapped ? 10 : 14;
+        if (isInSaccadeFlight)
+            return isUncapped ? 8 : 12;
+        return 0;
     }
 
     public const ushort CodedWidthColorFlagPresent = 0x8000;

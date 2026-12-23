@@ -208,6 +208,11 @@ public:
         // (Auto) mode. In Lighthouse + Camera Fingers mode (3), suppress PLVR-HAND-L/R entirely
         // and hook IVRDriverInput inside vrserver.exe to splice optical fingers onto Lighthouse
         // controllers without bare-hand takeover churn.
+        // Always install the IVRServerDriverHost hook so external Lighthouse controllers
+        // obey the live Haptics Strength setting across all hand-tracking modes; camera
+        // finger skeleton interception remains gated on hand_mode == 3.
+        LighthouseFingerOverlay::Instance().InstallHostHook(VRServerDriverHost(), VRDriverContext());
+
         const int hand_mode = load_hand_tracking_mode_config();
         hand_mode_ = hand_mode;
         if (hand_mode == 2) {
@@ -220,7 +225,6 @@ public:
             // Keep PLVR-CTRL-L/R active until external Lighthouse controllers are actually
             // discovered so headset controllers still work when Lighthouse is powered off.
             LighthouseFingerOverlay::Instance().InstallHook(VRDriverInput(), VRDriverContext());
-            LighthouseFingerOverlay::Instance().InstallHostHook(VRServerDriverHost());
             LighthouseFingerOverlay::Instance().SetEnabled(true);
         }
 
@@ -462,6 +466,7 @@ private:
         uint8_t status_hmd_pct = 255;
         uint8_t status_left_pct = 255;
         uint8_t status_right_pct = 255;
+        uint8_t status_haptics_pct = 100;
         uint64_t status_battery_id = 0;
         const uint32_t mapped_version = *reinterpret_cast<const volatile uint32_t*>(pose_base_ + 4);
         if (mapped_version >= 8) {
@@ -470,6 +475,7 @@ private:
             status_hmd_pct = *reinterpret_cast<const volatile uint8_t*>(sb + pyrolinkvr::kStatusOffsetHmdPct);
             status_left_pct = *reinterpret_cast<const volatile uint8_t*>(sb + pyrolinkvr::kStatusOffsetLeftPct);
             status_right_pct = *reinterpret_cast<const volatile uint8_t*>(sb + pyrolinkvr::kStatusOffsetRightPct);
+            status_haptics_pct = *reinterpret_cast<const volatile uint8_t*>(sb + pyrolinkvr::kStatusOffsetHapticsPct);
             std::memcpy(&status_battery_id, sb + pyrolinkvr::kStatusOffsetBatteryId, sizeof(status_battery_id));
         }
 
@@ -481,6 +487,7 @@ private:
         latest_status_hmd_pct_ = status_hmd_pct;
         latest_status_left_pct_ = status_left_pct;
         latest_status_right_pct_ = status_right_pct;
+        latest_status_haptics_pct_ = status_haptics_pct;
         latest_status_battery_id_ = status_battery_id;
         latest_ctrl_active_[0] = hands[0].active;
         latest_ctrl_active_[1] = hands[1].active;
@@ -1033,6 +1040,7 @@ private:
                         pose_.right.active = false;
                     }
                     if (hmd_ != nullptr) hmd_->set_worn(false);
+                    LighthouseFingerOverlay::Instance().SetExternalHapticsStrengthPercent(100);
                     push_poses_to_steamvr();
                     sent_initial_pose = true;
                     continue;
@@ -1053,6 +1061,9 @@ private:
                         if (controllers_[i] != nullptr) controllers_[i]->clear_battery();
                     }
                     last_battery_id_ = 0;
+                }
+                if ((latest_status_flags_ & pyrolinkvr::kStatusFlagHapticsValid) != 0) {
+                    LighthouseFingerOverlay::Instance().SetExternalHapticsStrengthPercent(latest_status_haptics_pct_);
                 }
                 if (latest_status_battery_id_ != 0 && latest_status_battery_id_ != last_battery_id_) {
                     last_battery_id_ = latest_status_battery_id_;
@@ -1111,6 +1122,7 @@ private:
                     pose_.right.active = false;
                 }
                 if (hmd_ != nullptr) hmd_->set_worn(false);
+                LighthouseFingerOverlay::Instance().SetExternalHapticsStrengthPercent(100);
                 push_poses_to_steamvr();
                 sent_initial_pose = true;
             }
@@ -1160,6 +1172,7 @@ private:
     uint8_t latest_status_hmd_pct_ = 255;
     uint8_t latest_status_left_pct_ = 255;
     uint8_t latest_status_right_pct_ = 255;
+    uint8_t latest_status_haptics_pct_ = 100;
     uint64_t latest_status_battery_id_ = 0;
     bool latest_ctrl_active_[2] = {false, false};
     uint64_t last_battery_id_ = 0;

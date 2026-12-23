@@ -56,6 +56,12 @@ public class WindowsMmcssAndUsoTests
         var capLengths = new[] { 1000, 1000, 1000, 1000 };
         var capOffsets = new[] { 0, 1000, 2000, 3000 };
         Assert.Equal(2, BatchDatagramSocket.FindUsoRunLength(capOffsets, capLengths, 0, 4, maxRunBytes: 2500));
+
+        // Default USO cap stays at 8 contiguous 1434 B packets (~11.5 KB) to avoid AP queue bursts.
+        var wideLengths = new int[20];
+        var wideOffsets = new int[20];
+        for (var k = 0; k < 20; k++) { wideLengths[k] = 1434; wideOffsets[k] = k * 1434; }
+        Assert.Equal(8, BatchDatagramSocket.FindUsoRunLength(wideOffsets, wideLengths, 0, 20));
     }
 
     [Fact]

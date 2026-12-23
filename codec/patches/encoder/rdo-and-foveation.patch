@@ -250,6 +250,14 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 index fcaeb32..6308f6d 100644
 --- a/pyrowave_encoder.cpp
 +++ b/pyrowave_encoder.cpp
+@@ -1,6 +1,7 @@
+ // Copyright (c) 2025 Hans-Kristian Arntzen
+ // SPDX-License-Identifier: MIT
+ #include "pyrowave_encoder.hpp"
++#include "shaders/resolve_rate_control_ll4_spv.hpp"
+ #include "device.hpp"
+ #include "buffer.hpp"
+ #include "image.hpp"
 @@ -36,6 +36,12 @@ struct QuantizerPushData
  	int32_t block_stride;
  	float rdo_distortion_scale;
@@ -263,12 +271,14 @@ index fcaeb32..6308f6d 100644
  };
  
  struct BlockPackingPushData
-@@ -108,6 +114,11 @@ struct Encoder::Impl final : public WaveletBuffers
+@@ -108,6 +114,13 @@ struct Encoder::Impl final : public WaveletBuffers
  	void compute_block_active_words(int bands, uint32_t *words, size_t word_count, const void *mapped_meta) const;
  
  	uint32_t sequence_count = 0;
 +	Encoder::SpatialRoi spatial_roi = {};
 +	Encoder::EfficiencyTuning efficiency_tuning = {};
++	Program *resolve_rate_control_ll4_prog = nullptr;
++	bool resolve_rate_control_ll4_init_tried = false;
 +	float quant_resolution_table[DecompositionLevels][NumComponents][4] = {};
 +	float rdo_distortion_scale_table[DecompositionLevels][NumComponents][4] = {};
 +	float rdo_skip_weight_table[DecompositionLevels][NumComponents][4] = {};
@@ -295,7 +305,7 @@ index fcaeb32..6308f6d 100644
  
  	float cpd = std::sqrt(horiz_midpoint * horiz_midpoint + vert_midpoint * vert_midpoint) *
  	                  cpd_nyquist * std::exp2(-float(level));
-@@ -130,12 +144,42 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
+@@ -130,12 +144,39 @@ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, in
  
  	float csf = 2.6f * (0.0192f + 0.114f * cpd) * std::exp(-std::pow(0.114f * cpd, 1.1f));
  
@@ -316,17 +326,14 @@ index fcaeb32..6308f6d 100644
 +		if (level == 0) csf *= hh_l0_csf;
 +		else if (level == 1) csf *= hh_l1_csf;
 +	}
-+	// Perceptual chroma RDO weights (4:2:0 default 0.72, 4:4:4 L0/L1 default 0.75).
++	// Perceptual chroma RDO weights: discount fine HF chroma (L0/L1) while keeping coarse
++	// L2-L4 gradients unpenalized so smooth dark-blue skies do not band in YCoCg.
 +	static const float chroma_csf_420 = env_f("PYROWAVE_CHROMA_CSF", 0.1f, 4.0f, 0.72f);
 +	static const float chroma_csf_444 = env_f("PYROWAVE_CHROMA444_CSF", 0.1f, 4.0f, 0.75f);
-+	static const float chroma_csf_l2  = env_f("PYROWAVE_CHROMA_L2_CSF", 0.1f, 4.0f, 0.85f);
-+	// Preserve crisp luma edges by discounting imperceptible high-frequency chroma noise
-+	// across both 4:2:0 and 4:4:4 modes while keeping coarsest DC/LL bands untouched.
++	static const float chroma_csf_l2  = env_f("PYROWAVE_CHROMA_L2_CSF", 0.1f, 4.0f, 1.0f);
 +	float chroma_scale = (chroma == ChromaSubsampling::Chroma420)
-+		? (height >= 480 ? chroma_csf_420 : 0.6f)
-+		: (height >= 480 && level <= 1 ? chroma_csf_444 : 1.0f);
-+	if (height >= 480 && level == 2 && component != 0)
-+		chroma_scale *= chroma_csf_l2;
++		? (height >= 480 ? (level <= 1 ? chroma_csf_420 : (level == 2 ? chroma_csf_l2 : 1.0f)) : 0.6f)
++		: (height >= 480 && level <= 1 ? chroma_csf_444 : (height >= 480 && level == 2 ? chroma_csf_l2 : 1.0f));
  	// Heavily discount chroma quality.
  	if (component != 0 && level != DecompositionLevels - 1)
  	{
@@ -339,7 +346,7 @@ index fcaeb32..6308f6d 100644
  	}
  
  	// Due to filtering, distortion in lower bands will result in more noise power.
-@@ -202,6 +246,21 @@ void Encoder::Impl::init_block_meta()
+@@ -202,6 +243,21 @@ void Encoder::Impl::init_block_meta()
  {
  	WaveletBuffers::init_block_meta();
  
@@ -361,11 +368,12 @@ index fcaeb32..6308f6d 100644
  	BufferCreateInfo info;
  	info.domain = BufferDomain::Device;
  	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-@@ -345,10 +404,18 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
+@@ -345,10 +403,41 @@ bool Encoder::Impl::resolve_rdo(CommandBuffer &cmd, size_t target_payload_size)
  	{
  		uint32_t target_payload_size;
  		uint32_t num_blocks_per_subdivision;
 +		uint32_t min_rdo_bucket;
++		uint32_t ll4_block_end;
  	} push = {};
  
 +	static const int rdo_floor_env = [] {
@@ -374,13 +382,36 @@ index fcaeb32..6308f6d 100644
 +	}();
 +	uint32_t min_bucket = rdo_floor_env >= 0 ? uint32_t(std::min(rdo_floor_env, 127)) : efficiency_tuning.min_rdo_bucket;
 +
++	if (!resolve_rate_control_ll4_init_tried)
++	{
++		resolve_rate_control_ll4_init_tried = true;
++		uint32_t refl[87] = {};
++		refl[0] = 0x00520047u;
++		refl[1] = 0x00070041u;
++		refl[5] = 0x3u;
++		refl[14] = 0x00000101u;
++		refl[84] = 16u;
++		refl[85] = 0x1u; // spec_constant_mask: local_size_x_id = 0
++		ResourceLayout layout = {};
++		layout.unserialize(reinterpret_cast<const uint8_t *>(refl), sizeof(refl));
++		resolve_rate_control_ll4_prog = device->request_program(
++			ResolveRateControlLl4::kResolveRateControlLl4Spv,
++			ResolveRateControlLl4::kResolveRateControlLl4SpvSize,
++			&layout);
++	}
++	const bool use_ll4_prog = (resolve_rate_control_ll4_prog != nullptr);
++	if (use_ll4_prog)
++		cmd.set_program(resolve_rate_control_ll4_prog);
++
  	push.target_payload_size = target_payload_size / sizeof(uint32_t);
  	push.num_blocks_per_subdivision = compute_block_count_per_subdivision(block_count_32x32);
 +	push.min_rdo_bucket = min_bucket;
- 	cmd.push_constants(&push, 0, sizeof(push));
++	push.ll4_block_end = uint32_t(get_num_active_blocks(3)); // Exempt L4 + L3 coarse bands from min_rdo_bucket forcing
+-	cmd.push_constants(&push, 0, sizeof(push));
++	cmd.push_constants(&push, 0, use_ll4_prog ? sizeof(push) : 12u);
  	cmd.set_storage_buffer(0, 0, *bucket_buffer);
  	cmd.set_storage_buffer(0, 1, *quant_buffer);
-@@ -443,7 +510,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -443,7 +507,7 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  {
  	auto start_quant = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
  	cmd.begin_region("DWT quantize");
@@ -389,7 +420,7 @@ index fcaeb32..6308f6d 100644
  
  	cmd.set_specialization_constant_mask(0);
  	if (device->supports_subgroup_size_log2(true, 3, 7))
-@@ -473,8 +540,6 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -473,8 +537,6 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  
  			for (int band = (level == DecompositionLevels - 1 ? 0 : 1); band < 4; band++)
  			{
@@ -398,7 +429,7 @@ index fcaeb32..6308f6d 100644
  				push.resolution.x = wavelet_img_high_res->get_width(level);
  				push.resolution.y = wavelet_img_high_res->get_height(level);
  				push.resolution_8x8_blocks.x = (push.resolution.x + 7) / 8;
-@@ -482,9 +547,32 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -482,9 +544,32 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  				push.inv_resolution.x = 1.0f / float(push.resolution.x);
  				push.inv_resolution.y = 1.0f / float(push.resolution.y);
  				push.input_layer = float(band);
@@ -434,7 +465,7 @@ index fcaeb32..6308f6d 100644
  
  				int blocks_x = (push.resolution.x + 31) / 32;
  				int blocks_y = (push.resolution.y + 31) / 32;
-@@ -492,6 +580,71 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -492,6 +577,78 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  				push.block_offset = block_meta[component][level][band].block_offset_8x8;
  				push.block_stride = block_meta[component][level][band].block_stride_8x8;
  
@@ -457,15 +488,22 @@ index fcaeb32..6308f6d 100644
 +							push.deadzone_bias = std::min(dz_base * 1.00f, 0.36f);
 +						else
 +							push.deadzone_bias = 0.0f;
-+						float chroma_rdo = (spatial_roi.mode == 2) ? 0.78f : (chroma == ChromaSubsampling::Chroma444 && level == 0 ? 0.72f : 0.85f);
-+						push.rdo_distortion_scale *= chroma_rdo;
-+						push.rdo_skip_weight *= chroma_rdo;
++						if (level <= 1)
++						{
++							float chroma_rdo = (spatial_roi.mode == 2) ? 0.78f : (chroma == ChromaSubsampling::Chroma444 && level == 0 ? 0.72f : 0.85f);
++							push.rdo_distortion_scale *= chroma_rdo;
++							push.rdo_skip_weight *= chroma_rdo;
++						}
 +					}
 +					else if (level == 0)
 +					{
 +						// Oblique-effect dead-zone boost on finest-level diagonal (HH), clamped < 0.48
 +						// so mid-amplitude diagonal edges are never over-zeroed.
 +						push.deadzone_bias = (band == 3 ? std::min(dz_base * 1.35f, 0.48f) : dz_base);
++					}
++					else if (level == 1 && spatial_roi.mode == 2)
++					{
++						push.deadzone_bias = std::min(dz_base * 0.45f, 0.20f);
 +					}
 +					else
 +					{
@@ -491,7 +529,7 @@ index fcaeb32..6308f6d 100644
 +				float outer_weight = spatial_roi.weights[2];
 +				if (apply_roi && spatial_roi.mode == 2)
 +				{
-+					if (component != 0)
++					if (component != 0 && level <= 1)
 +						outer_weight *= efficiency_tuning.periph_chroma_outer_scale;
 +					else if (level == 0 && band >= 1)
 +						outer_weight *= (band == 3 ? efficiency_tuning.periph_hf_outer_scale * 0.80f : efficiency_tuning.periph_hf_outer_scale);
@@ -562,11 +600,12 @@ diff --git a/shaders/resolve_rate_control.comp b/shaders/resolve_rate_control.co
 index 0b8f8e2..9e86b65 100644
 --- a/shaders/resolve_rate_control.comp
 +++ b/shaders/resolve_rate_control.comp
-@@ -33,10 +33,13 @@ layout(push_constant) uniform Registers
+@@ -33,10 +33,14 @@ layout(push_constant) uniform Registers
  {
      uint target_payload_size;
      uint num_blocks_per_subdivision;
 +    uint min_rdo_bucket;
++    uint ll4_block_end;
  } registers;
  
  void main()
@@ -593,12 +632,13 @@ index 0b8f8e2..9e86b65 100644
      {
          RDOperation op = RDOperation(0, 0);
          if (i + gl_SubgroupInvocationID < registers.num_blocks_per_subdivision)
-@@ -71,7 +74,7 @@ void main()
+@@ -71,7 +75,8 @@ void main()
  
          uint scan_saving = subgroupInclusiveAdd(saving);
  
 -        bool should_apply_quant = total_saved + scan_saving - saving < required_savings_per_bucket;
-+        bool should_apply_quant = force_bucket || (total_saved + scan_saving - saving < required_savings_per_bucket);
++        bool is_ll4 = block_offset < registers.ll4_block_end;
++        bool should_apply_quant = (force_bucket && !is_ll4) || (total_saved + scan_saving - saving < required_savings_per_bucket);
          if (should_apply_quant && saving != 0)
              atomicMax(quant_data.data[block_offset], op.quant);
  
@@ -617,7 +657,7 @@ index 3d1f855..1b9ddbe 100644
  #include "dwt_quant_scale.h"
  #include "constants.h"
  
-@@ -68,8 +72,52 @@ layout(push_constant) uniform Registers
+@@ -68,8 +72,55 @@ layout(push_constant) uniform Registers
      int block_stride;
      float rdo_distortion_scale;
      float rdo_skip_weight;
@@ -645,21 +685,24 @@ index 3d1f855..1b9ddbe 100644
 +        vec2 q = abs(block_uv - rect_center) - rect_half;
 +        float sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
 +        float block_pad = min(0.08, 4.0 * max(registers.inv_resolution.x, registers.inv_resolution.y));
-+        // Bit 1: hard-zero non-LL coefficients strictly inside the focus overlap (with safety margin
-+        // so the focus-to-peripheral feather border is never affected).
-+        if ((registers.mask_flags & 2) != 0 && sd < -(0.04 + block_pad))
++        // Bit 1: hard-zero non-LL coefficients strictly inside the focus overlap (0.012 full-eye UV
++        // inset stays >1.5x outside yuv2rgb.frag's 0.008 focus feather while reclaiming ~2.5x more
++        // hidden core blocks).
++        if ((registers.mask_flags & 2) != 0 && sd < -(0.012 + block_pad))
 +            zero_core = true;
 +        float w_in = mix(registers.roi_weights.x, registers.roi_weights.y,
-+                         smoothstep(-0.05 - block_pad, 0.015, sd));
++                         smoothstep(-0.018 - block_pad, 0.012, sd));
 +        float outer_end = max(0.06, registers.roi_weights.w);
 +        float w_out = mix(registers.roi_weights.y, registers.roi_weights.z,
 +                          smoothstep(0.025, outer_end, sd));
 +        float w = max(sd < 0.02 ? w_in : w_out, 0.01);
-+        // Bit 0: radial lens-corner (HAM) RDO attenuation in the invisible outer diagonal corners.
++        // Bit 0: radial lens-corner (HAM) attenuation + hard-zero beyond circular pancake aperture.
 +        if ((registers.mask_flags & 1) != 0)
 +        {
 +            float r = length((block_uv - vec2(0.5)) * 2.0);
-+            float ham = mix(1.0, 0.02, smoothstep(0.92, 1.15, r));
++            if (r > 1.04)
++                zero_core = true;
++            float ham = mix(1.0, 0.02, smoothstep(0.90, 1.04, r));
 +            w = max(w * ham, 0.01);
 +        }
 +        return w;
@@ -670,7 +713,7 @@ index 3d1f855..1b9ddbe 100644
  float max4(vec4 v)
  {
      vec2 v2 = max(v.xy, v.zw);
-@@ -111,40 +159,49 @@ void compute_quant_scale(float max_wave_texels, out uint quant_code, out float q
+@@ -111,40 +162,49 @@ void compute_quant_scale(float max_wave_texels, out uint quant_code, out float q
      }
  }
  
@@ -731,7 +774,7 @@ index 3d1f855..1b9ddbe 100644
      result.block4x2_shifted = block4x2_max;
  
      result.encode_cost_early = block4x2_max > 0 ? 1 : 0;
-@@ -170,9 +227,36 @@ float square(float v)
+@@ -170,9 +230,44 @@ float square(float v)
      return v * v;
  }
  
@@ -758,11 +801,19 @@ index 3d1f855..1b9ddbe 100644
 +        uint h = uint(block_index_8x8.x) * 747796405u + uint(block_index_8x8.y) * 2891336453u + registers.block_offset;
 +        h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
 +        float dither = (float((h >> 22u) ^ h) * (1.0 / 4294967296.0) - 0.5) * (0.28 * base_dz);
-+        float dz = max(0.0, base_dz + dither);
-+        // Continuous soft-threshold shrinkage eliminates the discontinuous 0 <-> (1+bias) cliff
-+        // that causes temporal shimmer when peripheral coefficients hover near the dead-zone.
-+        abs0 = max(abs0 - vec4(dz), vec4(0.0));
-+        abs1 = max(abs1 - vec4(dz), vec4(0.0));
++        // Block-regime scaling: scale deadzone gently with block peak magnitude so coarser-quantized
++        // blocks still prune sub-bin noise without over-clipping near-lossless blocks.
++        float pre_peak = max(max4(abs0), max4(abs1));
++        float wave_peak = subgroupClusteredMax(pre_peak, 8);
++        float regime_scale = clamp(1.0 + 0.10 * max(0.0, log2(max(wave_peak, 1.0)) - 2.0), 1.0, 1.35);
++        float dz_cap = (registers.roi_mode == 2) ? 0.62 : 0.48;
++        float dz = clamp((base_dz + dither) * regime_scale, 0.0, dz_cap);
++        // Monotonic soft-knee taper: full deadzone near zero, tapering to 15% on strong edges
++        // so high-contrast edges keep accurate reconstruction without downward amplitude bias.
++        vec4 k0 = clamp((abs0 - vec4(dz)) * (1.0 / 3.0), vec4(0.0), vec4(1.0));
++        vec4 k1 = clamp((abs1 - vec4(dz)) * (1.0 / 3.0), vec4(0.0), vec4(1.0));
++        abs0 = max(abs0 - vec4(dz) * (vec4(1.0) - 0.85 * k0), vec4(0.0));
++        abs1 = max(abs1 - vec4(dz) * (vec4(1.0) - 0.85 * k1), vec4(0.0));
 +        texels[0] = sign(texels[0]) * abs0;
 +        texels[1] = sign(texels[1]) * abs1;
 +    }
@@ -770,7 +821,7 @@ index 3d1f855..1b9ddbe 100644
      precise float max_wave_texels = subgroupClusteredMax(max_subblock_texel, 8);
      float quant_scale;
      uint quant_code;
-@@ -204,8 +288,10 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+@@ -204,8 +299,10 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
      }
  
      int msb = findMSB(max_absolute_value);
@@ -782,7 +833,7 @@ index 3d1f855..1b9ddbe 100644
      int scan = scan_clustered8(result.encode_cost_early);
  
      uint global_offset = 0;
-@@ -238,10 +324,23 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+@@ -238,10 +335,23 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
              uint16_t(result.encode_cost_late_bits));
      }
  
@@ -808,7 +859,7 @@ index 3d1f855..1b9ddbe 100644
  
          if ((gl_SubgroupInvocationID & 7u) == 0)
          {
-@@ -254,7 +353,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
+@@ -254,7 +364,7 @@ void encode_payload(ivec2 block_index_8x8, mat2x4 texels)
      // Distortion of dropping the plane outright: rdo_skip_weight scales it by the same band weight
      // the kept-plane errors above use (docs/ENCODER-CSF.md).
      float square_error = subgroupClusteredAdd((dot(texels[0], texels[0]) + dot(texels[1], texels[1])) * inv_quant_squared, 8) *
@@ -817,7 +868,7 @@ index 3d1f855..1b9ddbe 100644
      if ((gl_SubgroupInvocationID & 7u) == 0)
          block_stats.stats[block_index].errors[msb + 1] = QuantStats(float16_t(min(60000.0, square_error)), uint16_t(0));
  
-@@ -315,5 +414,11 @@ void main()
+@@ -315,5 +425,11 @@ void main()
      precise vec4 scaled_texels1 = texels1 * registers.quant_resolution;
      bool in_bounds = all(lessThan(block_index, registers.resolution_8x8_blocks));
      if (in_bounds)

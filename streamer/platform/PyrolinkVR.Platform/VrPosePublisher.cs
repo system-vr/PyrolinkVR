@@ -46,6 +46,7 @@ public sealed class VrPosePublisher : IVrPosePublisher
         private const int StatusHmdPct = 4;
         private const int StatusLeftPct = 5;
         private const int StatusRightPct = 6;
+        private const int StatusHapticsPct = 7;
         private const int StatusBatteryId = 8;
         private const uint StatusFlagHmdValid = 1u << 0;
         private const uint StatusFlagHmdCharging = 1u << 1;
@@ -53,6 +54,7 @@ public sealed class VrPosePublisher : IVrPosePublisher
         private const uint StatusFlagLeftCharging = 1u << 3;
         private const uint StatusFlagRightValid = 1u << 4;
         private const uint StatusFlagRightCharging = 1u << 5;
+        private const uint StatusFlagHapticsValid = 1u << 6;
 
         // Eye record offsets; must match pose_channel.h.
         private const int EyeFlags = 0;
@@ -116,6 +118,10 @@ public sealed class VrPosePublisher : IVrPosePublisher
     private VrBatterySnapshot _stagedBattery = new(255, false, 255, false, 255, false);
     private ulong _stagedBatteryId;
     private ulong _writtenBatteryId;
+    private byte _stagedHapticsPct = 100;
+    private bool _hasStagedHaptics;
+    private ulong _stagedHapticsSeq;
+    private ulong _writtenHapticsSeq;
     private bool _supportsStatusRecord;
 
     /// <summary>Stages headset and controller battery levels for the next seqlock write.</summary>
@@ -125,6 +131,20 @@ public sealed class VrPosePublisher : IVrPosePublisher
         {
             _stagedBattery = battery;
             _stagedBatteryId++;
+        }
+    }
+
+    /// <summary>Stages controller haptics strength percent (0..200) for the next seqlock write.</summary>
+    public void SetHapticsStrength(int strengthPercent)
+    {
+        var clamped = (byte)Math.Clamp(strengthPercent, 0, 200);
+        lock (_batteryLock)
+        {
+            if (_hasStagedHaptics && _stagedHapticsPct == clamped)
+                return;
+            _stagedHapticsPct = clamped;
+            _hasStagedHaptics = true;
+            _stagedHapticsSeq++;
         }
     }
 
@@ -249,12 +269,18 @@ public sealed class VrPosePublisher : IVrPosePublisher
         {
             VrBatterySnapshot bat;
             ulong batId;
+            byte hapticsPct;
+            bool hasHaptics;
+            ulong hapticsSeq;
             lock (_batteryLock)
             {
                 bat = _stagedBattery;
                 batId = _stagedBatteryId;
+                hapticsPct = _stagedHapticsPct;
+                hasHaptics = _hasStagedHaptics;
+                hapticsSeq = _stagedHapticsSeq;
             }
-            if (batId != _writtenBatteryId)
+            if (batId != _writtenBatteryId || hapticsSeq != _writtenHapticsSeq)
             {
                 var sbuf = _statusBuf.AsSpan();
                 sbuf.Clear();
@@ -265,12 +291,15 @@ public sealed class VrPosePublisher : IVrPosePublisher
                 if (bat.LeftCharging) sflags |= StatusFlagLeftCharging;
                 if (bat.RightPercent <= 100) sflags |= StatusFlagRightValid;
                 if (bat.RightCharging) sflags |= StatusFlagRightCharging;
+                if (hasHaptics) sflags |= StatusFlagHapticsValid;
                 BinaryPrimitives.WriteUInt32LittleEndian(sbuf.Slice(StatusFlags, 4), sflags);
                 sbuf[StatusHmdPct] = bat.HeadsetPercent;
                 sbuf[StatusLeftPct] = bat.LeftPercent;
                 sbuf[StatusRightPct] = bat.RightPercent;
+                sbuf[StatusHapticsPct] = hapticsPct;
                 BinaryPrimitives.WriteUInt64LittleEndian(sbuf.Slice(StatusBatteryId, 8), batId);
                 _writtenBatteryId = batId;
+                _writtenHapticsSeq = hapticsSeq;
                 writeStatus = true;
             }
         }

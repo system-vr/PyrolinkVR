@@ -249,7 +249,7 @@ index 118035e..ac43254 100644
  	pyrowave_device_signal_semaphore(device, encoder->pyro_device->queue_type, release);
  	return PYROWAVE_SUCCESS;
  }
-@@ -1389,6 +1441,209 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
+@@ -1389,6 +1441,215 @@ pyrowave_encoder_encode_gpu_synchronous(pyrowave_encoder encoder,
  	return pyrowave_encoder_encode_gpu_synchronous_inner(encoder, acquire, release, views, rate_control);
  }
  
@@ -299,9 +299,15 @@ index 118035e..ac43254 100644
 +		mid_w = std::max<uint32_t>(2u, (mid_w + 1u) & ~1u);
 +		mid_h = std::max<uint32_t>(2u, (mid_h + 1u) & ~1u);
 +
-+		// Always allocate the RGB intermediate as R8G8B8A8_UNORM (universally STORAGE_BIT
-+		// capable, even when Stage 1's input view is an _SRGB view for hardware EOTF).
-+		constexpr VkFormat kStageFmt = VK_FORMAT_R8G8B8A8_UNORM;
++		// Prefer 10-bit A2B10G10R10_UNORM_PACK32 (same 32 bpp bandwidth as RGBA8) to avoid an extra
++		// 8-bit truncation in the Stage-1 >2x downscale; fall back to R8G8B8A8_UNORM if unsupported.
++		VkFormatProperties3 stage_props = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
++		device->get_format_properties(VK_FORMAT_A2B10G10R10_UNORM_PACK32, &stage_props);
++		constexpr VkFormatFeatureFlags2 kStageReq =
++			VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++		const VkFormat kStageFmt = ((stage_props.optimalTilingFeatures & kStageReq) == kStageReq)
++			? VK_FORMAT_A2B10G10R10_UNORM_PACK32
++			: VK_FORMAT_R8G8B8A8_UNORM;
 +		if (!enc->staged_plane ||
 +		    enc->staged_width != mid_w || enc->staged_height != mid_h ||
 +		    enc->staged_format != kStageFmt)
@@ -806,7 +812,7 @@ index 118035e..ac43254 100644
  	sinfo.input = &dummy_img->get_view();
  	for (int i = 0; i < 3; i++)
  		sinfo.output_planes[i] = &encoder->scaler_planes[i]->get_view();
-@@ -1866,6 +2330,58 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+@@ -1866,6 +2330,65 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
  	encoder->scaler.set_ycbcr_chroma_midpoint(0.5f);
  	encoder->scaler.rescale(*cmd, sinfo);
  
@@ -817,7 +823,14 @@ index 118035e..ac43254 100644
 +	warm_src_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 +	auto warm_src_srgb_info = ImageCreateInfo::immutable_2d_image(64, 64, VK_FORMAT_R8G8B8A8_SRGB);
 +	warm_src_srgb_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-+	auto warm_mid_info = ImageCreateInfo::immutable_2d_image(32, 32, VK_FORMAT_R8G8B8A8_UNORM);
++	VkFormatProperties3 warm_stage_props = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
++	device->get_format_properties(VK_FORMAT_A2B10G10R10_UNORM_PACK32, &warm_stage_props);
++	constexpr VkFormatFeatureFlags2 kWarmStageReq =
++		VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++	const VkFormat kWarmStageFmt = ((warm_stage_props.optimalTilingFeatures & kWarmStageReq) == kWarmStageReq)
++		? VK_FORMAT_A2B10G10R10_UNORM_PACK32
++		: VK_FORMAT_R8G8B8A8_UNORM;
++	auto warm_mid_info = ImageCreateInfo::immutable_2d_image(32, 32, kWarmStageFmt);
 +	warm_mid_info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 +	warm_mid_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 +	auto warm_src = device->create_image(warm_src_info);

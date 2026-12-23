@@ -71,7 +71,13 @@ float4 ps(VsOut i) : SV_TARGET {
         float3 x = saturate(c.rgb);
         float3 lo = 12.92 * x;
         float3 hi = 1.055 * pow(max(x, 1e-6), 1.0 / 2.4) - 0.055;
-        c.rgb = lerp(lo, hi, step(0.0031308, x));
+        float3 srgb = lerp(lo, hi, step(0.0031308, x));
+        // Triangular-PDF IGN dither (~0.5 LSB) prevents 8-bit dark-sky banding before encoding;
+        // gated on x > 0 so pure black stays exact 0.
+        float ign1 = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715))));
+        float ign2 = frac(52.9829189 * frac(dot(i.pos.xy + float2(17.0, 9.0), float2(0.06711056, 0.00583715))));
+        float dither = (ign1 + ign2 - 1.0) * (1.0 / 255.0);
+        c.rgb = saturate(srgb + dither * step(1e-6, x));
     }
     return c;
 }

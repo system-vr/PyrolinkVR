@@ -5456,15 +5456,19 @@ bool ClientEngine::StreamOnce() {
         }
     }
     FlushPendingHaptics();
-    if (video_peer_known_.load()) {
-        SendDeviceProfileControl();
-        MaybeSendBatteryStatusControl();
-        FlushMicAudio();
-        // Served from the frame thread rather than the receive thread so the send never
-        // blocks the path that has to stay responsive to incoming video.
-        ServicePendingLogRequest();
-    }
-    SendSessionPingsAndFeedback();
+    // Defer non-critical control/mic/log/ping bookkeeping until after xrEndFrame so it runs
+    // in the idle window before the next xrWaitFrame instead of eating compositor deadline headroom.
+    auto run_post_present_bookkeeping = [this]() {
+        if (video_peer_known_.load()) {
+            SendDeviceProfileControl();
+            MaybeSendBatteryStatusControl();
+            FlushMicAudio();
+            // Served from the frame thread rather than the receive thread so the send never
+            // blocks the path that has to stay responsive to incoming video.
+            ServicePendingLogRequest();
+        }
+        SendSessionPingsAndFeedback();
+    };
 
     constexpr float kUnfocusedDimTarget = 0.18f;
     constexpr float kDimRampSeconds = 0.15f;
@@ -5505,6 +5509,7 @@ bool ClientEngine::StreamOnce() {
         // assembled frame: on a static desktop it may be the only one available, and marking
         // it decoded here would leave nothing to present once rendering resumes.
         xr_.EndFrame(false);
+        run_post_present_bookkeeping();
         return true;
     }
 
@@ -5577,6 +5582,7 @@ bool ClientEngine::StreamOnce() {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     if (!TryAcquireOrDecodeFrame(required_views, new_frame, frame_index, picked_ready_ms, had_skipped,
                                  push_ms, prep_ms, decode_ms, cmd)) {
+        run_post_present_bookkeeping();
         return true;
     }
 
@@ -5584,9 +5590,11 @@ bool ClientEngine::StreamOnce() {
 
     double acquire_ms = 0.0, rec_eye_ms = 0.0, submit_ms = 0.0, endframe_ms = 0.0;
     if (!SubmitAndPresentFrame(cmd, new_frame, acquire_ms, rec_eye_ms, submit_ms, endframe_ms)) {
+        run_post_present_bookkeeping();
         return true;
     }
 
+    run_post_present_bookkeeping();
     RecordFrameStatsAndLog(new_frame, should_render, frame_start, decode_ms, push_ms, prep_ms,
                            acquire_ms, rec_eye_ms, submit_ms, endframe_ms);
     return true;

@@ -735,7 +735,7 @@ public sealed class CodecEncoder : IDisposable
             InputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
             OutputColorSpace = Vulkan.VK_COLOR_SPACE_SRGB_NONLINEAR,
             IntermediatePlaneFormat = Vulkan.VK_FORMAT_R8_UNORM,
-            YcbcrChromaMidpoint = 0.5f,
+            YcbcrChromaMidpoint = 128.0f / 255.0f,
             // Default to Granite's 8-tap Hann-windowed sinc scaler (with staged >2x downscale
             // in codec/patches/encoder/batch-and-ring-pipeline.patch) so downscaled peripheral
             // views do not alias; callers may set forceLinearFiltering under GPU saturation.

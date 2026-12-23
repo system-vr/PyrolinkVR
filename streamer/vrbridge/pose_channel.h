@@ -173,11 +173,12 @@ constexpr uint32_t kHapticOffsetAmplitude = 12;
 // Appended after the haptic record (written inside the head seqlock by VrPosePublisher):
 //   +0   4   flags (bit 0: hmd valid, bit 1: hmd charging,
 //                   bit 2: left valid, bit 3: left charging,
-//                   bit 4: right valid, bit 5: right charging)
+//                   bit 4: right valid, bit 5: right charging,
+//                   bit 6: haptics strength valid)
 //   +4   1   headset percent (0..100, 0xFF = unknown)
 //   +5   1   left controller percent (0..100, 0xFF = unknown)
 //   +6   1   right controller percent (0..100, 0xFF = unknown)
-//   +7   1   reserved
+//   +7   1   haptics strength percent (0..200, 100 = default)
 //   +8   8   battery_id (monotonic, 0 = never written)
 //   +16  16  reserved (pad to 32 bytes)
 constexpr uint32_t kStatusRecordOffset = kHapticRecordOffset + kHapticRecordSize;
@@ -186,6 +187,7 @@ constexpr uint32_t kStatusOffsetFlags = 0;
 constexpr uint32_t kStatusOffsetHmdPct = 4;
 constexpr uint32_t kStatusOffsetLeftPct = 5;
 constexpr uint32_t kStatusOffsetRightPct = 6;
+constexpr uint32_t kStatusOffsetHapticsPct = 7;
 constexpr uint32_t kStatusOffsetBatteryId = 8;
 
 constexpr uint32_t kStatusFlagHmdValid = 1u << 0;
@@ -194,6 +196,7 @@ constexpr uint32_t kStatusFlagLeftValid = 1u << 2;
 constexpr uint32_t kStatusFlagLeftCharging = 1u << 3;
 constexpr uint32_t kStatusFlagRightValid = 1u << 4;
 constexpr uint32_t kStatusFlagRightCharging = 1u << 5;
+constexpr uint32_t kStatusFlagHapticsValid = 1u << 6;
 
 // Button bits; must match the schema's ControllerButton and the client's enum.
 constexpr uint32_t kBtnPrimaryClick = 1u << 0;

@@ -87,6 +87,17 @@ public sealed class CodecDecoder : IDisposable
         NativeMethods.DecoderSetLogQuantCompact1(_handle, enable);
     }
 
+    /// <summary>
+    /// Marks the normalized UV rectangle covered by the focus view on a peripheral decoder so
+    /// CDF 5/3 iDWT workgroups inside the opaque core (and peripheral HAM lens corners) can early-out.
+    /// Pass all zeros to disable.
+    /// </summary>
+    public void SetOpaqueCoreUv(float minX, float minY, float maxX, float maxY)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        NativeMethods.DecoderSetOpaqueCoreUv(_handle, minX, minY, maxX, maxY);
+    }
+
     /// <summary>Pushes one packet of the current frame.</summary>
     public unsafe void PushPacket(ReadOnlySpan<byte> packet)
     {

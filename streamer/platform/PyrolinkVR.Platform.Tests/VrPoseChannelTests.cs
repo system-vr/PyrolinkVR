@@ -432,6 +432,33 @@ public class VrPoseChannelTests : IDisposable
     }
 
     [Fact]
+    public void WritesHapticsStrengthAtV8StatusOffset()
+    {
+        var slot = CreateDriverSlot(version: 8u);
+        using var publisher = new VrPosePublisher();
+
+        publisher.SetHapticsStrength(45);
+        Assert.True(publisher.Publish(1, 1000, 0, 1.5f, 0, 0, 0, 0, 1,
+            0, 0, 0, 0, 0, 0, -1f, 1f, 1f, -1f, true, true));
+
+        // bit 6 = StatusFlagHapticsValid (64), byte +7 = haptics strength percent.
+        Assert.Equal(64u, slot.ReadUInt32(StatusRecordOffset + 0));
+        Assert.Equal((byte)45, slot.ReadByte(StatusRecordOffset + 7));
+        Assert.Equal(0UL, slot.ReadUInt64(StatusRecordOffset + 8));
+
+        // Clamping checks: negative -> 0, >200 -> 200.
+        publisher.SetHapticsStrength(-10);
+        Assert.True(publisher.Publish(2, 2000, 0, 1.5f, 0, 0, 0, 0, 1,
+            0, 0, 0, 0, 0, 0, -1f, 1f, 1f, -1f, true, true));
+        Assert.Equal((byte)0, slot.ReadByte(StatusRecordOffset + 7));
+
+        publisher.SetHapticsStrength(350);
+        Assert.True(publisher.Publish(3, 3000, 0, 1.5f, 0, 0, 0, 0, 1,
+            0, 0, 0, 0, 0, 0, -1f, 1f, 1f, -1f, true, true));
+        Assert.Equal((byte)200, slot.ReadByte(StatusRecordOffset + 7));
+    }
+
+    [Fact]
     public void FallsBackGracefullyOnV7DriverMapping()
     {
         var slot = CreateDriverSlot(version: 7u);

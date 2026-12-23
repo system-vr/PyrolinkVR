@@ -36,7 +36,8 @@ upstream or from us — and it makes an upstream re-pin a manual merge.
 | `encoder/rdo-and-foveation.patch` | Headset CSF, spatial ROI/foveation, RDO cost-equal skip, FP16 RDO + warmup, VBR efficiency tuning, radial HAM lens-corner mask, soft dead-zone + spatial dither |
 | `encoder/batch-and-ring-pipeline.patch` | 3-slot encode ring pipeline, batched multi-view GPU submit, staged ≤2× Hann-sinc downscale, and stage-interleaved L+R eye batch encoding |
 | `encoder/conditional-replenishment.patch` | Zero-latency 32×32 block SAD mask and RDO attenuation for static peripheral regions (intra-frame wire compatible; opt-in via `PYROWAVE_CONDITIONAL_REPLENISHMENT=1`) |
-| `bitstream/logquant-compact1.patch` | LogQuant + Compact1 fast 128-way parallel format: log-spaced quant scale (`0.5 * 2^(code/8)`) and `Compact1` 2-byte headers via `compact1_ballot` (precompiled SPIR-V in `codec/overlay/shaders/logquant_compact1/`) |
+| `bitstream/logquant-compact1.patch` | LogQuant + Compact1 fast 128-way parallel format: log-spaced quant scale (`0.5 * 2^(code/8)`), tight headroom quant-scale fit, CR skip-init, and alignment-safe vectorized `Compact1`/`Multi` header fetches on `STORAGE_MODE != 2` with pure `fetch_u8` on Adreno linear 2D textures (precompiled SPIR-V in `codec/overlay/shaders/logquant_compact1/`) |
+| `decoder/uma-linear-and-ham-idwt.patch` | Peripheral HAM lens-corner `idwt_quad_synth` workgroup early-out (`PYROWAVE_SKIP_HAM_CORNERS=0`; precompiled SPIR-V in `codec/overlay/shaders/ham_idwt/`; linear payload stays on `BufferDomain::Device` staging for Adreno cache coherency) |
 | `disabled/adreno-ssbo.patch` | **Disabled** (commented in `series`): Adreno 740 SSBO payload workaround; kept ready-to-enable for A/B testing |
 
 Any future bitstream-format patch requires bumping the wire protocol version.

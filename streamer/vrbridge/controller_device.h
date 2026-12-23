@@ -167,6 +167,7 @@ public:
         axis((std::string(stick) + "/x").c_str(), stick_x_);
         axis((std::string(stick) + "/y").c_str(), stick_y_);
         vr::VRDriverInput()->CreateHapticComponent(c, "/output/haptic", &haptic_);
+        LighthouseFingerOverlay::Instance().RegisterOwnHapticHandle(haptic_);
 
         // Only register a custom SteamVR skeletal component when Hand Tracking is explicitly enabled.
         // When Off, leaving skeleton_ invalid lets SteamVR use its native calibrated oculus_touch

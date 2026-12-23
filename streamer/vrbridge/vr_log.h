@@ -11,7 +11,7 @@
 namespace pyrolinkvr::bridge {
 
 inline void log(const std::string& text) {
-    if (vr::VRDriverLog() != nullptr) {
+    if (vr::VRDriverContext() != nullptr && vr::VRDriverLog() != nullptr) {
         vr::VRDriverLog()->Log(("pyrolinkvr: " + text + "\n").c_str());
     }
 }

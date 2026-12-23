@@ -12,7 +12,7 @@ support for changes outside upstream.
 | [PyrolinkVR.Codec](./PyrolinkVR.Codec) | The C# P/Invoke binding to `libpyrowave-shared-0.dll` consumed by the streamer. |
 | [PyrolinkVR.Codec.Tests](./PyrolinkVR.Codec.Tests) | Interop tests against the real native codec; skip with a note when it has not been built. |
 | [vendor/VENDORED.md](./vendor/VENDORED.md) | Provenance of the vendored copy, what was pruned, what is fetched separately, and the read-only rule. |
-| [patches/README.md](./patches/README.md) | How fork patches are named, applied and verified (7 active patches, 1 disabled). |
+| [patches/README.md](./patches/README.md) | How fork patches are named, applied and verified (10 active patches, 1 disabled). |
 | [conformance/README.md](./conformance/README.md) | Golden-vector harness and determinism rules. |
 
 ## Reference implementation

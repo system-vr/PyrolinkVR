@@ -2,6 +2,481 @@
 # Requires pre-compiled SPIR-V headers under codec/overlay/shaders/logquant_compact1/*_spv.hpp.
 # Generate them on Windows with: .\scripts\compile-logquant-compact1-spv.ps1
 # Controlled per-instance via pyrowave_{encoder,decoder}_set_logquant_compact1(); env PYROWAVE_LOGQUANT_COMPACT1=0|1 overrides.
+diff --git a/pyrowave.h b/pyrowave.h
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -636,6 +636,11 @@
+ PYROWAVE_PUBLIC_API void
+ pyrowave_encoder_set_ycocg(pyrowave_encoder encoder, bool enable);
+ 
++// Selects LogQuant + Compact1 (128-way parallel packing) per encoder instance.
++// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
++PYROWAVE_PUBLIC_API void
++pyrowave_encoder_set_logquant_compact1(pyrowave_encoder encoder, bool enable);
++
+ // Implementation ensures GPU is idle before destroying objects.
+ PYROWAVE_PUBLIC_API void
+ pyrowave_encoder_destroy(pyrowave_encoder encoder);
+@@ -667,6 +672,11 @@
+ // this rect early-out without writing pixels. Pass all zeros to disable.
+ PYROWAVE_PUBLIC_API void
+ pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y);
++
++// Selects LogQuant + Compact1 (128-way parallel packing) per decoder instance.
++// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
++PYROWAVE_PUBLIC_API void
++pyrowave_decoder_set_logquant_compact1(pyrowave_decoder decoder, bool enable);
+ 
+ // Fragment path is optimized for typical mobile GPUs which have weak compute support.
+ // iDWT is instead computed entirely in traditional render passes and fragment shaders.
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -53,4 +53,6 @@
+ 	pyrowave_encoder_warmup
+ 	pyrowave_encoder_set_efficiency_tuning
+ 	pyrowave_encoder_set_ycocg
++	pyrowave_encoder_set_logquant_compact1
++	pyrowave_decoder_set_logquant_compact1
+ 
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -101,6 +101,7 @@
+ 
+ 	void set_spatial_roi(const SpatialRoi &roi);
+ 	void set_efficiency_tuning(const EfficiencyTuning &tuning);
++	void set_logquant_compact1(bool enable);
+ 	void reset_sequence();
+ 
+ private:
+diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
+--- a/pyrowave_decoder.hpp
++++ b/pyrowave_decoder.hpp
+@@ -28,6 +28,7 @@
+ 	bool init(Vulkan::Device *device, int width, int height,
+ 	          ChromaSubsampling chroma, bool fragment_path = false, bool legall53 = false);
+ 	bool set_wavelet_profile(int mode);
++	void set_logquant_compact1(bool enable);
+ 
+ 	static bool device_prefers_fragment_path(Vulkan::Device &device);
+ 
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -2263,6 +2263,13 @@
+ 		return;
+ 	encoder->scaler.set_ycocg(enable);
+ 	encoder->scaler_stage2.set_ycocg(enable);
++}
++
++void pyrowave_encoder_set_logquant_compact1(pyrowave_encoder encoder, bool enable)
++{
++	if (!encoder)
++		return;
++	encoder->encoder.set_logquant_compact1(enable);
+ }
+ 
+ pyrowave_result
+@@ -2521,6 +2528,13 @@
+ 	if (!decoder)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 	return decoder->decoder.set_wavelet_profile(mode) ? PYROWAVE_SUCCESS : PYROWAVE_ERROR_NOT_IMPLEMENTED;
++}
++
++void pyrowave_decoder_set_logquant_compact1(pyrowave_decoder decoder, bool enable)
++{
++	if (!decoder)
++		return;
++	decoder->decoder.set_logquant_compact1(enable);
+ }
+ 
+ void pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y)
+diff --git a/shaders/dwt_quant_scale.h b/shaders/dwt_quant_scale.h
+--- a/shaders/dwt_quant_scale.h
++++ b/shaders/dwt_quant_scale.h
+@@ -3,6 +3,22 @@
+ #ifndef DWT_QUANT_SCALE_H_
+ #define DWT_QUANT_SCALE_H_
+ 
++#ifdef LOGQUANT_COMPACT1
++// Log-spaced 16-entry quant scale covering [0.50, ~1.834] with uniform 9.05% steps
++// and exact identity (1.0) at ENCODE_QUANT_IDENTITY = 8.
++float decode_quant_scale(uint code)
++{
++	return 0.5 * exp2(float(code) * 0.125);
++}
++
++const uint ENCODE_QUANT_IDENTITY = 8;
++
++uint encode_quant_scale(float scale)
++{
++	float s = clamp(scale, 0.5, 1.834008);
++	return clamp(uint(ceil(log2(s * 2.0) * 8.0 - 1e-6)), 0u, 15u);
++}
++#else
+ float decode_quant_scale(uint code)
+ {
+ 	// Minimum scale: 0.25
+@@ -17,5 +33,6 @@
+ 	// Round the quant scale FP up so that the quantizer scale effectively rounds down.
+ 	return uint(ceil((scale - 0.25) * 8.0));
+ }
++#endif
+ 
+ #endif
+diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
+--- a/shaders/wavelet_quant.comp
++++ b/shaders/wavelet_quant.comp
+@@ -159,8 +159,17 @@
+     else
+     {
+         int e;
++#ifdef LOGQUANT_COMPACT1
++        // Match log-spaced 9.05% quant_scale steps: avoid the 1.0..1.25 deadband where
++        // frexp(mw - 0.25) returned e = 0 (target_max = 0.75 < 1.0) and zeroed the block,
++        // and tighten headroom margin (0.0625 vs 0.25) for higher PSNR per bitplane.
++        frexp(max_wave_texels - 0.0625, e);
++        e = max(e, 1);
++        float target_max = float(1 << e) - 0.0625;
++#else
+         frexp(max_wave_texels - 0.25, e);
+         float target_max = float(1 << e) - 0.25;
++#endif
+         float inv_scale = max_wave_texels / target_max;
+         quant_code = encode_quant_scale(inv_scale);
+         quant_scale = 1.0 / decode_quant_scale(quant_code);
+@@ -226,7 +235,25 @@
+     }
+ 
+     result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
+-    result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
++    int sub_planes = max(result.encode_cost_early - 1, 0);
++    int raw_plane_bytes = subgroupClusteredAdd(sub_planes, 8);
++    int raw_late_bits = 8 * raw_plane_bytes + int(wave8_num_significants);
++#ifdef LOGQUANT_COMPACT1
++    if (raw_late_bits == 0)
++    {
++        result.encode_cost_late_bits = 0;
++    }
++    else
++    {
++        int max_sub_planes = subgroupClusteredMax(sub_planes, 8);
++        // Compact1 (2 B header vs 3 B) saves exactly 8 bits; raw_late_bits >= 9 for any active block.
++        result.encode_cost_late_bits = (max_sub_planes == 1 && result.quality_planes == 0)
++            ? (raw_late_bits - 8)
++            : raw_late_bits;
++    }
++#else
++    result.encode_cost_late_bits = raw_late_bits;
++#endif
+     return result;
+ }
+ 
+diff --git a/shaders/analyze_rate_control.comp b/shaders/analyze_rate_control.comp
+--- a/shaders/analyze_rate_control.comp
++++ b/shaders/analyze_rate_control.comp
+@@ -206,7 +206,12 @@
+             // Need to encode a header.
+             // We can eliminate 32x32 blocks if everything decodes to 0.
+             if (cost != 0)
++#ifdef LOGQUANT_COMPACT1
++                // 64b v1 header + 16b compact1_ballot + up to 7b sign-byte rounding (+1b margin)
++                cost += 88;
++#else
+                 cost += 64;
++#endif
+ 
+             // Each packet is aligned to 4 bytes for practical reasons.
+             shared_rate_cost[i] = (cost + 31) >> 5;
+diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
+--- a/pyrowave_encoder.cpp
++++ b/pyrowave_encoder.cpp
+@@ -9,6 +9,9 @@
+ #include "pyrowave_common.hpp"
+ #include "shaders/block_sad_mask_spv.hpp"
+ #include "shaders/wavelet_quant_cr_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_quant_v2_fp16_spv.hpp"
++#include "shaders/logquant_compact1/analyze_rate_control_v2_spv.hpp"
++#include "shaders/logquant_compact1/block_packing_v2_spv.hpp"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
+@@ -191,7 +194,92 @@
+ 	bool cr_has_prev = false;
+ 	bool cr_ready = false;
+ 	bool cr_logged_init = false;
++
++	// LogQuant + Compact1 (128-way parallel packing; per-instance setter with PYROWAVE_LOGQUANT_COMPACT1 env override)
++	Program *wavelet_quant_v2_prog = nullptr;
++	Program *analyze_rate_control_v2_prog = nullptr;
++	Program *block_packing_v2_prog = nullptr;
++	bool logquant_compact1_enabled = false;
++	bool logquant_compact1_init_tried = false;
++	bool is_logquant_compact1_enabled() const;
++	bool ensure_logquant_compact1_programs();
+ };
++
++static int logquant_compact1_env_override()
++{
++	const char *v = getenv("PYROWAVE_LOGQUANT_COMPACT1");
++	if (v && v[0] == '0') return 0;
++	if (v && v[0] == '1') return 1;
++	return -1;
++}
++
++bool Encoder::Impl::is_logquant_compact1_enabled() const
++{
++	const int ov = logquant_compact1_env_override();
++	return ov >= 0 ? (ov != 0) : logquant_compact1_enabled;
++}
++
++void Encoder::set_logquant_compact1(bool enable)
++{
++	impl->logquant_compact1_enabled = enable;
++}
++
++bool Encoder::Impl::ensure_logquant_compact1_programs()
++{
++	if (!is_logquant_compact1_enabled())
++		return false;
++	if (!logquant_compact1_init_tried)
++	{
++		logquant_compact1_init_tried = true;
++		// wavelet_quant_v2_fp16 layout (v7, 348 B): sampled_image={0}, storage_buffer={1..4}, fp_mask={0}, array_size[0..4]=1, push=96 B, spec=0x2.
++		uint32_t qv2_refl[87] = {};
++		qv2_refl[0] = 0x00520047u;
++		qv2_refl[1] = 0x00070041u;
++		qv2_refl[2] = (1u << 0);
++		qv2_refl[5] = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
++		qv2_refl[12] = (1u << 0);
++		qv2_refl[14] = 0x01010101u;
++		qv2_refl[15] = 0x00000001u;
++		qv2_refl[84] = 96u;
++		qv2_refl[85] = 0x2u;
++		ResourceLayout qv2_layout = {};
++		qv2_layout.unserialize(reinterpret_cast<const uint8_t *>(qv2_refl), sizeof(qv2_refl));
++		wavelet_quant_v2_prog = device->request_program(
++			LogQuantCompact1Shaders::kWaveletQuantV2Fp16Spv,
++			LogQuantCompact1Shaders::kWaveletQuantV2Fp16SpvSize,
++			&qv2_layout);
++
++		// block_packing_v2 layout (v7, 348 B): storage_buffer={0..5}, array_size[0..5]=1, push=48 B.
++		uint32_t bp2_refl[87] = {};
++		bp2_refl[0] = 0x00520047u;
++		bp2_refl[1] = 0x00070041u;
++		bp2_refl[5] = 0x3fu;
++		bp2_refl[14] = 0x01010101u;
++		bp2_refl[15] = 0x00000101u;
++		bp2_refl[84] = 48u;
++		ResourceLayout bp2_layout = {};
++		bp2_layout.unserialize(reinterpret_cast<const uint8_t *>(bp2_refl), sizeof(bp2_refl));
++		block_packing_v2_prog = device->request_program(
++			LogQuantCompact1Shaders::kBlockPackingV2Spv,
++			LogQuantCompact1Shaders::kBlockPackingV2SpvSize,
++			&bp2_layout);
++
++		// analyze_rate_control_v2 layout (v7, 348 B): storage_buffer={0,1}, array_size[0..1]=1, push=44 B.
++		uint32_t arc2_refl[87] = {};
++		arc2_refl[0] = 0x00520047u;
++		arc2_refl[1] = 0x00070041u;
++		arc2_refl[5] = 0x3u;
++		arc2_refl[14] = 0x00000101u;
++		arc2_refl[84] = 44u;
++		ResourceLayout arc2_layout = {};
++		arc2_layout.unserialize(reinterpret_cast<const uint8_t *>(arc2_refl), sizeof(arc2_refl));
++		analyze_rate_control_v2_prog = device->request_program(
++			LogQuantCompact1Shaders::kAnalyzeRateControlV2Spv,
++			LogQuantCompact1Shaders::kAnalyzeRateControlV2SpvSize,
++			&arc2_layout);
++	}
++	return wavelet_quant_v2_prog && analyze_rate_control_v2_prog && block_packing_v2_prog;
++}
+ 
+ float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
+ {
+@@ -361,7 +449,7 @@
+ 
+ bool Encoder::Impl::block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+ {
+-	cmd.set_program(shaders.block_packing);
++	cmd.set_program(ensure_logquant_compact1_programs() ? block_packing_v2_prog : shaders.block_packing);
+ 	cmd.set_storage_buffer(0, 0, *buffers.bitstream.buffer, buffers.bitstream.offset, buffers.bitstream.size);
+ 	cmd.set_storage_buffer(0, 1, *buffers.meta.buffer, buffers.meta.offset, buffers.meta.size);
+ 	cmd.set_storage_buffer(0, 2, *meta_buffer);
+@@ -539,7 +627,7 @@
+ 
+ bool Encoder::Impl::analyze_rdo_dispatch(CommandBuffer &cmd)
+ {
+-	cmd.set_program(shaders.analyze_rate_control);
++	cmd.set_program(ensure_logquant_compact1_programs() ? analyze_rate_control_v2_prog : shaders.analyze_rate_control);
+ 
+ 	if (device->supports_subgroup_size_log2(true, 4, 6))
+ 	{
+@@ -630,7 +718,10 @@
+ 
+ bool Encoder::Impl::quant_dispatch(CommandBuffer &cmd, float quant_scale)
+ {
+-	if (cr_ready && wavelet_quant_cr_prog)
++	const bool use_b2 = ensure_logquant_compact1_programs();
++	if (use_b2)
++		cmd.set_program(wavelet_quant_v2_prog);
++	else if (cr_ready && wavelet_quant_cr_prog)
+ 		cmd.set_program(wavelet_quant_cr_prog);
+ 	else
+ 		cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
+@@ -793,6 +884,8 @@
+ 				cmd.set_storage_buffer(0, 3, *payload_data);
+ 				if (cr_ready && cr_active_mask)
+ 					cmd.set_storage_buffer(0, 4, *cr_active_mask);
++				else if (use_b2)
++					cmd.set_storage_buffer(0, 4, *meta_buffer);
+ 
+ 				cmd.dispatch(blocks_x, blocks_y, 1);
+ 			}
+@@ -1589,7 +1682,8 @@
+ 			ConditionalReplenishment::kBlockSadMaskSpvSize,
+ 			&cr_layout);
+ 	}
+-	if (!wavelet_quant_cr_prog && shaders.wavelet_quant_fp16)
++	const bool use_b2_cr = is_logquant_compact1_enabled();
++	if (!use_b2_cr && !wavelet_quant_cr_prog && shaders.wavelet_quant_fp16)
+ 	{
+ 		// Serialized Granite ResourceLayout (v7, 348 B) matching wavelet_quant_fp16 + SSBO binding 4:
+ 		// sets[0]: sampled_image={0}, storage_buffer={1..4}, fp_mask={0}, array_size[0..4]=1, push=96 B, spec=0x2.
+@@ -1610,7 +1704,7 @@
+ 			ConditionalReplenishment::kWaveletQuantCrFp16SpvSize,
+ 			&q_layout);
+ 	}
+-	if (!block_sad_mask_prog || !wavelet_quant_cr_prog)
++	if (!block_sad_mask_prog || (!use_b2_cr && !wavelet_quant_cr_prog))
+ 	{
+ 		EncoderStageMeasure::GpuStageTimer stage_cr_fail;
+ 		stage_cr_fail.begin(cmd, "CR init failed");
+diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
+--- a/pyrowave_decoder.cpp
++++ b/pyrowave_decoder.cpp
+@@ -6,6 +6,12 @@
+ #include "image.hpp"
+ #include "math.hpp"
+ #include "pyrowave_common.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_v2_m0_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_v2_m1_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_v2_m2_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m0_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m1_spv.hpp"
++#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m2_spv.hpp"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
+@@ -160,6 +166,12 @@
+ 	int select_dequant_payload_mode() const;
+ 	void bind_dequant_payload(CommandBuffer &cmd, int storage_mode);
+ 	void dequant_dispatch_level(CommandBuffer &cmd, DequantizerPushData &push, int storage_mode, int level);
++	Program *wavelet_dequant_v2_prog[3] = {};
++	Program *wavelet_dequant_packed_v2_prog[3] = {};
++public: bool logquant_compact1_enabled = false; private:
++	bool logquant_compact1_init_tried = false;
++	bool is_logquant_compact1_enabled() const;
++	Program *get_dequant_v2_program(int storage_mode, bool packed);
+ 
+ public:
+ 	bool idwt_validate(const ViewBuffers &views) const
+@@ -544,11 +556,91 @@
+ 	}
+ }
+ 
++bool Decoder::Impl::is_logquant_compact1_enabled() const
++{
++	const char *v = getenv("PYROWAVE_LOGQUANT_COMPACT1");
++	if (v && v[0] == '0') return false;
++	if (v && v[0] == '1') return true;
++	return logquant_compact1_enabled;
++}
++
++void Decoder::set_logquant_compact1(bool enable)
++{
++	impl->logquant_compact1_enabled = enable;
++}
++
++Program *Decoder::Impl::get_dequant_v2_program(int storage_mode, bool packed)
++{
++	if (!is_logquant_compact1_enabled() || storage_mode < 0 || storage_mode > 2)
++		return nullptr;
++	if (!logquant_compact1_init_tried)
++	{
++		logquant_compact1_init_tried = true;
++		const uint32_t *unpacked_spv[3] = {
++			LogQuantCompact1Shaders::kWaveletDequantV2M0Spv,
++			LogQuantCompact1Shaders::kWaveletDequantV2M1Spv,
++			LogQuantCompact1Shaders::kWaveletDequantV2M2Spv,
++		};
++		const size_t unpacked_sz[3] = {
++			LogQuantCompact1Shaders::kWaveletDequantV2M0SpvSize,
++			LogQuantCompact1Shaders::kWaveletDequantV2M1SpvSize,
++			LogQuantCompact1Shaders::kWaveletDequantV2M2SpvSize,
++		};
++		const uint32_t *packed_spv[3] = {
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M0Spv,
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M1Spv,
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M2Spv,
++		};
++		const size_t packed_sz[3] = {
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M0SpvSize,
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M1SpvSize,
++			LogQuantCompact1Shaders::kWaveletDequantPackedV2M2SpvSize,
++		};
++		for (int sm = 0; sm < 3; sm++)
++		{
++			uint32_t refl[87] = {};
++			refl[0] = 0x00520047u;
++			refl[1] = 0x00070041u;
++			refl[3] = 0x1u;
++			refl[12] = 0x1u;
++			refl[84] = 20u;
++			if (sm == 0)
++			{
++				refl[5] = 0x6u;
++				refl[14] = 0x00010101u;
++			}
++			else if (sm == 1)
++			{
++				refl[5] = 0x2u;
++				refl[7] = 0x1cu;
++				refl[14] = 0x01010101u;
++				refl[15] = 0x1u;
++			}
++			else
++			{
++				refl[5] = 0x2u;
++				refl[11] = 0x1cu;
++				refl[14] = 0x01010101u;
++				refl[15] = 0x1u;
++			}
++			ResourceLayout layout = {};
++			layout.unserialize(reinterpret_cast<const uint8_t *>(refl), sizeof(refl));
++			wavelet_dequant_v2_prog[sm] = device->request_program(unpacked_spv[sm], unpacked_sz[sm], &layout);
++			wavelet_dequant_packed_v2_prog[sm] = device->request_program(packed_spv[sm], packed_sz[sm], &layout);
++		}
++	}
++	return packed ? wavelet_dequant_packed_v2_prog[storage_mode] : wavelet_dequant_v2_prog[storage_mode];
++}
++
+ void Decoder::Impl::dequant_dispatch_level(CommandBuffer &cmd, DequantizerPushData &push, int storage_mode, int level)
+ {
+-	cmd.set_program((band_packed && level < kPackedLevelCount)
+-	                ? shaders.wavelet_dequant_packed[storage_mode]
+-	                : shaders.wavelet_dequant[storage_mode]);
++	const bool use_packed = (band_packed && level < kPackedLevelCount);
++	Program *v2_prog = get_dequant_v2_program(storage_mode, use_packed);
++	cmd.set_program(v2_prog
++	                ? v2_prog
++	                : (use_packed
++	                   ? shaders.wavelet_dequant_packed[storage_mode]
++	                   : shaders.wavelet_dequant[storage_mode]));
+ 	push.resolution.x = wavelet_img_high_res->get_width(level);
+ 	push.resolution.y = wavelet_img_high_res->get_height(level);
+ 	const uint32_t wg_x = (push.resolution.x + 31) / 32;
 diff --git a/shaders/block_packing_v2.comp b/shaders/block_packing_v2.comp
 new file mode 100644
 --- /dev/null
@@ -410,7 +885,7 @@ diff --git a/shaders/wavelet_dequant_v2.comp b/shaders/wavelet_dequant_v2.comp
 new file mode 100644
 --- /dev/null
 +++ b/shaders/wavelet_dequant_v2.comp
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,448 @@
 +#version 450
 +// PyroWave LogQuant + Compact1 (Fast 128-Way Parallel) — LogQuant + Compact1 via compact1_ballot
 +// Zero serial bit-readers, single header pass, full 128-way parallel decode on Adreno & desktop GPUs.
@@ -683,17 +1158,64 @@ new file mode 100644
 +
 +            if (bitfieldExtract(compact1_ballot, int(local_index), 1) != 0u)
 +            {
++#if STORAGE_MODE == 2
 +                uint am = fetch_u8(ho + 0u);
 +                qs = fetch_u8(ho + 1u) & 0xfu;
++#else
++                uint am;
++                if ((ho & 1u) == 0u)
++                {
++                    uint h16 = fetch_u16(ho >> 1u);
++                    am = h16 & 0xffu;
++                    qs = (h16 >> 8u) & 0xfu;
++                }
++                else if ((ho & 3u) == 1u)
++                {
++                    uint h32 = fetch_u32(ho >> 2u);
++                    am = (h32 >> 8u) & 0xffu;
++                    qs = (h32 >> 16u) & 0xfu;
++                }
++                else
++                {
++                    am = fetch_u8(ho + 0u);
++                    qs = fetch_u8(ho + 1u) & 0xfu;
++                }
++#endif
 +                cw = expand_act_mask_to_cw(am);
 +                qb = 0u;
 +                byte_cost = bitCount(am);
 +            }
 +            else
 +            {
++#if STORAGE_MODE == 2
 +                uint b0 = fetch_u8(ho + 0u);
 +                uint b1 = fetch_u8(ho + 1u);
 +                uint b2 = fetch_u8(ho + 2u);
++#else
++                uint b0, b1, b2;
++                uint rem = ho & 3u;
++                if (rem <= 1u)
++                {
++                    uint h32 = fetch_u32(ho >> 2u) >> (8u * rem);
++                    b0 = h32 & 0xffu;
++                    b1 = (h32 >> 8u) & 0xffu;
++                    b2 = (h32 >> 16u) & 0xffu;
++                }
++                else if (rem == 2u)
++                {
++                    uint h16 = fetch_u16(ho >> 1u);
++                    b0 = h16 & 0xffu;
++                    b1 = (h16 >> 8u) & 0xffu;
++                    b2 = fetch_u8(ho + 2u);
++                }
++                else
++                {
++                    b0 = fetch_u8(ho + 0u);
++                    uint h16 = fetch_u16((ho + 1u) >> 1u);
++                    b1 = h16 & 0xffu;
++                    b2 = (h16 >> 8u) & 0xffu;
++                }
++#endif
 +                cw = b0 | (b1 << 8u);
 +                qb = b2 & 0xfu;
 +                qs = (b2 >> 4u) & 0xfu;
@@ -812,441 +1334,3 @@ new file mode 100644
 +
 +    store_subblock(coord, v);
 +}
-diff --git a/pyrowave.h b/pyrowave.h
---- a/pyrowave.h
-+++ b/pyrowave.h
-@@ -636,6 +636,11 @@
- PYROWAVE_PUBLIC_API void
- pyrowave_encoder_set_ycocg(pyrowave_encoder encoder, bool enable);
- 
-+// Selects LogQuant + Compact1 (128-way parallel packing) per encoder instance.
-+// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
-+PYROWAVE_PUBLIC_API void
-+pyrowave_encoder_set_logquant_compact1(pyrowave_encoder encoder, bool enable);
-+
- // Implementation ensures GPU is idle before destroying objects.
- PYROWAVE_PUBLIC_API void
- pyrowave_encoder_destroy(pyrowave_encoder encoder);
-@@ -667,6 +672,11 @@
- // this rect early-out without writing pixels. Pass all zeros to disable.
- PYROWAVE_PUBLIC_API void
- pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y);
-+
-+// Selects LogQuant + Compact1 (128-way parallel packing) per decoder instance.
-+// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
-+PYROWAVE_PUBLIC_API void
-+pyrowave_decoder_set_logquant_compact1(pyrowave_decoder decoder, bool enable);
- 
- // Fragment path is optimized for typical mobile GPUs which have weak compute support.
- // iDWT is instead computed entirely in traditional render passes and fragment shaders.
-diff --git a/pyrowave-shared.def b/pyrowave-shared.def
---- a/pyrowave-shared.def
-+++ b/pyrowave-shared.def
-@@ -53,4 +53,6 @@
- 	pyrowave_encoder_warmup
- 	pyrowave_encoder_set_efficiency_tuning
- 	pyrowave_encoder_set_ycocg
-+	pyrowave_encoder_set_logquant_compact1
-+	pyrowave_decoder_set_logquant_compact1
- 
-diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
---- a/pyrowave_encoder.hpp
-+++ b/pyrowave_encoder.hpp
-@@ -101,6 +101,7 @@
- 
- 	void set_spatial_roi(const SpatialRoi &roi);
- 	void set_efficiency_tuning(const EfficiencyTuning &tuning);
-+	void set_logquant_compact1(bool enable);
- 	void reset_sequence();
- 
- private:
-diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
---- a/pyrowave_decoder.hpp
-+++ b/pyrowave_decoder.hpp
-@@ -28,6 +28,7 @@
- 	bool init(Vulkan::Device *device, int width, int height,
- 	          ChromaSubsampling chroma, bool fragment_path = false, bool legall53 = false);
- 	bool set_wavelet_profile(int mode);
-+	void set_logquant_compact1(bool enable);
- 
- 	static bool device_prefers_fragment_path(Vulkan::Device &device);
- 
-diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
---- a/pyrowave_c.cpp
-+++ b/pyrowave_c.cpp
-@@ -2259,6 +2259,13 @@
- 	encoder->scaler_stage2.set_ycocg(enable);
- }
- 
-+void pyrowave_encoder_set_logquant_compact1(pyrowave_encoder encoder, bool enable)
-+{
-+	if (!encoder)
-+		return;
-+	encoder->encoder.set_logquant_compact1(enable);
-+}
-+
- pyrowave_result
- pyrowave_encoder_warmup(pyrowave_encoder encoder)
- {
-@@ -2508,6 +2515,13 @@
- 	if (!decoder)
- 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
- 	return decoder->decoder.set_wavelet_profile(mode) ? PYROWAVE_SUCCESS : PYROWAVE_ERROR_NOT_IMPLEMENTED;
-+}
-+
-+void pyrowave_decoder_set_logquant_compact1(pyrowave_decoder decoder, bool enable)
-+{
-+	if (!decoder)
-+		return;
-+	decoder->decoder.set_logquant_compact1(enable);
- }
- 
- void pyrowave_decoder_set_opaque_core_uv(pyrowave_decoder decoder, float min_x, float min_y, float max_x, float max_y)
-diff --git a/shaders/dwt_quant_scale.h b/shaders/dwt_quant_scale.h
---- a/shaders/dwt_quant_scale.h
-+++ b/shaders/dwt_quant_scale.h
-@@ -3,6 +3,22 @@
- #ifndef DWT_QUANT_SCALE_H_
- #define DWT_QUANT_SCALE_H_
- 
-+#ifdef LOGQUANT_COMPACT1
-+// Log-spaced 16-entry quant scale covering [0.50, ~1.834] with uniform 9.05% steps
-+// and exact identity (1.0) at ENCODE_QUANT_IDENTITY = 8.
-+float decode_quant_scale(uint code)
-+{
-+	return 0.5 * exp2(float(code) * 0.125);
-+}
-+
-+const uint ENCODE_QUANT_IDENTITY = 8;
-+
-+uint encode_quant_scale(float scale)
-+{
-+	float s = clamp(scale, 0.5, 1.834008);
-+	return clamp(uint(ceil(log2(s * 2.0) * 8.0 - 1e-6)), 0u, 15u);
-+}
-+#else
- float decode_quant_scale(uint code)
- {
- 	// Minimum scale: 0.25
-@@ -17,5 +33,6 @@
- 	// Round the quant scale FP up so that the quantizer scale effectively rounds down.
- 	return uint(ceil((scale - 0.25) * 8.0));
- }
-+#endif
- 
- #endif
-diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
---- a/shaders/wavelet_quant.comp
-+++ b/shaders/wavelet_quant.comp
-@@ -223,7 +223,25 @@
-     }
- 
-     result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
--    result.encode_cost_late_bits = 8 * subgroupClusteredAdd(max(result.encode_cost_early - 1, 0), 8) + int(wave8_num_significants);
-+    int sub_planes = max(result.encode_cost_early - 1, 0);
-+    int raw_plane_bytes = subgroupClusteredAdd(sub_planes, 8);
-+    int raw_late_bits = 8 * raw_plane_bytes + int(wave8_num_significants);
-+#ifdef LOGQUANT_COMPACT1
-+    if (raw_late_bits == 0)
-+    {
-+        result.encode_cost_late_bits = 0;
-+    }
-+    else
-+    {
-+        int max_sub_planes = subgroupClusteredMax(sub_planes, 8);
-+        // Compact1 (2 B header vs 3 B) saves exactly 8 bits; raw_late_bits >= 9 for any active block.
-+        result.encode_cost_late_bits = (max_sub_planes == 1 && result.quality_planes == 0)
-+            ? (raw_late_bits - 8)
-+            : raw_late_bits;
-+    }
-+#else
-+    result.encode_cost_late_bits = raw_late_bits;
-+#endif
-     return result;
- }
- 
-diff --git a/shaders/analyze_rate_control.comp b/shaders/analyze_rate_control.comp
---- a/shaders/analyze_rate_control.comp
-+++ b/shaders/analyze_rate_control.comp
-@@ -206,7 +206,12 @@
-             // Need to encode a header.
-             // We can eliminate 32x32 blocks if everything decodes to 0.
-             if (cost != 0)
-+#ifdef LOGQUANT_COMPACT1
-+                // 64b v1 header + 16b compact1_ballot + up to 7b sign-byte rounding (+1b margin)
-+                cost += 88;
-+#else
-                 cost += 64;
-+#endif
- 
-             // Each packet is aligned to 4 bytes for practical reasons.
-             shared_rate_cost[i] = (cost + 31) >> 5;
-diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
---- a/pyrowave_encoder.cpp
-+++ b/pyrowave_encoder.cpp
-@@ -8,6 +8,9 @@
- #include "pyrowave_common.hpp"
- #include "shaders/block_sad_mask_spv.hpp"
- #include "shaders/wavelet_quant_cr_spv.hpp"
-+#include "shaders/logquant_compact1/wavelet_quant_v2_fp16_spv.hpp"
-+#include "shaders/logquant_compact1/analyze_rate_control_v2_spv.hpp"
-+#include "shaders/logquant_compact1/block_packing_v2_spv.hpp"
- #include <algorithm>
- #include <cmath>
- #include <cstdlib>
-@@ -188,7 +191,92 @@
- 	bool cr_has_prev = false;
- 	bool cr_ready = false;
- 	bool cr_logged_init = false;
-+
-+	// LogQuant + Compact1 (128-way parallel packing; per-instance setter with PYROWAVE_LOGQUANT_COMPACT1 env override)
-+	Program *wavelet_quant_v2_prog = nullptr;
-+	Program *analyze_rate_control_v2_prog = nullptr;
-+	Program *block_packing_v2_prog = nullptr;
-+	bool logquant_compact1_enabled = false;
-+	bool logquant_compact1_init_tried = false;
-+	bool is_logquant_compact1_enabled() const;
-+	bool ensure_logquant_compact1_programs();
- };
-+
-+static int logquant_compact1_env_override()
-+{
-+	const char *v = getenv("PYROWAVE_LOGQUANT_COMPACT1");
-+	if (v && v[0] == '0') return 0;
-+	if (v && v[0] == '1') return 1;
-+	return -1;
-+}
-+
-+bool Encoder::Impl::is_logquant_compact1_enabled() const
-+{
-+	const int ov = logquant_compact1_env_override();
-+	return ov >= 0 ? (ov != 0) : logquant_compact1_enabled;
-+}
-+
-+void Encoder::set_logquant_compact1(bool enable)
-+{
-+	impl->logquant_compact1_enabled = enable;
-+}
-+
-+bool Encoder::Impl::ensure_logquant_compact1_programs()
-+{
-+	if (!is_logquant_compact1_enabled())
-+		return false;
-+	if (!logquant_compact1_init_tried)
-+	{
-+		logquant_compact1_init_tried = true;
-+		// wavelet_quant_v2_fp16 layout (v7, 348 B): sampled_image={0}, storage_buffer={1..4}, fp_mask={0}, array_size[0..4]=1, push=96 B, spec=0x2.
-+		uint32_t qv2_refl[87] = {};
-+		qv2_refl[0] = 0x00520047u;
-+		qv2_refl[1] = 0x00070041u;
-+		qv2_refl[2] = (1u << 0);
-+		qv2_refl[5] = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
-+		qv2_refl[12] = (1u << 0);
-+		qv2_refl[14] = 0x01010101u;
-+		qv2_refl[15] = 0x00000001u;
-+		qv2_refl[84] = 96u;
-+		qv2_refl[85] = 0x2u;
-+		ResourceLayout qv2_layout = {};
-+		qv2_layout.unserialize(reinterpret_cast<const uint8_t *>(qv2_refl), sizeof(qv2_refl));
-+		wavelet_quant_v2_prog = device->request_program(
-+			LogQuantCompact1Shaders::kWaveletQuantV2Fp16Spv,
-+			LogQuantCompact1Shaders::kWaveletQuantV2Fp16SpvSize,
-+			&qv2_layout);
-+
-+		// block_packing_v2 layout (v7, 348 B): storage_buffer={0..5}, array_size[0..5]=1, push=48 B.
-+		uint32_t bp2_refl[87] = {};
-+		bp2_refl[0] = 0x00520047u;
-+		bp2_refl[1] = 0x00070041u;
-+		bp2_refl[5] = 0x3fu;
-+		bp2_refl[14] = 0x01010101u;
-+		bp2_refl[15] = 0x00000101u;
-+		bp2_refl[84] = 48u;
-+		ResourceLayout bp2_layout = {};
-+		bp2_layout.unserialize(reinterpret_cast<const uint8_t *>(bp2_refl), sizeof(bp2_refl));
-+		block_packing_v2_prog = device->request_program(
-+			LogQuantCompact1Shaders::kBlockPackingV2Spv,
-+			LogQuantCompact1Shaders::kBlockPackingV2SpvSize,
-+			&bp2_layout);
-+
-+		// analyze_rate_control_v2 layout (v7, 348 B): storage_buffer={0,1}, array_size[0..1]=1, push=44 B.
-+		uint32_t arc2_refl[87] = {};
-+		arc2_refl[0] = 0x00520047u;
-+		arc2_refl[1] = 0x00070041u;
-+		arc2_refl[5] = 0x3u;
-+		arc2_refl[14] = 0x00000101u;
-+		arc2_refl[84] = 44u;
-+		ResourceLayout arc2_layout = {};
-+		arc2_layout.unserialize(reinterpret_cast<const uint8_t *>(arc2_refl), sizeof(arc2_refl));
-+		analyze_rate_control_v2_prog = device->request_program(
-+			LogQuantCompact1Shaders::kAnalyzeRateControlV2Spv,
-+			LogQuantCompact1Shaders::kAnalyzeRateControlV2SpvSize,
-+			&arc2_layout);
-+	}
-+	return wavelet_quant_v2_prog && analyze_rate_control_v2_prog && block_packing_v2_prog;
-+}
- 
- float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
- {
-@@ -361,7 +449,7 @@
- 
- bool Encoder::Impl::block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
- {
--	cmd.set_program(shaders.block_packing);
-+	cmd.set_program(ensure_logquant_compact1_programs() ? block_packing_v2_prog : shaders.block_packing);
- 	cmd.set_storage_buffer(0, 0, *buffers.bitstream.buffer, buffers.bitstream.offset, buffers.bitstream.size);
- 	cmd.set_storage_buffer(0, 1, *buffers.meta.buffer, buffers.meta.offset, buffers.meta.size);
- 	cmd.set_storage_buffer(0, 2, *meta_buffer);
-@@ -516,7 +604,7 @@
- 
- bool Encoder::Impl::analyze_rdo_dispatch(CommandBuffer &cmd)
- {
--	cmd.set_program(shaders.analyze_rate_control);
-+	cmd.set_program(ensure_logquant_compact1_programs() ? analyze_rate_control_v2_prog : shaders.analyze_rate_control);
- 
- 	if (device->supports_subgroup_size_log2(true, 4, 6))
- 	{
-@@ -607,7 +695,10 @@
- 
- bool Encoder::Impl::quant_dispatch(CommandBuffer &cmd, float quant_scale)
- {
--	if (cr_ready && wavelet_quant_cr_prog)
-+	const bool use_b2 = ensure_logquant_compact1_programs();
-+	if (use_b2)
-+		cmd.set_program(wavelet_quant_v2_prog);
-+	else if (cr_ready && wavelet_quant_cr_prog)
- 		cmd.set_program(wavelet_quant_cr_prog);
- 	else
- 		cmd.set_program(shaders.wavelet_quant_fp16 ? shaders.wavelet_quant_fp16 : shaders.wavelet_quant);
-@@ -763,6 +854,8 @@
- 				cmd.set_storage_buffer(0, 3, *payload_data);
- 				if (cr_ready && cr_active_mask)
- 					cmd.set_storage_buffer(0, 4, *cr_active_mask);
-+				else if (use_b2)
-+					cmd.set_storage_buffer(0, 4, *meta_buffer);
- 
- 				cmd.dispatch(blocks_x, blocks_y, 1);
- 			}
-diff --git a/pyrowave_decoder.cpp b/pyrowave_decoder.cpp
---- a/pyrowave_decoder.cpp
-+++ b/pyrowave_decoder.cpp
-@@ -6,6 +6,12 @@
- #include "image.hpp"
- #include "math.hpp"
- #include "pyrowave_common.hpp"
-+#include "shaders/logquant_compact1/wavelet_dequant_v2_m0_spv.hpp"
-+#include "shaders/logquant_compact1/wavelet_dequant_v2_m1_spv.hpp"
-+#include "shaders/logquant_compact1/wavelet_dequant_v2_m2_spv.hpp"
-+#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m0_spv.hpp"
-+#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m1_spv.hpp"
-+#include "shaders/logquant_compact1/wavelet_dequant_packed_v2_m2_spv.hpp"
- #include <algorithm>
- #include <cmath>
- #include <cstdlib>
-@@ -160,6 +166,12 @@
- 	int select_dequant_payload_mode() const;
- 	void bind_dequant_payload(CommandBuffer &cmd, int storage_mode);
- 	void dequant_dispatch_level(CommandBuffer &cmd, DequantizerPushData &push, int storage_mode, int level);
-+	Program *wavelet_dequant_v2_prog[3] = {};
-+	Program *wavelet_dequant_packed_v2_prog[3] = {};
-+public: bool logquant_compact1_enabled = false; private:
-+	bool logquant_compact1_init_tried = false;
-+	bool is_logquant_compact1_enabled() const;
-+	Program *get_dequant_v2_program(int storage_mode, bool packed);
- 
- public:
- 	bool idwt_validate(const ViewBuffers &views) const
-@@ -544,11 +556,91 @@
- 	}
- }
- 
-+bool Decoder::Impl::is_logquant_compact1_enabled() const
-+{
-+	const char *v = getenv("PYROWAVE_LOGQUANT_COMPACT1");
-+	if (v && v[0] == '0') return false;
-+	if (v && v[0] == '1') return true;
-+	return logquant_compact1_enabled;
-+}
-+
-+void Decoder::set_logquant_compact1(bool enable)
-+{
-+	impl->logquant_compact1_enabled = enable;
-+}
-+
-+Program *Decoder::Impl::get_dequant_v2_program(int storage_mode, bool packed)
-+{
-+	if (!is_logquant_compact1_enabled() || storage_mode < 0 || storage_mode > 2)
-+		return nullptr;
-+	if (!logquant_compact1_init_tried)
-+	{
-+		logquant_compact1_init_tried = true;
-+		const uint32_t *unpacked_spv[3] = {
-+			LogQuantCompact1Shaders::kWaveletDequantV2M0Spv,
-+			LogQuantCompact1Shaders::kWaveletDequantV2M1Spv,
-+			LogQuantCompact1Shaders::kWaveletDequantV2M2Spv,
-+		};
-+		const size_t unpacked_sz[3] = {
-+			LogQuantCompact1Shaders::kWaveletDequantV2M0SpvSize,
-+			LogQuantCompact1Shaders::kWaveletDequantV2M1SpvSize,
-+			LogQuantCompact1Shaders::kWaveletDequantV2M2SpvSize,
-+		};
-+		const uint32_t *packed_spv[3] = {
-+			LogQuantCompact1Shaders::kWaveletDequantPackedV2M0Spv,
-+			LogQuantCompact1Shaders::kWaveletDequantPackedV2M1Spv,
-+			LogQuantCompact1Shaders::kWaveletDequantPackedV2M2Spv,
-+		};
-+		const size_t packed_sz[3] = {
-+			LogQuantCompact1Shaders::kWaveletDequantPackedV2M0SpvSize,
-+			LogQuantCompact1Shaders::kWaveletDequantPackedV2M1SpvSize,
-+			LogQuantCompact1Shaders::kWaveletDequantPackedV2M2SpvSize,
-+		};
-+		for (int sm = 0; sm < 3; sm++)
-+		{
-+			uint32_t refl[87] = {};
-+			refl[0] = 0x00520047u;
-+			refl[1] = 0x00070041u;
-+			refl[3] = 0x1u;
-+			refl[12] = 0x1u;
-+			refl[84] = 20u;
-+			if (sm == 0)
-+			{
-+				refl[5] = 0x6u;
-+				refl[14] = 0x00010101u;
-+			}
-+			else if (sm == 1)
-+			{
-+				refl[5] = 0x2u;
-+				refl[7] = 0x1cu;
-+				refl[14] = 0x01010101u;
-+				refl[15] = 0x1u;
-+			}
-+			else
-+			{
-+				refl[5] = 0x2u;
-+				refl[11] = 0x1cu;
-+				refl[14] = 0x01010101u;
-+				refl[15] = 0x1u;
-+			}
-+			ResourceLayout layout = {};
-+			layout.unserialize(reinterpret_cast<const uint8_t *>(refl), sizeof(refl));
-+			wavelet_dequant_v2_prog[sm] = device->request_program(unpacked_spv[sm], unpacked_sz[sm], &layout);
-+			wavelet_dequant_packed_v2_prog[sm] = device->request_program(packed_spv[sm], packed_sz[sm], &layout);
-+		}
-+	}
-+	return packed ? wavelet_dequant_packed_v2_prog[storage_mode] : wavelet_dequant_v2_prog[storage_mode];
-+}
-+
- void Decoder::Impl::dequant_dispatch_level(CommandBuffer &cmd, DequantizerPushData &push, int storage_mode, int level)
- {
--	cmd.set_program((band_packed && level < kPackedLevelCount)
--	                ? shaders.wavelet_dequant_packed[storage_mode]
--	                : shaders.wavelet_dequant[storage_mode]);
-+	const bool use_packed = (band_packed && level < kPackedLevelCount);
-+	Program *v2_prog = get_dequant_v2_program(storage_mode, use_packed);
-+	cmd.set_program(v2_prog
-+	                ? v2_prog
-+	                : (use_packed
-+	                   ? shaders.wavelet_dequant_packed[storage_mode]
-+	                   : shaders.wavelet_dequant[storage_mode]));
- 	push.resolution.x = wavelet_img_high_res->get_width(level);
- 	push.resolution.y = wavelet_img_high_res->get_height(level);
- 	const uint32_t wg_x = (push.resolution.x + 31) / 32;

@@ -167,6 +167,10 @@ internal static unsafe partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial void DecoderSetLogQuantCompact1(nint decoder, [MarshalAs(UnmanagedType.I1)] bool enable);
 
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_decoder_set_opaque_core_uv")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void DecoderSetOpaqueCoreUv(nint decoder, float minX, float minY, float maxX, float maxY);
+
     [UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)]
     internal delegate void MessageCallback(nint userdata, nint message);
 

@@ -339,7 +339,14 @@ public class FocusStabilizerTests
             true, 0.04, 0.0, 0.04, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default,
             dtSec: 0.030, saccadeSpeedNdcPerSec: 2.0, saccadeLeadSec: 0.015, gazeTimestampUs: 1_008_000);
         Assert.True(s.LastFrameSnapped);
+        Assert.True(s.IsInSaccadeFlight);
         Assert.True(s.LastLeadNdc > 0.05, $"expected saccade lead from true 8ms gazeDt, got {s.LastLeadNdc:F4}");
         Assert.True(layout.FocusLeft.CenterX > 0.09);
+
+        // On landing/fixation, IsInSaccadeFlight clears immediately so full Focus quality restores.
+        s.UpdateLayoutAdaptive(
+            true, 0.041, 0.0, 0.041, 0.0, 0, 0, 0, 0, ViewSplitSettings.Default,
+            dtSec: 0.0125, saccadeSpeedNdcPerSec: 2.0, saccadeLeadSec: 0.015, gazeTimestampUs: 1_020_500);
+        Assert.False(s.IsInSaccadeFlight);
     }
 }

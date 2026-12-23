@@ -62,6 +62,11 @@ struct LighthouseHandSlot {
 bool IsExternalControllerIdentity(const char* tracking_system, const char* serial_number);
 
 // Pure helper (unit-tested in native_tests.cpp):
+// Scales a SteamVR haptic pulse amplitude by strength_percent (0..200, 100 = default).
+// Returns false when the pulse should be suppressed (0% or non-positive/non-finite input).
+bool ScaleExternalHapticAmplitude(float raw_amplitude, int strength_percent, float& out_amplitude);
+
+// Pure helper (unit-tested in native_tests.cpp):
 // Builds a controller-aligned neutral skeleton (bones[1] oriented forward along -Z in /pose/raw
 // space with 180 deg Y rotation, matching controller_device.h, plus FK-populated aux tips).
 void BuildNeutralControllerSkeleton(bool is_right, vr::VRBoneTransform_t out_bones[31]);
@@ -112,14 +117,20 @@ public:
     bool InstallHook(vr::IVRDriverInput* driver_input, vr::IVRDriverContext* driver_ctx = nullptr);
     void UninstallHook();
 
-    // Installs the IVRServerDriverHost::TrackedDeviceAdded hook so synthetic skeletons
-    // are created synchronously during external controller activation (idempotent).
-    bool InstallHostHook(vr::IVRServerDriverHost* driver_host);
+    // Installs the IVRServerDriverHost hook (TrackedDeviceAdded + PollNextEvent across
+    // IVRServerDriverHost_006..004) so synthetic skeletons attach synchronously during
+    // activation and external Lighthouse controller haptics obey Haptics Strength (idempotent).
+    bool InstallHostHook(vr::IVRServerDriverHost* driver_host, vr::IVRDriverContext* driver_ctx = nullptr);
     void UninstallHostHook();
     void ResetSlots();
 
     void SetEnabled(bool enabled);
     bool IsEnabled() const;
+
+    // Sets the live haptics strength percent (0..200, 100 = default pass-through) applied to
+    // external Lighthouse controller haptic pulses polled inside vrserver.exe.
+    void SetExternalHapticsStrengthPercent(int strength_percent);
+    int ExternalHapticsStrengthPercent() const;
 
     // Returns true once an external Lighthouse controller has been discovered for
     // side (0 = left, 1 = right), or for either side.
@@ -133,8 +144,10 @@ public:
     // Lighthouse controllers that never created their own (e.g., Shiftall GripVR).
     void PushSyntheticSkeletonsIfNeeded();
 
-    // Register PyrolinkVR's own PropertyContainerHandles so we NEVER intercept our own devices.
+    // Register PyrolinkVR's own PropertyContainerHandles and haptic component handles
+    // so we NEVER intercept or double-scale our own devices.
     void RegisterOwnContainer(vr::PropertyContainerHandle_t container);
+    void RegisterOwnHapticHandle(vr::VRInputComponentHandle_t handle);
 
 private:
     LighthouseFingerOverlay() = default;

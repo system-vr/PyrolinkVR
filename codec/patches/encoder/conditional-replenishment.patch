@@ -3,7 +3,7 @@
 # with explicit Granite ResourceLayout structs (no spirv-cross required).
 # 100% intra-frame wire compatible (no decoder changes, zero black blocks).
 # Runs on peripheral views (spatial_roi.mode == 2) in both single-view encode() and foveated encode_batch().
-# Tuned static peripheral RDO attenuation: 0.18x (off by default to preserve stationary peripheral sharpness); opt-in via PYROWAVE_CONDITIONAL_REPLENISHMENT=1 (defaults: PYROWAVE_CR_ALL_VIEWS=0, PYROWAVE_CR_SAD_THRESHOLD=0.008, PYROWAVE_CR_REFRESH_MODULUS=24).
+# Outer-periphery soft CR (on by default for peripheral donut views, opt-out via PYROWAVE_CONDITIONAL_REPLENISHMENT=0; 0.45x beyond sd=0.22, modulus=12).
 diff --git a/shaders/block_sad_mask.comp b/shaders/block_sad_mask.comp
 new file mode 100644
 --- /dev/null
@@ -80,7 +80,7 @@ diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
  
  #include "dwt_swizzle.h"
  
-@@ -418,6 +423,21 @@
+@@ -418,6 +423,34 @@
          vec2 block_center_uv = (vec2(ivec2(gl_WorkGroupID.xy) * 32 + 8 * ivec2(block_x, block_y)) + vec2(4.0)) * registers.inv_resolution;
          bool zero_core = false;
          float roi_scale = compute_roi_scale(block_center_uv, zero_core);
@@ -96,7 +96,20 @@ diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
 +                uint cr_idx = cr_blk.y * cr_blocks.x + cr_blk.x;
 +                bool cr_active = (active_mask.words[cr_idx >> 5u] & (1u << (cr_idx & 31u))) != 0u;
 +                if (!cr_active)
-+                    roi_scale = max(roi_scale * 0.18, 0.01);
++                {
++                    float cr_atten = 0.45;
++                    if (registers.roi_mode == 2)
++                    {
++                        // Gate CR strictly to outer periphery (sd > 0.10) so the focus tile and
++                        // its sharp border ring stay 100% untouched during stationary viewing.
++                        vec2 cr_center = 0.5 * (registers.roi_rect.xy + registers.roi_rect.zw);
++                        vec2 cr_half = 0.5 * (registers.roi_rect.zw - registers.roi_rect.xy);
++                        vec2 cr_q = abs(block_center_uv - cr_center) - cr_half;
++                        float cr_sd = length(max(cr_q, vec2(0.0))) + min(max(cr_q.x, cr_q.y), 0.0);
++                        cr_atten = mix(1.0, 0.45, smoothstep(0.10, 0.22, cr_sd));
++                    }
++                    roi_scale = max(roi_scale * cr_atten, 0.01);
++                }
 +            }
 +        }
          mat2x4 block_texels = zero_core ? mat2x4(0.0) : mat2x4(scaled_texels0, scaled_texels1);
@@ -214,7 +227,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  
  				cmd.dispatch(blocks_x, blocks_y, 1);
  			}
-@@ -1461,9 +1494,201 @@
+@@ -1461,9 +1494,203 @@
  	return encode_quant_and_coding(cmd, buffers, quant_scale);
  }
  
@@ -222,7 +235,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +{
 +	static const bool cr_env_enabled = [] {
 +		const char *v = getenv("PYROWAVE_CONDITIONAL_REPLENISHMENT");
-+		return v && v[0] == '1';
++		return !(v && v[0] == '0');
 +	}();
 +	static const float cr_sad_threshold = [] {
 +		const char *v = getenv("PYROWAVE_CR_SAD_THRESHOLD");
@@ -243,7 +256,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +			if (parsed >= 0 && parsed <= 256)
 +				return uint32_t(parsed);
 +		}
-+		return uint32_t(24);
++		return uint32_t(12);
 +	}();
 +
 +	static const bool cr_all_views = [] {
@@ -257,6 +270,8 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +
 +	const ImageView &curr_y_view = *views.planes[0];
 +	const Image &curr_y_img = curr_y_view.get_image();
++	if ((curr_y_img.get_create_info().usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0)
++		return;
 +	const uint32_t w = curr_y_img.get_width();
 +	const uint32_t h = curr_y_img.get_height();
 +	if (w < 64 || h < 64)
@@ -416,7 +431,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  
  	cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
  	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-@@ -1547,6 +1772,9 @@
+@@ -1547,6 +1774,9 @@
  
  	auto *device = encoders[0]->impl->device;
  

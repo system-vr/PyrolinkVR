@@ -484,12 +484,12 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK(IsAssemblerSlotExpired(100.0, 126.0, 8.33));
 
     // 5. Dynamic target lead & post-wake grace scale across low/high jitter, buffered depth, and tight/loose runtimes.
-    CHECK(ComputeTargetLeadMs(12.5, 0.9, 0.3) < 2.7);
-    CHECK_NEAR(ComputeTargetLeadMs(12.5, 0.9, 1.5), 3.95, 1e-6);
-    CHECK(ComputeTargetLeadMs(12.5, 0.9, 1.5) <= 12.5 * 0.46 + 1e-6);
+    CHECK(ComputeTargetLeadMs(12.5, 0.9, 0.3) < 2.2);
+    CHECK_NEAR(ComputeTargetLeadMs(12.5, 0.9, 1.5), 3.22, 1e-6);
+    CHECK(ComputeTargetLeadMs(12.5, 0.9, 1.5) <= 12.5 * 0.36 + 1e-6);
     const double buffered_lead = ComputeTargetLeadMs(12.5, 0.9, 2.0, /*extra_buffer_frames=*/1, false);
     CHECK(buffered_lead >= 1.5 && buffered_lead <= 3.0);
-    CHECK(buffered_lead < ComputeTargetLeadMs(12.5, 0.9, 2.0, /*extra_buffer_frames=*/0, false) - 1.0);
+    CHECK(buffered_lead < ComputeTargetLeadMs(12.5, 0.9, 2.0, /*extra_buffer_frames=*/0, false) - 0.5);
     const double recovering_lead = ComputeTargetLeadMs(12.5, 0.9, 2.0, /*extra_buffer_frames=*/1, true);
     CHECK(recovering_lead > buffered_lead && recovering_lead <= 12.5 * 0.34);
     const double burst_buffered_lead = ComputeTargetLeadMs(
@@ -497,11 +497,11 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK(burst_buffered_lead > buffered_lead + 1.0 && burst_buffered_lead <= 12.5 * 0.40 + 1e-6);
     CHECK(ComputeTargetLeadMs(8.33, 0.8, 1.2, 1, false, 1.5) <= 8.33 * 0.40 + 1e-6);
     CHECK(ComputeTargetLeadMs(8.33, 0.8, 1.2, 1, false) <= 8.33 * 0.24 + 1e-6); // Scales cleanly at 120 Hz
-    // R1: Low-Lat (buf=0) keeps clean links <= 0.46 * period, relaxes up to 0.65 * period during RF bursts.
+    // R1: Low-Lat (buf=0) keeps clean links <= 0.36 * period, relaxes up to 0.56 * period during RF bursts.
     const double clean_ll = ComputeTargetLeadMs(12.5, 3.0, 2.0, 0, false, 0.0);
     const double burst_ll = ComputeTargetLeadMs(12.5, 3.0, 2.0, 0, false, 3.5);
-    CHECK(clean_ll <= 12.5 * 0.46 + 1e-6);
-    CHECK(burst_ll > clean_ll + 1.5 && burst_ll <= 12.5 * 0.65 + 1e-6);
+    CHECK(clean_ll <= 12.5 * 0.36 + 1e-6);
+    CHECK(burst_ll > clean_ll + 1.5 && burst_ll <= 12.5 * 0.56 + 1e-6);
     double loose_spare = 0.0;
     double loose_spare_raw = 0.0;
     const double loose_grace = ComputePostWakeGraceMs(12.5, 20.7, 6.3, true, &loose_spare, &loose_spare_raw);
@@ -583,6 +583,25 @@ void test_circular_phase_and_slack_unwrap() {
     CHECK(smooth_probe.target_extra_depth == 0);
     CHECK(smooth_probe.ConsumeJustDisabled());
     CHECK(smooth_probe.last_release_was_probe);
+
+    //    (a4) Smooth mode must not false-latch buf=1 on harmless post-wake grace catches
+    //         (lead in (-0.15*period, 0) on a clean gap-free 90 Hz link), while genuinely
+    //         deep negative lead (< -0.15*period) or negative lead + RF gap still latches.
+    AdaptiveJitterController q3_smooth;
+    const double kPeriod90Ms = 1000.0 / 90.0;
+    for (int i = 0; i < 40; ++i) {
+        q3_smooth.OnNewFrame(0.8, kPeriod90Ms, -0.8);
+        CHECK(q3_smooth.target_extra_depth == 0);
+    }
+    for (int i = 0; i < 4; ++i) {
+        q3_smooth.OnNewFrame(0.8, kPeriod90Ms, -2.2);
+    }
+    CHECK(q3_smooth.target_extra_depth == 1);
+    AdaptiveJitterController q3_gap_tight;
+    for (int i = 0; i < 4; ++i) {
+        q3_gap_tight.OnNewFrame(5.5, kPeriod90Ms, -0.5);
+    }
+    CHECK(q3_gap_tight.target_extra_depth == 1);
 
     //    (b) Ultra-Low Latency mode (smooth_mode=false) ignores benign packet gaps and grace_wait
     //        catches, steps 0->1 only on sustained repeat bursts (>= 4), and releases after ~12 s
@@ -755,12 +774,12 @@ void test_repeat_cause_b3_and_buffered_grace() {
     CHECK(ClassifyRepeatCause(false, false, 15.0, 8.333, 1) == RepeatCause::Pc);
     CHECK(ClassifyRepeatCause(false, false, 10.0, 8.333, 0) == RepeatCause::Link);
 
-    // #1 (B3): 0.25 * period cushion lifts Low-Lat target lead above the clean 0.46 * period ceiling.
+    // #1 (B3): 0.25 * period cushion lifts Low-Lat target lead above the clean 0.36 * period ceiling.
     const double clean_lead = ComputeTargetLeadMs(12.5, 3.0, 1.5, /*extra_buf=*/0, false, 0.0);
     const double b3_lead = ComputeTargetLeadMs(12.5, 3.0, 1.5, /*extra_buf=*/0, false, 12.5 * 0.25);
-    CHECK(clean_lead <= 12.5 * 0.46 + 1e-6);
+    CHECK(clean_lead <= 12.5 * 0.36 + 1e-6);
     CHECK(b3_lead > clean_lead + 1.5);
-    CHECK(b3_lead <= 12.5 * 0.65 + 1e-6);
+    CHECK(b3_lead <= 12.5 * 0.56 + 1e-6);
     g_passed++;
 }
 
@@ -1714,6 +1733,32 @@ void test_lighthouse_optical_splay_damping_and_curl_gain() {
     // Y splay must be significantly dampened while +Z flexion curl is boosted.
     CHECK(std::fabs(bones[7].orientation.y) < orig_y * 0.5f);
     CHECK(bones[7].orientation.z > orig_z);
+
+    // Regression: wrist-parented bones[2] (finger_thumb_0) carries a large hand-asymmetric
+    // basis rotation (+140.7 deg Z on Left vs -37.2 deg Z on Right) and MUST remain untouched
+    // on both hands while distal thumb joints (3..4) receive symmetric mild flexion gain.
+    vr::VRBoneTransform_t left_bones[31]{};
+    vr::VRBoneTransform_t right_bones[31]{};
+    BuildNeutralControllerSkeleton(false, left_bones);
+    BuildNeutralControllerSkeleton(true, right_bones);
+    const vr::HmdQuaternionf_t orig_thumb0_l = left_bones[2].orientation;
+    const vr::HmdQuaternionf_t orig_thumb0_r = right_bones[2].orientation;
+    RefineOpticalFingerPose(left_bones);
+    RefineOpticalFingerPose(right_bones);
+    CHECK_NEAR(left_bones[2].orientation.w, orig_thumb0_l.w, 1e-6f);
+    CHECK_NEAR(left_bones[2].orientation.x, orig_thumb0_l.x, 1e-6f);
+    CHECK_NEAR(left_bones[2].orientation.y, orig_thumb0_l.y, 1e-6f);
+    CHECK_NEAR(left_bones[2].orientation.z, orig_thumb0_l.z, 1e-6f);
+    CHECK_NEAR(right_bones[2].orientation.w, orig_thumb0_r.w, 1e-6f);
+    CHECK_NEAR(right_bones[2].orientation.x, orig_thumb0_r.x, 1e-6f);
+    CHECK_NEAR(right_bones[2].orientation.y, orig_thumb0_r.y, 1e-6f);
+    CHECK_NEAR(right_bones[2].orientation.z, orig_thumb0_r.z, 1e-6f);
+    // Distal thumb joints (3..4) share identical near-identity rest frames and must refine identically.
+    for (int b = 3; b <= 4; ++b) {
+        CHECK_NEAR(left_bones[b].orientation.w, right_bones[b].orientation.w, 1e-5f);
+        CHECK_NEAR(left_bones[b].orientation.z, right_bones[b].orientation.z, 1e-5f);
+        CHECK(left_bones[b].orientation.z > kValveHandRestLeft[b].orientation.z);
+    }
     ++g_passed;
 }
 
@@ -1792,6 +1837,107 @@ void test_lighthouse_reset_slots_clears_stale_handles() {
     CHECK(!overlay.HasDiscoveredExternalController(2));
     // Calling ResetSlots() multiple times must be idempotent and safe when no hooks are installed.
     overlay.ResetSlots();
+    ++g_passed;
+}
+
+void test_lighthouse_external_haptics_scaling() {
+    // 1. Pure scaling helper checks (attenuation, boost clamp, 0% suppression, invalid inputs).
+    float amp = -1.0f;
+    CHECK(!ScaleExternalHapticAmplitude(0.8f, 0, amp) && amp == 0.0f);
+    CHECK(!ScaleExternalHapticAmplitude(0.0f, 100, amp) && amp == 0.0f);
+    CHECK(!ScaleExternalHapticAmplitude(-0.2f, 100, amp) && amp == 0.0f);
+    CHECK(ScaleExternalHapticAmplitude(0.8f, 50, amp) && std::fabs(amp - 0.4f) < 1e-5f);
+    CHECK(ScaleExternalHapticAmplitude(0.4f, 200, amp) && std::fabs(amp - 0.8f) < 1e-5f);
+    CHECK(ScaleExternalHapticAmplitude(0.8f, 200, amp) && std::fabs(amp - 1.0f) < 1e-5f);
+    CHECK(ScaleExternalHapticAmplitude(0.8f, 500, amp) && std::fabs(amp - 1.0f) < 1e-5f);
+
+    // 2. End-to-end IVRServerDriverHost::PollNextEvent vtable hook test.
+    struct MockDriverHost final : public vr::IVRServerDriverHost {
+        std::vector<vr::VREvent_t> queue;
+        size_t head = 0;
+        bool TrackedDeviceAdded(const char*, vr::ETrackedDeviceClass, vr::ITrackedDeviceServerDriver*) override { return true; }
+        void TrackedDevicePoseUpdated(uint32_t, const vr::DriverPose_t&, uint32_t) override {}
+        void VsyncEvent(double) override {}
+        void VendorSpecificEvent(uint32_t, vr::EVREventType, const vr::VREvent_Data_t&, double) override {}
+        bool IsExiting() override { return false; }
+        bool PollNextEvent(vr::VREvent_t* ev, uint32_t cb) override {
+            if (head >= queue.size() || ev == nullptr || cb < sizeof(vr::VREvent_t)) return false;
+            *ev = queue[head++];
+            return true;
+        }
+        void GetRawTrackedDevicePoses(float, vr::TrackedDevicePose_t*, uint32_t) override {}
+        void RequestRestart(const char*, const char*, const char*, const char*) override {}
+        uint32_t GetFrameTimings(vr::Compositor_FrameTiming*, uint32_t) override { return 0; }
+        void SetDisplayEyeToHead(uint32_t, const vr::HmdMatrix34_t&, const vr::HmdMatrix34_t&) override {}
+        void SetDisplayProjectionRaw(uint32_t, const vr::HmdRect2_t&, const vr::HmdRect2_t&) override {}
+        void SetRecommendedRenderTargetSize(uint32_t, uint32_t, uint32_t) override {}
+    };
+
+    auto make_haptic = [](uint64_t container, uint64_t comp, float a) {
+        vr::VREvent_t e{};
+        e.eventType = vr::VREvent_Input_HapticVibration;
+        vr::VREvent_HapticVibration_t hv{};
+        hv.containerHandle = container;
+        hv.componentHandle = comp;
+        hv.fDurationSeconds = 0.05f;
+        hv.fFrequency = 160.0f;
+        hv.fAmplitude = a;
+        std::memcpy(&e.data.hapticVibration, &hv, sizeof(hv));
+        return e;
+    };
+    auto read_haptic_amp = [](const vr::VREvent_t& e) {
+        vr::VREvent_HapticVibration_t hv{};
+        std::memcpy(&hv, &e.data.hapticVibration, sizeof(hv));
+        return hv.fAmplitude;
+    };
+
+    MockDriverHost host;
+    auto& overlay = LighthouseFingerOverlay::Instance();
+    overlay.ResetSlots();
+    CHECK(overlay.InstallHostHook(&host));
+    overlay.RegisterOwnContainer(1001ULL);
+    overlay.RegisterOwnHapticHandle(2001ULL);
+
+    // 50% strength: external GripVR haptic scaled 0.8 -> 0.4; PyrolinkVR own haptic untouched at 0.8.
+    overlay.SetExternalHapticsStrengthPercent(50);
+    CHECK(overlay.ExternalHapticsStrengthPercent() == 50);
+    host.queue = {
+        make_haptic(9001ULL, 9901ULL, 0.8f),
+        make_haptic(1001ULL, 2001ULL, 0.8f),
+    };
+    vr::IVRServerDriverHost* host_iface = &host;
+    vr::VREvent_t out{};
+    CHECK(host_iface->PollNextEvent(&out, sizeof(out)));
+    CHECK(out.eventType == vr::VREvent_Input_HapticVibration);
+    CHECK(std::fabs(read_haptic_amp(out) - 0.4f) < 1e-5f);
+    CHECK(host_iface->PollNextEvent(&out, sizeof(out)));
+    CHECK(std::fabs(read_haptic_amp(out) - 0.8f) < 1e-5f);
+    CHECK(!host_iface->PollNextEvent(&out, sizeof(out)));
+
+    // 0% strength: external haptic suppressed, subsequent non-haptic event still delivered.
+    overlay.SetExternalHapticsStrengthPercent(0);
+    vr::VREvent_t non_haptic{};
+    non_haptic.eventType = vr::VREvent_ButtonPress;
+    host.head = 0;
+    host.queue = {
+        make_haptic(9001ULL, 9901ULL, 0.9f),
+        non_haptic,
+    };
+    CHECK(host_iface->PollNextEvent(&out, sizeof(out)));
+    CHECK(out.eventType == vr::VREvent_ButtonPress);
+    CHECK(!host_iface->PollNextEvent(&out, sizeof(out)));
+
+    // 200% strength: external haptic boosted & clamped to 1.0.
+    overlay.SetExternalHapticsStrengthPercent(200);
+    host.head = 0;
+    host.queue = { make_haptic(9001ULL, 9901ULL, 0.35f), make_haptic(9001ULL, 9901ULL, 0.80f) };
+    CHECK(host_iface->PollNextEvent(&out, sizeof(out)));
+    CHECK(std::fabs(read_haptic_amp(out) - 0.70f) < 1e-5f);
+    CHECK(host_iface->PollNextEvent(&out, sizeof(out)));
+    CHECK(std::fabs(read_haptic_amp(out) - 1.00f) < 1e-5f);
+
+    overlay.UninstallHostHook();
+    CHECK(overlay.ExternalHapticsStrengthPercent() == 100);
     ++g_passed;
 }
 
@@ -1915,6 +2061,7 @@ int main() {
     test_lighthouse_optical_splay_damping_and_curl_gain();
     test_lighthouse_capacitive_priority_and_optical_fallback();
     test_lighthouse_reset_slots_clears_stale_handles();
+    test_lighthouse_external_haptics_scaling();
     test_compute_safe_eye_target_wide_fov_and_standard();
     test_split_decode_timing_union_and_critical_path();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";

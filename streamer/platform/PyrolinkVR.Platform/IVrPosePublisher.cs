@@ -81,6 +81,13 @@ public interface IVrPosePublisher : IDisposable
     /// <see cref="Publish"/> seqlock section (pose channel v8+).
     /// </summary>
     void SetBattery(in VrBatterySnapshot battery) { }
+
+    /// <summary>
+    /// Stages controller haptics strength percent (0..200, 100 = default) for external
+    /// Lighthouse controllers, written atomically inside the next <see cref="Publish"/>
+    /// seqlock section (pose channel v8+).
+    /// </summary>
+    void SetHapticsStrength(int strengthPercent) { }
 }
 
 /// <summary>

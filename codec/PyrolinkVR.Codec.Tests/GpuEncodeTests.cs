@@ -1065,6 +1065,59 @@ public class GpuEncodeTests
 
         _output.WriteLine($"Fast 128-way LogQuant + Compact1 GPU round-trip: high={frame.Bytes.Length} B (v1={frameV1.Bytes.Length} B, PSNR={psnr:F2} dB), tight={frameTight.Bytes.Length} B (compact1={acctTight.Compact1Blocks}, raw={acctTight.RawMultiBlocks})");
     }
+
+    [Fact]
+    public void LogQuantCompact1_PeripheralDonutAndMixedHeaderAlignments_RoundTripCleanly()
+    {
+        using var device = CreateGpuDeviceOrLog();
+        if (device is null) return;
+
+        var luma = BuildLuma();
+        var cbcr = BuildInterleavedCbCr();
+
+        using var enc = CodecEncoder.Create(device, Width, Height, PyrowaveChromaSubsampling.Chroma420, PyrowaveWavelet.Cdf53);
+        using var dec = CodecDecoder.Create(device, Width, Height, PyrowaveChromaSubsampling.Chroma420, wavelet: PyrowaveWavelet.Cdf53);
+        dec.SetWaveletProfile(3);
+        enc.SetLogQuantCompact1(true);
+        dec.SetLogQuantCompact1(true);
+        enc.SetPeripheralDonutRoi(0.35f, 0.35f, 0.65f, 0.65f, coreWeight: 0.25f, borderWeight: 1.0f, outerWeight: 0.65f, outerSpan: 0.15f);
+        enc.SetEfficiencyTuning(minRdoBucket: 28, level0HfDeadzone: 0.28f, periphHfOuterScale: 0.75f, periphChromaOuterScale: 0.45f);
+        dec.SetOpaqueCoreUv(0.40f, 0.40f, 0.60f, 0.60f);
+
+        // Encode two consecutive frames to exercise CR active mask + mixed Compact1/Multi header alignments + HAM iDWT early-out.
+        for (var f = 0; f < 2; f++)
+        {
+            var frame = enc.Encode(luma, cbcr, maximumBitstreamBytes: 6_400, packetBoundary: 1400);
+            PushAll(dec, frame);
+            Assert.True(dec.IsFrameReady());
+            var (decLuma, _, _) = Decode(dec);
+            var acct = new BitstreamAccount();
+            acct.Add(frame.Bytes, logQuantCompact1: true);
+            Assert.Equal(0, acct.ParseErrors);
+            Assert.True(acct.Compact1Blocks > 0 && acct.RawMultiBlocks > 0,
+                $"Expected mixed Compact1 ({acct.Compact1Blocks}) + Multi ({acct.RawMultiBlocks}) blocks");
+
+            // Verify visible peripheral ring (outside opaque core and inside HAM aperture r < 0.85) decoded cleanly.
+            double ringAbsErr = 0.0;
+            int ringCount = 0;
+            for (var y = 0; y < Height; y++)
+            {
+                double ny = (y + 0.5) / Height * 2.0 - 1.0;
+                for (var x = 0; x < Width; x++)
+                {
+                    double nx = (x + 0.5) / Width * 2.0 - 1.0;
+                    double r = Math.Sqrt(nx * nx + ny * ny);
+                    if (r >= 0.45 && r <= 0.85)
+                    {
+                        ringAbsErr += Math.Abs(luma[y * Width + x] - decLuma[y * Width + x]);
+                        ringCount++;
+                    }
+                }
+            }
+            var ringMae = ringAbsErr / Math.Max(1, ringCount);
+            Assert.True(ringMae < 8.0, $"Frame {f}: peripheral ring MAE too high ({ringMae:F2})");
+        }
+    }
     private static void PushAll(CodecDecoder decoder, EncodedFrame frame)
     {
         foreach (var packet in frame.Packets)

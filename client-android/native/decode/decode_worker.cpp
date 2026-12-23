@@ -303,6 +303,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
     uint32_t pre_focus_frame = UINT32_MAX;
     uint32_t pre_periph0_frame = UINT32_MAX;
     int pre_focus_slot = -1;
+    uint64_t pre_focus_wait_draw_seq = 0;
     bool pre_focus_has_rects = false;
     float pre_focus_rects[2][4]{};
     double pre_focus_push_ms = 0.0;
@@ -337,6 +338,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             pre_focus_frame = UINT32_MAX;
             pre_periph0_frame = UINT32_MAX;
             pre_focus_slot = -1;
+            pre_focus_wait_draw_seq = 0;
             uint32_t drop_frame = UINT32_MAX;
             ReadyMeta drop_meta{};
             bool drop_skipped = false;
@@ -424,11 +426,13 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
                 pre_focus_frame = UINT32_MAX;
                 pre_periph0_frame = UINT32_MAX;
                 pre_focus_slot = -1;
+                pre_focus_wait_draw_seq = 0;
                 continue;
             }
             pre_focus_frame = frame_index;
             pre_periph0_frame = UINT32_MAX;
             pre_focus_slot = target_slot;
+            pre_focus_wait_draw_seq = wait_draw_seq;
             pre_focus_has_rects = f_has_rects;
             if (f_has_rects) {
                 for (int e = 0; e < 2; ++e)
@@ -445,7 +449,8 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             if (pre_focus_slot < 0) continue;
             const double p0_prep_start = SteadyNowMs();
             VkCommandBuffer cmd = VK_NULL_HANDLE;
-            if (!presenter_->BeginDecodeRecording(pre_focus_slot, cmd, /*wait_draw_seq=*/0, /*timed=*/true, frame_index, /*is_final_submit=*/false)) {
+            // Carry Stage 1's GPU timeline wait into Stage 1b so Periph L writes cannot race a prior draw of this slot.
+            if (!presenter_->BeginDecodeRecording(pre_focus_slot, cmd, pre_focus_wait_draw_seq, /*timed=*/true, frame_index, /*is_final_submit=*/false)) {
                 continue;
             }
             const double p0_prep_ms = SteadyNowMs() - p0_prep_start;
@@ -519,7 +524,8 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             decode_in_flight_ = true;
             if (use_pre_focus && pre_focus_slot != active_slot_ && !IsSlotQueuedLocked(pre_focus_slot)) {
                 target_slot = pre_focus_slot;
-                wait_draw_seq = 0; // Stage 1 already synchronized against active draw seq for this slot.
+                // Preserve GPU timeline wait for Periph plane writes in Stage 2 (zero-cost if prior draw already signaled).
+                wait_draw_seq = pre_focus_wait_draw_seq;
             } else {
                 // Re-evaluate slot after pick_ready_frame wait in case TryConsume ran concurrently.
                 target_slot = PickFreeSlotLocked();
@@ -582,6 +588,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             pre_focus_frame = UINT32_MAX;
             pre_periph0_frame = UINT32_MAX;
             pre_focus_slot = -1;
+            pre_focus_wait_draw_seq = 0;
             overlapped_periph_only = false;
             if (!ok) {
                 resize_guard.Release();
@@ -629,6 +636,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
                 clear_in_flight();
                 pre_focus_frame = UINT32_MAX;
                 pre_focus_slot = -1;
+                pre_focus_wait_draw_seq = 0;
                 failed_count_.fetch_add(1, std::memory_order_relaxed);
                 if (ops_.on_decode_failed) ops_.on_decode_failed(frame_index);
                 continue;
@@ -645,6 +653,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
         }
         pre_focus_frame = UINT32_MAX;
         pre_focus_slot = -1;
+        pre_focus_wait_draw_seq = 0;
         last_decoded_frame_ = frame_index;
         last_decoded_slot_ = target_slot;
 

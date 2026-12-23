@@ -98,7 +98,7 @@ inline double UnwrapFrameLeadMs(double raw_lead_ms, double period_ms,
 // lead stays tight on clean links and only expands temporarily during sub-period RF retry bursts.
 inline double ComputeTargetLeadMs(double period_ms, double smoothed_decode_ms, double roll_std_ms,
                                   int extra_buffer_frames = 0, bool recovering_single_queue = false,
-                                  double rf_burst_cushion_ms = 0.0) {
+                                  double rf_burst_cushion_ms = 0.0, bool wired_lossless = false) {
     const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
     if (extra_buffer_frames > 0) {
         const double burst_bump = std::clamp(rf_burst_cushion_ms, 0.0, safe_period * 0.16);
@@ -114,14 +114,24 @@ inline double ComputeTargetLeadMs(double period_ms, double smoothed_decode_ms, d
             min_lead,
             std::max(min_lead, max_lead));
     }
-    // In Ultra-Low Latency (buf=0), keep clean links tightly clamped at 0.46 * period, but allow
-    // measured RF-burst cushion (up to 0.30 * period) to relax the ceiling up to 0.65 * period
-    // so Wi-Fi stall tails are absorbed at ~+2-3 ms instead of jumping to buf=1 (+12.5 ms).
+    if (wired_lossless) {
+        // Deterministic USB 3 / Ethernet link with overlapped Stage 1 focus pre-decode:
+        // tighten pre-wakeup arrival lead directly into lower glass-to-glass latency.
+        const double base_cushion = std::clamp(safe_period * 0.08, 0.7, 1.1) +
+                                    std::clamp(smoothed_decode_ms * 0.45, 0.0, safe_period * 0.15);
+        const double jitter_term = std::min(1.2, 1.1 * std::max(0.0, roll_std_ms));
+        const double min_lead = std::clamp(safe_period * 0.14, 1.5, 1.8);
+        return std::clamp(base_cushion + jitter_term, min_lead, safe_period * 0.35);
+    }
+    // In Ultra-Low Latency (buf=0), overlapped Stage 1 (Focus) + Stage 1b (Periph L) pre-decode
+    // hides ~45% of GPU decode behind Wi-Fi arrival, so keep clean Wi-Fi links tightly clamped
+    // at 0.36 * period (~4.5 ms @ 80 Hz) while allowing measured RF-burst cushion (up to 0.30 *
+    // period) to relax the ceiling up to 0.56 * period without jumping to buf=1 (+12.5 ms).
     const double burst_bump = std::clamp(rf_burst_cushion_ms, 0.0, safe_period * 0.30);
-    const double base_cushion = std::clamp(safe_period * 0.10, 0.8, 1.4) +
-                                std::clamp(smoothed_decode_ms, 0.0, safe_period * 0.25);
-    const double jitter_term = std::min(1.8, 1.45 * std::max(0.0, roll_std_ms));
-    const double max_lead = (burst_bump > 0.0) ? (safe_period * 0.65) : (safe_period * 0.46);
+    const double base_cushion = std::clamp(safe_period * 0.09, 0.7, 1.2) +
+                                std::clamp(smoothed_decode_ms * 0.55, 0.0, safe_period * 0.18);
+    const double jitter_term = std::min(1.6, 1.25 * std::max(0.0, roll_std_ms));
+    const double max_lead = (burst_bump > 0.0) ? (safe_period * 0.56) : (safe_period * 0.36);
     return std::clamp(
         base_cushion + jitter_term + burst_bump,
         std::max(1.2, safe_period * 0.11),
@@ -363,7 +373,11 @@ struct AdaptiveJitterController {
             const bool wide_gap = pkt_gap_max_ms >= safe_period * 0.58;
             const bool severe_gap = pkt_gap_max_ms >= safe_period * 0.72;
             const bool mild_gap = pkt_gap_max_ms >= safe_period * 0.45;
-            const bool tight_lead = decode_lead_ms < 0.0;
+            // Treat harmless post-wake grace catches (0..-0.15 * period, ~0..-1.7 ms at 90 Hz)
+            // on a gap-free link as normal overlapped-decode headroom; only penalize tight lead
+            // when it approaches grace exhaustion (< -0.15 * period) or coincides with an RF gap.
+            const bool tight_lead = (decode_lead_ms < -safe_period * 0.15) ||
+                                    (decode_lead_ms < 0.0 && mild_gap);
             if (severe_gap) {
                 jitter_score = std::min(4.0, jitter_score + 1.5);
                 clean_frames = 0;

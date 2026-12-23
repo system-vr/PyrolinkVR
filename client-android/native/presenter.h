@@ -457,6 +457,7 @@ private:
     int active_periph_slot_ = 0;
     int recording_periph_slot_ = 0;
     bool decode_recording_timed_ = true;
+    uint64_t decode_recording_wait_seq_ = 0;
     VkQueryPool decode_query_pool_ = VK_NULL_HANDLE;
     bool decode_slot_timed_[kDecodeSlots] = {};
     uint32_t decode_slot_frame_[kDecodeSlots] = {};

@@ -237,7 +237,9 @@ void Presenter::WriteDecodeStart(VkCommandBuffer cmd, int start_view, int view_c
         if (!decode_recording_timed_) return;
         decode_slot_timed_[decode_slot_] = true;
         if (timestamps_ok_ && decode_query_pool_ != VK_NULL_HANDLE) {
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, decode_query_pool_, decode_slot_ * 2);
+            // Use COMPUTE_SHADER_BIT so any GPU-side timeline semaphore wait on draw_timeline_sem_
+            // completes before the start timestamp is captured (prevents draw wait inflating gpu_decode_busy_ms).
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, decode_query_pool_, decode_slot_ * 2);
         }
         return;
     }
@@ -2064,7 +2066,16 @@ bool Presenter::BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out
     if (decode_recording_) { CLOG("presenter: BeginDecodeRecording already recording"); return false; }
     if (target_plane_slot < 0 || target_plane_slot >= kPlaneSlots) return false;
     if (!WaitForDecodeSlot(decode_slot_)) return false;
-    if (!WaitForPlaneSlotDraw(wait_draw_seq)) return false;
+    uint64_t gpu_wait_seq = 0;
+    if (wait_draw_seq > 0) {
+        if (draw_timeline_sem_ != VK_NULL_HANDLE) {
+            // Defer synchronization to the GPU via VkTimelineSemaphoreSubmitInfo in SubmitDecodeRecording()
+            // so CPU packet pushing + command buffer recording overlaps with the prior draw on Adreno.
+            gpu_wait_seq = wait_draw_seq;
+        } else if (!WaitForPlaneSlotDraw(wait_draw_seq)) {
+            return false;
+        }
+    }
     VkCommandBuffer cmd = decode_cmds_[decode_slot_];
     const VkResult rr = vkResetCommandBuffer(cmd, 0);
     if (rr != VK_SUCCESS) { CLOG("presenter: decode vkResetCommandBuffer failed (%d)", (int)rr); return false; }
@@ -2073,6 +2084,7 @@ bool Presenter::BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out
     const VkResult br = vkBeginCommandBuffer(cmd, &bi);
     if (br != VK_SUCCESS) { CLOG("presenter: decode vkBeginCommandBuffer failed (%d)", (int)br); return false; }
     decode_recording_timed_ = timed;
+    decode_recording_wait_seq_ = gpu_wait_seq;
     if (timed && timestamps_ok_ && decode_query_pool_ != VK_NULL_HANDLE) {
         vkCmdResetQueryPool(cmd, decode_query_pool_, decode_slot_ * 2, 2);
     }
@@ -2089,6 +2101,7 @@ bool Presenter::BeginDecodeRecording(int target_plane_slot, VkCommandBuffer& out
 void Presenter::CancelDecodeRecording() {
     if (!decode_recording_) return;
     decode_recording_ = false;
+    decode_recording_wait_seq_ = 0;
     VkCommandBuffer cmd = decode_cmds_[decode_slot_];
     vkEndCommandBuffer(cmd);
     vkResetCommandBuffer(cmd, 0);
@@ -2097,6 +2110,8 @@ void Presenter::CancelDecodeRecording() {
 bool Presenter::SubmitDecodeRecording() {
     if (!decode_recording_) return false;
     decode_recording_ = false;
+    const uint64_t wait_seq = decode_recording_wait_seq_;
+    decode_recording_wait_seq_ = 0;
     if (!decode_recording_timed_) decode_slot_timed_[decode_slot_] = false;
     VkCommandBuffer cmd = decode_cmds_[decode_slot_];
     const VkResult er = vkEndCommandBuffer(cmd);
@@ -2108,6 +2123,16 @@ bool Presenter::SubmitDecodeRecording() {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
+    VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (wait_seq > 0 && draw_timeline_sem_ != VK_NULL_HANDLE) {
+        tsi.waitSemaphoreValueCount = 1;
+        tsi.pWaitSemaphoreValues = &wait_seq;
+        si.pNext = &tsi;
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &draw_timeline_sem_;
+        si.pWaitDstStageMask = &wait_stage;
+    }
     {
         std::lock_guard<std::mutex> qlk(queue_mutex_);
         const VkResult qr = vkQueueSubmit(queue_, 1, &si, decode_fences_[decode_slot_]);

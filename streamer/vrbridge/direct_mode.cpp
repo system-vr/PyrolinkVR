@@ -470,10 +470,25 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
                 bounds.vMin = std::clamp(bounds.vMin, 0.0f, 1.0f);
                 bounds.vMax = std::clamp(bounds.vMax, 0.0f, 1.0f);
             }
-            blitter_->blit(device_, context_, eye_texture, bounds,
-                           views_[target_index_], eye == 0 ? 0.0f : eye_width, 0.0f,
-                           eye_width, float(eye_height_),
-                           layer > 0, &reproj[eye]);
+            D3D11_TEXTURE2D_DESC eye_desc{};
+            eye_texture->GetDesc(&eye_desc);
+            const bool can_fast_copy =
+                (layers == 1 && layer == 0 && !reproj[eye].active &&
+                 bounds.uMin == 0.0f && bounds.uMax == 1.0f &&
+                 bounds.vMin == 0.0f && bounds.vMax == 1.0f &&
+                 eye_desc.Width == eye_width_ && eye_desc.Height == eye_height_ &&
+                 eye_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                 eye_desc.SampleDesc.Count == 1);
+            if (can_fast_copy) {
+                context_->CopySubresourceRegion(
+                    targets_[target_index_], 0, eye == 0 ? 0u : eye_width_, 0u, 0u,
+                    eye_texture, 0, nullptr);
+            } else {
+                blitter_->blit(device_, context_, eye_texture, bounds,
+                               views_[target_index_], eye == 0 ? 0.0f : eye_width, 0.0f,
+                               eye_width, float(eye_height_),
+                               layer > 0, &reproj[eye]);
+            }
             if (layer == 0) drawn++;
         }
     }

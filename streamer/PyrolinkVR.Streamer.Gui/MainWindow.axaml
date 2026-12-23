@@ -478,7 +478,7 @@
                 <TextBlock Classes="SectionTitle" Text="// CONTROLLER INPUT" Margin="0,0,0,2" />
                 <StackPanel x:Name="HapticsRow" Classes="SettingRow" Spacing="2" Margin="0,2,0,0"
                             ToolTip.ShowOnDisabled="True"
-                            ToolTip.Tip="Scales controller vibration strength sent to the headset (0% = Off, 100% = Default, 200% = Boost). Applies live.">
+                            ToolTip.Tip="Scales controller vibration strength for headset and Lighthouse controllers (0% = Off, 100% = Default, 200% = Boost). Applies live.">
                   <Grid ColumnDefinitions="*,Auto">
                     <TextBlock Text="Haptics Strength" FontSize="12" Foreground="#DCE2EC" />
                     <TextBlock x:Name="HapticsLabel" Grid.Column="1" Text="100%" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />

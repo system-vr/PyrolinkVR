@@ -56,7 +56,9 @@ mediump vec3 decode_color(mediump float y, mediump float u, mediump float v) {
     return clamp(kYuvToRgb * vec3(y, u, v) + kYuvBias, 0.0, 1.0);
 }
 
-// Fast branchless sRGB->linear polynomial (3 FMAs vs pow(2.4) SFU ops across 27M px/frame).
+// Fast branchless sRGB->linear cubic (~gamma 2.2 power law without the IEC 1/12.92 toe):
+// 3 FMAs vs pow(2.4) SFU ops across 27M px/frame, and avoids lifting near-black 8-bit
+// quantization steps into visible dark-blue banding on infinite-contrast micro-OLED panels.
 mediump vec3 srgb_to_linear(mediump vec3 c) {
     return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
 }
@@ -126,10 +128,12 @@ mediump vec4 apply_white_fade(mediump vec3 linear_rgb) {
     }
     linear_rgb *= region.dim_factor;
     // True triangular-PDF interleaved-gradient dither (~0.5 LSB in darks, zero SFU sqrt) breaks up 8-bit OLED banding.
+    // Gated at pure black (linear_rgb < 1e-5) so OLED true-black pixels stay at exact 0 instead of sparking to code 1.
     float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 9.0), vec2(0.06711056, 0.00583715))));
     mediump float dither = (ign1 + ign2 - 1.0) * (1.0 / 255.0);
-    linear_rgb = max(linear_rgb + dither * (0.08 + 0.50 * linear_rgb), vec3(0.0));
+    mediump vec3 non_black = step(vec3(1e-5), linear_rgb);
+    linear_rgb = max(linear_rgb + dither * (0.08 + 0.50 * linear_rgb) * non_black, vec3(0.0));
     return vec4(linear_rgb, 1.0);
 }
 

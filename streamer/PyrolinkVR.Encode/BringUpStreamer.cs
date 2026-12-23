@@ -241,6 +241,7 @@ public sealed class BringUpStreamer : IDisposable
     private uint _vfWireFrame;
     private long _vfFocusPaceTicks, _vfRemPaceTicks, _vfSubmitStart;
     private ulong _vfZeroCopyFenceVal;
+    private bool _vfFocusSaccadeSuppressed;
     private double _vfFocusEncMs, _vfTotalEncMs, _vfFenceWaitMs, _vfSendMs;
     private double _lastFenceWaitMs;
     private CodecEncoder? _eyePktEncoder;
@@ -1202,6 +1203,7 @@ public sealed class BringUpStreamer : IDisposable
             case "haptics" when int.TryParse(parts[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var hapticsPct):
                 var clampedHaptics = Math.Clamp(hapticsPct, 0, 200);
                 Volatile.Write(ref _hapticsStrengthPercent, clampedHaptics);
+                _posePublisher?.SetHapticsStrength(clampedHaptics);
                 summary = clampedHaptics == 0
                     ? "live        haptics -> off (0%)"
                     : $"live        haptics -> {clampedHaptics}%";
@@ -2283,6 +2285,7 @@ public sealed class BringUpStreamer : IDisposable
             };
         }
         _posePublisher = options.Source == FrameSource.Vr ? VrPublisherFactory.CreatePose() : null;
+        _posePublisher?.SetHapticsStrength(Volatile.Read(ref _hapticsStrengthPercent));
         if (options.Source == FrameSource.Vr)
         {
             _faceEyePublisher = VrPublisherFactory.CreateFaceEye();
@@ -3436,12 +3439,21 @@ public sealed class BringUpStreamer : IDisposable
                     }
                 }
                 uint desiredFocusBucket;
+                bool focusSaccadeSuppressed = false;
                 lock (_settingsLock)
                 {
+                    var isUncapped = FoveatedGeometry.IsUncappedFocusQuality(_focusQualityCeilingDb);
                     var baseBucket = FoveatedGeometry.ComputeBaseFocusMinRdoBucket(_focusQualityCeilingDb);
-                    desiredFocusBucket = FoveatedGeometry.IsUncappedFocusQuality(_focusQualityCeilingDb)
-                        ? 20u
-                        : (uint)Math.Clamp((int)baseBucket + _focusQualityBucketTrim, 20, 68);
+                    var saccadeOffset = hasLiveGaze
+                        ? FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(
+                            _focusStabilizer.IsInSaccadeFlight,
+                            _focusStabilizer.IsHoldingBlink,
+                            _focusStabilizer.IsHoldingPostBlinkSettle,
+                            isUncapped)
+                        : 0;
+                    focusSaccadeSuppressed = saccadeOffset > 0;
+                    var rawBucket = (isUncapped ? 20 : (int)baseBucket + _focusQualityBucketTrim) + saccadeOffset;
+                    desiredFocusBucket = (uint)Math.Clamp(rawBucket, 20, 68);
                 }
                 if (desiredFocusBucket != _activeFocusMinRdoBucket)
                 {
@@ -3769,6 +3781,7 @@ public sealed class BringUpStreamer : IDisposable
                 _vfRemDgrams = remainingFrameDatagrams;
                 _vfSubmitStart = encodeStart;
                 _vfZeroCopyFenceVal = zeroCopyFenceVal;
+                _vfFocusSaccadeSuppressed = focusSaccadeSuppressed;
                 _viewFinishPending = true;
                 _encodersFree.Reset();
                 _viewFinishDone.Reset();
@@ -4281,8 +4294,6 @@ public sealed class BringUpStreamer : IDisposable
         var critRWithFec = critRightPackets + (fecGroupSize > 0 ? critRightPackets / fecGroupSize : 0);
         var pL = Math.Clamp(critLWithFec, 0, Math.Min(6, countL / 4));
         var pR = Math.Clamp(critRWithFec, 0, Math.Min(6, countR / 4));
-        var targetL = Math.Min(countL, Math.Max(pL, (countL * 30 + 99) / 100));
-        var targetR = Math.Min(countR, Math.Max(pR, (countR * 30 + 99) / 100));
 
         int dOff = 0, dIdx = 0, iL = 0, iR = 0;
         void PlaceL(int idx)
@@ -4302,16 +4313,28 @@ public sealed class BringUpStreamer : IDisposable
             dOff += len;
         }
 
-        while (iL < pL) PlaceL(iL++);
-        while (iR < pR) PlaceR(iR++);
-        var unpacedPrefix = pL + pR;
-        while (iL < targetL || iR < targetR)
+        int unpacedPrefix;
+        if (_tcpChannel is not null)
         {
-            if (iL < targetL) PlaceL(iL++);
-            if (iR < targetR) PlaceR(iR++);
+            // On lossless Framed TCP (USB/Ethernet), partial deadline flushing is disabled, so
+            // send all of Periph L (view 0) followed by Periph R (view 1) so Android's Stage 1b
+            // overlapped GPU pre-decode can start Periph L while Periph R is still in transit.
+            unpacedPrefix = 0;
+            while (iL < countL) PlaceL(iL++);
+            while (iR < countR) PlaceR(iR++);
         }
-        while (iL < countL) PlaceL(iL++);
-        while (iR < countR) PlaceR(iR++);
+        else
+        {
+            // Send both eyes' tiny coarse LL critical prefix (<=6 pkts/eye) unpaced first so
+            // partial-deadline fallback always has both base layers, then finish Periph L
+            // completely before Periph R so Android Stage 1b overlaps Periph L GPU decode
+            // with Periph R's Wi-Fi airtime.
+            while (iL < pL) PlaceL(iL++);
+            while (iR < pR) PlaceR(iR++);
+            unpacedPrefix = pL + pR;
+            while (iL < countL) PlaceL(iL++);
+            while (iR < countR) PlaceR(iR++);
+        }
 
         EncryptPairParallelIntoSlot(
             wire, wireFrameIndex,
@@ -5083,7 +5106,8 @@ public sealed class BringUpStreamer : IDisposable
                         var encRight = _eyePktResultBytes;
                         Volatile.Write(ref _focusCapUtilEma, FoveatedGeometry.UpdateFocusCapUtilEma(
                             Volatile.Read(ref _focusCapUtilEma), encLeft, encRight, capBytes, nominalCapBytes));
-                        SampleFocusQualityControl(encLeft, slotBuffers[leftIdx]);
+                        if (!_vfFocusSaccadeSuppressed)
+                            SampleFocusQualityControl(encLeft, slotBuffers[leftIdx]);
                         SampleCodecAccounting(leftIdx, rightIdx, encLeft, encRight, slotBuffers);
                         var sendT = Stopwatch.GetTimestamp();
                         SendFoveatedFocusPair(
