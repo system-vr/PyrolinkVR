@@ -81,6 +81,27 @@ public sealed record GlobalStreamerSettings
     /// </summary>
     public bool ShowInSteamVrDashboard { get; init; } = true;
 
+    /// <summary>
+    /// Opt-in weekly check against GitHub Releases for newer stable PyrolinkVR versions.
+    /// Off by default so the streamer makes zero outbound internet requests unless enabled.
+    /// </summary>
+    public bool CheckForUpdates { get; init; } = false;
+
+    /// <summary>UTC timestamp of the last completed GitHub release check.</summary>
+    public DateTimeOffset? LastUpdateCheckUtc { get; init; }
+
+    /// <summary>Release tag the user explicitly dismissed so they are not re-notified for it.</summary>
+    public string? DismissedUpdateTag { get; init; }
+
+    /// <summary>HTTP ETag returned by the last GitHub Releases API check for conditional 304 requests.</summary>
+    public string? LastReleaseETag { get; init; }
+
+    /// <summary>Cached latest release tag from the last successful check.</summary>
+    public string? LastKnownReleaseTag { get; init; }
+
+    /// <summary>Cached validated GitHub Releases URL from the last successful check.</summary>
+    public string? LastKnownReleaseUrl { get; init; }
+
     public static GlobalStreamerSettings Default { get; } = new();
 
     /// <summary>Projects these settings onto the collector's options.</summary>
@@ -138,6 +159,26 @@ public sealed class GlobalStreamerSettingsStore
         {
             var json = JsonSerializer.Serialize(settings, JsonOptions);
             AtomicFileHelper.WriteAllTextAtomic(SettingsPath, json + Environment.NewLine);
+        }
+    }
+
+    /// <summary>
+    /// Performs an atomic, lock-serialized read-modify-write against <see cref="SettingsPath"/>
+    /// so concurrent UI and background updates never overwrite unrelated fields.
+    /// </summary>
+    public GlobalStreamerSettings Update(Func<GlobalStreamerSettings, GlobalStreamerSettings> transform)
+    {
+        ArgumentNullException.ThrowIfNull(transform);
+        lock (_lock)
+        {
+            var current = AtomicFileHelper.ReadJsonWithBackupFallback(
+                SettingsPath,
+                json => JsonSerializer.Deserialize<GlobalStreamerSettings>(json, JsonOptions))
+                ?? GlobalStreamerSettings.Default;
+            var updated = transform(current) ?? GlobalStreamerSettings.Default;
+            var json = JsonSerializer.Serialize(updated, JsonOptions);
+            AtomicFileHelper.WriteAllTextAtomic(SettingsPath, json + Environment.NewLine);
+            return updated;
         }
     }
 }

@@ -182,9 +182,7 @@ void LinuxLobbyUi::SetLastHostIp(const std::string& ip) {
 
 int LinuxLobbyUi::EffectiveMaxResHeight() const {
     const double asp = std::clamp(static_cast<double>(eye_aspect_), 0.5, 2.5);
-    const double max_h = (asp > 1.05)
-        ? (kMaxEyeWidthAt150 / std::sqrt(asp))
-        : (kMaxEyeWidthAt150 / asp);
+    const double max_h = kMaxEyeWidthAt150 / asp;
     const int floored = static_cast<int>(std::floor(max_h / 32.0)) * 32;
     return std::clamp(floored, kCustomResMin, kCustomResMax);
 }
@@ -195,16 +193,11 @@ int LinuxLobbyUi::ClampCustomDraft(int height) const {
     return std::clamp(aligned, kCustomResMin, EffectiveMaxResHeight());
 }
 
-std::pair<int, int> LinuxLobbyUi::ComputeEyeDimensions(int square_height) const {
-    if (square_height <= 0) return {0, 0};
+std::pair<int, int> LinuxLobbyUi::ComputeEyeDimensions(int target_height) const {
+    if (target_height <= 0) return {0, 0};
     const double asp = std::clamp(static_cast<double>(eye_aspect_), 0.5, 2.5);
-    double h = static_cast<double>(square_height);
+    double h = static_cast<double>(target_height);
     double w = h * asp;
-    if (asp > 1.05) {
-        const double inv_sqrt = 1.0 / std::sqrt(asp);
-        h = static_cast<double>(square_height) * inv_sqrt;
-        w = h * asp;
-    }
     if (w > kMaxEyeWidthAt150) {
         const double s = kMaxEyeWidthAt150 / w;
         w = kMaxEyeWidthAt150;
@@ -213,6 +206,14 @@ std::pair<int, int> LinuxLobbyUi::ComputeEyeDimensions(int square_height) const 
     const int iw = (static_cast<int>(std::lround(w)) + 1) & ~1;
     const int ih = (static_cast<int>(std::lround(h)) + 1) & ~1;
     return {iw, ih};
+}
+
+std::string LinuxLobbyUi::FormatPresetMpLabel(int target_height) const {
+    const auto [w, h] = ComputeEyeDimensions(target_height);
+    const int mp = std::max(1, static_cast<int>(std::lround((static_cast<double>(w) * static_cast<double>(h)) / 1e6)));
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%d MP", mp);
+    return buf;
 }
 
 std::string LinuxLobbyUi::FormatResButtonLabel() const {
@@ -234,10 +235,11 @@ std::string LinuxLobbyUi::FormatResButtonLabel() const {
             }
             return "RES: AUTO";
         }
-        case 2160: return "RES: 5 MP";
-        case 2880: return "RES: 8 MP";
-        case 3600: return "RES: 13 MP";
-        case 5024: return "RES: 25 MP";
+        case 2160:
+        case 2880:
+        case 3600:
+        case 5024:
+            return "RES: " + FormatPresetMpLabel(req_height_);
         default: {
             const auto [w, h] = ComputeEyeDimensions(req_height_);
             const double mp = (static_cast<double>(w) * static_cast<double>(h)) / 1e6;
@@ -455,19 +457,13 @@ void LinuxLobbyUi::RebuildLayout() {
     }
 
     if (view_mode_ == ViewMode::Resolution) {
-        struct ResPreset { int height; const char* label; };
-        constexpr ResPreset kPresets[5] = {
-            {0, "AUTO"},
-            {2160, "5 MP"},
-            {2880, "8 MP"},
-            {3600, "13 MP"},
-            {5024, "25 MP"},
-        };
+        constexpr int kPresetHeights[5] = {0, 2160, 2880, 3600, 5024};
         for (int i = 0; i < 5; ++i) {
-            const int h_val = kPresets[i].height;
+            const int h_val = kPresetHeights[i];
+            const std::string label = (h_val == 0) ? "AUTO" : FormatPresetMpLabel(h_val);
             const bool selected = (!res_draft_is_custom_ && res_draft_height_ == h_val);
             buttons_.push_back({
-                72 + i * 230, 336, 214, 64, kPresets[i].label,
+                72 + i * 230, 336, 214, 64, label,
                 [this, h_val]() {
                     res_draft_is_custom_ = false;
                     res_draft_height_ = h_val;

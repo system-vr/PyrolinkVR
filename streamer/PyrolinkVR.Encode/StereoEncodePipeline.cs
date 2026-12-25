@@ -141,10 +141,10 @@ public sealed class StereoEncodePipeline : IDisposable
         // whose budget is honoured when the frame does not fit.
         var views = new[]
         {
-            EncodeView(ViewId.FocusLeft, focus, focusCap, canvasLuma, canvasCbCr),
-            EncodeView(ViewId.FocusRight, focus, focusCap, canvasLuma, canvasCbCr),
-            EncodeView(ViewId.PeripheralLeft, ViewRect.FullFov, peripheralCap, canvasLuma, canvasCbCr),
-            EncodeView(ViewId.PeripheralRight, ViewRect.FullFov, peripheralCap, canvasLuma, canvasCbCr),
+            EncodeView(ViewId.FocusLeft, focus, plan.Settings, focusCap, canvasLuma, canvasCbCr),
+            EncodeView(ViewId.FocusRight, focus, plan.Settings, focusCap, canvasLuma, canvasCbCr),
+            EncodeView(ViewId.PeripheralLeft, ViewRect.FullFov, plan.Settings, peripheralCap, canvasLuma, canvasCbCr),
+            EncodeView(ViewId.PeripheralRight, ViewRect.FullFov, plan.Settings, peripheralCap, canvasLuma, canvasCbCr),
         };
 
         var total = 0;
@@ -157,11 +157,12 @@ public sealed class StereoEncodePipeline : IDisposable
     private ViewEncode EncodeView(
         ViewId view,
         ViewRect rect,
+        ViewSplitSettings settings,
         long cap,
         ReadOnlySpan<byte> canvasLuma,
         ReadOnlySpan<byte> canvasCbCr)
     {
-        var (width, height) = PixelSize(view, rect);
+        var (width, height) = PixelSize(view, rect, settings);
             var (offsetX, offsetY) = PixelOffset(view, rect, width, height);
 
             // The cap handed to the codec must be the cap reported back: a hidden floor
@@ -201,7 +202,7 @@ public sealed class StereoEncodePipeline : IDisposable
             return (x & ~1, y & ~1);
         }
 
-    private (int Width, int Height) PixelSize(ViewId view, ViewRect rect)
+    private (int Width, int Height) PixelSize(ViewId view, ViewRect rect, ViewSplitSettings settings)
     {
             // Linear fraction of the full canvas per axis. These are deliberately in
             // different units:
@@ -213,7 +214,7 @@ public sealed class StereoEncodePipeline : IDisposable
             var (linearX, linearY) = view switch
             {
                 ViewId.FocusLeft or ViewId.FocusRight => (rect.Width / 2.0, rect.Height / 2.0),
-                _ => (_settings.PeripheralScale, _settings.PeripheralScale),
+                _ => (settings.PeripheralScale, settings.PeripheralScale),
             };
 
             var width = (int)Math.Round(_canvasWidth * linearX);

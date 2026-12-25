@@ -115,10 +115,46 @@ diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
          mat2x4 block_texels = zero_core ? mat2x4(0.0) : mat2x4(scaled_texels0, scaled_texels1);
          encode_payload(block_index, block_texels, roi_scale);
      }
+diff --git a/pyrowave.h b/pyrowave.h
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -636,6 +636,12 @@
+ PYROWAVE_PUBLIC_API void
+ pyrowave_encoder_set_ycocg(pyrowave_encoder encoder, bool enable);
+ 
++// Enables or disables outer-periphery Conditional Replenishment (32x32 block SAD mask ->
++// RDO attenuation on static peripheral blocks; default on).
++// Overridden when PYROWAVE_CONDITIONAL_REPLENISHMENT=0 (kill switch) or =1 (force on).
++PYROWAVE_PUBLIC_API void
++pyrowave_encoder_set_conditional_replenishment(pyrowave_encoder encoder, bool enable);
++
+ // Implementation ensures GPU is idle before destroying objects.
+ PYROWAVE_PUBLIC_API void
+ pyrowave_encoder_destroy(pyrowave_encoder encoder);
+diff --git a/pyrowave-shared.def b/pyrowave-shared.def
+--- a/pyrowave-shared.def
++++ b/pyrowave-shared.def
+@@ -53,4 +53,5 @@
+ 	pyrowave_encoder_warmup
+ 	pyrowave_encoder_set_efficiency_tuning
+ 	pyrowave_encoder_set_ycocg
++	pyrowave_encoder_set_conditional_replenishment
+ 
+diff --git a/pyrowave_encoder.hpp b/pyrowave_encoder.hpp
+--- a/pyrowave_encoder.hpp
++++ b/pyrowave_encoder.hpp
+@@ -101,6 +101,7 @@
+ 
+ 	void set_spatial_roi(const SpatialRoi &roi);
+ 	void set_efficiency_tuning(const EfficiencyTuning &tuning);
++	void set_conditional_replenishment(bool enable);
+ 	void reset_sequence();
+ 
+ private:
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
-@@ -1665,7 +1665,7 @@
+@@ -1671,7 +1671,7 @@
  		auto info = ImageCreateInfo::immutable_2d_image(
  			encoder->width, encoder->height, scaling_info->intermediate_plane_format);
  		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -127,7 +163,7 @@ diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
  
  		encoder->scaler_planes[0] = encoder->device->create_image(info);
  
-@@ -1838,7 +1838,7 @@
+@@ -1844,7 +1844,7 @@
  			auto info = ImageCreateInfo::immutable_2d_image(
  				enc->width, enc->height, scaling_infos[k].intermediate_plane_format);
  			info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -136,7 +172,21 @@ diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
  			enc->scaler_planes[0] = device->create_image(info);
  			if (enc->chroma == ChromaSubsampling::Chroma420)
  			{
-@@ -2273,7 +2273,7 @@
+@@ -2265,6 +2265,13 @@
+ 	encoder->scaler_stage2.set_ycocg(enable);
+ }
+ 
++void pyrowave_encoder_set_conditional_replenishment(pyrowave_encoder encoder, bool enable)
++{
++	if (!encoder)
++		return;
++	encoder->encoder.set_conditional_replenishment(enable);
++}
++
+ pyrowave_result
+ pyrowave_encoder_warmup(pyrowave_encoder encoder)
+ {
+@@ -2279,7 +2286,7 @@
  	{
  		auto pinfo = ImageCreateInfo::immutable_2d_image(encoder->width, encoder->height, VK_FORMAT_R8_UNORM);
  		pinfo.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -148,7 +198,7 @@ diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
 diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 --- a/pyrowave_encoder.cpp
 +++ b/pyrowave_encoder.cpp
-@@ -6,8 +6,11 @@
+@@ -7,8 +7,11 @@
  #include "image.hpp"
  #include "math.hpp"
  #include "pyrowave_common.hpp"
@@ -160,7 +210,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  
  namespace PyroWave
  {
-@@ -141,6 +144,7 @@
+@@ -142,6 +145,7 @@
  	bool resolve_rdo_dispatch(CommandBuffer &cmd, size_t target_payload_size);
  	bool block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
  	bool block_packing_dispatch(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
@@ -168,7 +218,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  
  	float get_noise_power_normalized_quant_resolution(int level, int component, int band) const;
  	float get_wavelet_band_resolution_ratio(int level, int component, int band) const;
-@@ -170,6 +174,20 @@
+@@ -173,6 +177,21 @@
  	float quant_resolution_table[DecompositionLevels][NumComponents][4] = {};
  	float rdo_distortion_scale_table[DecompositionLevels][NumComponents][4] = {};
  	float rdo_skip_weight_table[DecompositionLevels][NumComponents][4] = {};
@@ -183,13 +233,14 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +	uint32_t cr_blocks_y = 0;
 +	uint32_t cr_width = 0;
 +	uint32_t cr_height = 0;
++	bool cr_enabled = true;
 +	bool cr_has_prev = false;
 +	bool cr_ready = false;
 +	bool cr_logged_init = false;
  };
  
  float Encoder::Impl::get_quant_rdo_distortion_scale(int level, int component, int band) const
-@@ -589,7 +607,10 @@
+@@ -612,7 +631,10 @@
  
  bool Encoder::Impl::quant_dispatch(CommandBuffer &cmd, float quant_scale)
  {
@@ -201,7 +252,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  
  	cmd.set_specialization_constant_mask(0);
  	if (device->supports_subgroup_size_log2(true, 3, 7))
-@@ -706,6 +727,16 @@
+@@ -736,6 +758,16 @@
  					: 0;
  				if (adaptive_dz_enabled && component == 0 && level == 0 && band >= 1 && push.deadzone_bias > 0.0f)
  					push.mask_flags |= 4;
@@ -218,7 +269,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  				push.roi_rect = apply_roi
  					? vec4(spatial_roi.rect[0], spatial_roi.rect[1], spatial_roi.rect[2], spatial_roi.rect[3])
  					: vec4(0.0f);
-@@ -730,6 +761,8 @@
+@@ -760,6 +792,8 @@
  				cmd.set_storage_buffer(0, 1, *meta_buffer);
  				cmd.set_storage_buffer(0, 2, *block_stat_buffer);
  				cmd.set_storage_buffer(0, 3, *payload_data);
@@ -227,16 +278,29 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  
  				cmd.dispatch(blocks_x, blocks_y, 1);
  			}
-@@ -1461,9 +1494,203 @@
+@@ -1491,9 +1525,219 @@
  	return encode_quant_and_coding(cmd, buffers, quant_scale);
  }
  
++void Encoder::set_conditional_replenishment(bool enable)
++{
++	impl->cr_enabled = enable;
++	if (!enable)
++	{
++		impl->cr_ready = false;
++		impl->cr_has_prev = false;
++	}
++}
++
 +void Encoder::Impl::run_conditional_replenishment(CommandBuffer &cmd, const ViewBuffers &views)
 +{
-+	static const bool cr_env_enabled = [] {
++	static const int cr_env_override = [] {
 +		const char *v = getenv("PYROWAVE_CONDITIONAL_REPLENISHMENT");
-+		return !(v && v[0] == '0');
++		if (v && v[0] == '0') return 0;
++		if (v && v[0] == '1') return 1;
++		return -1;
 +	}();
++	const bool cr_active_enabled = cr_env_override >= 0 ? (cr_env_override != 0) : cr_enabled;
 +	static const float cr_sad_threshold = [] {
 +		const char *v = getenv("PYROWAVE_CR_SAD_THRESHOLD");
 +		if (v && *v)
@@ -265,8 +329,11 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +	}();
 +
 +	cr_ready = false;
-+	if (!cr_env_enabled || !views.planes[0] || (!cr_all_views && spatial_roi.mode != 2))
++	if (!cr_active_enabled || !views.planes[0] || (!cr_all_views && spatial_roi.mode != 2))
++	{
++		cr_has_prev = false;
 +		return;
++	}
 +
 +	const ImageView &curr_y_view = *views.planes[0];
 +	const Image &curr_y_img = curr_y_view.get_image();
@@ -431,7 +498,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  
  	cmd.image_barrier(*wavelet_img_high_res, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
  	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-@@ -1547,6 +1774,9 @@
+@@ -1577,6 +1821,9 @@
  
  	auto *device = encoders[0]->impl->device;
  

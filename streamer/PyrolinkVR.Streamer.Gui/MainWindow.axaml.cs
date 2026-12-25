@@ -77,6 +77,9 @@ public sealed partial class MainWindow : Window
     private FocusQualityStatus _latestFocusQualityStatus;
     private PeripheralQualityStatus _latestPeriphQualityStatus;
     private bool _activeFoveatedStreaming;
+    private ReleaseUpdateMonitor? _updateMonitor;
+    private ReleaseInfo? _availableRelease;
+    private bool _checkingUpdatesNow;
 
     public MainWindow()
         : this(new HostSessionService(), ownsSession: true, startSession: true)
@@ -144,6 +147,13 @@ public sealed partial class MainWindow : Window
         UpdateLabels();
         WireStandbyConfigHandlers();
         _initializing = false;
+
+        if (Avalonia.Application.Current is App currentApp && currentApp.UpdateMonitor is { } updateMonitor)
+        {
+            _updateMonitor = updateMonitor;
+            _updateMonitor.AvailableReleaseChanged += OnAvailableReleaseChanged;
+            ApplyAvailableRelease(_updateMonitor.AvailableRelease);
+        }
 
         Closing += OnWindowClosing;
         Closed += OnWindowClosed;
@@ -223,6 +233,8 @@ public sealed partial class MainWindow : Window
     private void OnWindowClosed(object? sender, EventArgs e)
     {
         _session.LiveStateChanged -= OnSessionLiveStateChanged;
+        if (_updateMonitor is not null)
+            _updateMonitor.AvailableReleaseChanged -= OnAvailableReleaseChanged;
         if (_ownsSession)
             _session.Dispose();
     }
@@ -662,6 +674,16 @@ public sealed partial class MainWindow : Window
         _session.ApplyLiveCommand(on ? "motion on" : "motion off", out _);
     }
 
+    private void OnAdaptiveBitrateChanged(object? sender, RoutedEventArgs e)
+    {
+        if (AdaptiveBitrateToggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = AdaptiveBitrateToggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "abr on" : "abr off", out _);
+    }
+
     private void OnDynamicPeriphChanged(object? sender, RoutedEventArgs e)
     {
         if (DynamicPeriphToggle is null || _initializing || _applyingProfile) return;
@@ -670,6 +692,26 @@ public sealed partial class MainWindow : Window
         if (!_session.IsRunning) return;
         var on = DynamicPeriphToggle.IsChecked == true;
         _session.ApplyLiveCommand(on ? "dynperiph on" : "dynperiph off", out _);
+    }
+
+    private void OnGpuGovernorChanged(object? sender, RoutedEventArgs e)
+    {
+        if (GpuGovernorToggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = GpuGovernorToggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "gpugov on" : "gpugov off", out _);
+    }
+
+    private void OnConditionalReplenishmentChanged(object? sender, RoutedEventArgs e)
+    {
+        if (ConditionalReplenishmentToggle is null || _initializing || _applyingProfile) return;
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+        if (!_session.IsRunning) return;
+        var on = ConditionalReplenishmentToggle.IsChecked == true;
+        _session.ApplyLiveCommand(on ? "cr on" : "cr off", out _);
     }
 
     private void OnChroma444Changed(object? sender, RoutedEventArgs e)
@@ -738,8 +780,7 @@ public sealed partial class MainWindow : Window
     /// </remarks>
     private void UpdateGlobalSettings(Func<GlobalStreamerSettings, GlobalStreamerSettings> change)
     {
-        var updated = change(_globalSettings.Load());
-        _globalSettings.Save(updated);
+        var updated = _globalSettings.Update(change);
         _session.GlobalSettings = updated;
         UpdateAdvancedModifiedIndicator();
     }
@@ -757,6 +798,142 @@ public sealed partial class MainWindow : Window
         UpdateGlobalSettings(s => s with { ShowInSteamVrDashboard = enabled });
         if (Avalonia.Application.Current is App app)
             app.SetSteamVrDashboardEnabled(enabled);
+    }
+
+    private void OnAvailableReleaseChanged(ReleaseInfo? release) =>
+        Dispatcher.UIThread.Post(() => ApplyAvailableRelease(release));
+
+    private void ApplyAvailableRelease(ReleaseInfo? release)
+    {
+        _availableRelease = release;
+        if (UpdateBanner is null || UpdateTitleText is null || UpdateSubText is null)
+            return;
+
+        if (release is null)
+        {
+            UpdateBanner.IsVisible = false;
+        }
+        else
+        {
+            UpdateTitleText.Text = $"PyrolinkVR {release.TagName} Available";
+            UpdateSubText.Text = "A newer stable release is published on GitHub Releases (opens in your browser).";
+            UpdateBanner.IsVisible = true;
+        }
+        UpdateCheckHintText(_globalSettings.Load());
+    }
+
+    private void OnCheckUpdatesChanged(object? sender, RoutedEventArgs e)
+    {
+        if (CheckUpdatesToggle is null || _initializing) return;
+        bool enabled = CheckUpdatesToggle.IsChecked == true;
+        UpdateGlobalSettings(s => s with { CheckForUpdates = enabled });
+        _updateMonitor?.OnCheckForUpdatesChanged(enabled);
+        UpdateCheckHintText(_globalSettings.Load());
+    }
+
+    private async void OnCheckUpdatesNowClick(object? sender, RoutedEventArgs e)
+    {
+        if (_checkingUpdatesNow || CheckUpdatesNowButton is null)
+            return;
+
+        _checkingUpdatesNow = true;
+        CheckUpdatesNowButton.IsEnabled = false;
+        CheckUpdatesNowButton.Content = "Checking...";
+        if (CheckUpdatesHintText is not null)
+            CheckUpdatesHintText.Text = "Checking GitHub Releases...";
+
+        try
+        {
+            ReleaseCheckResult result;
+            if (_updateMonitor is not null)
+            {
+                result = await _updateMonitor.CheckNowAsync();
+            }
+            else
+            {
+                var ver = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0);
+                result = await ReleaseUpdateChecker.CheckLatestAsync(ver);
+                if (result.Status == ReleaseCheckStatus.UpdateAvailable && result.Latest is not null)
+                    ApplyAvailableRelease(result.Latest);
+            }
+
+            if (CheckUpdatesHintText is not null)
+            {
+                CheckUpdatesHintText.Text = result.Status switch
+                {
+                    ReleaseCheckStatus.UpdateAvailable when result.Latest is not null =>
+                        $"Update available: {result.Latest.TagName} (see banner above).",
+                    ReleaseCheckStatus.UpToDate =>
+                        "Up to date — you are running the latest stable release.",
+                    ReleaseCheckStatus.NotModified =>
+                        "Up to date (unchanged since last check).",
+                    ReleaseCheckStatus.Failed =>
+                        $"Could not reach GitHub Releases ({result.ErrorMessage ?? "network error"}).",
+                    _ => "Opt-in weekly check against GitHub Releases (never auto-downloads).",
+                };
+            }
+        }
+        finally
+        {
+            _checkingUpdatesNow = false;
+            CheckUpdatesNowButton.IsEnabled = true;
+            CheckUpdatesNowButton.Content = "Check Now";
+        }
+    }
+
+    private void OnOpenUpdateReleaseClick(object? sender, RoutedEventArgs e)
+    {
+        var url = _availableRelease?.ReleaseUrl;
+        if (!ReleaseUpdateChecker.IsAllowedReleaseUrl(url))
+            url = ReleaseUpdateChecker.ReleasesPageUrl;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  update      could not open release page: {ex.Message}");
+        }
+    }
+
+    private void OnDismissUpdateClick(object? sender, RoutedEventArgs e)
+    {
+        if (_updateMonitor is not null)
+        {
+            _updateMonitor.DismissAvailableRelease();
+        }
+        else if (_availableRelease is not null)
+        {
+            var tag = _availableRelease.TagName;
+            UpdateGlobalSettings(s => s with { DismissedUpdateTag = tag });
+            ApplyAvailableRelease(null);
+        }
+    }
+
+    private void UpdateCheckHintText(GlobalStreamerSettings settings)
+    {
+        if (CheckUpdatesHintText is null || _checkingUpdatesNow)
+            return;
+
+        if (_availableRelease is not null)
+        {
+            CheckUpdatesHintText.Text = $"Update available: {_availableRelease.TagName} (see banner above).";
+        }
+        else if (settings.LastUpdateCheckUtc is { } lastUtc)
+        {
+            var local = lastUtc.ToLocalTime();
+            CheckUpdatesHintText.Text = settings.CheckForUpdates
+                ? $"Checks weekly · Last checked {local:yyyy-MM-dd HH:mm}."
+                : $"Off · Last checked {local:yyyy-MM-dd HH:mm}.";
+        }
+        else
+        {
+            CheckUpdatesHintText.Text = "Opt-in weekly check against GitHub Releases (never auto-downloads).";
+        }
     }
 
     private void OnRedactSessionLogsChanged(object? sender, RoutedEventArgs e)
@@ -805,6 +982,9 @@ public sealed partial class MainWindow : Window
         RedactSessionLogsToggle.IsChecked = settings.RedactSessionLogs;
         AutoZipSessionLogsToggle.IsChecked = settings.AutoZipSessionLogs;
         SteamVrDashboardTrayToggle.IsChecked = settings.ShowInSteamVrDashboard;
+        if (CheckUpdatesToggle is not null)
+            CheckUpdatesToggle.IsChecked = settings.CheckForUpdates;
+        UpdateCheckHintText(settings);
         SessionLogRetentionCombo.SelectedIndex = settings.SessionLogRetentionCount switch
         {
             <= 10 => 0,
@@ -1513,13 +1693,18 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private bool _preparingSupportReport;
+
     private void UpdateBundleButtons()
     {
         var hasSelection = SelectedBundle is not null;
+        var canReport = !_preparingSupportReport && (hasSelection || _session.IsRunning);
+        if (ReportIssueButton is not null) ReportIssueButton.IsEnabled = canReport;
+        if (ShareSupportButton is not null) ShareSupportButton.IsEnabled = canReport;
         OpenBundleButton.IsEnabled = hasSelection;
         ZipBundleButton.IsEnabled = hasSelection;
         CopyBundleButton.IsEnabled = hasSelection;
-        SnapshotLogsButton.IsEnabled = _session.IsRunning;
+        SnapshotLogsButton.IsEnabled = _session.IsRunning && !_preparingSupportReport;
     }
 
     private void OnSessionBundleSelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -1681,10 +1866,113 @@ public sealed partial class MainWindow : Window
             }
             LogLine($"  logs        wrote {zip}");
             RefreshBundleList();
+            SupportReportBuilder.RevealFileInFileManager(zip);
         }
         catch (Exception ex)
         {
             LogLine($"  logs        could not write the zip: {ex.Message}");
+        }
+    }
+
+    private void OnReportIssueClick(object? sender, RoutedEventArgs e) =>
+        _ = PrepareSupportReportAsync(openGitHubForm: true);
+
+    private void OnShareSupportClick(object? sender, RoutedEventArgs e) =>
+        _ = PrepareSupportReportAsync(openGitHubForm: false);
+
+    private async Task PrepareSupportReportAsync(bool openGitHubForm)
+    {
+        if (_preparingSupportReport)
+            return;
+
+        _preparingSupportReport = true;
+        UpdateBundleButtons();
+        if (ReportIssueButton is not null && openGitHubForm)
+            ReportIssueButton.Content = "Preparing...";
+        if (ShareSupportButton is not null && !openGitHubForm)
+            ShareSupportButton.Content = "Preparing...";
+
+        try
+        {
+            var bundle = SelectedBundle;
+            if (bundle is null && _session.IsRunning)
+            {
+                bundle = await Task.Run(() => _session.CaptureSessionLogSnapshot());
+                if (bundle is not null)
+                {
+                    RefreshBundleList();
+                    SelectBundle(bundle.Directory);
+                }
+            }
+            else if (bundle is null)
+            {
+                bundle = _session.SessionLogs.ListBundles().FirstOrDefault();
+                if (bundle is not null)
+                {
+                    RefreshBundleList();
+                    SelectBundle(bundle.Directory);
+                }
+            }
+
+            string? zipPath = null;
+            SessionHealthReport? health = bundle?.Health;
+            if (bundle is not null)
+            {
+                var targetBundle = bundle;
+                zipPath = await Task.Run(() => _session.SessionLogs.ZipBundle(targetBundle));
+                if (health is null)
+                    health = await Task.Run(() => SessionBundleHealthAnalyzer.AnalyzeDirectory(targetBundle.Directory));
+                RefreshBundleList();
+                SelectBundle(targetBundle.Directory);
+            }
+
+            var ver = Assembly.GetExecutingAssembly().GetName().Version;
+            var verStr = ver is not null ? $"{ver.Major}.{ver.Minor}" : null;
+            var summaryMd = SupportReportBuilder.BuildClipboardSummary(bundle, health, verStr, zipPath: zipPath);
+
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            if (clipboard is not null)
+                await clipboard.SetTextAsync(summaryMd);
+
+            if (!string.IsNullOrWhiteSpace(zipPath))
+                SupportReportBuilder.RevealFileInFileManager(zipPath);
+
+            if (openGitHubForm)
+            {
+                var url = SupportReportBuilder.BuildGitHubIssueUrl(bundle, health, verStr, zipPath: zipPath);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = url,
+                    UseShellExecute = true,
+                });
+                LogLine(zipPath is not null
+                    ? $"  support     opened pre-filled GitHub issue, copied diagnostics, and highlighted {Path.GetFileName(zipPath)}"
+                    : "  support     opened pre-filled GitHub issue and copied diagnostics to clipboard");
+            }
+            else
+            {
+                LogLine(zipPath is not null
+                    ? $"  support     copied diagnostics to clipboard and highlighted {Path.GetFileName(zipPath)} — paste & attach in Discord/GitHub"
+                    : "  support     copied diagnostics summary to clipboard");
+            }
+
+            if (BundlePrivacyHintText is not null)
+            {
+                BundlePrivacyHintText.Text = zipPath is not null
+                    ? $"Ready! Summary copied to clipboard and {Path.GetFileName(zipPath)} is highlighted in your file manager — just paste and drop the .zip."
+                    : "Summary copied to clipboard (no saved session bundle found yet).";
+            }
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  support     could not prepare support bundle: {ex.Message}");
+        }
+        finally
+        {
+            _preparingSupportReport = false;
+            if (ReportIssueButton is not null) ReportIssueButton.Content = "Report Issue";
+            if (ShareSupportButton is not null) ShareSupportButton.Content = "Share / Copy";
+            UpdateBundleButtons();
         }
     }
 
@@ -1962,8 +2250,11 @@ public sealed partial class MainWindow : Window
                 }
             }
         }
+        AdaptiveBitrateRow.IsEnabled = !autoWaiting;
         MotionBitrateRow.IsEnabled = !autoWaiting;
         DynamicPeriphRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        GpuGovernorRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        ConditionalReplenishmentRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         HudOverlayRow.IsEnabled = !autoWaiting;
         MbpsRow.IsEnabled = canLiveTune;
         FpsRow.IsEnabled = editableSettings;
@@ -2160,8 +2451,11 @@ public sealed partial class MainWindow : Window
             CompositorFilterToggle.IsChecked = s.CompositorFilter;
             ClientLumaSharpenToggle.IsChecked = s.ClientLumaSharpen;
             SmoothJitterBufferToggle.IsChecked = s.SmoothJitterBuffer;
+            AdaptiveBitrateToggle.IsChecked = s.AdaptiveBitrate;
             MotionBitrateToggle.IsChecked = s.MotionBitrateScaling;
             DynamicPeriphToggle.IsChecked = s.DynamicPeripheralScale;
+            GpuGovernorToggle.IsChecked = s.HeadsetGpuGovernor;
+            ConditionalReplenishmentToggle.IsChecked = s.ConditionalReplenishment;
             HudOverlayToggle.IsChecked = s.HudOverlay;
             ApplyAudioOutputModeUi(s.AudioOutputMode);
             MbpsSlider.Value = Math.Clamp(s.BitrateMbps, MbpsSlider.Minimum, MbpsSlider.Maximum);
@@ -2262,10 +2556,16 @@ public sealed partial class MainWindow : Window
         }
         if (previous.SmoothJitterBuffer != next.SmoothJitterBuffer)
             _session.ApplyLiveCommand(next.SmoothJitterBuffer ? "smooth on" : "smooth off", out _);
+        if (previous.AdaptiveBitrate != next.AdaptiveBitrate)
+            _session.ApplyLiveCommand(next.AdaptiveBitrate ? "abr on" : "abr off", out _);
         if (previous.MotionBitrateScaling != next.MotionBitrateScaling)
             _session.ApplyLiveCommand(next.MotionBitrateScaling ? "motion on" : "motion off", out _);
         if (previous.DynamicPeripheralScale != next.DynamicPeripheralScale)
             _session.ApplyLiveCommand(next.DynamicPeripheralScale ? "dynperiph on" : "dynperiph off", out _);
+        if (previous.HeadsetGpuGovernor != next.HeadsetGpuGovernor)
+            _session.ApplyLiveCommand(next.HeadsetGpuGovernor ? "gpugov on" : "gpugov off", out _);
+        if (previous.ConditionalReplenishment != next.ConditionalReplenishment)
+            _session.ApplyLiveCommand(next.ConditionalReplenishment ? "cr on" : "cr off", out _);
         if (previous.Chroma444 != next.Chroma444)
             _session.ApplyLiveCommand(next.Chroma444 ? "chroma444 on" : "chroma444 off", out _);
         if (previous.FocusCdf97 != next.FocusCdf97)
@@ -2336,14 +2636,18 @@ public sealed partial class MainWindow : Window
             (FocusCdf97Toggle.IsChecked == true) != defProfile.FocusCdf97 ||
             (CompositorFilterToggle.IsChecked == true) != defProfile.CompositorFilter ||
             effectiveSmooth != defProfile.SmoothJitterBuffer ||
+            (AdaptiveBitrateToggle.IsChecked == true) != defProfile.AdaptiveBitrate ||
             (MotionBitrateToggle.IsChecked == true) != defProfile.MotionBitrateScaling ||
             (DynamicPeriphToggle.IsChecked == true) != defProfile.DynamicPeripheralScale ||
+            (GpuGovernorToggle.IsChecked == true) != defProfile.HeadsetGpuGovernor ||
+            (ConditionalReplenishmentToggle.IsChecked == true) != defProfile.ConditionalReplenishment ||
             Math.Abs(curFocusDb - defProfile.FocusQualityCeilingDb) > 0.05 ||
             (AutoApproveToggle.IsChecked == true) != defProfile.AutoApprovePairing;
 
         bool globalAdvancedDiff =
             curGlobal.ReprojectionBackend != defGlobal.ReprojectionBackend ||
             curGlobal.ShowInSteamVrDashboard != defGlobal.ShowInSteamVrDashboard ||
+            curGlobal.CheckForUpdates != defGlobal.CheckForUpdates ||
             curGlobal.LogLevel != defGlobal.LogLevel ||
             curGlobal.AutoCollectSessionLogs != defGlobal.AutoCollectSessionLogs ||
             curGlobal.RedactSessionLogs != defGlobal.RedactSessionLogs ||
@@ -2378,14 +2682,19 @@ public sealed partial class MainWindow : Window
                 _savedProfileSmoothBeforeWired = defProfile.SmoothJitterBuffer;
             else
                 SmoothJitterBufferToggle.IsChecked = defProfile.SmoothJitterBuffer;
+            AdaptiveBitrateToggle.IsChecked = defProfile.AdaptiveBitrate;
             MotionBitrateToggle.IsChecked = defProfile.MotionBitrateScaling;
             DynamicPeriphToggle.IsChecked = defProfile.DynamicPeripheralScale;
+            GpuGovernorToggle.IsChecked = defProfile.HeadsetGpuGovernor;
+            ConditionalReplenishmentToggle.IsChecked = defProfile.ConditionalReplenishment;
             if (FocusQualitySlider is not null)
                 FocusQualitySlider.Value = Math.Clamp(defProfile.FocusQualityCeilingDb, FocusQualitySlider.Minimum, FocusQualitySlider.Maximum);
             AutoApproveToggle.IsChecked = defProfile.AutoApprovePairing;
 
             ReprojectionBackendCombo.SelectedIndex = (int)defGlobal.ReprojectionBackend;
             SteamVrDashboardTrayToggle.IsChecked = defGlobal.ShowInSteamVrDashboard;
+            if (CheckUpdatesToggle is not null)
+                CheckUpdatesToggle.IsChecked = defGlobal.CheckForUpdates;
             LogLevelCombo.SelectedIndex = defGlobal.LogLevel == StreamerLogLevel.Debug ? 1 : 0;
             CollectSessionLogsToggle.IsChecked = defGlobal.AutoCollectSessionLogs;
             RedactSessionLogsToggle.IsChecked = defGlobal.RedactSessionLogs;
@@ -2415,6 +2724,7 @@ public sealed partial class MainWindow : Window
         {
             ReprojectionBackend = defGlobal.ReprojectionBackend,
             ShowInSteamVrDashboard = defGlobal.ShowInSteamVrDashboard,
+            CheckForUpdates = defGlobal.CheckForUpdates,
             LogLevel = defGlobal.LogLevel,
             AutoCollectSessionLogs = defGlobal.AutoCollectSessionLogs,
             RedactSessionLogs = defGlobal.RedactSessionLogs,
@@ -2425,7 +2735,11 @@ public sealed partial class MainWindow : Window
         _session.SetReprojectionBackend(defGlobal.ReprojectionBackend);
         _session.SetLogLevel(defGlobal.LogLevel);
         if (Avalonia.Application.Current is App app)
+        {
             app.SetSteamVrDashboardEnabled(defGlobal.ShowInSteamVrDashboard);
+            app.UpdateMonitor?.OnCheckForUpdatesChanged(defGlobal.CheckForUpdates);
+        }
+        UpdateCheckHintText(_globalSettings.Load());
 
         RefreshLatestSessionConfig();
         if (_session.IsRunning && previous is not null)
@@ -2461,8 +2775,11 @@ public sealed partial class MainWindow : Window
         CompositorFilter = CompositorFilterToggle.IsChecked == true,
         ClientLumaSharpen = ClientLumaSharpenToggle.IsChecked == true,
         SmoothJitterBuffer = SmoothJitterBufferToggle.IsChecked == true,
+        AdaptiveBitrate = AdaptiveBitrateToggle.IsChecked == true,
         MotionBitrateScaling = MotionBitrateToggle.IsChecked == true,
         DynamicPeripheralScale = DynamicPeriphToggle.IsChecked == true,
+        HeadsetGpuGovernor = GpuGovernorToggle.IsChecked == true,
+        ConditionalReplenishment = ConditionalReplenishmentToggle.IsChecked == true,
         HudOverlay = HudOverlayToggle.IsChecked == true,
         PeripheralMultiplier = Math.Round(PeriphSlider.Value, 2),
         FocusMultiplier = Math.Round(FocusMultSlider.Value, 2),

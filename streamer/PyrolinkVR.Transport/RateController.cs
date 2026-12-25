@@ -112,9 +112,16 @@ public sealed class RateController
         if (congested)
         {
             var preCutBps = CurrentBps;
-            // Multiplicative decrease, scaled by how bad it is. A 40 ms queue is
-            // not the same emergency as a 200 ms queue.
-            var severity = Math.Min(1.0, queueingDelayMs / (DelayThresholdMs * 4));
+            // Multiplicative decrease, scaled by whichever signal is worse: queueing delay
+            // or packet loss. Using max(delaySeverity, lossSeverity) ensures loss-only
+            // congestion with low measured delay still applies a meaningful cut.
+            var delaySeverity = DelayThresholdMs > 0.0
+                ? Math.Clamp(queueingDelayMs / (DelayThresholdMs * 4.0), 0.0, 1.0)
+                : 0.0;
+            var lossSeverity = lossPercent > 1.0
+                ? Math.Clamp(lossPercent / 10.0, 0.25, 1.0)
+                : 0.0;
+            var severity = Math.Max(delaySeverity, lossSeverity);
             var factor = 1.0 - (1.0 - DecreaseFactor) * severity;
             CurrentBps = Math.Max(MinBps, preCutBps * factor);
             if (throughputSaturated || lossPercent > 1.0)

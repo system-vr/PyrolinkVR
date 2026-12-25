@@ -32,8 +32,11 @@ public sealed record HeadsetProfileSettings
     public bool CompositorFilter { get; init; } = true;
     public bool ClientLumaSharpen { get; init; } = true;
     public bool SmoothJitterBuffer { get; init; } = true;
+    public bool AdaptiveBitrate { get; init; } = true;
     public bool MotionBitrateScaling { get; init; } = true;
     public bool DynamicPeripheralScale { get; init; } = true;
+    public bool HeadsetGpuGovernor { get; init; } = true;
+    public bool ConditionalReplenishment { get; init; } = true;
     public bool HudOverlay { get; init; } = false;
     public double PeripheralMultiplier { get; init; } = 0.30;
     public double FocusMultiplier { get; init; } = 1.00;
@@ -112,8 +115,11 @@ public sealed record HeadsetProfileSettings
             ShowHudOverlay: VrMode && HudOverlay,
             CompositorFilter: CompositorFilter,
             ClientLumaSharpen: ClientLumaSharpen,
+            AdaptiveBitrate: AdaptiveBitrate,
             MotionBitrateScaling: MotionBitrateScaling,
             DynamicPeripheralScale: DynamicPeripheralScale,
+            HeadsetGpuGovernor: HeadsetGpuGovernor,
+            ConditionalReplenishment: ConditionalReplenishment,
             SmoothJitterBuffer: SmoothJitterBuffer,
             HapticsStrengthPercent: Math.Clamp(HapticsStrengthPercent, 0, 200),
             HandTrackingMode: SanitizeHandTrackingMode(HandTrackingMode),
@@ -130,8 +136,11 @@ public sealed record HeadsetProfileSettings
         CompositorFilter == other.CompositorFilter &&
         ClientLumaSharpen == other.ClientLumaSharpen &&
         SmoothJitterBuffer == other.SmoothJitterBuffer &&
+        AdaptiveBitrate == other.AdaptiveBitrate &&
         MotionBitrateScaling == other.MotionBitrateScaling &&
         DynamicPeripheralScale == other.DynamicPeripheralScale &&
+        HeadsetGpuGovernor == other.HeadsetGpuGovernor &&
+        ConditionalReplenishment == other.ConditionalReplenishment &&
         HudOverlay == other.HudOverlay &&
         Math.Abs(PeripheralMultiplier - other.PeripheralMultiplier) < 1e-4 &&
         Math.Abs(FocusMultiplier - other.FocusMultiplier) < 1e-4 &&

@@ -89,11 +89,7 @@ class VrLobbyUi(
 
     private fun effectiveMaxResHeight(): Int {
         val asp = eyeAspect.toDouble().coerceIn(0.5, 2.5)
-        val maxH = if (asp > 1.05) {
-            MAX_EYE_WIDTH_AT_150 / kotlin.math.sqrt(asp)
-        } else {
-            MAX_EYE_WIDTH_AT_150 / asp
-        }
+        val maxH = MAX_EYE_WIDTH_AT_150 / asp
         // Floor to a multiple of 32 so customResDraftHeight never exceeds the visible cap.
         val floored = (kotlin.math.floor(maxH / 32.0).toInt() * 32)
         return floored.coerceIn(CUSTOM_RES_MIN, CUSTOM_RES_MAX)
@@ -104,16 +100,11 @@ class VrLobbyUi(
         return aligned.coerceIn(CUSTOM_RES_MIN, effectiveMaxResHeight())
     }
 
-    private fun computeEyeDimensions(squareHeight: Int): Pair<Int, Int> {
-        if (squareHeight <= 0) return 0 to 0
+    private fun computeEyeDimensions(targetHeight: Int): Pair<Int, Int> {
+        if (targetHeight <= 0) return 0 to 0
         val asp = eyeAspect.toDouble().coerceIn(0.5, 2.5)
-        var h = squareHeight.toDouble()
+        var h = targetHeight.toDouble()
         var w = h * asp
-        if (asp > 1.05) {
-            val invSqrt = 1.0 / kotlin.math.sqrt(asp)
-            h = squareHeight.toDouble() * invSqrt
-            w = h * asp
-        }
         // Mirror driver's safe SteamVR 150% ceiling (kMaxBaseEyeWidth 5440 * sqrt(1.5) ≈ 6656 px)
         val maxW = MAX_EYE_WIDTH_AT_150
         if (w > maxW) {
@@ -124,6 +115,12 @@ class VrLobbyUi(
         val iw = ((kotlin.math.round(w).toInt() + 1) and 1.inv())
         val ih = ((kotlin.math.round(h).toInt() + 1) and 1.inv())
         return iw to ih
+    }
+
+    private fun formatPresetMpLabel(targetHeight: Int): String {
+        val (w, h) = computeEyeDimensions(targetHeight)
+        val mp = kotlin.math.round((w.toDouble() * h.toDouble()) / 1_000_000.0).toInt().coerceAtLeast(1)
+        return "$mp MP"
     }
 
     private fun formatResReadout(squareHeight: Int): String {
@@ -674,10 +671,10 @@ class VrLobbyUi(
         // 5 symmetrical buttons matching the Refresh Rate & Floor rows below
         val resChoices = listOf(
             0 to ("Auto" to null),
-            2160 to ("5 MP" to null),
-            2880 to ("8 MP" to null),
-            3600 to ("13 MP" to null),
-            5024 to ("25 MP" to null)
+            2160 to (formatPresetMpLabel(2160) to null),
+            2880 to (formatPresetMpLabel(2880) to null),
+            3600 to (formatPresetMpLabel(3600) to null),
+            5024 to (formatPresetMpLabel(5024) to null)
         )
         val activeResSelection = if (isCustomResolution) Int.MIN_VALUE else resHeight
         drawOptionRow("res", 634f, 276f, 598f, 80f, resChoices, activeResSelection) { chosen ->

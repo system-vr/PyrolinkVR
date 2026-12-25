@@ -516,4 +516,53 @@ public class HeadsetProfileStoreTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void HeadsetProfileSettings_AutomaticOverrideToggles_DefaultOnAndPersist()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var def = store.ResolveByKey("PlayForDreamMR");
+            Assert.True(def.Settings.AdaptiveBitrate);
+            Assert.True(def.Settings.HeadsetGpuGovernor);
+            Assert.True(def.Settings.ConditionalReplenishment);
+
+            var defOpts = def.Settings.ToStreamerOptions();
+            Assert.True(defOpts.AdaptiveBitrate);
+            Assert.True(defOpts.HeadsetGpuGovernor);
+            Assert.True(defOpts.ConditionalReplenishment);
+
+            var locked = def.Settings with
+            {
+                AdaptiveBitrate = false,
+                HeadsetGpuGovernor = false,
+                ConditionalReplenishment = false,
+            };
+            Assert.False(def.Settings.ValueEquals(locked));
+            Assert.False(def.Settings.ValueEquals(def.Settings with { AdaptiveBitrate = false }));
+            Assert.False(def.Settings.ValueEquals(def.Settings with { HeadsetGpuGovernor = false }));
+            Assert.False(def.Settings.ValueEquals(def.Settings with { ConditionalReplenishment = false }));
+
+            store.SaveCustomProfile("PlayForDreamMR", locked);
+            var reloaded = new HeadsetProfileStore(defaultPath, customPath).ResolveByKey("PlayForDreamMR");
+            Assert.False(reloaded.Settings.AdaptiveBitrate);
+            Assert.False(reloaded.Settings.HeadsetGpuGovernor);
+            Assert.False(reloaded.Settings.ConditionalReplenishment);
+
+            var opts = reloaded.Settings.ToStreamerOptions();
+            Assert.False(opts.AdaptiveBitrate);
+            Assert.False(opts.HeadsetGpuGovernor);
+            Assert.False(opts.ConditionalReplenishment);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

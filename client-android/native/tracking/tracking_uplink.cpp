@@ -123,7 +123,7 @@ size_t EncodePoseFrame(const HeadSample& sample, const ControllerSample* left,
 // The sender is POSIX-only: it runs on the headset. The serialiser above is compiled on the
 // host too, so the conformance harness tests the exact bytes the device produces.
 #ifndef _WIN32
-void TrackingUplink::Init(int sock, const sockaddr_in& peer, const SessionKeys& keys, FramedTcpSocket* tcp) {
+void TrackingUplink::Init(int sock, const sockaddr_in& peer, SessionKeys& keys, FramedTcpSocket* tcp) {
     std::lock_guard<std::mutex> lock(peer_mutex_);
     sock_ = sock;
     tcp_ = tcp;
@@ -183,8 +183,7 @@ bool TrackingUplink::Send(const HeadSample& sample, const ControllerSample* left
     header.view_index = 0;
 
     uint8_t datagram[kDatagramHeaderSize + sizeof(payload) + kTagSize];
-    header.WriteTo(datagram);
-    ProtectDatagram(*keys_, header, payload, payload_len, datagram + kDatagramHeaderSize);
+    ProtectDatagramWithEpoch(*keys_, header, payload, payload_len, datagram);
     const size_t wire_len = kDatagramHeaderSize + payload_len + kTagSize;
 
     // MSG_DONTWAIT: a full socket buffer must never stall the frame loop. Losing a pose is
@@ -224,8 +223,7 @@ bool TrackingUplink::SendFaceEye(const FaceEyeSample& sample) {
     header.view_index = 0;
 
     uint8_t datagram[kDatagramHeaderSize + sizeof(payload) + kTagSize];
-    header.WriteTo(datagram);
-    ProtectDatagram(*keys_, header, payload, payload_len, datagram + kDatagramHeaderSize);
+    ProtectDatagramWithEpoch(*keys_, header, payload, payload_len, datagram);
     const size_t wire_len = kDatagramHeaderSize + payload_len + kTagSize;
 
     if (!SendWireDatagram(datagram, wire_len)) {
@@ -280,8 +278,7 @@ bool TrackingUplink::SendWithFaceEye(const HeadSample& sample, const ControllerS
     header.view_index = 0;
 
     uint8_t datagram[kDatagramHeaderSize + kSafePayloadSize + kTagSize];
-    header.WriteTo(datagram);
-    ProtectDatagram(*keys_, header, payload, total_len, datagram + kDatagramHeaderSize);
+    ProtectDatagramWithEpoch(*keys_, header, payload, total_len, datagram);
     const size_t wire_len = kDatagramHeaderSize + total_len + kTagSize;
 
     if (!SendWireDatagram(datagram, wire_len)) {
@@ -307,9 +304,8 @@ bool TrackingUplink::SendHandTracking(const HandTrackingPacket& pkt) {
     header.view_index = 0;
 
     uint8_t datagram[kDatagramHeaderSize + kHandTrackingWireSize + kTagSize];
-    header.WriteTo(datagram);
-    ProtectDatagram(*keys_, header, reinterpret_cast<const uint8_t*>(&pkt), kHandTrackingWireSize,
-                    datagram + kDatagramHeaderSize);
+    ProtectDatagramWithEpoch(*keys_, header, reinterpret_cast<const uint8_t*>(&pkt), kHandTrackingWireSize,
+                             datagram);
     const size_t wire_len = kDatagramHeaderSize + kHandTrackingWireSize + kTagSize;
 
     if (!SendWireDatagram(datagram, wire_len)) {

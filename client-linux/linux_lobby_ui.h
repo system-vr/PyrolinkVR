@@ -72,7 +72,8 @@ public:
 
     int EffectiveMaxResHeight() const;
     int ClampCustomDraft(int height) const;
-    std::pair<int, int> ComputeEyeDimensions(int square_height) const;
+    std::pair<int, int> ComputeEyeDimensions(int target_height) const;
+    std::string FormatPresetMpLabel(int target_height) const;
 
     static bool IsValidIpv4(const std::string& ip);
 

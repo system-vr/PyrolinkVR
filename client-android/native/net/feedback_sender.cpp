@@ -235,7 +235,7 @@ void FeedbackSender::EncodePayload(uint8_t out[kPayloadSize], uint32_t sup_delta
     WriteF32Le(out + 46, wait_period_ratio);
 }
 
-void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer, const SessionKeys& keys,
+void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer, SessionKeys& keys,
                                float refresh_hz, uint32_t last_sent_pose_id,
                                uint64_t cur_superseded, uint64_t cur_dropped, uint64_t cur_fec_repairs,
                                float gpu_decode_ms, float ping_min_rtt_ms,
@@ -364,8 +364,7 @@ void FeedbackSender::MaybeSend(double now_ms, int sock, const sockaddr_in& peer,
     fh.fragment_count = 1;
     fh.view_index = 0;
     uint8_t fb_dgram[kDatagramHeaderSize + sizeof(fb_plain) + kTagSize];
-    fh.WriteTo(fb_dgram);
-    ProtectDatagram(keys, fh, fb_plain, sizeof(fb_plain), fb_dgram + kDatagramHeaderSize);
+    ProtectDatagramWithEpoch(keys, fh, fb_plain, sizeof(fb_plain), fb_dgram);
     if (tcp != nullptr) {
         tcp->SendDatagram(fb_dgram, sizeof(fb_dgram));
     } else {

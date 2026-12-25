@@ -226,6 +226,21 @@ public class RateControllerTests
     }
 
     [Fact]
+    public void LossAlone_CutsMeaningfullyAndScalesWithLossPercent()
+    {
+        var mildLoss = Make(start: 600_000_000, max: 1_200_000_000);
+        var heavyLoss = Make(start: 600_000_000, max: 1_200_000_000);
+
+        var afterMild = mildLoss.Update(queueingDelayMs: 0.5, lossPercent: 2.5);
+        var afterHeavy = heavyLoss.Update(queueingDelayMs: 0.5, lossPercent: 10.0);
+
+        // Mild loss (> 1%) must apply at least the 0.25 severity floor (~3.75% cut on 0.85 DecreaseFactor).
+        Assert.True(afterMild <= 600_000_000 * 0.97, $"Expected meaningful cut on 2.5% loss, got {afterMild}");
+        Assert.True(afterHeavy < afterMild, "Heavier packet loss must cut further than mild loss");
+        Assert.Equal(600_000_000 * 0.85, afterHeavy, 1.0);
+    }
+
+    [Fact]
     public void UnsaturatedTransientSpike_DoesNotTrapCeilingAndHighHeadroomRelaxesFaster()
     {
         var transient = new RateController

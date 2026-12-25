@@ -87,6 +87,10 @@ internal static unsafe partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial void EncoderSetLogQuantCompact1(nint encoder, [MarshalAs(UnmanagedType.I1)] bool enable);
 
+    [LibraryImport(LibraryName, EntryPoint = "pyrowave_encoder_set_conditional_replenishment")]
+    [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    internal static partial void EncoderSetConditionalReplenishment(nint encoder, [MarshalAs(UnmanagedType.I1)] bool enable);
+
     [LibraryImport(LibraryName, EntryPoint = "pyrowave_encoder_encode_cpu_synchronous")]
     [UnmanagedCallConv(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     internal static partial int EncoderEncodeCpuSynchronous(nint encoder, in NativeCpuBuffer buffers, in NativeRateControl rateControl);

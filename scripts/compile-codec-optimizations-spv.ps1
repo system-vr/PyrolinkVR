@@ -4,7 +4,6 @@
 #   2. Bitstream v1 Conditional Replenishment header codec\overlay\shaders\wavelet_quant_cr_spv.hpp
 #   3. All 9 LogQuant + Compact1 headers under codec\overlay\shaders\logquant_compact1\
 #      (LogQuant compute_quant_scale 0.0625 headroom fix + alignment-safe vectorized header loads on STORAGE_MODE != 2, pure fetch_u8 on STORAGE_MODE == 2)
-#   4. All 8 HAM lens-corner early-out idwt_quad_synth headers under codec\overlay\shaders\ham_idwt\
 #
 # Stages codec\vendor + codec\patches\series in a temporary directory and invokes scripts\compile-codec-spv.ps1.
 $ErrorActionPreference = 'Stop'
@@ -18,7 +17,6 @@ $compiler = Join-Path $repo 'scripts\compile-codec-spv.ps1'
 $overlayShadersDir = Join-Path $repo 'codec\overlay\shaders'
 $slangmoshPath = Join-Path $overlayShadersDir 'slangmosh.hpp'
 $lqOutDir = Join-Path $overlayShadersDir 'logquant_compact1'
-$hamOutDir = Join-Path $overlayShadersDir 'ham_idwt'
 
 $tmpStage = Join-Path $env:TEMP ("pyrowave-opt-spv-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmpStage | Out-Null
@@ -92,7 +90,6 @@ try {
 
     $shadersDir = Join-Path $tmpStage 'shaders'
     New-Item -ItemType Directory -Force -Path $lqOutDir | Out-Null
-    New-Item -ItemType Directory -Force -Path $hamOutDir | Out-Null
 
     # Bitstream v1 Conditional Replenishment wavelet_quant (Wave 1 + Wave 2 + CR binding 4, without LOGQUANT_COMPACT1)
     & $compiler `
@@ -125,28 +122,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "compile-codec-spv.ps1 failed for $($j.Out)" }
     }
 
-    $hamJobs = @(
-        @{ Out = 'idwt_ham_f0_p0_d0_spv.hpp'; Sym = 'kIdwtHamF0P0D0Spv'; Defs = @('FP16=0', 'PRECISION=0', 'DUAL=0') },
-        @{ Out = 'idwt_ham_f0_p2_d0_spv.hpp'; Sym = 'kIdwtHamF0P2D0Spv'; Defs = @('FP16=0', 'PRECISION=2', 'DUAL=0') },
-        @{ Out = 'idwt_ham_f0_p0_d1_spv.hpp'; Sym = 'kIdwtHamF0P0D1Spv'; Defs = @('FP16=0', 'PRECISION=0', 'DUAL=1') },
-        @{ Out = 'idwt_ham_f0_p2_d1_spv.hpp'; Sym = 'kIdwtHamF0P2D1Spv'; Defs = @('FP16=0', 'PRECISION=2', 'DUAL=1') },
-        @{ Out = 'idwt_ham_f1_p0_d0_spv.hpp'; Sym = 'kIdwtHamF1P0D0Spv'; Defs = @('FP16=1', 'PRECISION=0', 'DUAL=0') },
-        @{ Out = 'idwt_ham_f1_p1_d0_spv.hpp'; Sym = 'kIdwtHamF1P1D0Spv'; Defs = @('FP16=1', 'PRECISION=1', 'DUAL=0') },
-        @{ Out = 'idwt_ham_f1_p0_d1_spv.hpp'; Sym = 'kIdwtHamF1P0D1Spv'; Defs = @('FP16=1', 'PRECISION=0', 'DUAL=1') },
-        @{ Out = 'idwt_ham_f1_p1_d1_spv.hpp'; Sym = 'kIdwtHamF1P1D1Spv'; Defs = @('FP16=1', 'PRECISION=1', 'DUAL=1') }
-    )
-
-    foreach ($j in $hamJobs) {
-        & $compiler `
-            -ShaderPath (Join-Path $shadersDir 'idwt_quad_synth.comp') `
-            -OutputHeader (Join-Path $hamOutDir $j.Out) `
-            -Namespace 'PyroWave::HamIdwtShaders' `
-            -SymbolName $j.Sym `
-            -Defines $j.Defs
-        if ($LASTEXITCODE -ne 0) { throw "compile-codec-spv.ps1 failed for $($j.Out)" }
-    }
-
-    Write-Host "`nUpdated 2 v1 wavelet_quant arrays in slangmosh.hpp, wavelet_quant_cr_spv.hpp, 9 LogQuant+Compact1 headers, and 8 HAM iDWT headers cleanly."
+    Write-Host "`nUpdated 2 v1 wavelet_quant arrays in slangmosh.hpp, wavelet_quant_cr_spv.hpp, and 9 LogQuant+Compact1 headers cleanly."
     Write-Host "Next steps:"
     Write-Host "  1. Run .\scripts\check-vendor-integrity.ps1"
     Write-Host "  2. Run .\scripts\build-codec.ps1 and .\scripts\build-codec-android.ps1"

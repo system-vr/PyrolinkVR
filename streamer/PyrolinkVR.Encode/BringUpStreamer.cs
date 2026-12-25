@@ -75,7 +75,10 @@ public readonly record struct StreamerOptions(
     ReprojectionBackend ReprojectionBackend = ReprojectionBackend.Auto,
     int HapticsStrengthPercent = 100,
     HandTrackingMode HandTrackingMode = HandTrackingMode.Off,
-    VoidHandColor VoidHandColor = VoidHandColor.StealthCarbon)
+    VoidHandColor VoidHandColor = VoidHandColor.StealthCarbon,
+    bool AdaptiveBitrate = true,
+    bool HeadsetGpuGovernor = true,
+    bool ConditionalReplenishment = true)
 {
     public ViewSplitSettings EffectiveViewSplit => (ViewSplit ?? ViewSplitSettings.Default).Clamped();
     /// <summary>
@@ -314,8 +317,12 @@ public sealed class BringUpStreamer : IDisposable
     private long _lastTurnActivityTick;
     private readonly StreamerScheduling.YawRfMap _yawRfMap = new();
     private long _lastMotionTick;
+    private bool _adaptiveBitrateEnabled = true;
     private bool _motionBitrateEnabled = true;
     private bool _dynamicPeriphEnabled = true;
+    private bool _headsetGpuGovernorEnabled = true;
+    private bool _conditionalReplenishmentEnabled = true;
+    private bool _activeConditionalReplenishment = true;
     private double _dynamicPeriphScale;
     private double _dynamicPeriphHoldSec;
     private double _dynamicPeriphCooldownSec;
@@ -610,7 +617,7 @@ public sealed class BringUpStreamer : IDisposable
             Volatile.Write(ref _configuredBitrateMbps, mbps);
             if (_rateController is not null)
             {
-                _rateController.SetCeilingBps(Math.Max(120_000_000.0, mbps * 1_000_000.0));
+                _rateController.SetCeilingBps(Math.Max(100_000_000.0, mbps * 1_000_000.0));
                 _abrDelayStreak = 0;
                 _abrWireBytesSum = 0;
                 _abrWireFrameCount = 0;
@@ -1132,6 +1139,20 @@ public sealed class BringUpStreamer : IDisposable
                 SetSmoothJitterBuffer(smoothOn);
                 summary = $"live        jitter buffer -> {(smoothOn ? "smooth (0% reproj)" : "ultra-low latency")}";
                 return true;
+            case "abr" when parts[1].Equals("on", StringComparison.OrdinalIgnoreCase)
+                            || parts[1].Equals("off", StringComparison.OrdinalIgnoreCase):
+                var abrOn = parts[1].Equals("on", StringComparison.OrdinalIgnoreCase);
+                lock (_settingsLock)
+                {
+                    _adaptiveBitrateEnabled = abrOn;
+                    _abrDelayStreak = 0;
+                    _abrCutWindowCount = 0;
+                    _abrCutWindowStartTick = 0;
+                    if (!abrOn && _rateController is not null)
+                        _rateController.SetCeilingBps(_rateController.MaxBps);
+                }
+                summary = $"live        adaptive bitrate (ABR) -> {(abrOn ? "auto" : "fixed")}";
+                return true;
             case "dynperiph" when parts[1].Equals("on", StringComparison.OrdinalIgnoreCase)
                                   || parts[1].Equals("off", StringComparison.OrdinalIgnoreCase):
                 var dynOn = parts[1].Equals("on", StringComparison.OrdinalIgnoreCase);
@@ -1144,6 +1165,40 @@ public sealed class BringUpStreamer : IDisposable
                     _dynamicPeriphCooldownSec = 0.0;
                 }
                 summary = $"live        dynamic peripheral resolution -> {(dynOn ? "on" : "off")}";
+                return true;
+            case "gpugov" when parts[1].Equals("on", StringComparison.OrdinalIgnoreCase)
+                               || parts[1].Equals("off", StringComparison.OrdinalIgnoreCase):
+                var govOn = parts[1].Equals("on", StringComparison.OrdinalIgnoreCase);
+                lock (_settingsLock)
+                {
+                    _headsetGpuGovernorEnabled = govOn;
+                    if (!govOn)
+                    {
+                        _clientGpuGovernor.Reset();
+                        _clientGpuOverloaded = false;
+                        _clientGpuCdf97Overloaded = false;
+                        _pcGpuOverloaded = false;
+                        _pcGpuOverloadHoldSec = 0.0;
+                        _pcGpuRecoveryHoldSec = 0.0;
+                        _decodeEscalationSteps = 0;
+                        _decodeCleanHoldSec = 0.0;
+                        _pendingResizeApplyTick = Stopwatch.GetTimestamp();
+                    }
+                    else
+                    {
+                        _clientGpuGovernor.Reset(Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
+                    }
+                }
+                summary = $"live        GPU overload protection -> {(govOn ? "on" : "off")}";
+                return true;
+            case "cr" when parts[1].Equals("on", StringComparison.OrdinalIgnoreCase)
+                           || parts[1].Equals("off", StringComparison.OrdinalIgnoreCase):
+                var crOn = parts[1].Equals("on", StringComparison.OrdinalIgnoreCase);
+                lock (_settingsLock)
+                {
+                    _conditionalReplenishmentEnabled = crOn;
+                }
+                summary = $"live        peripheral conditional replenishment -> {(crOn ? "on" : "off")}";
                 return true;
             case "chroma444" when parts[1].Equals("on", StringComparison.OrdinalIgnoreCase)
                                   || parts[1].Equals("off", StringComparison.OrdinalIgnoreCase):
@@ -1566,7 +1621,7 @@ public sealed class BringUpStreamer : IDisposable
                     _fecGroupSize, ref _fecCleanStreak, lossCount, fecRepairedDelta,
                     rejectedDelta, maxBurstLoss);
 
-                if (_rateController is not null)
+                if (_rateController is not null && _adaptiveBitrateEnabled)
                 {
                     var periodMs = 1000.0 / Math.Max(1, _targetFps);
                     var meanWireBytes = _abrWireFrameCount > 0 ? (double)_abrWireBytesSum / _abrWireFrameCount : 0.0;
@@ -1605,6 +1660,17 @@ public sealed class BringUpStreamer : IDisposable
                     }
                     activeMbpsAfter = _rateController.CurrentBps / 1_000_000.0;
                 }
+                else if (_rateController is not null)
+                {
+                    _abrWireBytesSum = 0;
+                    _abrWireFrameCount = 0;
+                    _abrDelayStreak = 0;
+                    _abrCutWindowCount = 0;
+                    _abrCutWindowStartTick = 0;
+                    if (_rateController.CurrentBps < _rateController.MaxBps)
+                        _rateController.SetCeilingBps(_rateController.MaxBps);
+                    activeMbpsAfter = _rateController.CurrentBps / 1_000_000.0;
+                }
                 _diagFeedbackCount++;
                 _latestFeedbackQDelayMs = queueDelay;
                 if (gpuDecodeMs > 0f)
@@ -1631,42 +1697,52 @@ public sealed class BringUpStreamer : IDisposable
                 var curFocusMult = Math.Min(reqFocusMult, _clientGpuGovernor.FocusMultiplierCap);
                 var focusIs444 = _activeFocusEncoderChroma == PyrowaveChromaSubsampling.Chroma444;
                 var focusIsCdf97 = _activeFocusEncoderWavelet == PyrowaveWavelet.Cdf97;
-                _clientGpuOverloaded = _clientGpuGovernor.Step(
-                    nowSec, _latestGpuDecodeMs, _latestGpuDrawMs, _latestWaitPeriodRatio, periodMsFb,
-                    curFocusPixels, focusIs444, curFocusMult, reqFocusMult, focusIsCdf97);
-                _clientGpuCdf97Overloaded = _clientGpuGovernor.Cdf97Overloaded;
-                switch (_clientGpuGovernor.LastAction)
+                if (_headsetGpuGovernorEnabled)
                 {
-                    case StreamerScheduling.ClientGpuGovernorAction.StepDownCdf97:
-                        Console.WriteLine($"  gpu gov     headset GPU overloaded on CDF 9/7 (dec={_latestGpuDecodeMs:F1}ms draw={_latestGpuDrawMs:F1}ms wait={_latestWaitPeriodRatio:F2}x); stepping Focus CDF 9/7 -> CDF 5/3");
-                        break;
-                    case StreamerScheduling.ClientGpuGovernorAction.StepDownChroma444:
-                        Console.WriteLine($"  gpu gov     headset GPU overloaded (dec={_latestGpuDecodeMs:F1}ms draw={_latestGpuDrawMs:F1}ms wait={_latestWaitPeriodRatio:F2}x); stepping Focus 4:4:4 -> 4:2:0");
-                        break;
-                    case StreamerScheduling.ClientGpuGovernorAction.StepDownFocusMultiplier:
-                        Volatile.Write(ref _pendingResizeApplyTick, Stopwatch.GetTimestamp() + (long)(0.22 * Stopwatch.Frequency));
-                        Console.WriteLine($"  gpu gov     headset GPU overloaded in 4:2:0 (dec={_latestGpuDecodeMs:F1}ms draw={_latestGpuDrawMs:F1}ms wait={_latestWaitPeriodRatio:F2}x); stepping FocusMultiplier -> {_clientGpuGovernor.FocusMultiplierCap:0.00}x");
-                        break;
-                    case StreamerScheduling.ClientGpuGovernorAction.EscalatePeripheral:
-                        Console.WriteLine($"  gpu gov     headset GPU overloaded at FocusMultiplier floor (dec={_latestGpuDecodeMs:F1}ms draw={_latestGpuDrawMs:F1}ms wait={_latestWaitPeriodRatio:F2}x); escalating peripheral scale");
-                        break;
-                    case StreamerScheduling.ClientGpuGovernorAction.RestoreChroma444:
-                        Console.WriteLine("  gpu gov     headset GPU headroom recovered; restoring requested Focus chroma");
-                        break;
-                    case StreamerScheduling.ClientGpuGovernorAction.RestoreFocusMultiplier:
-                        Volatile.Write(ref _pendingResizeApplyTick, Stopwatch.GetTimestamp() + (long)(0.22 * Stopwatch.Frequency));
-                        Console.WriteLine($"  gpu gov     headset GPU headroom recovered; restoring FocusMultiplier -> {Math.Min(reqFocusMult, _clientGpuGovernor.FocusMultiplierCap):0.00}x");
-                        break;
-                    case StreamerScheduling.ClientGpuGovernorAction.ClearPeripheralEscalation:
-                        Console.WriteLine("  gpu gov     headset GPU headroom recovered; clearing peripheral escalation");
-                        break;
-                    case StreamerScheduling.ClientGpuGovernorAction.RestoreCdf97:
-                        Console.WriteLine("  gpu gov     headset GPU headroom recovered; restoring requested Focus CDF 9/7 wavelet");
-                        break;
+                    _clientGpuOverloaded = _clientGpuGovernor.Step(
+                        nowSec, _latestGpuDecodeMs, _latestGpuDrawMs, _latestWaitPeriodRatio, periodMsFb,
+                        curFocusPixels, focusIs444, curFocusMult, reqFocusMult, focusIsCdf97);
+                    _clientGpuCdf97Overloaded = _clientGpuGovernor.Cdf97Overloaded;
+                    switch (_clientGpuGovernor.LastAction)
+                    {
+                        case StreamerScheduling.ClientGpuGovernorAction.StepDownCdf97:
+                            Console.WriteLine($"  gpu gov     headset GPU overloaded on CDF 9/7 (dec={_latestGpuDecodeMs:F1}ms draw={_latestGpuDrawMs:F1}ms wait={_latestWaitPeriodRatio:F2}x); stepping Focus CDF 9/7 -> CDF 5/3");
+                            break;
+                        case StreamerScheduling.ClientGpuGovernorAction.StepDownChroma444:
+                            Console.WriteLine($"  gpu gov     headset GPU overloaded (dec={_latestGpuDecodeMs:F1}ms draw={_latestGpuDrawMs:F1}ms wait={_latestWaitPeriodRatio:F2}x); stepping Focus 4:4:4 -> 4:2:0");
+                            break;
+                        case StreamerScheduling.ClientGpuGovernorAction.StepDownFocusMultiplier:
+                            Volatile.Write(ref _pendingResizeApplyTick, Stopwatch.GetTimestamp() + (long)(0.22 * Stopwatch.Frequency));
+                            Console.WriteLine($"  gpu gov     headset GPU overloaded in 4:2:0 (dec={_latestGpuDecodeMs:F1}ms draw={_latestGpuDrawMs:F1}ms wait={_latestWaitPeriodRatio:F2}x); stepping FocusMultiplier -> {_clientGpuGovernor.FocusMultiplierCap:0.00}x");
+                            break;
+                        case StreamerScheduling.ClientGpuGovernorAction.EscalatePeripheral:
+                            Console.WriteLine($"  gpu gov     headset GPU overloaded at FocusMultiplier floor (dec={_latestGpuDecodeMs:F1}ms draw={_latestGpuDrawMs:F1}ms wait={_latestWaitPeriodRatio:F2}x); escalating peripheral scale");
+                            break;
+                        case StreamerScheduling.ClientGpuGovernorAction.RestoreChroma444:
+                            Console.WriteLine("  gpu gov     headset GPU headroom recovered; restoring requested Focus chroma");
+                            break;
+                        case StreamerScheduling.ClientGpuGovernorAction.RestoreFocusMultiplier:
+                            Volatile.Write(ref _pendingResizeApplyTick, Stopwatch.GetTimestamp() + (long)(0.22 * Stopwatch.Frequency));
+                            Console.WriteLine($"  gpu gov     headset GPU headroom recovered; restoring FocusMultiplier -> {Math.Min(reqFocusMult, _clientGpuGovernor.FocusMultiplierCap):0.00}x");
+                            break;
+                        case StreamerScheduling.ClientGpuGovernorAction.ClearPeripheralEscalation:
+                            Console.WriteLine("  gpu gov     headset GPU headroom recovered; clearing peripheral escalation");
+                            break;
+                        case StreamerScheduling.ClientGpuGovernorAction.RestoreCdf97:
+                            Console.WriteLine("  gpu gov     headset GPU headroom recovered; restoring requested Focus CDF 9/7 wavelet");
+                            break;
+                    }
+                    StreamerScheduling.UpdateDecodeSaturationLatch(
+                        ref _decodeEscalationSteps, ref _decodeCleanHoldSec,
+                        _latestGpuDecodeMs, decodeRepeatsDelta, periodMsFb, 0.10, _latestGpuDrawMs);
                 }
-                StreamerScheduling.UpdateDecodeSaturationLatch(
-                    ref _decodeEscalationSteps, ref _decodeCleanHoldSec,
-                    _latestGpuDecodeMs, decodeRepeatsDelta, periodMsFb, 0.10, _latestGpuDrawMs);
+                else
+                {
+                    _clientGpuOverloaded = false;
+                    _clientGpuCdf97Overloaded = false;
+                    _decodeEscalationSteps = 0;
+                    _decodeCleanHoldSec = 0.0;
+                }
                 var recentTurn = _lastTurnActivityTick > 0 &&
                                  (nowTick - _lastTurnActivityTick) * 1000.0 / Stopwatch.Frequency <= 600.0;
                 _motionProactiveFloor = StreamerScheduling.UpdateAdaptiveMotionFloor(
@@ -2242,8 +2318,12 @@ public sealed class BringUpStreamer : IDisposable
         Volatile.Write(ref _hapticsStrengthPercent, Math.Clamp(options.HapticsStrengthPercent, 0, 200));
         var initialHandMode = HeadsetProfileSettings.SanitizeHandTrackingMode(options.HandTrackingMode);
         Volatile.Write(ref _handTrackingModeInt, (int)initialHandMode);
+        _adaptiveBitrateEnabled = options.AdaptiveBitrate;
         _motionBitrateEnabled = options.MotionBitrateScaling;
         _dynamicPeriphEnabled = options.DynamicPeripheralScale;
+        _headsetGpuGovernorEnabled = options.HeadsetGpuGovernor;
+        _conditionalReplenishmentEnabled = options.ConditionalReplenishment;
+        _activeConditionalReplenishment = options.ConditionalReplenishment;
         _dynamicPeriphScale = _liveViewSplit.PeripheralScale;
         _sharpCommandSeq = 1;
         _bgraBuffer = Array.Empty<byte>();
@@ -2272,11 +2352,11 @@ public sealed class BringUpStreamer : IDisposable
         _tracking.HudStateReported += OnClientHudStateReported;
         if (options.Source == FrameSource.Vr)
         {
-            var maxBps = Math.Max(120_000_000.0, options.BitrateMbps * 1_000_000.0);
+            var maxBps = Math.Max(100_000_000.0, options.BitrateMbps * 1_000_000.0);
             _rateController = new RateController
             {
                 MaxBps = maxBps,
-                MinBps = 120_000_000.0,
+                MinBps = 100_000_000.0,
                 CurrentBps = maxBps,
                 DelayThresholdMs = 12.0,
                 DecreaseFactor = 0.85,
@@ -2513,6 +2593,7 @@ public sealed class BringUpStreamer : IDisposable
                 {
                     fe.SetYCoCg(useYCoCg);
                     fe.SetLogQuantCompact1(useLogQuantCompact1);
+                    fe.SetConditionalReplenishment(options.ConditionalReplenishment);
                     fe.Warmup();
                 }
                 encoder = foveatedEncoders[0];
@@ -3237,15 +3318,28 @@ public sealed class BringUpStreamer : IDisposable
                     }
                 }
 
-                var wasPcGpuOverloaded = _pcGpuOverloaded;
-                var fastLinearPeriph = StreamerScheduling.UpdatePcGpuLoadState(
-                    _lastFocusEncMs, gameMs, Math.Max(30, _targetFps), dtSec,
-                    ref _encodeEmaMs, ref _pcGpuOverloadHoldSec, ref _pcGpuRecoveryHoldSec, ref _pcGpuOverloaded);
-                if (_pcGpuOverloaded != wasPcGpuOverloaded)
+                bool gpuGovEnabled;
+                lock (_settingsLock) gpuGovEnabled = _headsetGpuGovernorEnabled;
+                bool fastLinearPeriph;
+                if (gpuGovEnabled)
                 {
-                    Console.WriteLine(_pcGpuOverloaded
-                        ? $"  gpu load    PC GPU overloaded (encEMA {_encodeEmaMs:0.0} ms, game {gameMs:0.0} ms) -> fast-linear periph & 4:2:0 focus"
-                        : $"  gpu load    PC GPU recovered (encEMA {_encodeEmaMs:0.0} ms) -> restoring quality scaler & focus chroma");
+                    var wasPcGpuOverloaded = _pcGpuOverloaded;
+                    fastLinearPeriph = StreamerScheduling.UpdatePcGpuLoadState(
+                        _lastFocusEncMs, gameMs, Math.Max(30, _targetFps), dtSec,
+                        ref _encodeEmaMs, ref _pcGpuOverloadHoldSec, ref _pcGpuRecoveryHoldSec, ref _pcGpuOverloaded);
+                    if (_pcGpuOverloaded != wasPcGpuOverloaded)
+                    {
+                        Console.WriteLine(_pcGpuOverloaded
+                            ? $"  gpu load    PC GPU overloaded (encEMA {_encodeEmaMs:0.0} ms, game {gameMs:0.0} ms) -> fast-linear periph & 4:2:0 focus"
+                            : $"  gpu load    PC GPU recovered (encEMA {_encodeEmaMs:0.0} ms) -> restoring quality scaler & focus chroma");
+                    }
+                }
+                else
+                {
+                    fastLinearPeriph = false;
+                    _pcGpuOverloaded = false;
+                    _pcGpuOverloadHoldSec = 0.0;
+                    _pcGpuRecoveryHoldSec = 0.0;
                 }
 
                 // Adapt saccade lead to actual game frame cadence + encode/network/gaze-age pipeline
@@ -3460,6 +3554,14 @@ public sealed class BringUpStreamer : IDisposable
                     ApplyVrEfficiencyTuning(_foveatedEncoders[2], isFocus: true, desiredFocusBucket);
                     ApplyVrEfficiencyTuning(_foveatedEncoders[3], isFocus: true, desiredFocusBucket);
                     _activeFocusMinRdoBucket = desiredFocusBucket;
+                }
+                bool desiredCr;
+                lock (_settingsLock) desiredCr = _conditionalReplenishmentEnabled;
+                if (desiredCr != _activeConditionalReplenishment)
+                {
+                    foreach (var fe in _foveatedEncoders)
+                        fe.SetConditionalReplenishment(desiredCr);
+                    _activeConditionalReplenishment = desiredCr;
                 }
                 var effectivePeriphSplit = split;
                 var dynScaled = false;
@@ -3976,14 +4078,18 @@ public sealed class BringUpStreamer : IDisposable
         }
         try
         {
+            bool crEnabledForResize;
+            lock (_settingsLock) crEnabledForResize = _conditionalReplenishmentEnabled;
             ApplyVrEfficiencyTuning(nextL, isFocus, focusBucket);
             nextL.SetYCoCg(_useYCoCg);
             nextL.SetLogQuantCompact1(_useLogQuantCompact1);
+            nextL.SetConditionalReplenishment(crEnabledForResize);
             if (needWarmup) nextL.Warmup();
             nextR = CodecEncoder.Create(_device, newWidth, newHeight, chroma, wavelet);
             ApplyVrEfficiencyTuning(nextR, isFocus, focusBucket);
             nextR.SetYCoCg(_useYCoCg);
             nextR.SetLogQuantCompact1(_useLogQuantCompact1);
+            nextR.SetConditionalReplenishment(crEnabledForResize);
             if (needWarmup) nextR.Warmup();
             CodecEncoder oldL;
             CodecEncoder oldR;
@@ -4471,11 +4577,15 @@ public sealed class BringUpStreamer : IDisposable
             _clientMaxImageRectHeight = clientMaxImageRectHeight;
             if (_foveatedEncoders is not null)
             {
+                bool crOnReconnect;
+                lock (_settingsLock) crOnReconnect = _conditionalReplenishmentEnabled;
                 foreach (var fe in _foveatedEncoders)
                 {
                     fe.SetYCoCg(useYCoCg);
                     fe.SetLogQuantCompact1(useLogQuantCompact1);
+                    fe.SetConditionalReplenishment(crOnReconnect);
                 }
+                _activeConditionalReplenishment = crOnReconnect;
             }
             else
             {

@@ -45,26 +45,18 @@ void DirectMode::ensure_targets(uint32_t eye_width, uint32_t eye_height) {
     uint32_t pub_eye_height = (uint32_t)(eye_height * publish_scale) & ~1u;
 
     const uint32_t cap_h = max_eye_height_.load(std::memory_order_relaxed);
-    if (cap_h >= 256u) {
-        const double eye_aspect = (pub_eye_height > 0)
-            ? static_cast<double>(pub_eye_width) / static_cast<double>(pub_eye_height)
-            : 1.0;
-        const uint32_t effective_cap_h = (eye_aspect > 1.05)
-            ? static_cast<uint32_t>(std::lround(static_cast<double>(cap_h) / std::sqrt(eye_aspect)))
-            : cap_h;
-        if (pub_eye_height > effective_cap_h) {
-            const double scale = static_cast<double>(effective_cap_h) / static_cast<double>(pub_eye_height);
-            pub_eye_height = effective_cap_h & ~15u;
-            pub_eye_width = static_cast<uint32_t>(std::lround(pub_eye_width * scale)) & ~15u;
-            if (pub_eye_width < 256u) pub_eye_width = 256u;
-            if (pub_eye_height < 256u) pub_eye_height = 256u;
-            std::ostringstream clamp_msg;
-            clamp_msg << "direct_mode: clamping vrcompositor eye " << eye_width << "x" << eye_height
-                      << " -> publish " << pub_eye_width << "x" << pub_eye_height
-                      << " (canvas " << (pub_eye_width * 2u) << "x" << pub_eye_height
-                      << ", cap=" << cap_h << ", effCapH=" << effective_cap_h << ")";
-            log(clamp_msg.str());
-        }
+    if (cap_h >= 256u && pub_eye_height > cap_h) {
+        const double scale = static_cast<double>(cap_h) / static_cast<double>(pub_eye_height);
+        pub_eye_height = cap_h & ~15u;
+        pub_eye_width = static_cast<uint32_t>(std::lround(pub_eye_width * scale)) & ~15u;
+        if (pub_eye_width < 256u) pub_eye_width = 256u;
+        if (pub_eye_height < 256u) pub_eye_height = 256u;
+        std::ostringstream clamp_msg;
+        clamp_msg << "direct_mode: clamping vrcompositor eye " << eye_width << "x" << eye_height
+                  << " -> publish " << pub_eye_width << "x" << pub_eye_height
+                  << " (canvas " << (pub_eye_width * 2u) << "x" << pub_eye_height
+                  << ", cap=" << cap_h << ")";
+        log(clamp_msg.str());
     }
 
     if (pub_eye_width < 64) pub_eye_width = 64;

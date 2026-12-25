@@ -88,7 +88,7 @@ public:
     LobbyInputState GetLobbyInput() const;
 
     using SpeedTestStats = SpeedTestWorker::Stats;
-    void StartSpeedTest(const std::string& host_ip, int port, int duration_ms = 8000, int max_mbps = 2000);
+    void StartSpeedTest(const std::string& host_ip, int port, int duration_ms = SpeedTestWorker::kDefaultDurationMs, int max_mbps = SpeedTestWorker::kDefaultMaxMbps);
     void StopSpeedTest(bool exit_ui_mode = true);
     SpeedTestStats GetSpeedTestStats() const;
 
@@ -282,7 +282,7 @@ private:
                 return ReprojectionBackend::HalfRateLock;
         }
     }
-    ReplayWindow control_replay_window_;
+    EpochReplayWindow control_replay_window_;
     static constexpr int kAssemblerSlots = 8;
     struct ReadyFrame {
         uint32_t frame_index = UINT32_MAX;

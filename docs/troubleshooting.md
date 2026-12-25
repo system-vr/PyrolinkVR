@@ -269,12 +269,19 @@ A bundle is written automatically when a session ends. **Capture Now** on the Lo
 **Collect logs...** in the tray menu) writes a snapshot without stopping the stream, which
 is what you want when something is going wrong *right now*.
 
-### Getting a bundle to attach
+### Getting a bundle to attach (1-click)
 
-1. Open the **Logs** tab and pick the session from the bundle list.
-2. **Zip** writes a `.zip` next to the folder — attach that.
-3. **Copy Summary** puts the manifest on the clipboard, which is usually enough for the
-   issue body on its own.
+Session bundles are saved automatically when a stream ends and redacted by default (no
+usernames, IPs, MAC addresses, or Steam IDs).
+
+1. Open the **Logs** tab (or click **Report Issue** inside the **Health** drawer).
+2. Click **Report Issue** to zip and highlight the latest redacted `.zip` in your file
+   manager, copy a diagnostic summary to your clipboard, and open a pre-filled GitHub
+   issue form — then drag and drop the highlighted `.zip` onto the form.
+3. For Discord or Reddit, click **Share / Copy** to copy the compact Markdown summary and
+   highlight the `.zip` without opening GitHub.
+4. You can also click **Zip** (creates and highlights the `.zip`) or **Manifest** (copies
+   the raw `manifest.txt`) for any older session in the list.
 
 Bundles are pruned to the newest 20 folders or 200 MB, whichever comes first, so old
 sessions do not accumulate. Snapshots and final bundles share that budget.

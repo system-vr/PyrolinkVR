@@ -25,17 +25,15 @@ struct EyeTargetSize {
 
 // True safe base per-eye width cap so vrcompositor's 1.5x swapchain (5440 * 1.5 = 8160 px)
 // stays safely below D3D11's hard 8192 px/eye (16384 stereo) ceiling, allowing up to ~34 MP/eye
-// at SteamVR 150% in Custom mode while keeping the 25.2 MP top preset well within HL:Alyx budget.
+// at SteamVR 150% without global wide-FOV area shrinking.
 constexpr uint32_t kMaxBaseEyeWidth = 5440;
 
 inline uint32_t AlignEven(uint32_t v) {
     return (v + 1u) & ~1u;
 }
 
-// Computes per-eye render target from a configured height budget and FOV tangent aspect.
-// - For near-square headsets (aspect <= 1.05): preserves exact legacy behavior (w = H * aspect, h = H).
-// - For wide-FOV overrides (aspect > 1.05): preserves constant pixel area (w * h == H * H)
-//   so widening horizontal FOV does not multiply pixel count by +40%+, then enforces kMaxBaseEyeWidth.
+// Computes per-eye render target from a configured vertical height and FOV tangent aspect
+// (w = H * aspect, h = H), then enforces the kMaxBaseEyeWidth D3D11 guardrail proportionally.
 inline EyeTargetSize ComputeSafeEyeTarget(
     uint32_t configured_height,
     double aspect,
@@ -46,12 +44,6 @@ inline EyeTargetSize ComputeSafeEyeTarget(
 
     double target_h = static_cast<double>(configured_height);
     double target_w = target_h * aspect;
-
-    if (aspect > 1.05) {
-        const double inv_sqrt_aspect = 1.0 / std::sqrt(aspect);
-        target_h = static_cast<double>(configured_height) * inv_sqrt_aspect;
-        target_w = target_h * aspect;
-    }
 
     if (target_w > static_cast<double>(max_eye_width)) {
         const double scale = static_cast<double>(max_eye_width) / target_w;

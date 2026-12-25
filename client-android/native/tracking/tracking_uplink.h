@@ -142,7 +142,7 @@ public:
     // sock is the session socket; peer is the streamer's address. Neither is owned here.
     // keys must outlive this object (the engine owns them).
     // When tcp is non-null, datagrams are sent over the framed USB TCP tunnel instead of UDP.
-    void Init(int sock, const sockaddr_in& peer, const SessionKeys& keys, FramedTcpSocket* tcp = nullptr);
+    void Init(int sock, const sockaddr_in& peer, SessionKeys& keys, FramedTcpSocket* tcp = nullptr);
 
     // Safely migrates the destination address after AEAD authentication succeeds.
     // MUST NOT reset sequence_ or session keys (prevents AES-GCM nonce reuse).
@@ -171,7 +171,7 @@ private:
     FramedTcpSocket* tcp_ = nullptr;
     std::mutex peer_mutex_;
     sockaddr_in peer_{};
-    const SessionKeys* keys_ = nullptr;
+    SessionKeys* keys_ = nullptr;
     uint32_t sequence_ = 0;
     uint64_t sent_ = 0;
     uint64_t failed_ = 0;

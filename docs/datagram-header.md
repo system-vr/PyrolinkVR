@@ -40,6 +40,7 @@ All post-handshake datagrams (UDP or Framed TCP) use a 20-byte header authentica
 
 - Channel IDs: `Control (0)`, `Tracking (1)`, `Video (2)`, `Feedback (3)`, `Audio (4)`, `Ping (5)`
 - Per-channel replay-window validation and HKDF-derived session keys from the X25519 shared secret.
+- Bidirectional `KeyEpoch` (`flags` bit 3 = `epoch & 1`): before `2^30` datagrams on any channel, each direction ratchets its `(key, nonce_prefix)` via HKDF-SHA256 (`ikm = key || nonce_prefix`, `salt = uint32_le(next_epoch)`, `info = "PyrolinkVR v1 key epoch ratchet"`) and resets per-channel sequence counters to `1`. Receivers keep `(prev, curr, next)` epoch slots so UDP-reordered tail packets from `epoch - 1` still authenticate while forged `KeyEpoch` flips fail GCM authentication with zero state change.
 
 ## 3. Motion Reprojection Control Packet (`REPR`, 6 bytes on `Control`)
 

@@ -51,6 +51,47 @@ public static class SessionCrypto
     public const byte ProtocolVersion = 1;
 
     private static ReadOnlySpan<byte> KeyInfo => "PyrolinkVR v1 session keys"u8;
+    private static ReadOnlySpan<byte> KeyEpochInfo => "PyrolinkVR v1 key epoch ratchet"u8;
+
+    /// <summary>
+    /// Per-channel sequence threshold at which <see cref="SecureSession"/> rotates to the
+    /// next AEAD key epoch (<c>2^30</c> datagrams, well below the <c>2^32</c> GCM nonce wrap).
+    /// </summary>
+    public const uint KeyRotationSequenceThreshold = 1u << 30;
+
+    /// <summary>
+    /// Derives the next key epoch's per-direction AES-256-GCM key and 4-byte nonce prefix
+    /// using HKDF-SHA256 (<c>ikm = currentKey || currentNoncePrefix</c>,
+    /// <c>salt = uint32_le(nextEpoch)</c>, <c>info = "PyrolinkVR v1 key epoch ratchet"</c>).
+    /// Mirrors <c>RatchetDirectionKey</c> in <c>client-android/native/transport/transport.cpp</c>.
+    /// </summary>
+    public static void RatchetDirectionKey(
+        ReadOnlySpan<byte> currentKey,
+        ReadOnlySpan<byte> currentNoncePrefix,
+        uint nextEpoch,
+        out byte[] nextKey,
+        out byte[] nextNoncePrefix)
+    {
+        if (currentKey.Length != KeySize)
+            throw new ArgumentException("AES-256 key must be 32 bytes", nameof(currentKey));
+        if (currentNoncePrefix.Length != NoncePrefixSize)
+            throw new ArgumentException("Nonce prefix must be 4 bytes", nameof(currentNoncePrefix));
+
+        Span<byte> ikm = stackalloc byte[KeySize + NoncePrefixSize];
+        currentKey.CopyTo(ikm);
+        currentNoncePrefix.CopyTo(ikm[KeySize..]);
+
+        Span<byte> salt = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(salt, nextEpoch);
+
+        Span<byte> okm = stackalloc byte[KeySize + NoncePrefixSize];
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, ikm, okm, salt, KeyEpochInfo);
+
+        nextKey = okm[..KeySize].ToArray();
+        nextNoncePrefix = okm[KeySize..].ToArray();
+        CryptographicOperations.ZeroMemory(ikm);
+        CryptographicOperations.ZeroMemory(okm);
+    }
 
     /// <summary>Generates a fresh X25519 keypair.</summary>
     public static X25519KeyPair GenerateKeyPair()
@@ -363,33 +404,109 @@ public sealed class SessionKeys : IDisposable
         // keeps the per-channel arrays power-of-two sized.
         private const int ChannelSlots = 8;
 
-        private readonly SessionKeys _keys;
-        // Per-thread AesGcm avoids OpenSSL 3 EVP_CIPHER_CTX contention on Linux while keeping
-        // parallel ProtectWithSequence calls completely lock-free.
-        private readonly ThreadLocal<AesGcm> _sendAead;
-        private readonly AesGcm _recvAead;
-        private readonly uint[] _sendSequence = new uint[ChannelSlots];
-        private readonly ReplayWindow[] _recvWindows = new ReplayWindow[ChannelSlots];
-        private bool _disposed;
-
-        public SecureSession(SessionKeys keys, uint sessionId, int replayWindowBits = ReplayWindow.DefaultSizeBits)
+        private sealed class SendEpochSlot : IDisposable
         {
-            _keys = keys ?? throw new ArgumentNullException(nameof(keys));
-            _sessionId = sessionId;
-            _sendAead = new ThreadLocal<AesGcm>(() => new AesGcm(_keys.SendKey, SessionCrypto.TagSize), trackAllValues: true);
-            _recvAead = new AesGcm(keys.RecvKey, SessionCrypto.TagSize);
-            for (var i = 0; i < ChannelSlots; i++) _recvWindows[i] = new ReplayWindow(replayWindowBits);
+            public readonly uint Epoch;
+            public readonly byte[] Key;
+            public readonly byte[] NoncePrefix;
+            public readonly ThreadLocal<AesGcm> Aead;
+            private bool _disposed;
+
+            public SendEpochSlot(uint epoch, byte[] key, byte[] noncePrefix)
+            {
+                Epoch = epoch;
+                Key = key;
+                NoncePrefix = noncePrefix;
+                Aead = new ThreadLocal<AesGcm>(() => new AesGcm(Key, SessionCrypto.TagSize), trackAllValues: true);
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                foreach (var aead in Aead.Values)
+                    aead.Dispose();
+                Aead.Dispose();
+                CryptographicOperations.ZeroMemory(Key);
+                CryptographicOperations.ZeroMemory(NoncePrefix);
+            }
         }
 
+        private sealed class RecvEpochSlot : IDisposable
+        {
+            public readonly uint Epoch;
+            public readonly byte[] Key;
+            public readonly byte[] NoncePrefix;
+            public readonly AesGcm Aead;
+            public readonly ReplayWindow[] Windows;
+            private bool _disposed;
+
+            public RecvEpochSlot(uint epoch, byte[] key, byte[] noncePrefix, int replayWindowBits)
+            {
+                Epoch = epoch;
+                Key = key;
+                NoncePrefix = noncePrefix;
+                Aead = new AesGcm(Key, SessionCrypto.TagSize);
+                Windows = new ReplayWindow[ChannelSlots];
+                for (var i = 0; i < ChannelSlots; i++)
+                    Windows[i] = new ReplayWindow(replayWindowBits);
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                Aead.Dispose();
+                CryptographicOperations.ZeroMemory(Key);
+                CryptographicOperations.ZeroMemory(NoncePrefix);
+            }
+        }
+
+        private readonly SessionKeys _keys;
         private readonly uint _sessionId;
+        private readonly int _replayWindowBits;
+        private readonly uint _rotationThreshold;
+        private readonly object _sendRotateLock = new();
+        private readonly uint[] _sendSequence = new uint[ChannelSlots];
+        private SendEpochSlot _sendCurr;
+        private readonly List<SendEpochSlot> _retiredSendSlots = new();
+        private RecvEpochSlot _recvCurr;
+        private RecvEpochSlot _recvNext;
+        private RecvEpochSlot? _recvPrev;
+        private bool _disposed;
+
+        public SecureSession(
+            SessionKeys keys,
+            uint sessionId,
+            int replayWindowBits = ReplayWindow.DefaultSizeBits,
+            uint keyRotationSequenceThreshold = SessionCrypto.KeyRotationSequenceThreshold)
+        {
+            _keys = keys ?? throw new ArgumentNullException(nameof(keys));
+            if (keyRotationSequenceThreshold == 0)
+                throw new ArgumentOutOfRangeException(nameof(keyRotationSequenceThreshold));
+
+            _sessionId = sessionId;
+            _replayWindowBits = replayWindowBits;
+            _rotationThreshold = keyRotationSequenceThreshold;
+
+            _sendCurr = new SendEpochSlot(0u, (byte[])_keys.SendKey.Clone(), (byte[])_keys.SendNoncePrefix.Clone());
+            _recvCurr = new RecvEpochSlot(0u, (byte[])_keys.RecvKey.Clone(), (byte[])_keys.RecvNoncePrefix.Clone(), _replayWindowBits);
+            _recvNext = DeriveNextRecvSlot(_recvCurr, _replayWindowBits);
+        }
 
         /// <summary>Session id this instance authenticates on receive; mismatching datagrams are dropped.</summary>
         public uint SessionId => _sessionId;
 
+        /// <summary>Current outgoing AEAD key epoch (starts at 0; advances every <c>KeyRotationSequenceThreshold</c> datagrams).</summary>
+        public uint SendEpoch => Volatile.Read(ref _sendCurr).Epoch;
+
+        /// <summary>Current authenticated incoming AEAD key epoch.</summary>
+        public uint RecvEpoch => _recvCurr.Epoch;
+
         /// <summary>
         /// Encrypts one outgoing datagram. The header is the AAD per §6.5, so the
-        /// caller must fill in everything except the sequence, which this method
-        /// allocates and writes back. <paramref name="destination"/> must be
+        /// caller must fill in everything except the sequence (and <see cref="DatagramFlags.KeyEpoch"/>),
+        /// which this method allocates and writes back. <paramref name="destination"/> must be
         /// payload length plus the 16-byte tag; the ciphertext is written there and
         /// sent after the 20-byte header.
         /// </summary>
@@ -397,23 +514,41 @@ public sealed class SessionKeys : IDisposable
         {
             ThrowIfDisposed();
             var channel = ValidateChannel(header.Channel);
-            var seq = Interlocked.Increment(ref _sendSequence[channel]);
-            header = header with { Sequence = seq };
-            SessionCrypto.Protect(_sendAead.Value!, _keys.SendNoncePrefix, header, plaintext, destination);
+            SendEpochSlot slot;
+            uint seq;
+            lock (_sendRotateLock)
+            {
+                ThrowIfDisposed();
+                if (_sendSequence[channel] >= _rotationThreshold)
+                    RotateSendEpochLocked();
+                seq = ++_sendSequence[channel];
+                slot = _sendCurr;
+            }
+            header = StampEpochAndSequence(header, slot.Epoch, seq);
+            SessionCrypto.Protect(slot.Aead.Value!, slot.NoncePrefix, header, plaintext, destination);
         }
 
         /// <summary>
         /// Atomically reserves a contiguous range of <paramref name="count"/> outgoing sequence
         /// numbers on <paramref name="channel"/> and returns the first reserved sequence number.
-        /// Enables lock-free parallel encryption of left/right eyes with strictly monotonic wire order.
+        /// Rotates to the next key epoch before reserving if the range would cross the threshold,
+        /// ensuring no reserved range ever straddles an epoch boundary.
         /// </summary>
         public uint ReserveSequenceRange(Channel channel, int count)
         {
             ThrowIfDisposed();
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
             var idx = ValidateChannel(channel);
-            var last = Interlocked.Add(ref _sendSequence[idx], (uint)count);
-            return last - (uint)count + 1u;
+            lock (_sendRotateLock)
+            {
+                ThrowIfDisposed();
+                var cur = _sendSequence[idx];
+                if (cur > 0 && (ulong)cur + (ulong)count > _rotationThreshold)
+                    RotateSendEpochLocked();
+                var start = _sendSequence[idx] + 1u;
+                _sendSequence[idx] += (uint)count;
+                return start;
+            }
         }
 
         /// <summary>
@@ -428,17 +563,17 @@ public sealed class SessionKeys : IDisposable
         {
             ThrowIfDisposed();
             ValidateChannel(header.Channel);
-            header = header with { Sequence = sequence };
-            SessionCrypto.Protect(_sendAead.Value!, _keys.SendNoncePrefix, header, plaintext, destination);
+            var slot = Volatile.Read(ref _sendCurr);
+            header = StampEpochAndSequence(header, slot.Epoch, sequence);
+            SessionCrypto.Protect(slot.Aead.Value!, slot.NoncePrefix, header, plaintext, destination);
         }
 
         /// <summary>
         /// Opens one incoming datagram: authenticates against the header (AAD),
-        /// decrypts into <paramref name="plaintext"/>, and rejects duplicates and
-        /// replays per channel. Returns false — with <paramref name="plaintext"/>
-        /// left clean — for anything the caller must drop silently per §6.3:
-        /// bad tag, truncated input, replayed or too-old sequence, out-of-range
-        /// channel, or a disposed session.
+        /// decrypts into <paramref name="plaintext"/>, handles seamless <see cref="DatagramFlags.KeyEpoch"/>
+        /// ratcheting (including reordered tail packets from the previous epoch), and rejects duplicates
+        /// and replays per (epoch, channel). Returns false — with <paramref name="plaintext"/>
+        /// left clean — for anything the caller must drop silently per §6.3.
         /// </summary>
         public bool TryOpen(in DatagramHeader header, ReadOnlySpan<byte> ciphertext, Span<byte> plaintext, out int plaintextLength)
         {
@@ -447,20 +582,83 @@ public sealed class SessionKeys : IDisposable
             if (!TryValidateChannel(header.Channel)) return false;
             if (header.SessionId != _sessionId) return false;
 
-            // Open before committing the replay window: a failed open must not burn
-            // a window slot, and a forged far-ahead sequence must not slide the
-            // window past in-flight genuine datagrams (window desync).
-            if (!SessionCrypto.TryOpen(_recvAead, _keys.RecvNoncePrefix, header, ciphertext, plaintext, out plaintextLength))
+            var ch = (byte)header.Channel;
+            var pktEpochBit = (header.Flags & DatagramFlags.KeyEpoch) != 0;
+            var currEpochBit = (_recvCurr.Epoch & 1u) != 0;
+
+            if (pktEpochBit == currEpochBit)
             {
-                return false;
+                // Hot path: current key epoch. Open before committing the replay window so a
+                // failed open never burns a slot or slides the window.
+                if (!SessionCrypto.TryOpen(_recvCurr.Aead, _recvCurr.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
+                    return false;
+
+                if (!_recvCurr.Windows[ch].TryAccept(header.Sequence))
+                {
+                    CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
+                    return false;
+                }
+                return true;
             }
 
-            if (!_recvWindows[(byte)header.Channel].TryAccept(header.Sequence))
+            // Opposite KeyEpoch parity bit: try next epoch (advance) first, then previous epoch
+            // (reordered UDP tail packets). A forged KeyEpoch bit fails both opens with zero state mutation.
+            if (SessionCrypto.TryOpen(_recvNext.Aead, _recvNext.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
             {
-                CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
-                return false;
+                if (!_recvNext.Windows[ch].TryAccept(header.Sequence))
+                {
+                    CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
+                    return false;
+                }
+
+                _recvPrev?.Dispose();
+                _recvPrev = _recvCurr;
+                _recvCurr = _recvNext;
+                _recvNext = DeriveNextRecvSlot(_recvCurr, _replayWindowBits);
+                return true;
             }
-            return true;
+
+            if (_recvPrev is not null &&
+                SessionCrypto.TryOpen(_recvPrev.Aead, _recvPrev.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
+            {
+                if (!_recvPrev.Windows[ch].TryAccept(header.Sequence))
+                {
+                    CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
+                    return false;
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        private void RotateSendEpochLocked()
+        {
+            var nextEpoch = _sendCurr.Epoch + 1u;
+            SessionCrypto.RatchetDirectionKey(
+                _sendCurr.Key, _sendCurr.NoncePrefix, nextEpoch,
+                out var nextKey, out var nextPrefix);
+            var nextSlot = new SendEpochSlot(nextEpoch, nextKey, nextPrefix);
+            _retiredSendSlots.Add(_sendCurr);
+            Volatile.Write(ref _sendCurr, nextSlot);
+            Array.Clear(_sendSequence);
+        }
+
+        private static RecvEpochSlot DeriveNextRecvSlot(RecvEpochSlot curr, int replayWindowBits)
+        {
+            var nextEpoch = curr.Epoch + 1u;
+            SessionCrypto.RatchetDirectionKey(
+                curr.Key, curr.NoncePrefix, nextEpoch,
+                out var nextKey, out var nextPrefix);
+            return new RecvEpochSlot(nextEpoch, nextKey, nextPrefix, replayWindowBits);
+        }
+
+        private static DatagramHeader StampEpochAndSequence(in DatagramHeader header, uint epoch, uint sequence)
+        {
+            var flags = (epoch & 1u) != 0
+                ? (header.Flags | DatagramFlags.KeyEpoch)
+                : (header.Flags & ~DatagramFlags.KeyEpoch);
+            return header with { Flags = flags, Sequence = sequence };
         }
 
         private static int ValidateChannel(Channel channel)
@@ -481,12 +679,17 @@ public sealed class SessionKeys : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            foreach (var aead in _sendAead.Values)
+            lock (_sendRotateLock)
             {
-                aead.Dispose();
+                _sendCurr.Dispose();
+                foreach (var retired in _retiredSendSlots)
+                    retired.Dispose();
+                _retiredSendSlots.Clear();
             }
-            _sendAead.Dispose();
-            _recvAead.Dispose();
+            _recvCurr.Dispose();
+            _recvNext.Dispose();
+            _recvPrev?.Dispose();
+            _recvPrev = null;
             _keys.Dispose();
         }
     }

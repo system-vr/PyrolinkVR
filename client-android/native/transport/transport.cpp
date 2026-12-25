@@ -177,10 +177,114 @@ KeyPair GenerateKeyPair() {
     return kp;
 }
 
+namespace {
+
+void PrepareAesGcmState(const uint8_t key[kKeySize], uint8_t state_buf[512], bool& out_ready) noexcept {
+    if (crypto_aead_aes256gcm_is_available() == 1) {
+        auto* ctx = reinterpret_cast<crypto_aead_aes256gcm_state*>(state_buf);
+        crypto_aead_aes256gcm_beforenm(ctx, key);
+        out_ready = true;
+    } else {
+        sodium_memzero(state_buf, 512);
+        out_ready = false;
+    }
+}
+
+bool OpenWithKeyMaterial(const uint8_t key[kKeySize], const uint8_t nonce_prefix[kNoncePrefixSize],
+                         const uint8_t* state_buf, bool state_ready,
+                         const uint8_t* raw_aad20, const DatagramHeader& header,
+                         const uint8_t* ciphertext, size_t ciphertext_len,
+                         uint8_t* plaintext, size_t& plaintext_len) {
+    plaintext_len = 0;
+    if (ciphertext_len < kTagSize) return false;
+    const size_t payload_len = ciphertext_len - kTagSize;
+
+    uint8_t nonce[kNonceSize];
+    BuildNonce(nonce_prefix, header, nonce);
+
+    unsigned long long mlen = 0;
+    const int rc = state_ready
+        ? crypto_aead_aes256gcm_decrypt_afternm(
+              plaintext, &mlen, nullptr, ciphertext, ciphertext_len,
+              raw_aad20, kDatagramHeaderSize, nonce,
+              reinterpret_cast<const crypto_aead_aes256gcm_state*>(state_buf))
+        : crypto_aead_aes256gcm_decrypt(
+              plaintext, &mlen, nullptr, ciphertext, ciphertext_len,
+              raw_aad20, kDatagramHeaderSize, nonce, key);
+    if (rc != 0) {
+        sodium_memzero(plaintext, payload_len);
+        return false;
+    }
+    plaintext_len = (size_t)mlen;
+    return true;
+}
+
+} // namespace
+
+void DirectionKeyState::Clear() noexcept {
+    sodium_memzero(key.data(), key.size());
+    sodium_memzero(nonce_prefix.data(), nonce_prefix.size());
+    sodium_memzero(state.data(), state.size());
+    state_ready = false;
+    epoch = 0;
+    valid = false;
+}
+
+void RatchetDirectionKey(const uint8_t current_key[kKeySize],
+                         const uint8_t current_nonce_prefix[kNoncePrefixSize],
+                         uint32_t next_epoch,
+                         uint8_t next_key_out[kKeySize],
+                         uint8_t next_nonce_prefix_out[kNoncePrefixSize]) {
+    EnsureSodium();
+    uint8_t ikm[kKeySize + kNoncePrefixSize];
+    memcpy(ikm, current_key, kKeySize);
+    memcpy(ikm + kKeySize, current_nonce_prefix, kNoncePrefixSize);
+
+    uint8_t salt[4];
+    StoreU32(salt, next_epoch);
+
+    static const uint8_t kEpochInfo[] = "PyrolinkVR v1 key epoch ratchet";
+    uint8_t okm[kKeySize + kNoncePrefixSize];
+    HkdfSha256(ikm, sizeof(ikm), salt, sizeof(salt), kEpochInfo, sizeof(kEpochInfo) - 1,
+               okm, sizeof(okm));
+    memcpy(next_key_out, okm, kKeySize);
+    memcpy(next_nonce_prefix_out, okm + kKeySize, kNoncePrefixSize);
+    sodium_memzero(ikm, sizeof(ikm));
+    sodium_memzero(okm, sizeof(okm));
+}
+
+void SessionKeys::InitEpochState() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(send_mutex_);
+        send_epoch_ = 0;
+        std::memset(send_seq_, 0, sizeof(send_seq_));
+    }
+    recv_epoch_ = 0;
+    recv_prev_.Clear();
+    recv_next_.Clear();
+    RatchetDirectionKey(recv_key.data(), recv_nonce_prefix.data(), 1u,
+                        recv_next_.key.data(), recv_next_.nonce_prefix.data());
+    PrepareAesGcmState(recv_next_.key.data(), recv_next_.state.data(), recv_next_.state_ready);
+    recv_next_.epoch = 1u;
+    recv_next_.valid = true;
+}
+
 void SessionKeys::ClearCryptoStates() noexcept {
-    sodium_memzero(send_state_.data(), send_state_.size());
+    {
+        std::lock_guard<std::mutex> lk(send_mutex_);
+        sodium_memzero(send_key.data(), send_key.size());
+        sodium_memzero(send_nonce_prefix.data(), send_nonce_prefix.size());
+        sodium_memzero(send_state_.data(), send_state_.size());
+        send_epoch_ = 0;
+        std::memset(send_seq_, 0, sizeof(send_seq_));
+    }
+    sodium_memzero(recv_key.data(), recv_key.size());
+    sodium_memzero(recv_nonce_prefix.data(), recv_nonce_prefix.size());
     sodium_memzero(recv_state_.data(), recv_state_.size());
     states_ready_ = false;
+    recv_epoch_ = 0;
+    recv_next_.Clear();
+    recv_prev_.Clear();
 }
 
 bool DeriveKeys(const uint8_t* own_private, const uint8_t* peer_public,
@@ -229,8 +333,11 @@ bool DeriveKeys(const uint8_t* own_private, const uint8_t* peer_public,
         crypto_aead_aes256gcm_beforenm(recv_ctx, out.recv_key.data());
         out.states_ready_ = true;
     } else {
-        out.ClearCryptoStates();
+        sodium_memzero(out.send_state_.data(), out.send_state_.size());
+        sodium_memzero(out.recv_state_.data(), out.recv_state_.size());
+        out.states_ready_ = false;
     }
+    out.InitEpochState();
     return true;
 }
 
@@ -288,6 +395,126 @@ void ProtectDatagram(const SessionKeys& keys, const DatagramHeader& header,
         crypto_aead_aes256gcm_encrypt(
             dest, &clen, plaintext, plaintext_len,
             aad, kDatagramHeaderSize, nullptr, nonce, keys.send_key.data());
+    }
+}
+
+bool OpenDatagramRawAadWithEpoch(SessionKeys& keys, const uint8_t* raw_aad20,
+                                 const DatagramHeader& header, const uint8_t* ciphertext,
+                                 size_t ciphertext_len, uint8_t* plaintext, size_t& plaintext_len,
+                                 uint32_t* out_epoch) {
+    const bool pkt_epoch_bit = (header.flags & kFlagKeyEpoch) != 0;
+    const bool curr_epoch_bit = (keys.recv_epoch_ & 1u) != 0;
+
+    if (pkt_epoch_bit == curr_epoch_bit) {
+        if (!OpenDatagramRawAad(keys, raw_aad20, header, ciphertext, ciphertext_len, plaintext, plaintext_len))
+            return false;
+        if (out_epoch) *out_epoch = keys.recv_epoch_;
+        return true;
+    }
+
+    // Opposite KeyEpoch parity: check pre-derived next epoch first (genuine rotation).
+    if (!keys.recv_next_.valid) {
+        const uint32_t next_ep = keys.recv_epoch_ + 1u;
+        RatchetDirectionKey(keys.recv_key.data(), keys.recv_nonce_prefix.data(), next_ep,
+                            keys.recv_next_.key.data(), keys.recv_next_.nonce_prefix.data());
+        PrepareAesGcmState(keys.recv_next_.key.data(), keys.recv_next_.state.data(), keys.recv_next_.state_ready);
+        keys.recv_next_.epoch = next_ep;
+        keys.recv_next_.valid = true;
+    }
+
+    if (OpenWithKeyMaterial(keys.recv_next_.key.data(), keys.recv_next_.nonce_prefix.data(),
+                            keys.recv_next_.state.data(), keys.recv_next_.state_ready,
+                            raw_aad20, header, ciphertext, ciphertext_len, plaintext, plaintext_len)) {
+        // Promote: prev = curr, curr = next, next = Ratchet(curr).
+        keys.recv_prev_.Clear();
+        keys.recv_prev_.key = keys.recv_key;
+        keys.recv_prev_.nonce_prefix = keys.recv_nonce_prefix;
+        keys.recv_prev_.state = keys.recv_state_;
+        keys.recv_prev_.state_ready = keys.states_ready_;
+        keys.recv_prev_.epoch = keys.recv_epoch_;
+        keys.recv_prev_.valid = true;
+
+        keys.recv_key = keys.recv_next_.key;
+        keys.recv_nonce_prefix = keys.recv_next_.nonce_prefix;
+        keys.recv_state_ = keys.recv_next_.state;
+        keys.states_ready_ = keys.recv_next_.state_ready;
+        keys.recv_epoch_ = keys.recv_next_.epoch;
+
+        const uint32_t next_ep = keys.recv_epoch_ + 1u;
+        keys.recv_next_.Clear();
+        RatchetDirectionKey(keys.recv_key.data(), keys.recv_nonce_prefix.data(), next_ep,
+                            keys.recv_next_.key.data(), keys.recv_next_.nonce_prefix.data());
+        PrepareAesGcmState(keys.recv_next_.key.data(), keys.recv_next_.state.data(), keys.recv_next_.state_ready);
+        keys.recv_next_.epoch = next_ep;
+        keys.recv_next_.valid = true;
+
+        if (out_epoch) *out_epoch = keys.recv_epoch_;
+        return true;
+    }
+
+    // Reordered tail packet from epoch E - 1.
+    if (keys.recv_prev_.valid &&
+        OpenWithKeyMaterial(keys.recv_prev_.key.data(), keys.recv_prev_.nonce_prefix.data(),
+                            keys.recv_prev_.state.data(), keys.recv_prev_.state_ready,
+                            raw_aad20, header, ciphertext, ciphertext_len, plaintext, plaintext_len)) {
+        if (out_epoch) *out_epoch = keys.recv_prev_.epoch;
+        return true;
+    }
+
+    return false;
+}
+
+bool OpenDatagramWithEpoch(SessionKeys& keys, const DatagramHeader& header,
+                           const uint8_t* ciphertext, size_t ciphertext_len,
+                           uint8_t* plaintext, size_t& plaintext_len,
+                           uint32_t* out_epoch) {
+    uint8_t aad[kDatagramHeaderSize];
+    header.WriteTo(aad);
+    return OpenDatagramRawAadWithEpoch(keys, aad, header, ciphertext, ciphertext_len,
+                                       plaintext, plaintext_len, out_epoch);
+}
+
+void ProtectDatagramWithEpoch(SessionKeys& keys, DatagramHeader& header,
+                              const uint8_t* plaintext, size_t plaintext_len,
+                              uint8_t* out_wire_dgram) {
+    std::lock_guard<std::mutex> lk(keys.send_mutex_);
+    const uint8_t ch = static_cast<uint8_t>(header.channel) & 7u;
+    if (keys.send_seq_[ch] >= keys.rotation_threshold_) {
+        const uint32_t next_ep = keys.send_epoch_ + 1u;
+        uint8_t next_key[kKeySize];
+        uint8_t next_prefix[kNoncePrefixSize];
+        RatchetDirectionKey(keys.send_key.data(), keys.send_nonce_prefix.data(), next_ep,
+                            next_key, next_prefix);
+        memcpy(keys.send_key.data(), next_key, kKeySize);
+        memcpy(keys.send_nonce_prefix.data(), next_prefix, kNoncePrefixSize);
+        sodium_memzero(next_key, sizeof(next_key));
+        sodium_memzero(next_prefix, sizeof(next_prefix));
+        bool ready = false;
+        PrepareAesGcmState(keys.send_key.data(), keys.send_state_.data(), ready);
+        keys.send_epoch_ = next_ep;
+        std::memset(keys.send_seq_, 0, sizeof(keys.send_seq_));
+    }
+
+    header.sequence = ++keys.send_seq_[ch];
+    if ((keys.send_epoch_ & 1u) != 0) {
+        header.flags |= kFlagKeyEpoch;
+    } else {
+        header.flags &= static_cast<uint8_t>(~kFlagKeyEpoch);
+    }
+
+    header.WriteTo(out_wire_dgram);
+    uint8_t nonce[kNonceSize];
+    BuildNonce(keys.send_nonce_prefix.data(), header, nonce);
+    unsigned long long clen = 0;
+    if (keys.states_ready_) {
+        crypto_aead_aes256gcm_encrypt_afternm(
+            out_wire_dgram + kDatagramHeaderSize, &clen, plaintext, plaintext_len,
+            out_wire_dgram, kDatagramHeaderSize, nullptr, nonce,
+            reinterpret_cast<const crypto_aead_aes256gcm_state*>(keys.send_state_.data()));
+    } else {
+        crypto_aead_aes256gcm_encrypt(
+            out_wire_dgram + kDatagramHeaderSize, &clen, plaintext, plaintext_len,
+            out_wire_dgram, kDatagramHeaderSize, nullptr, nonce, keys.send_key.data());
     }
 }
 

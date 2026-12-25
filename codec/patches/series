@@ -23,8 +23,6 @@ encoder/conditional-replenishment.patch
 # 6. LogQuant + Compact1 parallel packing wire format (applies on top of encoder patches)
 bitstream/logquant-compact1.patch
 
-# 7. Peripheral HAM lens-corner iDWT early-out
-decoder/uma-linear-and-ham-idwt.patch
 
 # Disabled / experimental (uncomment to test; requires regenerating codec/overlay/shaders/slangmosh.hpp):
 # disabled/adreno-ssbo.patch

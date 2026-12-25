@@ -1,4 +1,5 @@
 #include "speed_test_worker.h"
+#include "speed_test_scoring.h"
 #include "clock.h"
 #include "log.h"
 #include "transport.h"
@@ -215,9 +216,6 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
     bool have_first = false;
     uint32_t first_seq = 0;
     uint32_t highest_seq = 0;
-    uint32_t win_first_seq = 0;
-    uint32_t win_last_seq = 0;
-    bool have_win_seq = false;
     uint64_t win_bytes = 0;
     uint64_t win_pkts = 0;
     uint64_t total_bytes = 0;
@@ -231,6 +229,10 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
     bool have_prev_gap = false;
     double jitter_ms = 0.0;
     bool saw_end = false;
+    bool has_end_seq = false;
+    uint32_t end_total_sent = 0;
+    double end_rx_ms = 0.0;
+    SpeedTestTierScorer tier_scorer;
     uint8_t buf[2048];
     double last_publish_ms = SteadyNowMs();
 
@@ -304,6 +306,9 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
                 const double rx_now = SteadyNowMs();
                 if (magic == 0x45445053u) { // 'SPDE'
                     saw_end = true;
+                    end_total_sent = ReadU32Le(buf + 8);
+                    has_end_seq = true;
+                    end_rx_ms = rx_now;
                     break;
                 }
                 if (magic != 0x32445053u) continue; // 'SPD2'
@@ -339,14 +344,7 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
                 total_pkts++;
                 win_bytes += uint64_t(n);
                 win_pkts++;
-                if (!have_win_seq) {
-                    have_win_seq = true;
-                    win_first_seq = seq;
-                    win_last_seq = seq;
-                } else {
-                    if (seq < win_first_seq) win_first_seq = seq;
-                    if (seq > win_last_seq) win_last_seq = seq;
-                }
+                tier_scorer.OnPacket(seq, offered_x10, uint64_t(n), rx_now);
             }
         }
 
@@ -354,21 +352,12 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
         if (have_first && (post_now - win_start_ms) >= 220.0) {
             const double win_ms = std::max(1.0, post_now - win_start_ms);
             const float win_mbps = float((double(win_bytes) * 8.0) / (win_ms * 1000.0));
-            const uint64_t win_exp = have_win_seq && (win_last_seq >= win_first_seq)
-                ? uint64_t(win_last_seq - win_first_seq + 1)
-                : win_pkts;
-            const double win_loss = win_exp > win_pkts
-                ? 100.0 * double(win_exp - win_pkts) / double(win_exp)
-                : 0.0;
             current_mbps = current_mbps > 0.0f ? (0.35f * current_mbps + 0.65f * win_mbps) : win_mbps;
-            if (win_loss < 1.0 && win_mbps > peak_clean_mbps) {
-                peak_clean_mbps = win_mbps;
-            }
             win_start_ms = post_now;
             win_bytes = 0;
             win_pkts = 0;
-            have_win_seq = false;
         }
+        peak_clean_mbps = tier_scorer.peak_clean_mbps();
 
         if (saw_end) break;
 
@@ -410,7 +399,16 @@ void SpeedTestWorker::RunWorker(std::string host_ip, int port, int duration_ms, 
     }
 
     close_transport();
-    const double final_ms = have_first ? std::max(1.0, SteadyNowMs() - first_rx_ms) : 1.0;
+    const double finish_now_ms = SteadyNowMs();
+    if (have_first) {
+        if (has_end_seq) {
+            tier_scorer.Finalize(end_rx_ms, end_total_sent, /*has_end_seq=*/true);
+        } else {
+            tier_scorer.Finalize(finish_now_ms, 0, /*has_end_seq=*/false);
+        }
+        peak_clean_mbps = tier_scorer.peak_clean_mbps();
+    }
+    const double final_ms = have_first ? std::max(1.0, finish_now_ms - first_rx_ms) : 1.0;
     const uint64_t expected = have_first && (highest_seq >= first_seq)
         ? uint64_t(highest_seq - first_seq + 1)
         : 0;

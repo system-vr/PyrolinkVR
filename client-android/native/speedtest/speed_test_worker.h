@@ -13,6 +13,9 @@ namespace pyrolinkvr {
 // and publishes progress snapshots for polling by JNI/lobby UI.
 class SpeedTestWorker {
 public:
+    static constexpr int kDefaultDurationMs = 12000;
+    static constexpr int kDefaultMaxMbps = 2000;
+
     struct Stats {
         bool ui_active = false;
         bool running = false;

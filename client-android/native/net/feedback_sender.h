@@ -58,7 +58,7 @@ public:
                               float gpu_draw_ms = 0.0f, float wait_period_ratio = 1.0f);
 
     // Sends a feedback datagram at 100 Hz / 10 Hz when due and sock >= 0 (or tcp != nullptr).
-    void MaybeSend(double now_ms, int sock, const sockaddr_in& peer, const SessionKeys& keys,
+    void MaybeSend(double now_ms, int sock, const sockaddr_in& peer, SessionKeys& keys,
                    float refresh_hz, uint32_t last_sent_pose_id,
                    uint64_t cur_superseded, uint64_t cur_dropped, uint64_t cur_fec_repairs,
                    float gpu_decode_ms = 0.0f, float ping_min_rtt_ms = 0.0f,

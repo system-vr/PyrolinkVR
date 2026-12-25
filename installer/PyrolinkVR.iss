@@ -108,7 +108,6 @@ const
 
 var
   ModePage: TInputOptionWizardPage;
-  DriverPage: TInputOptionWizardPage;
 
 { ---------------------------------------------------------------------------------------
   Mode selection
@@ -126,17 +125,6 @@ begin
   ModePage.Add('Run in the system tray (recommended)');
   ModePage.Add('Run as a normal window');
   ModePage.Values[0] := True;
-
-  DriverPage := CreateInputOptionPage(ModePage.ID,
-    'SteamVR driver',
-    'Install the SteamVR driver?',
-    'The driver makes SteamVR see a PyrolinkVR headset. It is registered for the current ' +
-    'user only and is removed when PyrolinkVR is uninstalled.',
-    True, False);
-  DriverPage.CheckListBox.Offset := ScaleX(4);
-  DriverPage.Add('Install the SteamVR driver');
-  DriverPage.Add('Skip it (desktop streaming only)');
-  DriverPage.Values[0] := True;
 
   WizardForm.TasksList.Offset := ScaleX(4);
 end;
@@ -357,17 +345,14 @@ begin
       MsgBox(Message, mbInformation, MB_OK);
     end;
 
-    if DriverPage.Values[0] then
+    if not RegisterDriver then
     begin
-      if not RegisterDriver then
-      begin
-        Message := 'The SteamVR driver could not be registered. SteamVR may not be ' +
-                   'installed, or it may be running.' + #13#10 + #13#10 +
-                   'PyrolinkVR is installed and desktop streaming still works. To finish ' +
-                   'the driver setup, close SteamVR and run:' + #13#10 + #13#10 +
-                   ExpandConstant('{app}') + '\vrdriver\pyrolinkvr\install-driver.ps1';
-        MsgBox(Message, mbInformation, MB_OK);
-      end;
+      Message := 'The SteamVR driver could not be registered. SteamVR may not be ' +
+                 'installed, or it may be running.' + #13#10 + #13#10 +
+                 'PyrolinkVR is installed. To finish the SteamVR driver setup, close ' +
+                 'SteamVR and run:' + #13#10 + #13#10 +
+                 ExpandConstant('{app}') + '\vrdriver\pyrolinkvr\install-driver.ps1';
+      MsgBox(Message, mbInformation, MB_OK);
     end;
   end;
 end;

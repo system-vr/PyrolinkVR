@@ -261,6 +261,25 @@ public class StereoEncodePipelineTests
         Assert.Throws<ObjectDisposedException>(() => pipeline.EncodeEye(Canvas(), CanvasCbCr()));
     }
 
+    [Fact]
+    public void Peripheral_views_use_planned_degraded_scale_when_budget_is_tight()
+    {
+        var desired = ViewSplitSettings.Default with { PeripheralScale = 0.60 };
+        // Nominal four-view cost at 512x256 with PeripheralScale=0.60 is 3,784 B (1,438 B focus + 2,346 B periph).
+        using var pipeline = NewPipeline(budget: 2_200, settings: desired);
+
+        var result = pipeline.EncodeEye(Canvas(), CanvasCbCr());
+        Assert.True(result.Plan.Settings.PeripheralScale < desired.PeripheralScale,
+            "Tight budget should degrade PeripheralScale");
+
+        var expectedWidth = Math.Max(2, (int)Math.Round(CanvasWidth * result.Plan.Settings.PeripheralScale) & ~1);
+        var expectedHeight = Math.Max(2, (int)Math.Round(CanvasHeight * result.Plan.Settings.PeripheralScale) & ~1);
+        Assert.Equal(expectedWidth, result.Views[2].Width);
+        Assert.Equal(expectedHeight, result.Views[2].Height);
+        Assert.Equal(expectedWidth, result.Views[3].Width);
+        Assert.Equal(expectedHeight, result.Views[3].Height);
+    }
+
     private static byte[] Canvas()
     {
         var luma = new byte[CanvasWidth * CanvasHeight];

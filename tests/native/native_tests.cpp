@@ -9,6 +9,7 @@
 #include "hud/hud_controller.h"
 #include "xr_perf_policy.h"
 #include "decode/decode_timing.h"
+#include "speedtest/speed_test_scoring.h"
 #include "xr_refresh_policy.h"
 #include "platform_linux.h"
 #include "openvr_hand_skeleton_ref.h"
@@ -1409,6 +1410,72 @@ void test_aes_precomputed_state_and_huds_wire() {
     ++g_passed;
 }
 
+static void test_key_epoch_rotation_and_replay_window() {
+    using namespace pyrolinkvr;
+
+    // 1. EpochReplayWindow accepts clean epoch transitions, delayed epoch E-1 tails,
+    //    and rejects replays in both current and previous epochs as well as ancient epochs.
+    EpochReplayWindow rw;
+    CHECK(rw.TryAccept(0, 1));
+    CHECK(rw.TryAccept(0, 2));
+    CHECK(!rw.TryAccept(0, 2));      // duplicate in epoch 0
+    CHECK(rw.TryAccept(1, 1));       // advance to epoch 1 (seq resets to 1)
+    CHECK(rw.curr_epoch() == 1);
+    CHECK(rw.TryAccept(0, 3));       // delayed tail packet from epoch 0 still accepted
+    CHECK(!rw.TryAccept(0, 3));      // replay of delayed tail rejected
+    CHECK(!rw.TryAccept(0, 1));      // already-seen epoch 0 seq rejected
+    CHECK(rw.TryAccept(2, 1));       // advance to epoch 2
+    CHECK(rw.curr_epoch() == 2);
+    CHECK(!rw.TryAccept(0, 4));      // epoch E-2 rejected
+    CHECK(!rw.TryAccept(4, 1));      // skipped epoch E+2 rejected
+
+    // 2. ProtectDatagramWithEpoch rotates send_epoch_, resets per-channel sequences,
+    //    and toggles kFlagKeyEpoch on wire header bytes.
+    SessionKeys sk{};
+    sk.rotation_threshold_ = 3;
+    sk.InitEpochState();
+    CHECK(sk.send_epoch_ == 0);
+    CHECK(sk.recv_next_.valid && sk.recv_next_.epoch == 1);
+
+    uint8_t payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t wire[kDatagramHeaderSize + sizeof(payload) + kTagSize]{};
+    for (uint32_t expected_seq = 1; expected_seq <= 3; ++expected_seq) {
+        DatagramHeader h{};
+        h.version = kProtocolVersion;
+        h.channel = Channel::Video;
+        h.session_id = kSessionId;
+        ProtectDatagramWithEpoch(sk, h, payload, sizeof(payload), wire);
+        CHECK(sk.send_epoch_ == 0);
+        CHECK(h.sequence == expected_seq);
+        CHECK((h.flags & kFlagKeyEpoch) == 0);
+        DatagramHeader parsed{};
+        CHECK(DatagramHeader::TryRead(wire, sizeof(wire), parsed));
+        CHECK(parsed.sequence == expected_seq && (parsed.flags & kFlagKeyEpoch) == 0);
+    }
+
+    // 4th packet crosses threshold 3 -> epoch 1, sequence resets to 1, kFlagKeyEpoch set.
+    {
+        DatagramHeader h{};
+        h.version = kProtocolVersion;
+        h.channel = Channel::Video;
+        h.session_id = kSessionId;
+        ProtectDatagramWithEpoch(sk, h, payload, sizeof(payload), wire);
+        CHECK(sk.send_epoch_ == 1);
+        CHECK(h.sequence == 1);
+        CHECK((h.flags & kFlagKeyEpoch) != 0);
+        DatagramHeader parsed{};
+        CHECK(DatagramHeader::TryRead(wire, sizeof(wire), parsed));
+        CHECK(parsed.sequence == 1 && (parsed.flags & kFlagKeyEpoch) != 0);
+    }
+
+    // ClearCryptoStates wipes epoch keys and resets epochs.
+    sk.ClearCryptoStates();
+    CHECK(sk.send_epoch_ == 0 && sk.recv_epoch_ == 0);
+    CHECK(!sk.recv_next_.valid && !sk.recv_prev_.valid);
+
+    ++g_passed;
+}
+
 static void test_framed_tcp_partial_chunk_nonblocking() {
 #ifdef _WIN32
     WSADATA wsa{};
@@ -1942,28 +2009,26 @@ void test_lighthouse_external_haptics_scaling() {
 }
 
 void test_compute_safe_eye_target_wide_fov_and_standard() {
-    // 1. Stock near-square PFD MR (aspect ~1.00755) must remain unchanged
+    // 1. Stock near-square PFD MR (aspect ~1.00755) preserves full height & aspect
     auto stock = pyrolinkvr::ComputeSafeEyeTarget(4180, 1.00755);
     CHECK(stock.height == 4180);
     CHECK(stock.width == 4212);
 
-    // 2. 25.2 MP top preset (5024 -> ~4102 base @ 150%) at 110 deg canted FOV (1.30165)
-    //    must stay safely within HL:Alyx's sqrt(2) headroom (< 8192 px) and preserve ~16.8 MP base (~25.2 MP @ 150%)
-    auto wide_25mp = pyrolinkvr::ComputeSafeEyeTarget(4102, 1.30165);
-    CHECK(wide_25mp.width < pyrolinkvr::kMaxBaseEyeWidth);
-    CHECK(static_cast<double>(wide_25mp.width) * std::sqrt(1.5) * std::sqrt(2.0) < 8192.0);
-    double area_ratio = (static_cast<double>(wide_25mp.width) * wide_25mp.height) / (4102.0 * 4102.0);
-    CHECK(area_ratio > 0.99 && area_ratio < 1.01);
+    // 2. Wide-FOV 5024 preset (4102 base @ SteamVR 150%, aspect 1.30165) preserves full
+    //    vertical height (4102) and full wide width (5340 < kMaxBaseEyeWidth 5440,
+    //    keeping vrcompositor's 1.5x linear swapchain at 8010 < 8192 px/eye).
+    auto wide_5024 = pyrolinkvr::ComputeSafeEyeTarget(4102, 1.30165);
+    CHECK(wide_5024.height == 4102);
+    CHECK(wide_5024.width == 5340);
+    CHECK(wide_5024.width < pyrolinkvr::kMaxBaseEyeWidth);
+    CHECK(static_cast<double>(wide_5024.width) * 1.5 < 8192.0);
 
-    // 3. Extreme wide-FOV Custom target must clamp width cleanly to <= kMaxBaseEyeWidth (5440)
+    // 3. Extreme wide-FOV Custom target must clamp width cleanly to kMaxBaseEyeWidth (5440)
+    //    and scale height proportionally so vrcompositor 1.5x stays <= 8160 (< 8192 D3D11 limit).
     auto wide_max = pyrolinkvr::ComputeSafeEyeTarget(5888, 1.42815);
     CHECK(wide_max.width == pyrolinkvr::kMaxBaseEyeWidth);
+    CHECK(wide_max.height == 3810);
     CHECK((wide_max.width % 2) == 0 && (wide_max.height % 2) == 0);
-
-    // 4. DirectMode effective_cap_h for aspect=1.30165 at cap_h=5120 keeps pixel area ~26.2 MP/eye (not 29.0 MP/eye)
-    const uint32_t eff_cap_h = static_cast<uint32_t>(std::lround(5120.0 / std::sqrt(1.30165)));
-    const double area_mp = (static_cast<double>(eff_cap_h) * (eff_cap_h * 1.30165)) / 1e6;
-    CHECK(area_mp > 25.9 && area_mp < 26.5);
     ++g_passed;
 }
 
@@ -2030,6 +2095,100 @@ static void test_split_decode_timing_union_and_critical_path() {
     ++g_passed;
 }
 
+static void test_speed_test_settled_per_tier_scoring() {
+    using pyrolinkvr::SpeedTestTierScorer;
+
+    // 1. Clean settled tiers promote peak_clean_mbps; a tier with a lucky 220 ms burst
+    //    followed by heavy loss MUST NOT inflate peak_clean_mbps.
+    {
+        SpeedTestTierScorer scorer;
+        uint32_t seq = 0;
+        double t_ms = 0.0;
+
+        // Tier 1: 500 Mbps for 1500 ms with 0% loss (~1400 B packets, ~44.64 pkts/ms).
+        // Use clean 2 ms cadence with 125,000 B/step = 500 Mbps exact.
+        for (int i = 0; i < 750; ++i) {
+            scorer.OnPacket(seq++, 5000u, 125000u, t_ms);
+            t_ms += 2.0;
+        }
+        // Tier 2: 1000 Mbps for 1500 ms.
+        // First 600 ms (including 350 ms after settle) has 0% loss at 1000 Mbps,
+        // then the remaining 900 ms drops 10% of packets (~6% overall settled loss).
+        for (int i = 0; i < 750; ++i) {
+            const bool drop = (i >= 300) && ((i % 10) == 0);
+            if (!drop) {
+                scorer.OnPacket(seq, 10000u, 250000u, t_ms);
+            }
+            seq++;
+            t_ms += 2.0;
+        }
+        scorer.Finalize(t_ms, seq, /*has_end_seq=*/true);
+
+        CHECK(scorer.peak_clean_mbps() >= 490.0f && scorer.peak_clean_mbps() <= 525.0f);
+    }
+
+    // 2. Tail drops at the end of the final tier are detected via SPDE total_sent_seq.
+    {
+        SpeedTestTierScorer scorer;
+        uint32_t seq = 0;
+        double t_ms = 0.0;
+        // Tier 1 (300 Mbps, 1500 ms, clean)
+        for (int i = 0; i < 750; ++i) {
+            scorer.OnPacket(seq++, 3000u, 75000u, t_ms);
+            t_ms += 2.0;
+        }
+        // Tier 2 (750 Mbps): clean until t=+1000 ms, then 100% dropped for final 500 ms.
+        for (int i = 0; i < 750; ++i) {
+            if (i < 500) {
+                scorer.OnPacket(seq, 7500u, 187500u, t_ms);
+            }
+            seq++;
+            t_ms += 2.0;
+        }
+        scorer.Finalize(t_ms, seq, /*has_end_seq=*/true);
+        CHECK(scorer.peak_clean_mbps() >= 290.0f && scorer.peak_clean_mbps() <= 315.0f);
+    }
+
+    // 3. Burst-drain overshoot above offered rate is capped at 1.05x offered_mbps,
+    //    and late stragglers from a previous tier do not reset the active tier.
+    {
+        SpeedTestTierScorer scorer;
+        uint32_t seq = 0;
+        double t_ms = 0.0;
+        // Tier 1 (500 Mbps) arriving 2x faster than offered (1000 Mbps burst drain)
+        for (int i = 0; i < 500; ++i) {
+            scorer.OnPacket(seq++, 5000u, 250000u, t_ms);
+            t_ms += 2.0;
+        }
+        // Tier 2 (1000 Mbps) starts, with one late straggler from tier 1 mid-tier.
+        for (int i = 0; i < 750; ++i) {
+            if (i == 200) {
+                scorer.OnPacket(499u, 5000u, 1400u, t_ms);
+            }
+            scorer.OnPacket(seq++, 10000u, 250000u, t_ms);
+            t_ms += 2.0;
+        }
+        scorer.Finalize(t_ms, seq, /*has_end_seq=*/true);
+        // Tier 1 capped at 525 Mbps, Tier 2 clean at ~1000 Mbps (<= 1050 Mbps).
+        CHECK(scorer.peak_clean_mbps() >= 990.0f && scorer.peak_clean_mbps() <= 1050.0f);
+    }
+
+    // 4. Verify single-tier overshoot cap directly.
+    {
+        SpeedTestTierScorer scorer;
+        uint32_t seq = 0;
+        double t_ms = 0.0;
+        for (int i = 0; i < 600; ++i) {
+            scorer.OnPacket(seq++, 5000u, 250000u, t_ms); // 1000 Mbps delivered for 500 Mbps offered
+            t_ms += 2.0;
+        }
+        scorer.Finalize(t_ms, seq, /*has_end_seq=*/true);
+        CHECK(scorer.peak_clean_mbps() <= 525.01f && scorer.peak_clean_mbps() >= 524.9f);
+    }
+
+    ++g_passed;
+}
+
 int main() {
     test_device_traits();
     test_controller_selection_isolates_headsets();
@@ -2051,6 +2210,7 @@ int main() {
     test_version_normalization_and_ver1_handshake();
     test_steam_frame_crypto_and_refresh_policy();
     test_aes_precomputed_state_and_huds_wire();
+    test_key_epoch_rotation_and_replay_window();
     test_framed_tcp_partial_chunk_nonblocking();
     test_framed_tcp_48kb_roundtrip();
     test_receive_loop_48kb_plaintext_buffer_roundtrip();
@@ -2064,6 +2224,7 @@ int main() {
     test_lighthouse_external_haptics_scaling();
     test_compute_safe_eye_target_wide_fov_and_standard();
     test_split_decode_timing_union_and_critical_path();
+    test_speed_test_settled_per_tier_scoring();
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

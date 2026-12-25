@@ -2219,16 +2219,16 @@ void ClientEngine::ReceiveLoop() {
             if (!DatagramHeader::TryRead(buffer, (size_t)n, header)) { rx_rejected_++; continue; }
             if (header.channel == Channel::Control) {
                 rx_ctrl_pkts_.fetch_add(1, std::memory_order_relaxed);
-                if (control_replay_window_.IsReplay(header.sequence)) {
-                    rx_rejected_++;
-                    continue;
-                }
                 const size_t payload_len = (size_t)n - kDatagramHeaderSize;
                 uint8_t plaintext[kMaxPayloadSize + 16];
                 size_t plaintext_len = 0;
-                if (OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
-                                 plaintext, plaintext_len)) {
-                    control_replay_window_.Commit(header.sequence);
+                uint32_t ctrl_epoch = 0;
+                if (OpenDatagramRawAadWithEpoch(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
+                                                plaintext, plaintext_len, &ctrl_epoch)) {
+                    if (!control_replay_window_.TryAccept(ctrl_epoch, header.sequence)) {
+                        rx_rejected_++;
+                        continue;
+                    }
                     adopt_udp_peer();
                     if (plaintext_len >= 3 && memcmp(plaintext, "BYE", 3) == 0) {
                         CLOG("received BYE from streamer; exiting session");
@@ -2300,8 +2300,8 @@ void ClientEngine::ReceiveLoop() {
                 uint8_t plaintext[64 + 16];
                 size_t plaintext_len = 0;
                 if (payload_len <= sizeof(plaintext) &&
-                    OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
-                                 plaintext, plaintext_len) &&
+                    OpenDatagramRawAadWithEpoch(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
+                                                plaintext, plaintext_len) &&
                     plaintext_len >= 8) {
                     adopt_udp_peer();
                     uint64_t sent_us = 0;
@@ -2337,8 +2337,8 @@ void ClientEngine::ReceiveLoop() {
                 const size_t payload_len = (size_t)n - kDatagramHeaderSize;
                 uint8_t plaintext[kMaxPayloadSize];
                 size_t plaintext_len = 0;
-                if (OpenDatagram(keys_, header, buffer + kDatagramHeaderSize, payload_len,
-                                 plaintext, plaintext_len) &&
+                if (OpenDatagramRawAadWithEpoch(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
+                                                plaintext, plaintext_len) &&
                     plaintext_len > 8) {
                     adopt_udp_peer();
                     const uint32_t sample_rate =
@@ -2395,10 +2395,14 @@ void ClientEngine::ReceiveLoop() {
                 direct_dst = slots_[slot_idx].views[v].PrepareDirectSlot(
                     is_parity, header.fragment_index, payload_len - kTagSize);
             }
-            if (!OpenDatagramRawAad(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
-                                    direct_dst ? direct_dst : fallback_plaintext.data(), plaintext_len)) {
+            const uint32_t prev_rx_epoch = keys_.recv_epoch_;
+            if (!OpenDatagramRawAadWithEpoch(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
+                                             direct_dst ? direct_dst : fallback_plaintext.data(), plaintext_len)) {
                 rx_rejected_++;
                 continue;
+            }
+            if (keys_.recv_epoch_ != prev_rx_epoch) {
+                CLOG("crypto: rotated receive key epoch %u -> %u", prev_rx_epoch, keys_.recv_epoch_);
             }
             adopt_udp_peer();
             rx_datagrams_++;
@@ -3229,8 +3233,7 @@ void ClientEngine::SendControlPayload(const uint8_t* payload, size_t len) {
     hdr.frame_index = hdr.sequence;
 
     std::vector<uint8_t> dgram(kDatagramHeaderSize + len + kTagSize);
-    hdr.WriteTo(dgram.data());
-    ProtectDatagram(keys_, hdr, payload, len, dgram.data() + kDatagramHeaderSize);
+    ProtectDatagramWithEpoch(keys_, hdr, payload, len, dgram.data());
     SendSessionDatagram(dgram.data(), dgram.size());
 }
 
@@ -3571,8 +3574,7 @@ void ClientEngine::SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_
             hdr.sequence = control_tx_seq_++;
             hdr.frame_index = hdr.sequence;
             uint8_t dgram[kDatagramHeaderSize + sizeof(huds_pkt) + kTagSize];
-            hdr.WriteTo(dgram);
-            ProtectDatagram(keys_, hdr, huds_pkt, sizeof(huds_pkt), dgram + kDatagramHeaderSize);
+            ProtectDatagramWithEpoch(keys_, hdr, huds_pkt, sizeof(huds_pkt), dgram);
             SendSessionDatagram(dgram, sizeof(dgram));
         }
     }
@@ -3694,8 +3696,7 @@ void ClientEngine::FlushMicAudio() {
         hdr.sequence = mic_tx_seq_++;
         hdr.frame_index = chunk_seq;
         uint8_t dgram[kDatagramHeaderSize + sizeof(plain) + kTagSize];
-        hdr.WriteTo(dgram);
-        ProtectDatagram(keys_, hdr, plain, plain_len, dgram + kDatagramHeaderSize);
+        ProtectDatagramWithEpoch(keys_, hdr, plain, plain_len, dgram);
         SendSessionDatagram(dgram, kDatagramHeaderSize + plain_len + kTagSize);
     };
 
@@ -3797,8 +3798,7 @@ void ClientEngine::SendDeviceProfileControl() {
     hdr.sequence = control_tx_seq_++;
     hdr.frame_index = hdr.sequence;
     std::vector<uint8_t> dgram(kDatagramHeaderSize + plain.size() + kTagSize);
-    hdr.WriteTo(dgram.data());
-    ProtectDatagram(keys_, hdr, plain.data(), plain.size(), dgram.data() + kDatagramHeaderSize);
+    ProtectDatagramWithEpoch(keys_, hdr, plain.data(), plain.size(), dgram.data());
     SendSessionDatagram(dgram.data(), dgram.size());
     device_profile_sent_ = true;
 }
@@ -3851,8 +3851,7 @@ void ClientEngine::MaybeSendBatteryStatusControl() {
     hdr.sequence = control_tx_seq_++;
     hdr.frame_index = hdr.sequence;
     std::vector<uint8_t> dgram(kDatagramHeaderSize + plain.size() + kTagSize);
-    hdr.WriteTo(dgram.data());
-    ProtectDatagram(keys_, hdr, plain.data(), plain.size(), dgram.data() + kDatagramHeaderSize);
+    ProtectDatagramWithEpoch(keys_, hdr, plain.data(), plain.size(), dgram.data());
     SendSessionDatagram(dgram.data(), dgram.size());
 
     if (battery_sent_count_ == 0 || changed) {
@@ -4254,8 +4253,7 @@ void ClientEngine::SendSessionPingsAndFeedback() {
             ph.fragment_count = 1;
             ph.view_index = 0;
             uint8_t ping_dgram[kDatagramHeaderSize + sizeof(ping_plain) + kTagSize];
-            ph.WriteTo(ping_dgram);
-            ProtectDatagram(keys_, ph, ping_plain, sizeof(ping_plain), ping_dgram + kDatagramHeaderSize);
+            ProtectDatagramWithEpoch(keys_, ph, ping_plain, sizeof(ping_plain), ping_dgram);
             SendSessionDatagram(ping_dgram, sizeof(ping_dgram));
         }
     }

@@ -74,9 +74,13 @@
                 BorderBrush="#334155"
                 BorderThickness="1">
           <StackPanel Spacing="6">
-            <Grid ColumnDefinitions="*,Auto">
+            <Grid ColumnDefinitions="*,Auto,Auto">
               <TextBlock Text="Session Health Diagnostics" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center" />
-              <Button Grid.Column="1" Content="Close" Click="OnHealthPillClick" Padding="8,2" FontSize="11" />
+              <Button Grid.Column="1" Content="Report Issue" Click="OnReportIssueClick"
+                      Background="#0891B2" Foreground="White" FontWeight="SemiBold"
+                      Padding="10,2" Margin="0,0,6,0" CornerRadius="5" FontSize="11"
+                      ToolTip.Tip="Zips and highlights the latest redacted session bundle, copies a summary to the clipboard, and opens a pre-filled GitHub issue form." />
+              <Button Grid.Column="2" Content="Close" Click="OnHealthPillClick" Padding="8,2" FontSize="11" />
             </Grid>
             <TextBlock x:Name="HealthDrawerEmptyText"
                        Text="No issues detected. Environment, link, GPU, and tracking look healthy."
@@ -140,23 +144,42 @@
       </StackPanel>
     </Border>
 
-    <!-- Pending Pairing Approval Banner -->
-    <Border x:Name="PairingBanner" Grid.Row="2" IsVisible="False"
-            Background="#101A32" BorderBrush="#D946EF" BorderThickness="1"
-            CornerRadius="8" Padding="10" Margin="0,0,0,8">
-      <Grid ColumnDefinitions="*,Auto,Auto">
-        <StackPanel Spacing="2" VerticalAlignment="Center">
-          <TextBlock x:Name="PairingTitleText" Text="Pair Request" FontWeight="SemiBold" Foreground="#F0F6FA" />
-          <TextBlock x:Name="PairingSubText" Text="" FontSize="12" Foreground="#E879F9" />
-        </StackPanel>
-        <Button Grid.Column="1" Content="Approve" Click="OnApprovePairingClick"
-                Background="#0891B2" Foreground="White" FontWeight="SemiBold"
-                Padding="14,5" Margin="8,0" CornerRadius="6" />
-        <Button Grid.Column="2" Content="Decline" Click="OnDeclinePairingClick"
-                Background="#1E293B" Foreground="#E2E8F0"
-                Padding="14,5" CornerRadius="6" />
-      </Grid>
-    </Border>
+    <!-- Notification Banners (Pairing + Optional Release Update) -->
+    <StackPanel Grid.Row="2" Spacing="0">
+      <Border x:Name="PairingBanner" IsVisible="False"
+              Background="#101A32" BorderBrush="#D946EF" BorderThickness="1"
+              CornerRadius="8" Padding="10" Margin="0,0,0,8">
+        <Grid ColumnDefinitions="*,Auto,Auto">
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <TextBlock x:Name="PairingTitleText" Text="Pair Request" FontWeight="SemiBold" Foreground="#F0F6FA" />
+            <TextBlock x:Name="PairingSubText" Text="" FontSize="12" Foreground="#E879F9" />
+          </StackPanel>
+          <Button Grid.Column="1" Content="Approve" Click="OnApprovePairingClick"
+                  Background="#0891B2" Foreground="White" FontWeight="SemiBold"
+                  Padding="14,5" Margin="8,0" CornerRadius="6" />
+          <Button Grid.Column="2" Content="Decline" Click="OnDeclinePairingClick"
+                  Background="#1E293B" Foreground="#E2E8F0"
+                  Padding="14,5" CornerRadius="6" />
+        </Grid>
+      </Border>
+
+      <Border x:Name="UpdateBanner" IsVisible="False"
+              Background="#081C2E" BorderBrush="#00E5FF" BorderThickness="1"
+              CornerRadius="8" Padding="10" Margin="0,0,0,8">
+        <Grid ColumnDefinitions="*,Auto,Auto">
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <TextBlock x:Name="UpdateTitleText" Text="Update Available" FontWeight="SemiBold" Foreground="#F0F6FA" />
+            <TextBlock x:Name="UpdateSubText" Text="" FontSize="12" Foreground="#22D3EE" />
+          </StackPanel>
+          <Button Grid.Column="1" Content="Open Release Page" Click="OnOpenUpdateReleaseClick"
+                  Background="#0891B2" Foreground="White" FontWeight="SemiBold"
+                  Padding="14,5" Margin="8,0" CornerRadius="6" />
+          <Button Grid.Column="2" Content="Dismiss" Click="OnDismissUpdateClick"
+                  Background="#1E293B" Foreground="#E2E8F0"
+                  Padding="14,5" CornerRadius="6" />
+        </Grid>
+      </Border>
+    </StackPanel>
 
     <!-- Slim Telemetry Strip -->
     <Grid Grid.Row="3" ColumnDefinitions="*,*,*,*,1.25*" Margin="0,0,0,8">
@@ -672,6 +695,17 @@
               <StackPanel Spacing="7">
                 <TextBlock Classes="SectionTitle" Text="// LINK ADAPTATION &amp; SYSTEM" Margin="0,0,0,2" />
 
+                <Grid x:Name="AdaptiveBitrateRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
+                      ToolTip.ShowOnDisabled="True"
+                      ToolTip.Tip="Auto (recommended): steps bitrate down automatically on Wi-Fi congestion or packet loss and recovers once the link clears. Fixed: pins bitrate at your configured ceiling with zero ABR cuts (best for wired USB/Ethernet or clean dedicated 6 GHz links; may stutter on congested Wi-Fi). Applies live.">
+                  <StackPanel Spacing="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock Text="Adaptive Bitrate (ABR)" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock Classes="FieldHint" FontSize="10.5" Text="Auto cuts bitrate on congestion; Fixed pins your exact ceiling (may stutter on noisy Wi-Fi)." />
+                  </StackPanel>
+                  <ToggleSwitch x:Name="AdaptiveBitrateToggle" Grid.Column="1" IsChecked="True" OnContent="Auto" OffContent="Fixed"
+                                VerticalAlignment="Center" IsCheckedChanged="OnAdaptiveBitrateChanged" />
+                </Grid>
+
                 <Grid x:Name="MotionBitrateRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
                       ToolTip.ShowOnDisabled="True"
                       ToolTip.Tip="Briefly trims bitrate during fast head turns or weak Wi-Fi yaw angles to prevent packet-loss bursts and stutters. Turn off on a clean link if you notice unwanted bitrate dips while turning your head. Applies live.">
@@ -692,6 +726,28 @@
                   </StackPanel>
                   <ToggleSwitch x:Name="DynamicPeriphToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
                                 VerticalAlignment="Center" IsCheckedChanged="OnDynamicPeriphChanged" />
+                </Grid>
+
+                <Grid x:Name="GpuGovernorRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
+                      ToolTip.ShowOnDisabled="True"
+                      ToolTip.Tip="Automatically steps down Focus CDF 9/7, 4:4:4 chroma, or Focus Multiplier if the headset or PC GPU cannot keep up with refresh rate. Turn off to lock your exact configured focus resolution, chroma, and wavelet (may drop frames if overloaded). Applies live.">
+                  <StackPanel Spacing="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock Text="GPU Overload Protection" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock Classes="FieldHint" FontSize="10.5" Text="Auto-steps down focus wavelet/4:4:4/scale on GPU overload; Off locks exact settings." />
+                  </StackPanel>
+                  <ToggleSwitch x:Name="GpuGovernorToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                                VerticalAlignment="Center" IsCheckedChanged="OnGpuGovernorChanged" />
+                </Grid>
+
+                <Grid x:Name="ConditionalReplenishmentRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
+                      ToolTip.ShowOnDisabled="True"
+                      ToolTip.Tip="Softly reduces bitrate spent on unchanged outer-peripheral blocks every frame (with rolling full refreshes) to free bandwidth for moving detail and the focus area. Turn off for uniform full-weight peripheral encoding on static scenes. Applies live.">
+                  <StackPanel Spacing="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock Text="Peripheral Conditional Replenishment" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock Classes="FieldHint" FontSize="10.5" Text="Saves bits on static outer-periphery blocks; Off encodes full peripheral detail every frame." />
+                  </StackPanel>
+                  <ToggleSwitch x:Name="ConditionalReplenishmentToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
+                                VerticalAlignment="Center" IsCheckedChanged="OnConditionalReplenishmentChanged" />
                 </Grid>
 
                 <Grid x:Name="SteamVrDashboardTrayRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
@@ -728,6 +784,25 @@
                     <ComboBoxItem Content="Info" ToolTip.Tip="Standard session events and summaries (lowest log volume)." />
                     <ComboBoxItem Content="Debug" ToolTip.Tip="Adds detailed per-second network, codec PSNR, GPU timing, and repeat diagnostics." />
                   </ComboBox>
+                </Grid>
+
+                <Grid x:Name="CheckUpdatesRow" Classes="SettingRow" ColumnDefinitions="*,Auto,Auto"
+                      ToolTip.ShowOnDisabled="True"
+                      ToolTip.Tip="Opt-in weekly check against GitHub Releases (system-vr/PyrolinkVR) to notify you when a newer stable version is published. Off by default; never downloads or installs files automatically.">
+                  <StackPanel Spacing="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock Text="Release Update Notifications" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock x:Name="CheckUpdatesHintText" Classes="FieldHint" FontSize="10.5"
+                               Text="Opt-in weekly check against GitHub Releases (never auto-downloads)." />
+                  </StackPanel>
+                  <Button x:Name="CheckUpdatesNowButton" Grid.Column="1" Content="Check Now"
+                          Click="OnCheckUpdatesNowClick" VerticalAlignment="Center"
+                          Background="#0E2235" BorderBrush="#194262" BorderThickness="1"
+                          Foreground="#7DD3FC" FontSize="11" FontWeight="SemiBold"
+                          Padding="9,4" Margin="0,0,8,0" CornerRadius="6"
+                          ToolTip.Tip="Query GitHub Releases once right now to check if a newer version is available." />
+                  <ToggleSwitch x:Name="CheckUpdatesToggle" Grid.Column="2" IsChecked="False"
+                                OnContent="Weekly" OffContent="Off"
+                                VerticalAlignment="Center" IsCheckedChanged="OnCheckUpdatesChanged" />
                 </Grid>
 
                 <Border Height="1" Background="#13293D" Margin="0,4,0,2" />
@@ -809,7 +884,7 @@
                the headset log and the SteamVR log for that session. -->
           <Border Grid.Row="0" Background="#071019" BorderBrush="#13293D" BorderThickness="1"
                   CornerRadius="6" Padding="10,8" Margin="0,0,0,10">
-            <Grid RowDefinitions="Auto,Auto">
+            <Grid RowDefinitions="Auto,Auto,Auto">
               <Grid ColumnDefinitions="*,Auto">
                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                   <TextBlock Text="// SESSION LOG BUNDLES" Classes="SectionTitle" VerticalAlignment="Center" />
@@ -820,21 +895,30 @@
                   </Border>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5">
-                  <Button x:Name="SnapshotLogsButton" Classes="ToolBtnPrimary" Content="Capture Now"
+                  <Button x:Name="ReportIssueButton" Classes="ToolBtnPrimary" Content="Report Issue"
+                          Click="OnReportIssueClick" IsEnabled="False"
+                          ToolTip.Tip="1-click bug report: zips &amp; highlights the redacted session log bundle, copies a summary to your clipboard, and opens a pre-filled GitHub issue." />
+                  <Button x:Name="ShareSupportButton" Classes="ToolBtn" Content="Share / Copy"
+                          Click="OnShareSupportClick" IsEnabled="False"
+                          ToolTip.Tip="Zips &amp; highlights the redacted session log bundle in your file manager and copies a short diagnostic summary ready to paste into Discord or Reddit." />
+                  <Button x:Name="SnapshotLogsButton" Classes="ToolBtn" Content="Capture Now"
                           Click="OnCaptureSnapshotClick" IsEnabled="False"
                           ToolTip.Tip="Write a bundle for the session in progress without stopping the stream." />
                   <Button x:Name="OpenBundleButton" Classes="ToolBtn" Content="Open"
                           Click="OnOpenBundleClick" IsEnabled="False" />
                   <Button x:Name="ZipBundleButton" Classes="ToolBtn" Content="Zip"
                           Click="OnZipBundleClick" IsEnabled="False"
-                          ToolTip.Tip="Write a .zip next to the folder, ready to attach to a bug report." />
+                          ToolTip.Tip="Write a .zip next to the folder and highlight it in your file manager, ready to attach." />
                   <Button x:Name="CopyBundleButton" Classes="ToolBtn" Content="Manifest"
                           Click="OnCopyBundleSummaryClick" IsEnabled="False"
-                          ToolTip.Tip="Copy the bundle's manifest to the clipboard." />
+                          ToolTip.Tip="Copy the bundle's raw manifest.txt to the clipboard." />
                   <Button Classes="ToolBtn" Content="Refresh" Click="OnRefreshBundlesClick" />
                 </StackPanel>
               </Grid>
-              <Grid Grid.Row="1" ColumnDefinitions="1.15*,10,0.85*" Margin="0,6,0,0">
+              <TextBlock x:Name="BundlePrivacyHintText" Grid.Row="1"
+                         Text="Sessions are saved automatically when a stream ends and redacted by default (no usernames, IPs, or Steam IDs). Click Report Issue or Share / Copy to grab the highlighted .zip in one step."
+                         FontSize="10.5" Foreground="#7EA2C0" Margin="0,4,0,0" TextWrapping="Wrap" />
+              <Grid Grid.Row="2" ColumnDefinitions="1.15*,10,0.85*" Margin="0,6,0,0">
                 <Grid Grid.Column="0" Height="145">
                   <ListBox x:Name="SessionBundleList" Classes="BundleList"
                            Background="#050810" BorderBrush="#13293D" BorderThickness="1" CornerRadius="4"

@@ -174,6 +174,23 @@ public sealed class CodecEncoder : IDisposable
         NativeMethods.EncoderSetLogQuantCompact1(_handle, enable);
     }
 
+    /// <summary>
+    /// Enables or disables outer-periphery Conditional Replenishment (32x32 block SAD mask ->
+    /// RDO attenuation on static peripheral blocks) on this encoder instance.
+    /// Safe no-op if the loaded native library predates the per-instance setter export.
+    /// </summary>
+    public void SetConditionalReplenishment(bool enable)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        try
+        {
+            NativeMethods.EncoderSetConditionalReplenishment(_handle, enable);
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+    }
+
     public int Height { get; }
 
     /// <summary>

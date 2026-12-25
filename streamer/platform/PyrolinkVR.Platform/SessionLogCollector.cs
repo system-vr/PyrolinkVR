@@ -719,6 +719,9 @@ public sealed class SessionLogCollector
             var metrics = health.Summary?.ToMetricsLine();
             if (!string.IsNullOrWhiteSpace(metrics))
                 sb.AppendLine($"  {metrics}");
+            var visuals = health.Summary?.ToVisualsLine();
+            if (!string.IsNullOrWhiteSpace(visuals))
+                sb.AppendLine($"  Visuals: {visuals}");
             sb.AppendLine();
         }
         sb.AppendLine($"PyrolinkVR session log bundle {bundleId}");

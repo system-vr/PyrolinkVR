@@ -193,7 +193,7 @@ object NativeBridge {
         }
     }
 
-    fun startSpeedTest(hostIp: String, port: Int = DEFAULT_PORT, durationMs: Int = 8000, maxMbps: Int = 2000) {
+    fun startSpeedTest(hostIp: String, port: Int = DEFAULT_PORT, durationMs: Int = 12000, maxMbps: Int = 2000) {
         if (!loaded) return
         try {
             nativeStartSpeedTest(hostIp, port, durationMs, maxMbps)

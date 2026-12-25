@@ -45,7 +45,16 @@ public sealed record SessionSummaryMetrics(
     double? RttMaxMs = null,
     double? DecodeMeanMs = null,
     double? DrawMeanMs = null,
-    double? PoseMatchPercent = null)
+    double? PoseMatchPercent = null,
+    string? HostGpu = null,
+    string? EyeResolution = null,
+    string? PeriphResolution = null,
+    string? FocusResolution = null,
+    string? ColorSpace = null,
+    string? Bitstream = null,
+    string? Sharpness = null,
+    int? DynamicPeriphResizes = null,
+    int? GpuGovernorStepdowns = null)
 {
     public string ToCompactDigest(HealthSeverity overall, int findingCount)
     {
@@ -96,6 +105,37 @@ public sealed record SessionSummaryMetrics(
             parts.Add($"GPU {DecodeMeanMs.Value:F1} ms dec / {DrawMeanMs.Value:F1} ms draw");
         if (PoseMatchPercent is > 0)
             parts.Add($"Pose match {PoseMatchPercent.Value:F2}%");
+        return string.Join(" · ", parts);
+    }
+
+    /// <summary>
+    /// Compact visual-quality summary line (host GPU, rendered eye resolution, coded foveated
+    /// dimensions, color/bitstream, sharpening, and any dynamic/governor step-downs) so "it looks
+    /// blurry" reports can be diagnosed immediately from the manifest or clipboard summary.
+    /// </summary>
+    public string ToVisualsLine()
+    {
+        var parts = new List<string>(8);
+        if (!string.IsNullOrWhiteSpace(HostGpu))
+            parts.Add($"Host {HostGpu}");
+        if (!string.IsNullOrWhiteSpace(EyeResolution))
+            parts.Add($"Eye {EyeResolution}");
+        if (!string.IsNullOrWhiteSpace(PeriphResolution) && !string.IsNullOrWhiteSpace(FocusResolution))
+            parts.Add($"Coded P:{PeriphResolution} + F:{FocusResolution}");
+        else if (!string.IsNullOrWhiteSpace(PeriphResolution))
+            parts.Add($"Periph {PeriphResolution}");
+        else if (!string.IsNullOrWhiteSpace(FocusResolution))
+            parts.Add($"Focus {FocusResolution}");
+        if (!string.IsNullOrWhiteSpace(ColorSpace) && !string.IsNullOrWhiteSpace(Bitstream))
+            parts.Add($"{ColorSpace} / {Bitstream}");
+        else if (!string.IsNullOrWhiteSpace(Bitstream))
+            parts.Add(Bitstream);
+        if (!string.IsNullOrWhiteSpace(Sharpness))
+            parts.Add($"Sharpen {Sharpness}");
+        if (DynamicPeriphResizes is > 0)
+            parts.Add($"{DynamicPeriphResizes} dyn periph resize(s)");
+        if (GpuGovernorStepdowns is > 0)
+            parts.Add($"{GpuGovernorStepdowns} GPU step-down(s)");
         return string.Join(" · ", parts);
     }
 }

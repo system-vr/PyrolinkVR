@@ -26,22 +26,29 @@ namespace PyrolinkVR.Streamer.Gui;
 internal sealed class TrayController : IDisposable
 {
     private readonly HostSessionService _session;
+    private readonly ReleaseUpdateMonitor? _updateMonitor;
     private readonly TrayIcon _icon;
+    private readonly NativeMenu _menu;
     private readonly NativeMenuItem _statusItem;
+    private readonly NativeMenuItem _updateItem;
     private readonly NativeMenuItem _toggleItem;
     private readonly NativeMenuItem _autostartItem;
     private readonly NativeMenuItem _modeTrayItem;
     private readonly NativeMenuItem _modeWindowItem;
     private readonly NativeMenuItem _windowItem;
     private readonly NativeMenuItem _collectLogsItem;
+    private ReleaseInfo? _availableRelease;
     private MainWindow? _window;
     private bool _disposed;
 
-    public TrayController(HostSessionService session, bool startMinimized)
+    public TrayController(HostSessionService session, bool startMinimized, ReleaseUpdateMonitor? updateMonitor = null)
     {
         _session = session;
+        _updateMonitor = updateMonitor;
 
         _statusItem = new NativeMenuItem("Starting...") { IsEnabled = false };
+        _updateItem = new NativeMenuItem("Update available...");
+        _updateItem.Click += (_, _) => OpenAvailableRelease();
         _toggleItem = new NativeMenuItem("Stop Broadcast");
         _toggleItem.Click += (_, _) => ToggleSession();
         _autostartItem = new NativeMenuItem("Start at login")
@@ -86,26 +93,28 @@ internal sealed class TrayController : IDisposable
         var quitItem = new NativeMenuItem("Quit");
         quitItem.Click += (_, _) => Quit();
 
+        _menu = new NativeMenu
+        {
+            Items =
+            {
+                _statusItem,
+                new NativeMenuItemSeparator(),
+                _windowItem,
+                _toggleItem,
+                _collectLogsItem,
+                _autostartItem,
+                modeMenuItem,
+                new NativeMenuItemSeparator(),
+                quitItem,
+            },
+        };
+
         _icon = new TrayIcon
         {
             Icon = LoadIcon(),
             ToolTipText = "PyrolinkVR - starting",
             IsVisible = true,
-            Menu = new NativeMenu
-            {
-                Items =
-                {
-                    _statusItem,
-                    new NativeMenuItemSeparator(),
-                    _windowItem,
-                    _toggleItem,
-                    _collectLogsItem,
-                    _autostartItem,
-                    modeMenuItem,
-                    new NativeMenuItemSeparator(),
-                    quitItem,
-                },
-            },
+            Menu = _menu,
         };
 
         // Left-click opens the window; the menu is the right-click path. This is what every
@@ -114,6 +123,11 @@ internal sealed class TrayController : IDisposable
         _icon.Clicked += (_, _) => ShowWindow();
 
         _session.StatusChanged += OnStatusChanged;
+        if (_updateMonitor is not null)
+        {
+            _updateMonitor.AvailableReleaseChanged += OnAvailableReleaseChanged;
+            ApplyAvailableRelease(_updateMonitor.AvailableRelease);
+        }
         ApplyStatus(_session.CurrentStatus);
 
         // The session is started here, not by the window, because the tray is the lifetime
@@ -186,7 +200,10 @@ internal sealed class TrayController : IDisposable
         };
 
         _statusItem.Header = summary;
-        _icon.ToolTipText = Truncate(tooltip, 127);
+        var fullTooltip = _availableRelease is not null
+            ? $"{tooltip} · Update {_availableRelease.TagName} available"
+            : tooltip;
+        _icon.ToolTipText = Truncate(fullTooltip, 127);
         _toggleItem.Header = _session.IsRunning ? "Stop Broadcast" : "Start Broadcast";
     }
 
@@ -308,6 +325,49 @@ internal sealed class TrayController : IDisposable
         _window.Activate();
     }
 
+    private void OnAvailableReleaseChanged(ReleaseInfo? release) =>
+        Dispatcher.UIThread.Post(() => ApplyAvailableRelease(release));
+
+    private void ApplyAvailableRelease(ReleaseInfo? release)
+    {
+        if (_disposed)
+            return;
+
+        _availableRelease = release;
+        var hasItem = _menu.Items.Contains(_updateItem);
+        if (release is not null)
+        {
+            _updateItem.Header = $"Update available: {release.TagName} (GitHub)";
+            if (!hasItem)
+                _menu.Items.Insert(1, _updateItem);
+        }
+        else if (hasItem)
+        {
+            _menu.Items.Remove(_updateItem);
+        }
+
+        ApplyStatus(_session.CurrentStatus);
+    }
+
+    private void OpenAvailableRelease()
+    {
+        var url = _availableRelease?.ReleaseUrl;
+        if (!ReleaseUpdateChecker.IsAllowedReleaseUrl(url))
+            url = ReleaseUpdateChecker.ReleasesPageUrl;
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            _window?.ReportTrayError($"Could not open GitHub Releases page: {ex.Message}");
+        }
+    }
+
     private void Quit()
     {
         _session.Stop();
@@ -320,6 +380,8 @@ internal sealed class TrayController : IDisposable
             return;
         _disposed = true;
         _session.StatusChanged -= OnStatusChanged;
+        if (_updateMonitor is not null)
+            _updateMonitor.AvailableReleaseChanged -= OnAvailableReleaseChanged;
         _icon.IsVisible = false;
         _icon.Dispose();
     }

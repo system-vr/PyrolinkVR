@@ -4,6 +4,31 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.120
+
+Live toggles for adaptive bitrate, GPU overload protection, and peripheral conditional replenishment, opt-in GitHub Releases update notifications, one-click support report / issue sharing with a compact session visuals line, a per-encoder conditional replenishment setter, a tier-scoring Wi-Fi speed test, `KeyEpoch` key rotation on both ends, a loss-aware ABR cut, a fix so degraded peripheral scale actually reaches the encoder, and a wide-FOV resolution rework that drops the constant-pixel-area shrink so the configured height is always honored.
+
+- **Live Link / Codec Toggles:**
+  - Added live `abr on|off`, `gpugov on|off`, and `cr on|off` streamer commands plus matching Streamer UI toggles (Adaptive Bitrate, GPU Overload Protection, Peripheral Conditional Replenishment) with per-profile persistence; ABR off pins the rate at the configured ceiling and GPU-governor off resets the governor and locks focus wavelet / 4:4:4 / scale.
+  - Added `CodecEncoder.SetConditionalReplenishment(bool)` (`pyrowave_encoder_set_conditional_replenishment`, safe no-op when the native library predates the per-instance setter) and wired peripheral conditional replenishment through the foveated encode path.
+- **Release Update Notifications:**
+  - Added an opt-in weekly check against GitHub Releases (never auto-downloads) with a dismissible banner, a Check Now button, and an update-available hint on the Advanced tab.
+- **One-Click Support Report & Session Visuals Line:**
+  - Added Report Issue / Share / Copy buttons that build a clipboard diagnostics summary and highlight the redacted session `.zip`, plus a compact visuals line (host GPU, eye / focus / peripheral resolution, color space, bitstream) parsed from the streamer log so blurry reports can be diagnosed from the manifest or clipboard summary.
+- **Tier-Scoring Wi-Fi Speed Test:**
+  - Reworked speed-test scoring into a `SpeedTestTierScorer` that consumes per-packet sequence / offered rate and the `SPDE` end marker, with a shared 12 s / 2000 Mbps default duration and max-rate constants.
+- **KeyEpoch Key Rotation & Loss-Aware ABR:**
+  - Implemented the `KeyEpoch` flag (bit 3 = `epoch & 1`) as a bidirectional HKDF-SHA256 ratchet: before `2^30` datagrams on any channel, each direction rotates its `(key, nonce_prefix)` (`ikm = key || nonce_prefix`, `salt = uint32_le(next_epoch)`, `info = "PyrolinkVR v1 key epoch ratchet"`) and resets per-channel sequence counters to `1`, so the GCM nonce space can never wrap. Receivers keep `(prev, curr, next)` epoch slots on both ends, so UDP-reordered tail packets from `epoch - 1` still authenticate, forged `KeyEpoch` flips fail GCM with zero state change, and the control replay window now validates after authentication (keyed by epoch). All client sends (control, feedback, tracking, pings, mic audio, device profile, battery) and receives go through `ProtectDatagramWithEpoch` / `OpenDatagramRawAadWithEpoch`, with a pre-derived next epoch to avoid ratcheting on the hot path.
+  - Made the ABR cut loss-aware: congestion severity is now `max(delaySeverity, lossSeverity)`, so sustained packet loss cuts the bitrate even when queueing delay stays below the threshold, instead of only reacting to delay.
+  - Fixed the peripheral `PixelSize` calculation to use the planned (`plan.Settings`) scale rather than the desired scale, so a degraded peripheral scale actually reaches the encoder instead of being silently discarded.
+- **Wide-FOV Resolution Rework (`VrLobbyUi.kt`, `linux_lobby_ui.cpp`, `linux_lobby_ui.h`, `hmd_device.h`, `direct_mode.cpp`):**
+  - Removed the `aspect > 1.05` constant-pixel-area (`1/sqrt(aspect)`) shrink from every per-eye sizing path — Android and Linux lobby UIs, `ComputeSafeEyeTarget`, and `direct_mode` publish clamping — so a configured height now always means `w = H × aspect, h = H`, with only the `kMaxBaseEyeWidth` (5440) D3D11 guardrail scaling both dimensions down proportionally. Wide-FOV overrides no longer silently render shorter than the selected preset.
+  - Replaced the hardcoded resolution-preset MP labels ("5 MP", "8 MP", "13 MP", "25 MP") with labels computed from the actual eye dimensions (`FormatPresetMpLabel`), so presets report their real megapixels for the active headset aspect on both clients.
+- **Codec Patch Stack Cleanup (`codec/patches/series`, `codec/patches/README.md`, `codec/patches/decoder/uma-linear-and-ham-idwt.patch`, `codec/overlay/shaders/ham_idwt/`, `scripts/compile-codec-optimizations-spv.ps1`):**
+  - Dropped the `decoder/uma-linear-and-ham-idwt.patch` HAM lens-corner `idwt_quad_synth` early-out from the patch series along with its 8 precompiled `ham_idwt/` SPIR-V headers and the matching `compile-codec-optimizations-spv.ps1` job block, simplifying the codec build to the encoder + bitstream patches.
+- **Installer (`installer/PyrolinkVR.iss`):**
+  - Removed the separate "Install the SteamVR driver?" wizard page; the SteamVR driver is now always registered, with the existing failure message shown when registration fails.
+
 ## 0.119
 
 Codec efficiency Wave 1 & Wave 2 (HAM lens-corner zeroing & `idwt_quad_synth` corner early-out, outer-periphery soft Conditional Replenishment, soft-knee RDOQ, `LogQuant+Compact1` headroom/CR/header optimizations, saccadic suppression bitrate shifting, `LL4` DC exemption, and higher Focus→Periphery surplus transfer), visual quality upgrades (OLED pure-black dither gate, `128/255` chroma midpoint alignment, D3D11 blitter dither, and 10-bit `A2B10G10R10` Stage-1 downscale), latency reductions (GPU-side timeline semaphore waits, post-`xrEndFrame` bookkeeping, tighter Wi-Fi/wired lead targets, Quest 3 Smooth-mode jitter buffer fix, and `CopySubresourceRegion` fast path), and external Lighthouse controller haptics scaling + left thumb symmetry fix.

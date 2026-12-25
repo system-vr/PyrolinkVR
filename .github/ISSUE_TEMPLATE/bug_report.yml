@@ -1,0 +1,64 @@
+name: Bug report
+description: Report a blur, stutter, audio, tracking, or connection issue in PyrolinkVR
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Fastest way to report (1 click):** Open PyrolinkVR → **Logs** tab → click **Report Issue**.
+        It automatically zips and highlights your latest redacted session log (no usernames, IPs, or Steam IDs) and pre-fills the Diagnostics box below.
+
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: Primary symptom
+      description: Pick the closest match so we know which logs to inspect first.
+      options:
+        - Blurry / Visual quality issue
+        - Stutter / Reprojection / Latency
+        - Won't connect / Disconnects
+        - Audio / Microphone
+        - Controllers / Hand tracking / Eye tracking
+        - Crash / Black screen
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: PyrolinkVR version
+      placeholder: "e.g. 0.120"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what you saw (e.g. blurry in center vs. edges, which game, Wi-Fi vs. USB/Ethernet).
+      placeholder: "Example: Center looks sharp but outer periphery becomes blocky in Half-Life: Alyx over 6 GHz Wi-Fi..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics summary & session log .zip
+      description: |
+        Click **Report Issue** or **Share / Copy** in the **Logs** tab — your summary is copied automatically and the redacted `.zip` is highlighted in Explorer.
+        **Drag and drop the `.zip` file into this box**, or paste the summary below.
+      placeholder: "Paste the 1-click diagnostics summary and drag-and-drop your redacted session .zip here..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce (optional)
+      placeholder: |
+        1. Launch SteamVR / game...
+        2. Change setting or move head...
+    validations:
+      required: false

@@ -91,8 +91,10 @@ enum class Channel : uint8_t {
 constexpr uint8_t kFlagFragment = 1 << 0;
 constexpr uint8_t kFlagLastFragment = 1 << 1;
 constexpr uint8_t kFlagParity = 1 << 2;
+constexpr uint8_t kFlagKeyEpoch = 1 << 3;
 constexpr uint8_t kFlagFecBurst = 1 << 4;
 constexpr uint8_t kReservedMask = 0b11100000;
+constexpr uint32_t kKeyRotationSequenceThreshold = 1u << 30;
 
 // ---- Datagram header ----
 
@@ -116,6 +118,16 @@ struct DatagramHeader {
 
 // ---- Session keys and crypto ----
 
+struct DirectionKeyState {
+    std::array<uint8_t, kKeySize> key{};
+    std::array<uint8_t, kNoncePrefixSize> nonce_prefix{};
+    alignas(16) std::array<uint8_t, 512> state{};
+    bool state_ready = false;
+    uint32_t epoch = 0;
+    bool valid = false;
+    void Clear() noexcept;
+};
+
 struct SessionKeys {
     std::array<uint8_t, kKeySize> send_key{};
     std::array<uint8_t, kNoncePrefixSize> send_nonce_prefix{};
@@ -125,6 +137,17 @@ struct SessionKeys {
     alignas(16) std::array<uint8_t, 512> send_state_{};
     alignas(16) std::array<uint8_t, 512> recv_state_{};
     bool states_ready_ = false;
+
+    // Bidirectional KeyEpoch rotation state (send protected by send_mutex_; recv owned by RX thread).
+    mutable std::mutex send_mutex_;
+    uint32_t send_epoch_ = 0;
+    uint32_t send_seq_[8]{};
+    uint32_t rotation_threshold_ = kKeyRotationSequenceThreshold;
+    uint32_t recv_epoch_ = 0;
+    DirectionKeyState recv_next_{};
+    DirectionKeyState recv_prev_{};
+
+    void InitEpochState() noexcept;
     void ClearCryptoStates() noexcept;
 };
 
@@ -158,6 +181,33 @@ bool OpenDatagramRawAad(const SessionKeys& keys, const uint8_t* raw_aad20,
 // tracking uplink and by the interop test.
 void ProtectDatagram(const SessionKeys& keys, const DatagramHeader& header,
                      const uint8_t* plaintext, size_t plaintext_len, uint8_t* dest);
+
+// Derives the next key epoch's per-direction AES-256-GCM key and 4-byte nonce prefix
+// using HKDF-SHA256. Byte-for-byte identical to SessionCrypto.RatchetDirectionKey.
+void RatchetDirectionKey(const uint8_t current_key[kKeySize],
+                         const uint8_t current_nonce_prefix[kNoncePrefixSize],
+                         uint32_t next_epoch,
+                         uint8_t next_key_out[kKeySize],
+                         uint8_t next_nonce_prefix_out[kNoncePrefixSize]);
+
+// Epoch-aware AEAD open: authenticates under current recv epoch, advances to recv_next_ when
+// the opposite KeyEpoch parity authenticates, and still accepts reordered tail packets from recv_prev_.
+bool OpenDatagramRawAadWithEpoch(SessionKeys& keys, const uint8_t* raw_aad20,
+                                 const DatagramHeader& header, const uint8_t* ciphertext,
+                                 size_t ciphertext_len, uint8_t* plaintext, size_t& plaintext_len,
+                                 uint32_t* out_epoch = nullptr);
+
+bool OpenDatagramWithEpoch(SessionKeys& keys, const DatagramHeader& header,
+                           const uint8_t* ciphertext, size_t ciphertext_len,
+                           uint8_t* plaintext, size_t& plaintext_len,
+                           uint32_t* out_epoch = nullptr);
+
+// Thread-safe epoch-aware protect: allocates the next per-channel sequence (rotating send_epoch_
+// before crossing rotation_threshold_), stamps kFlagKeyEpoch, writes the 20-byte header at
+// out_wire_dgram[0..20), and seals plaintext+tag at out_wire_dgram[20..].
+void ProtectDatagramWithEpoch(SessionKeys& keys, DatagramHeader& header,
+                              const uint8_t* plaintext, size_t plaintext_len,
+                              uint8_t* out_wire_dgram);
 
 // ---- Handshake ----
 
@@ -319,6 +369,52 @@ private:
     bool initialized_ = false;
     uint64_t max_seq_ = 0;
     uint64_t bitmap_ = 0;
+};
+
+// Two-epoch replay window allowing sequence numbers to reset cleanly on KeyEpoch transitions
+// while still preventing replays of delayed tail packets from epoch E - 1.
+class EpochReplayWindow {
+public:
+    void Reset() noexcept {
+        curr_epoch_ = 0;
+        has_prev_ = false;
+        prev_epoch_ = 0;
+        curr_.Reset();
+        prev_.Reset();
+    }
+
+    // MUST be called ONLY AFTER AEAD authentication succeeds.
+    bool TryAccept(uint32_t epoch, uint32_t seq) noexcept {
+        if (epoch == curr_epoch_) {
+            if (curr_.IsReplay(seq)) return false;
+            curr_.Commit(seq);
+            return true;
+        }
+        if (epoch == curr_epoch_ + 1u) {
+            prev_ = curr_;
+            prev_epoch_ = curr_epoch_;
+            has_prev_ = true;
+            curr_epoch_ = epoch;
+            curr_.Reset();
+            curr_.Commit(seq);
+            return true;
+        }
+        if (has_prev_ && epoch == prev_epoch_) {
+            if (prev_.IsReplay(seq)) return false;
+            prev_.Commit(seq);
+            return true;
+        }
+        return false;
+    }
+
+    uint32_t curr_epoch() const noexcept { return curr_epoch_; }
+
+private:
+    uint32_t curr_epoch_ = 0;
+    bool has_prev_ = false;
+    uint32_t prev_epoch_ = 0;
+    ReplayWindow curr_;
+    ReplayWindow prev_;
 };
 
 // ---- Length-prefixed TCP datagram framing (direct USB 3 via adb reverse) ----

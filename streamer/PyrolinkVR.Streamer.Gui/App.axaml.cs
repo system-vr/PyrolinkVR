@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
@@ -18,7 +19,10 @@ public sealed partial class App : Application
     private HostSessionService? _session;
     private TrayController? _tray;
     private SteamVrDashboardOverlayService? _dashboardOverlay;
+    private ReleaseUpdateMonitor? _updateMonitor;
     private IShutdownListener? _shutdown;
+
+    internal ReleaseUpdateMonitor? UpdateMonitor => _updateMonitor;
 
     private readonly object _overlayLock = new();
     private HostTelemetrySnapshot? _lastTelemetry;
@@ -102,6 +106,8 @@ public sealed partial class App : Application
         _session = new HostSessionService();
         var globalStore = new GlobalStreamerSettingsStore();
         var initialGlobal = globalStore.Load();
+        var appVersion = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0);
+        _updateMonitor = new ReleaseUpdateMonitor(globalStore, appVersion, Console.WriteLine);
         _session.SetLogLevel(initialGlobal.LogLevel);
         _session.SetMotionReprojectionMode(initialGlobal.MotionReprojectionMode);
         _session.SetReprojectionBackend(initialGlobal.ReprojectionBackend);
@@ -218,7 +224,7 @@ public sealed partial class App : Application
                 // Tray: the icon is the lifetime. Closing the window must not end the process,
                 // so shutdown is explicit and only the tray's Quit item triggers it.
                 desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-                _tray = new TrayController(_session, startMinimized: true);
+                _tray = new TrayController(_session, startMinimized: true, _updateMonitor);
                 _tray.QuitRequested += () => desktop.Shutdown();
                 break;
         }
@@ -226,6 +232,8 @@ public sealed partial class App : Application
         desktop.ShutdownRequested += (_, e) =>
         {
             e.Cancel = false;
+            _updateMonitor?.Dispose();
+            _updateMonitor = null;
             _dashboardOverlay?.Dispose();
             _dashboardOverlay = null;
             _tray?.Dispose();
@@ -246,6 +254,7 @@ public sealed partial class App : Application
         {
             sigTerm?.Dispose();
             _shutdown?.Dispose();
+            _updateMonitor?.Dispose();
             _tray?.Dispose();
             _session?.Dispose();
         };

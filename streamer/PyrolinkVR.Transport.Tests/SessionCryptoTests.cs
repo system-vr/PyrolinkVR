@@ -349,6 +349,95 @@ public class SessionCryptoTests
     }
 
     [Fact]
+    public void SecureSession_KeyEpochRotatesAcrossMultipleEpochsHandlesReorderingAndRejectsForgedBits()
+    {
+        var keys = Handshake();
+        using var sender = new SecureSession(keys.Streamer, SessionId, keyRotationSequenceThreshold: 4);
+        using var receiver = new SecureSession(keys.Client, SessionId, keyRotationSequenceThreshold: 4);
+
+        var payload = "epoch-test-payload"u8.ToArray();
+        var opened = new byte[payload.Length];
+
+        // Epoch 0: send 4 datagrams (seq 1..4). Hold seq 4 to simulate UDP reordering across epoch 0 -> 1.
+        DatagramHeader delayedEpoch0Header = default;
+        var delayedEpoch0Cipher = new byte[payload.Length + SessionCrypto.TagSize];
+        for (var i = 1; i <= 4; i++)
+        {
+            var h = Header(0);
+            var ct = new byte[payload.Length + SessionCrypto.TagSize];
+            sender.Protect(ref h, payload, ct);
+            Assert.Equal((uint)i, h.Sequence);
+            Assert.Equal(0u, sender.SendEpoch);
+            Assert.False((h.Flags & DatagramFlags.KeyEpoch) != 0);
+
+            if (i == 4)
+            {
+                delayedEpoch0Header = h;
+                ct.CopyTo(delayedEpoch0Cipher, 0);
+            }
+            else
+            {
+                Assert.True(receiver.TryOpen(h, ct, opened, out var len));
+                Assert.Equal(payload.Length, len);
+                Assert.Equal(0u, receiver.RecvEpoch);
+            }
+        }
+
+        // 5th datagram crosses threshold 4 -> rotates to epoch 1, resets sequence to 1, sets KeyEpoch bit.
+        var e1h1 = Header(0);
+        var e1ct1 = new byte[payload.Length + SessionCrypto.TagSize];
+        sender.Protect(ref e1h1, payload, e1ct1);
+        Assert.Equal(1u, sender.SendEpoch);
+        Assert.Equal(1u, e1h1.Sequence);
+        Assert.True((e1h1.Flags & DatagramFlags.KeyEpoch) != 0);
+
+        // Forged KeyEpoch bit on epoch-0 packet must fail GCM auth without advancing receiver epoch.
+        var forged = delayedEpoch0Header with { Flags = delayedEpoch0Header.Flags | DatagramFlags.KeyEpoch };
+        Assert.False(receiver.TryOpen(forged, delayedEpoch0Cipher, opened, out _));
+        Assert.Equal(0u, receiver.RecvEpoch);
+
+        // Authentic epoch-1 packet advances receiver to epoch 1.
+        Assert.True(receiver.TryOpen(e1h1, e1ct1, opened, out _));
+        Assert.Equal(1u, receiver.RecvEpoch);
+        Assert.Equal(payload, opened);
+
+        // Delayed UDP tail packet from epoch 0 still opens via previous-epoch slot, and replay is rejected.
+        Assert.True(receiver.TryOpen(delayedEpoch0Header, delayedEpoch0Cipher, opened, out _));
+        Assert.Equal(1u, receiver.RecvEpoch);
+        Assert.False(receiver.TryOpen(delayedEpoch0Header, delayedEpoch0Cipher, opened, out _));
+
+        // Drive past threshold again -> epoch 2 (KeyEpoch bit toggles back to 0, sequence resets to 1).
+        for (var i = 0; i < 3; i++)
+        {
+            var h = Header(0);
+            var ct = new byte[payload.Length + SessionCrypto.TagSize];
+            sender.Protect(ref h, payload, ct);
+            Assert.Equal(1u, sender.SendEpoch);
+            Assert.True(receiver.TryOpen(h, ct, opened, out _));
+        }
+
+        var e2h1 = Header(0);
+        var e2ct1 = new byte[payload.Length + SessionCrypto.TagSize];
+        sender.Protect(ref e2h1, payload, e2ct1);
+        Assert.Equal(2u, sender.SendEpoch);
+        Assert.Equal(1u, e2h1.Sequence);
+        Assert.False((e2h1.Flags & DatagramFlags.KeyEpoch) != 0);
+        Assert.True(receiver.TryOpen(e2h1, e2ct1, opened, out _));
+        Assert.Equal(2u, receiver.RecvEpoch);
+
+        // ReserveSequenceRange rotates before allocating so a batch never straddles an epoch boundary.
+        var baseSeq = sender.ReserveSequenceRange(Channel.Video, 4);
+        Assert.Equal(3u, sender.SendEpoch);
+        Assert.Equal(1u, baseSeq);
+        var e3h = Header(0);
+        var e3ct = new byte[payload.Length + SessionCrypto.TagSize];
+        sender.ProtectWithSequence(ref e3h, baseSeq, payload, e3ct);
+        Assert.True((e3h.Flags & DatagramFlags.KeyEpoch) != 0);
+        Assert.True(receiver.TryOpen(e3h, e3ct, opened, out _));
+        Assert.Equal(3u, receiver.RecvEpoch);
+    }
+
+    [Fact]
     public void SecureSession_shortReplayWindowRejectsTooOld()
     {
             var keys = Handshake();

@@ -44,6 +44,33 @@ public static partial class SessionBundleHealthAnalyzer
     [GeneratedRegex(@"\babr\s+\d+\s+Mbps\s*\(", RegexOptions.IgnoreCase)]
     private static partial Regex StreamerAbrCutEventRegex();
 
+    [GeneratedRegex(@"gpu\s+codec\s{2,}(?<gpu>[^(\r\n]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerGpuCodecRegex();
+
+    [GeneratedRegex(@"\beyes\s{2,}(?<res>\d+x\d+)\s+each", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerEyesRegex();
+
+    [GeneratedRegex(@"foveated\s{2,}periph\s+(?<periph>\d+x\d+)[^\r\n]*?\+\s*focus\s+(?<focus>\d+x\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerFoveatedInitRegex();
+
+    [GeneratedRegex(@"foveated\s{2,}periph\s+resized\s*->\s*(?<periph>\d+x\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerPeriphResizedRegex();
+
+    [GeneratedRegex(@"foveated\s{2,}focus\s+resized\s*->\s*(?<focus>\d+x\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerFocusResizedRegex();
+
+    [GeneratedRegex(@"\bcolor\s+(?<color>[A-Za-z0-9._-]+),\s*bitstream\s+(?<bitstream>[A-Za-z0-9+._-]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerColorBitstreamRegex();
+
+    [GeneratedRegex(@"sharpness:\s*compositor_filter=(?<comp>on|off)\s+client_luma_sharpen=(?<luma>on|off)", RegexOptions.IgnoreCase)]
+    private static partial Regex ClientSharpnessRegex();
+
+    [GeneratedRegex(@"gpu\s+gov\s{2,}.*?stepping\s+", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerGpuGovStepDownRegex();
+
+    [GeneratedRegex(@"compositor:\s*auto-governor\s+stepped\s+down", RegexOptions.IgnoreCase)]
+    private static partial Regex ClientCompositorStepDownRegex();
+
     public static SessionHealthReport AnalyzeDirectory(
         string bundleDir,
         IReadOnlyList<SessionHealthFinding>? liveSessionHistory = null,
@@ -83,16 +110,32 @@ public static partial class SessionBundleHealthAnalyzer
 
         string streamerLog = Path.Combine(bundleDir, "streamer.log");
         int? abrCuts = null;
+        string? hostGpu = null;
+        string? eyeRes = null;
+        string? periphRes = null;
+        string? focusRes = null;
+        string? colorSpace = null;
+        string? bitstream = null;
+        int dynPeriphResizes = 0;
+        int hostGpuStepdowns = 0;
         if (File.Exists(streamerLog))
         {
-            var (logHeadset, logHz, logCap, logAbrCuts) = AnalyzeStreamerLog(File.ReadLines(streamerLog), byCode);
+            var streamerLines = File.ReadAllLines(streamerLog);
+            var (logHeadset, logHz, logCap, logAbrCuts) = AnalyzeStreamerLog(streamerLines, byCode);
             headsetName ??= logHeadset;
             refreshHz ??= logHz;
             bitrateMbps ??= logCap;
             abrCuts = logAbrCuts;
+            (hostGpu, eyeRes, periphRes, focusRes, colorSpace, bitstream, dynPeriphResizes, hostGpuStepdowns) =
+                AnalyzeStreamerVisuals(streamerLines);
         }
 
-        if (summary is not null || headsetName is not null || refreshHz is not null || bitrateMbps is not null || abrCuts is not null || durationSeconds is not null)
+        int totalStepdowns = hostGpuStepdowns + (summary?.GpuGovernorStepdowns ?? 0);
+        bool hasVisuals = hostGpu is not null || eyeRes is not null || periphRes is not null ||
+                          focusRes is not null || colorSpace is not null || bitstream is not null ||
+                          dynPeriphResizes > 0 || totalStepdowns > 0;
+
+        if (summary is not null || headsetName is not null || refreshHz is not null || bitrateMbps is not null || abrCuts is not null || durationSeconds is not null || hasVisuals)
         {
             summary = (summary ?? new SessionSummaryMetrics()) with
             {
@@ -101,6 +144,14 @@ public static partial class SessionBundleHealthAnalyzer
                 BitrateMbps = bitrateMbps ?? summary?.BitrateMbps,
                 DurationSeconds = durationSeconds ?? summary?.DurationSeconds,
                 AbrCuts = abrCuts ?? summary?.AbrCuts,
+                HostGpu = hostGpu ?? summary?.HostGpu,
+                EyeResolution = eyeRes ?? summary?.EyeResolution,
+                PeriphResolution = periphRes ?? summary?.PeriphResolution,
+                FocusResolution = focusRes ?? summary?.FocusResolution,
+                ColorSpace = colorSpace ?? summary?.ColorSpace,
+                Bitstream = bitstream ?? summary?.Bitstream,
+                DynamicPeriphResizes = dynPeriphResizes > 0 ? dynPeriphResizes : summary?.DynamicPeriphResizes,
+                GpuGovernorStepdowns = totalStepdowns > 0 ? totalStepdowns : summary?.GpuGovernorStepdowns,
             };
         }
 
@@ -183,6 +234,81 @@ public static partial class SessionBundleHealthAnalyzer
         return (headset, hz, capMbps, sawAbr || capMbps is not null ? abrCuts : (int?)null);
     }
 
+    public static (
+        string? HostGpu,
+        string? EyeResolution,
+        string? PeriphResolution,
+        string? FocusResolution,
+        string? ColorSpace,
+        string? Bitstream,
+        int DynamicPeriphResizes,
+        int GpuGovernorStepdowns) AnalyzeStreamerVisuals(IEnumerable<string> lines)
+    {
+        string? hostGpu = null;
+        string? eyeRes = null;
+        string? periphRes = null;
+        string? focusRes = null;
+        string? colorSpace = null;
+        string? bitstream = null;
+        int dynPeriphResizes = 0;
+        int gpuStepdowns = 0;
+
+        foreach (var line in lines)
+        {
+            if (hostGpu is null)
+            {
+                var gm = StreamerGpuCodecRegex().Match(line);
+                if (gm.Success)
+                {
+                    var val = gm.Groups["gpu"].Value.Trim();
+                    if (!string.IsNullOrEmpty(val))
+                        hostGpu = val;
+                }
+            }
+
+            if (eyeRes is null)
+            {
+                var em = StreamerEyesRegex().Match(line);
+                if (em.Success)
+                    eyeRes = em.Groups["res"].Value.Trim();
+            }
+
+            if (colorSpace is null || bitstream is null)
+            {
+                var cbm = StreamerColorBitstreamRegex().Match(line);
+                if (cbm.Success)
+                {
+                    colorSpace ??= cbm.Groups["color"].Value.Trim();
+                    bitstream ??= cbm.Groups["bitstream"].Value.Trim();
+                }
+            }
+
+            var fm = StreamerFoveatedInitRegex().Match(line);
+            if (fm.Success)
+            {
+                periphRes = fm.Groups["periph"].Value.Trim();
+                focusRes = fm.Groups["focus"].Value.Trim();
+            }
+
+            var prm = StreamerPeriphResizedRegex().Match(line);
+            if (prm.Success)
+            {
+                periphRes = prm.Groups["periph"].Value.Trim();
+                if (line.Contains("(dynamic", StringComparison.OrdinalIgnoreCase))
+                    dynPeriphResizes++;
+            }
+
+            var frm = StreamerFocusResizedRegex().Match(line);
+            if (frm.Success)
+                focusRes = frm.Groups["focus"].Value.Trim();
+
+            if (StreamerGpuGovStepDownRegex().IsMatch(line))
+                gpuStepdowns++;
+        }
+
+        return (hostGpu, eyeRes, periphRes, focusRes, colorSpace, bitstream, dynPeriphResizes, gpuStepdowns);
+    }
+
     public static SessionSummaryMetrics? AnalyzeClientLog(IEnumerable<string> lines, Dictionary<string, SessionHealthFinding> findings)
     {
         long totalPoses = 0;
@@ -190,9 +316,17 @@ public static partial class SessionBundleHealthAnalyzer
         int jitterLatches = 0;
         long? framesPresented = null, framesDropped = null, repeatFrames = null;
         double? rttMeanMs = null, rttMaxMs = null, decMeanMs = null, drawMeanMs = null;
+        string? sharpness = null;
+        int clientStepdowns = 0;
 
         foreach (var line in lines)
         {
+            var sm = ClientSharpnessRegex().Match(line);
+            if (sm.Success)
+                sharpness = $"comp={sm.Groups["comp"].Value.ToLowerInvariant()}, luma={sm.Groups["luma"].Value.ToLowerInvariant()}";
+
+            if (ClientCompositorStepDownRegex().IsMatch(line))
+                clientStepdowns++;
             var m = PoseMatchRegex().Match(line);
             if (m.Success
                 && long.TryParse(m.Groups["total"].Value, out long total)
@@ -263,7 +397,7 @@ public static partial class SessionBundleHealthAnalyzer
         }
 
         double? poseMatchPct = totalPoses > 0 ? (100.0 * (totalPoses - totalFallbacks)) / totalPoses : null;
-        if (framesPresented is null && rttMeanMs is null && decMeanMs is null && poseMatchPct is null)
+        if (framesPresented is null && rttMeanMs is null && decMeanMs is null && poseMatchPct is null && sharpness is null && clientStepdowns == 0)
             return null;
 
         return new SessionSummaryMetrics(
@@ -274,7 +408,9 @@ public static partial class SessionBundleHealthAnalyzer
             RttMaxMs: rttMaxMs,
             DecodeMeanMs: decMeanMs,
             DrawMeanMs: drawMeanMs,
-            PoseMatchPercent: poseMatchPct);
+            PoseMatchPercent: poseMatchPct,
+            Sharpness: sharpness,
+            GpuGovernorStepdowns: clientStepdowns > 0 ? clientStepdowns : null);
     }
 
     public static void AnalyzeVrServerLog(IEnumerable<string> lines, Dictionary<string, SessionHealthFinding> findings)
