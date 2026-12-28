@@ -166,6 +166,7 @@ Write-Host "   compiled $($objects.Count) native sources"
 Write-Host "== 3/8 link libpyrolinkvr-client.so"
 $clientSo = Join-Path $staging 'lib\arm64-v8a\libpyrolinkvr-client.so'
 & $clang --target=aarch64-linux-android29 -shared -static-libstdc++ `
+    '-Wl,-z,max-page-size=16384' '-Wl,--no-undefined' `
     @objects $codecSo $sodiumLib $xrLoader `
     -o $clientSo -llog -landroid -lvulkan -laaudio -ljnigraphics -lmediandk
 if ($LASTEXITCODE -ne 0) { throw "link failed" }

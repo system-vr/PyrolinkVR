@@ -178,9 +178,9 @@ done
 printf '== 3/8 link libpyrolinkvr-client.so\n'
 client_so="$staging/lib/arm64-v8a/libpyrolinkvr-client.so"
 "$clang" --target=aarch64-linux-android29 -shared -static-libstdc++ \
-    -Wl,-z,max-page-size=16384 \
+    -Wl,-z,max-page-size=16384 -Wl,--no-undefined \
     "${objects[@]}" "$codec_so" "$sodium_lib" "$xr_loader" \
-    -o "$client_so" -llog -landroid -lvulkan -laaudio -ljnigraphics
+    -o "$client_so" -llog -landroid -lvulkan -laaudio -ljnigraphics -lmediandk
 "$strip_bin" --strip-unneeded "$client_so"
 cp "$codec_so" "$staging/lib/arm64-v8a/libpyrowave-shared-0.so"
 cp "$xr_loader" "$staging/lib/arm64-v8a/libopenxr_loader.so"
