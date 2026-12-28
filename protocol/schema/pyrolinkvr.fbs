@@ -42,6 +42,7 @@ enum Codec : ubyte {
   H264,
   H265,
   AV1,
+  HybridHevcPyroWave,
 }
 
 enum TrackingSource : ubyte {

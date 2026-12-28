@@ -5,10 +5,15 @@
 diff --git a/pyrowave.h b/pyrowave.h
 --- a/pyrowave.h
 +++ b/pyrowave.h
-@@ -642,6 +642,11 @@
+@@ -642,6 +642,16 @@
  PYROWAVE_PUBLIC_API void
  pyrowave_encoder_set_conditional_replenishment(pyrowave_encoder encoder, bool enable);
  
++// Returns true when the Vulkan device supports the FP16 compute features required by
++// LogQuant + Compact1 encoder shaders (false on non-FP16 GPUs such as NVIDIA Pascal).
++PYROWAVE_PUBLIC_API bool
++pyrowave_device_supports_logquant_compact1(pyrowave_device device);
++
 +// Selects LogQuant + Compact1 (128-way parallel packing) per encoder instance.
 +// Overridden when PYROWAVE_LOGQUANT_COMPACT1=0 (kill switch) or =1 (force on).
 +PYROWAVE_PUBLIC_API void
@@ -32,10 +37,11 @@ diff --git a/pyrowave.h b/pyrowave.h
 diff --git a/pyrowave-shared.def b/pyrowave-shared.def
 --- a/pyrowave-shared.def
 +++ b/pyrowave-shared.def
-@@ -54,4 +54,6 @@
+@@ -54,4 +54,7 @@
  	pyrowave_encoder_set_efficiency_tuning
  	pyrowave_encoder_set_ycocg
  	pyrowave_encoder_set_conditional_replenishment
++	pyrowave_device_supports_logquant_compact1
 +	pyrowave_encoder_set_logquant_compact1
 +	pyrowave_decoder_set_logquant_compact1
  
@@ -64,10 +70,15 @@ diff --git a/pyrowave_decoder.hpp b/pyrowave_decoder.hpp
 diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
 --- a/pyrowave_c.cpp
 +++ b/pyrowave_c.cpp
-@@ -2270,6 +2270,13 @@
+@@ -2270,6 +2270,18 @@
  	if (!encoder)
  		return;
  	encoder->encoder.set_conditional_replenishment(enable);
++}
++
++bool pyrowave_device_supports_logquant_compact1(pyrowave_device device)
++{
++	return device && device->device.get_device_features().vk12_features.shaderFloat16 != 0;
 +}
 +
 +void pyrowave_encoder_set_logquant_compact1(pyrowave_encoder encoder, bool enable)
@@ -146,7 +157,31 @@ diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
          float inv_scale = max_wave_texels / target_max;
          quant_code = encode_quant_scale(inv_scale);
          quant_scale = 1.0 / decode_quant_scale(quant_code);
-@@ -226,7 +235,25 @@
+@@ -174,10 +183,10 @@
+     return iv;
+ }
+ 
+-float square_error_from_quantized(mat2x4 abs_v, mat2x4 iv, int q, float err_scale, float err_scale_sqrt)
++float square_error_from_quantized(mat2x4 abs_v, mat2x4 iv, int q, float err_scale, float err_scale_sqrt, float recon_offset)
+ {
+-    iv[0] += mix(vec4(0.0), vec4(0.5), notEqual(iv[0], vec4(0.0)));
+-    iv[1] += mix(vec4(0.0), vec4(0.5), notEqual(iv[1], vec4(0.0)));
++    iv[0] += mix(vec4(0.0), vec4(recon_offset), notEqual(iv[0], vec4(0.0)));
++    iv[1] += mix(vec4(0.0), vec4(recon_offset), notEqual(iv[1], vec4(0.0)));
+     iv = mat2x4(trunc(ldexp(iv[0], ivec4(q))), trunc(ldexp(iv[1], ivec4(q))));
+     mat2x4 err = abs_v - iv;
+ #if USE_FP16_RDO
+@@ -194,6 +203,9 @@
+     int block4x2_shifted;
+     int encode_cost_late_bits;
+     int quality_planes;
++#ifdef LOGQUANT_COMPACT1
++    bool is_compact1;
++#endif
+ };
+ 
+ QuantResult compute_quant_cost(mat2x4 abs_v, int q, int msb, int block4x2_max, out mat2x4 iv)
+@@ -226,7 +238,27 @@
      }
  
      result.encode_cost_early += findMSB(result.block4x2_shifted) + 1;
@@ -155,6 +190,7 @@ diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
 +    int raw_plane_bytes = subgroupClusteredAdd(sub_planes, 8);
 +    int raw_late_bits = 8 * raw_plane_bytes + int(wave8_num_significants);
 +#ifdef LOGQUANT_COMPACT1
++    result.is_compact1 = false;
 +    if (raw_late_bits == 0)
 +    {
 +        result.encode_cost_late_bits = 0;
@@ -162,8 +198,9 @@ diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
 +    else
 +    {
 +        int max_sub_planes = subgroupClusteredMax(sub_planes, 8);
++        result.is_compact1 = (max_sub_planes == 1 && result.quality_planes == 0);
 +        // Compact1 (2 B header vs 3 B) saves exactly 8 bits; raw_late_bits >= 9 for any active block.
-+        result.encode_cost_late_bits = (max_sub_planes == 1 && result.quality_planes == 0)
++        result.encode_cost_late_bits = result.is_compact1
 +            ? (raw_late_bits - 8)
 +            : raw_late_bits;
 +    }
@@ -173,6 +210,22 @@ diff --git a/shaders/wavelet_quant.comp b/shaders/wavelet_quant.comp
      return result;
  }
  
+@@ -347,8 +379,13 @@
+         // encode_cost_late_bits is uniform across the 8-lane wave8 cluster, so all 8 lanes branch identically.
+         if (quant_result.encode_cost_late_bits != prev_kept_cost)
+         {
+-            float sub_err = square_error_from_quantized(abs_texels, q_iv, q, err_scale, err_scale_sqrt);
++#ifdef LOGQUANT_COMPACT1
++            float recon_offset = quant_result.is_compact1 ? 0.375 : 0.5;
++#else
++            float recon_offset = 0.5;
++#endif
++            float sub_err = square_error_from_quantized(abs_texels, q_iv, q, err_scale, err_scale_sqrt, recon_offset);
+             square_error = subgroupClusteredAdd(sub_err, 8) * roi_scale;
+             prev_kept_cost = quant_result.encode_cost_late_bits;
+             prev_kept_error = square_error;
+         }
+
 diff --git a/shaders/analyze_rate_control.comp b/shaders/analyze_rate_control.comp
 --- a/shaders/analyze_rate_control.comp
 +++ b/shaders/analyze_rate_control.comp
@@ -202,7 +255,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  #include <algorithm>
  #include <cmath>
  #include <cstdlib>
-@@ -191,7 +194,92 @@
+@@ -191,7 +194,94 @@
  	bool cr_has_prev = false;
  	bool cr_ready = false;
  	bool cr_logged_init = false;
@@ -227,6 +280,8 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +
 +bool Encoder::Impl::is_logquant_compact1_enabled() const
 +{
++	if (!device || device->get_device_features().vk12_features.shaderFloat16 == 0)
++		return false;
 +	const int ov = logquant_compact1_env_override();
 +	return ov >= 0 ? (ov != 0) : logquant_compact1_enabled;
 +}
@@ -885,7 +940,7 @@ diff --git a/shaders/wavelet_dequant_v2.comp b/shaders/wavelet_dequant_v2.comp
 new file mode 100644
 --- /dev/null
 +++ b/shaders/wavelet_dequant_v2.comp
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,452 @@
 +#version 450
 +// PyroWave LogQuant + Compact1 (Fast 128-Way Parallel) — LogQuant + Compact1 via compact1_ballot
 +// Zero serial bit-readers, single header pass, full 128-way parallel decode on Adreno & desktop GPUs.
@@ -1005,7 +1060,7 @@ new file mode 100644
 +    return bitCount(lsbs) + bitCount(msbs) + q_bits * 8u;
 +}
 +
-+mat2x4 decode_raw_payload(uint code_word, uint q_bits, uint offset, uint block_index)
++mat2x4 decode_raw_payload(uint code_word, uint q_bits, uint offset, uint block_index, bool is_compact1)
 +{
 +    if (code_word == 0u && q_bits == 0u)
 +        return mat2x4(vec4(0.0), vec4(0.0));
@@ -1040,6 +1095,9 @@ new file mode 100644
 +            payload = fetch_u8(byte_offset);
 +    }
 +
++    // Laplacian centroid offset (0.375) for sparse Compact1 AC blocks (max_abs == 1) avoids
++    // overshooting near-threshold detail coefficients; multi-plane/DC blocks keep 0.5 midpoint.
++    const float recon_offset = is_compact1 ? 0.375 : 0.5;
 +    mat2x4 m;
 +    for (int i = 0; i < 4; i++)
 +    {
@@ -1047,7 +1105,7 @@ new file mode 100644
 +        {
 +            float v = float(decoded_abs[i * 2 + j]);
 +            if (v != 0.0)
-+                v += 0.5;
++                v += recon_offset;
 +            m[j][i] = v;
 +        }
 +    }
@@ -1269,7 +1327,8 @@ new file mode 100644
 +        float q = decode_quant(q_code);
 +        float inv_scale = q * decode_quant_scale(qs);
 +
-+        v = decode_raw_payload(cw, qb, shared_plane_offsets[linear_block], block_local_index);
++        bool is_c1 = bitfieldExtract(compact1_ballot, int(linear_block), 1) != 0u;
++        v = decode_raw_payload(cw, qb, shared_plane_offsets[linear_block], block_local_index, is_c1);
 +
 +        for (int j = 0; j < 2; j++)
 +            for (int i = 0; i < 4; i++)

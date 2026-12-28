@@ -26,7 +26,9 @@
 //   56      8     submit_time_us (when SteamVR submitted the eyes; same clock as render_time_us)
 //   64      4     active_game_eye_width (L0 game layer submitted eye width; 0 = unknown / compositor-only)
 //   68      4     active_game_eye_height (L0 game layer submitted eye height; 0 = unknown / compositor-only)
-//   72      56    reserved_v2 (zeroed for future extensions)
+//   72      8     adapter_luid (Win32 DXGI LUID of GPU owning zero-copy targets; 0 on Linux)
+//   80      4     adapter_luid_valid (1 when adapter_luid is valid, 0 otherwise)
+//   84      44    reserved_v2 (zeroed for future extensions)
 //   128     ...   BGRA pixels, stride * height bytes (or 8-byte fence value in zero-copy mode)
 //
 // The sequence counter is a seqlock: the writer makes it odd before touching pixels and even
@@ -82,8 +84,23 @@ struct FrameChannelHeader {
         uint64_t submit_time_us;
     uint32_t active_game_eye_width;
     uint32_t active_game_eye_height;
-    uint8_t reserved_v2[56];
+    uint64_t adapter_luid;
+    uint32_t adapter_luid_valid;
+    uint8_t reserved_v2[44];
 };
+
+// Scores a DXGI adapter for SteamVR DirectMode ownership so dual-GPU PCs (e.g. Intel UHD 770 +
+// NVIDIA RTX 3080) keep the driver, SteamVR compositor, hwcodec, and PyroWave on the same discrete GPU.
+inline int ScoreDxgiVrAdapter(uint32_t vendor_id, uint64_t dedicated_vram_bytes, bool is_software) {
+    if (is_software || vendor_id == 0x1414u || vendor_id == 0u) return -1;
+    const uint64_t vram_mb = dedicated_vram_bytes / (1024ull * 1024ull);
+    const int tiebreak = static_cast<int>(vram_mb / 64ull > 500ull ? 500ull : vram_mb / 64ull);
+    if (vendor_id == 0x10DEu && vram_mb >= 256ull) return 4000 + tiebreak;
+    if ((vendor_id == 0x1002u || vendor_id == 0x1022u) && vram_mb >= 512ull) return 3000 + tiebreak;
+    if (vendor_id == 0x8086u && vram_mb >= 1024ull) return 2500 + tiebreak;
+    if (vram_mb >= 512ull) return 2000 + tiebreak;
+    return 1000 + tiebreak;
+}
 
 static_assert(sizeof(FrameChannelHeader) == kFrameChannelHeaderSize,
               "the header is a wire contract with the C# reader; its size must not drift");

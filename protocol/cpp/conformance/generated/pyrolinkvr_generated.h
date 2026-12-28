@@ -196,33 +196,36 @@ enum class Codec : uint8_t {
   H264 = 1,
   H265 = 2,
   AV1 = 3,
+  HybridHevcPyroWave = 4,
   MIN = Pyrowave,
-  MAX = AV1
+  MAX = HybridHevcPyroWave
 };
 
-inline const Codec (&EnumValuesCodec())[4] {
+inline const Codec (&EnumValuesCodec())[5] {
   static const Codec values[] = {
     Codec::Pyrowave,
     Codec::H264,
     Codec::H265,
-    Codec::AV1
+    Codec::AV1,
+    Codec::HybridHevcPyroWave
   };
   return values;
 }
 
 inline const char * const *EnumNamesCodec() {
-  static const char * const names[5] = {
+  static const char * const names[6] = {
     "Pyrowave",
     "H264",
     "H265",
     "AV1",
+    "HybridHevcPyroWave",
     nullptr
   };
   return names;
 }
 
 inline const char *EnumNameCodec(Codec e) {
-  if (::flatbuffers::IsOutRange(e, Codec::Pyrowave, Codec::AV1)) return "";
+  if (::flatbuffers::IsOutRange(e, Codec::Pyrowave, Codec::HybridHevcPyroWave)) return "";
   const size_t index = static_cast<size_t>(e);
   return EnumNamesCodec()[index];
 }

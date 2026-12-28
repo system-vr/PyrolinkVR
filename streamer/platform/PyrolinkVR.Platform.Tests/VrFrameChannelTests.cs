@@ -434,6 +434,33 @@ public class VrFrameChannelTests : IDisposable
         }
     }
 
+    [Fact]
+    public void ReadsAdapterLuidFromV2Header_AndLeavesV1Null()
+    {
+        const int w = 32, h = 16;
+        var stride = Stride(w);
+        var bytes = 128 + (long)stride * h;
+        VrSharedMemory.CreateOrOpen(ChannelName, bytes, out var mapping, out var slot);
+        _owned.Add(mapping);
+        _owned.Add(slot);
+
+        slot.Write(0, Magic);
+        slot.Write(4, 2u);
+        slot.Write(8, (uint)w);
+        slot.Write(12, (uint)h);
+        slot.Write(16, (uint)stride);
+        slot.Write(24, 0UL);
+        slot.Write(48, 0UL);
+        byte[] expectedLuid = [0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00];
+        slot.WriteArray(72, expectedLuid, 0, 8);
+        slot.Write(80, 1u);
+
+        using var capture = VrFrameCapture.TryOpen(out var reason);
+        Assert.NotNull(capture);
+        Assert.Null(reason);
+        Assert.Equal(expectedLuid, capture!.AdapterLuid);
+    }
+
     public void Dispose()
     {
         // Reverse order: the view must go before the mapping it views.

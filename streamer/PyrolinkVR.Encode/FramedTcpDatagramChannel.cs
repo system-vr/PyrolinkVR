@@ -215,8 +215,100 @@ public sealed class FramedTcpDatagramChannel : IDisposable
             }
         }
         if (shouldSignal)
-            _sendSignal.Set();
+            SignalWriter();
         return true;
+    }
+
+    /// <summary>
+    /// Packs a batch of datagrams into pre-framed chunks (up to <see cref="WriteBatchCapacity"/> each)
+    /// in a single queue lock acquisition so <see cref="WriterLoop"/> can send each chunk directly
+    /// without a second per-datagram copy into <c>_writeBatchBuf</c>.
+    /// </summary>
+    public int EnqueueSendBatch(byte[] buffer, int[] offsets, int[] lengths, int startIndex, int count, bool isVideo)
+    {
+        if (_closed || count <= 0)
+            return 0;
+
+        int enqueued = 0;
+        int idx = 0;
+        while (idx < count && !_closed)
+        {
+            int chunkEnd = idx;
+            int chunkBytes = 0;
+            while (chunkEnd < count)
+            {
+                int len = lengths[startIndex + chunkEnd];
+                if (len <= 0 || len > MaxFrameSize)
+                    break;
+                int framedLen = 2 + len;
+                if (chunkEnd > idx && chunkBytes + framedLen > WriteBatchCapacity)
+                    break;
+                chunkBytes += framedLen;
+                chunkEnd++;
+                if (chunkBytes >= WriteBatchCapacity)
+                    break;
+            }
+            if (chunkEnd == idx)
+            {
+                idx++;
+                continue;
+            }
+
+            var rented = ArrayPool<byte>.Shared.Rent(chunkBytes);
+            int writeOff = 0;
+            uint firstFrameIndex = 0u;
+            for (int k = idx; k < chunkEnd; k++)
+            {
+                int srcOff = offsets[startIndex + k];
+                int len = lengths[startIndex + k];
+                if (isVideo && k == idx && len >= 16)
+                    firstFrameIndex = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(srcOff + 12, 4));
+                BinaryPrimitives.WriteUInt16LittleEndian(rented.AsSpan(writeOff, 2), (ushort)len);
+                Buffer.BlockCopy(buffer, srcOff, rented, writeOff + 2, len);
+                writeOff += 2 + len;
+            }
+
+            bool shouldSignal = false;
+            lock (_queueLock)
+            {
+                if (_closed)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                    return enqueued;
+                }
+                if (isVideo)
+                {
+                    while (_queuedVideoBytes + chunkBytes > _maxQueuedVideoBytes && _videoQueue.Count > 0)
+                    {
+                        uint dropFrame = _videoQueue.Peek().FrameIndex;
+                        while (_videoQueue.Count > 0 && _videoQueue.Peek().FrameIndex == dropFrame)
+                        {
+                            var dropped = _videoQueue.Dequeue();
+                            _queuedVideoBytes -= dropped.Length;
+                            ArrayPool<byte>.Shared.Return(dropped.Buffer);
+                            Interlocked.Increment(ref _droppedVideoPackets);
+                        }
+                    }
+                    _videoQueue.Enqueue(new QueuedFrame(rented, chunkBytes, firstFrameIndex));
+                    _queuedVideoBytes += chunkBytes;
+                }
+                else
+                {
+                    _controlQueue.Enqueue(new QueuedFrame(rented, chunkBytes, 0u));
+                }
+                if (_writerWaiting)
+                {
+                    _writerWaiting = false;
+                    shouldSignal = true;
+                }
+            }
+            if (shouldSignal)
+                SignalWriter();
+
+            enqueued += chunkEnd - idx;
+            idx = chunkEnd;
+        }
+        return enqueued;
     }
 
     private void WriterLoop()
@@ -251,7 +343,10 @@ public sealed class FramedTcpDatagramChannel : IDisposable
                     while (_videoQueue.Count > 0)
                     {
                         var peek = _videoQueue.Peek();
-                        if (peek.Length > WriteBatchCapacity)
+                        // Zero-copy fast path: if a single pre-framed chunk is already large (>= 32 KB)
+                        // and no control packets are pending in _writeBatchBuf, send it directly without
+                        // copying into _writeBatchBuf.
+                        if (peek.Length > WriteBatchCapacity || (batchLen == 0 && peek.Length >= 32 * 1024))
                         {
                             if (batchLen > 0) break;
                             oversized = _videoQueue.Dequeue();
@@ -500,10 +595,16 @@ public sealed class FramedTcpDatagramChannel : IDisposable
         return true;
     }
 
+    private void SignalWriter()
+    {
+        if (_disposed) return;
+        try { _sendSignal.Set(); } catch (ObjectDisposedException) { }
+    }
+
     private void MarkClosed()
     {
         _closed = true;
-        _sendSignal.Set();
+        SignalWriter();
     }
 
     /// <summary>

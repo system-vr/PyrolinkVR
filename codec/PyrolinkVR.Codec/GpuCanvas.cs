@@ -195,7 +195,8 @@ public sealed class GpuCanvas : IDisposable
         int width,
         int height,
         string namedNtHandle,
-        bool sourceIsSrgb = true)
+        bool sourceIsSrgb = true,
+        byte[]? expectedAdapterLuid = null)
     {
         ArgumentNullException.ThrowIfNull(device);
         ArgumentOutOfRangeException.ThrowIfLessThan(width, 1);
@@ -208,7 +209,7 @@ public sealed class GpuCanvas : IDisposable
         }
 
         var format = sourceIsSrgb ? Vulkan.VK_FORMAT_B8G8R8A8_SRGB : Vulkan.VK_FORMAT_B8G8R8A8_UNORM;
-        var plane = GpuPlane.ImportWin32D3D11Texture(device.Gpu, width, height, format, namedNtHandle);
+        var plane = GpuPlane.ImportWin32D3D11Texture(device.Gpu, width, height, format, namedNtHandle, expectedAdapterLuid);
         return new GpuCanvas(plane, chroma: null, width, height, isRgb: true);
     }
 

@@ -76,6 +76,9 @@ void AudioPlayer::Stop() {
     std::lock_guard<std::mutex> lk(push_mutex_);
     if (stream_) {
         auto* st = reinterpret_cast<LinuxAudioPlayerState*>(stream_);
+        if (st->failed.load(std::memory_order_acquire)) {
+            open_failed_ = false;
+        }
         DestroyPulseState(st);
         stream_ = nullptr;
     }
@@ -90,12 +93,11 @@ void AudioPlayer::Stop() {
 }
 
 void AudioPlayer::NotifyPacketGapMs(double pkt_gap_max_ms) {
-    if (pkt_gap_max_ms > 20.0) {
-        const int want = std::clamp(static_cast<int>(std::ceil(pkt_gap_max_ms)) + 8, kMinTargetMs, kMaxTargetMs);
-        int cur = adaptive_target_ms_.load(std::memory_order_relaxed);
-        if (want > cur) {
-            adaptive_target_ms_.store(want, std::memory_order_relaxed);
-        }
+    if (pkt_gap_max_ms <= 0.0) return;
+    int cur = adaptive_target_ms_.load(std::memory_order_relaxed);
+    if (pkt_gap_max_ms > double(cur) * 0.60 && cur < kMaxTargetMs) {
+        const int desired = std::min(kMaxTargetMs, std::max(cur + 10, int(pkt_gap_max_ms + 8.0)));
+        adaptive_target_ms_.compare_exchange_strong(cur, desired, std::memory_order_relaxed);
     }
 }
 
@@ -113,6 +115,9 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
 
     if (stream_) {
         auto* st = reinterpret_cast<LinuxAudioPlayerState*>(stream_);
+        if (st->failed.load(std::memory_order_acquire)) {
+            open_failed_ = false;
+        }
         DestroyPulseState(st);
         stream_ = nullptr;
     }
@@ -199,7 +204,11 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
             while (remaining >= frame_bytes) {
                 void* buf = nullptr;
                 size_t to_write = remaining;
-                if (pa_stream_begin_write(p, &buf, &to_write) < 0 || !buf || to_write < frame_bytes) {
+                if (pa_stream_begin_write(p, &buf, &to_write) < 0 || !buf) {
+                    break;
+                }
+                if (to_write < frame_bytes) {
+                    pa_stream_cancel_write(p);
                     break;
                 }
                 const int32_t frames = static_cast<int32_t>(to_write / frame_bytes);
@@ -252,6 +261,8 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     pa_threaded_mainloop_unlock(st->ml);
     stream_ = reinterpret_cast<AAudioStreamStruct*>(st);
     open_failed_ = false;
+    clean_frames_ = 0;
+    startup_grace_frames_ = static_cast<size_t>(sample_rate) * 3 / 2; // 1.5 s startup grace
     CLOG("audio: PulseAudio async stream started %d Hz %d ch (10 ms tlength, 5 ms quantum)", sample_rate, channels);
     return true;
 }
@@ -321,10 +332,39 @@ int AudioPlayer::OnData(void* audio_data, int32_t num_frames) {
     }
 
     if (avail < want) {
+        // Play whatever samples are available and smoothly decay the remainder to zero
+        // to avoid hard clicks/pops on brief Wi-Fi stalls.
+        int16_t last[2] = {0, 0};
+        for (size_t i = 0; i < avail; ++i) {
+            const size_t src_idx = ((r + i) & kRingMask) * ch;
+            const float gain = (fade_in_rem_ > 0) ? (1.0f - static_cast<float>(fade_in_rem_--) / 64.0f) : 1.0f;
+            for (size_t c = 0; c < ch; ++c) {
+                const float s = static_cast<float>(ring_[src_idx + c]) * gain;
+                const int16_t clamped = static_cast<int16_t>(std::clamp(s, -32768.0f, 32767.0f));
+                out[i * ch + c] = clamped;
+                if (c < 2) last[c] = clamped;
+            }
+        }
+        const size_t rem = want - avail;
+        for (size_t i = 0; i < rem; ++i) {
+            const float decay = (i < 64) ? (1.0f - static_cast<float>(i + 1) / 64.0f) : 0.0f;
+            for (size_t c = 0; c < ch; ++c) {
+                out[(avail + i) * ch + c] = static_cast<int16_t>(static_cast<float>(c < 2 ? last[c] : 0) * decay);
+            }
+        }
+        read_pos_.store(r + avail, std::memory_order_release);
         underruns_.fetch_add(1, std::memory_order_relaxed);
         primed_.store(false, std::memory_order_release);
-        std::memset(out, 0, want * ch * sizeof(int16_t));
         fade_in_rem_ = 64;
+        clean_frames_ = 0;
+        if (startup_grace_frames_ > 0) {
+            startup_grace_frames_ = (startup_grace_frames_ > want) ? (startup_grace_frames_ - want) : 0;
+        } else {
+            const int cur = adaptive_target_ms_.load(std::memory_order_relaxed);
+            if (cur < kMaxTargetMs) {
+                adaptive_target_ms_.store(std::min(kMaxTargetMs, cur + 8), std::memory_order_relaxed);
+            }
+        }
         return 0;
     }
 
@@ -337,6 +377,25 @@ int AudioPlayer::OnData(void* audio_data, int32_t num_frames) {
         }
     }
     read_pos_.store(r + want, std::memory_order_release);
+
+    if (startup_grace_frames_ > 0) {
+        startup_grace_frames_ = (startup_grace_frames_ > want) ? (startup_grace_frames_ - want) : 0;
+    }
+    // Slowly decay adaptive_target_ms_ back toward kMinTargetMs during clean playback
+    // (-4 ms every 3 s after 8 s clean, matching Android AudioPlayer).
+    if (sample_rate_ > 0) {
+        const int cur = adaptive_target_ms_.load(std::memory_order_relaxed);
+        if (cur > kMinTargetMs) {
+            clean_frames_ += want;
+            const size_t decay_thresh = static_cast<size_t>(sample_rate_) * 8;
+            if (clean_frames_ >= decay_thresh) {
+                clean_frames_ = static_cast<size_t>(sample_rate_) * 5; // step again in 3 s
+                adaptive_target_ms_.store(std::max(kMinTargetMs, cur - 4), std::memory_order_relaxed);
+            }
+        } else {
+            clean_frames_ = 0;
+        }
+    }
     return 0;
 }
 

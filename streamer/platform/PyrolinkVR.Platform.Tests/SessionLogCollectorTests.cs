@@ -733,4 +733,40 @@ public sealed class SessionLogCollectorTests : IDisposable
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task EndSessionBackground_ClearsActiveSessionImmediatelyAndWritesBundle()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "pyrolinkvr-bg-log-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            var streamerLog = Path.Combine(tempRoot, "streamer.log");
+            File.WriteAllText(streamerLog, ConsoleLog.SessionStartMarker("s-bg-1") + "\n  headset     Oculus Quest 3\n");
+
+            var collector = new SessionLogCollector(
+                new SessionLogCollectorOptions { Redact = true, StreamerVersion = "0.120" },
+                sessionsDirectory: Path.Combine(tempRoot, "sessions"),
+                streamerLogPath: streamerLog,
+                vrServerLogPaths: Array.Empty<string>,
+                vrServerPreviousLogPaths: Array.Empty<string>);
+
+            collector.BeginSession("s-bg-1");
+            var bgTask = collector.EndSessionBackground(clientLogNote: "codec switch");
+            Assert.Null(collector.ActiveSessionId);
+
+            // Next session can begin immediately while the previous bundle finishes writing.
+            collector.BeginSession("s-bg-2");
+            Assert.Equal("s-bg-2", collector.ActiveSessionId);
+
+            var bundle = await bgTask;
+            Assert.NotNull(bundle);
+            Assert.Equal("s-bg-1", bundle!.SessionId);
+            Assert.True(File.Exists(Path.Combine(bundle.Directory, SessionLogCollector.SessionJsonFileName)));
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

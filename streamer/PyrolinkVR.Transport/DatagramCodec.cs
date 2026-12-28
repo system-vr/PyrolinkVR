@@ -377,7 +377,8 @@ public sealed class DatagramCodec
         Span<byte> destination,
         ReadOnlySpan<int> packetOffsets,
         ReadOnlySpan<uint> sequences,
-        int groupSize = DefaultFecGroupSize)
+        int groupSize = DefaultFecGroupSize,
+        SecureSession.SendEpochHandle epochHandle = default)
     {
         var dataCount = FragmentCount(viewBytes.Length);
         var lastFragment = dataCount - 1;
@@ -403,7 +404,7 @@ public sealed class DatagramCodec
                     FragmentCount = (ushort)dataCount,
                     ViewIndex = viewIndex,
                 };
-                _session.ProtectWithSequence(ref header, sequences[i], payload, slot[DatagramHeader.Size..]);
+                _session.ProtectWithSequence(ref header, sequences[i], payload, slot[DatagramHeader.Size..], epochHandle);
                 header.WriteTo(slot);
             }
             return dataCount;
@@ -441,7 +442,7 @@ public sealed class DatagramCodec
                     FragmentCount = (ushort)dataCount,
                     ViewIndex = viewIndex,
                 };
-                _session.ProtectWithSequence(ref header, sequences[written], payload, slot[DatagramHeader.Size..]);
+                _session.ProtectWithSequence(ref header, sequences[written], payload, slot[DatagramHeader.Size..], epochHandle);
                 header.WriteTo(slot);
                 written++;
 
@@ -468,7 +469,7 @@ public sealed class DatagramCodec
                 ViewIndex = viewIndex,
             };
             _session.ProtectWithSequence(ref pHeader, sequences[written], parityPlain[..parityPayloadLen],
-                paritySlot[DatagramHeader.Size..]);
+                paritySlot[DatagramHeader.Size..], epochHandle);
             pHeader.WriteTo(paritySlot);
             written++;
         }

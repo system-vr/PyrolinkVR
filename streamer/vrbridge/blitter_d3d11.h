@@ -30,7 +30,7 @@ cbuffer Region : register(b0) {
     float encode_srgb;
     float reproject;
     float alpha_out_border;
-    float pad0;
+    float inpaint_border;
     float4 eye_tan;
     float4 par_tan;
     float4 rot_r0;
@@ -48,6 +48,7 @@ VsOut vs(uint id : SV_VertexID) {
 Texture2D source : register(t0);
 SamplerState linear_clamp : register(s0);
 float4 ps(VsOut i) : SV_TARGET {
+    float2 local_uv = i.eye_uv;
     float2 sample_uv = i.uv;
     if (reproject > 0.5) {
         float x_eye = lerp(eye_tan.x, eye_tan.y, i.eye_uv.x);
@@ -62,11 +63,39 @@ float4 ps(VsOut i) : SV_TARGET {
         float u_par = (tx - par_tan.x) / (par_tan.y - par_tan.x);
         float v_par = (par_tan.z - ty) / (par_tan.z - par_tan.w);
         if (u_par < 0.0 || u_par > 1.0 || v_par < 0.0 || v_par > 1.0) {
-            return float4(0.0, 0.0, 0.0, alpha_out_border);
+            if (inpaint_border < 0.5) {
+                return float4(0.0, 0.0, 0.0, alpha_out_border);
+            }
+            // Opaque Layer 0: clamp into the valid interior instead of emitting a hard black
+            // wedge that headset ATW, inbuilt game FG, or Forward Warp smears into the FOV.
+            u_par = clamp(u_par, 0.002, 0.998);
+            v_par = clamp(v_par, 0.002, 0.998);
         }
-        sample_uv = uv_offset + float2(u_par, v_par) * uv_scale;
+        local_uv = float2(u_par, v_par);
+        sample_uv = uv_offset + local_uv * uv_scale;
     }
     float4 c = source.Sample(linear_clamp, sample_uv);
+    // Universal outer-rim black-strip inpaint (Layer 0 only): removes 1-5% black disocclusion
+    // rims left by inbuilt game frame-gen (DLSS/FSR/VR mods) or Hidden Area Mesh corners.
+    // Zero extra taps on the interior 95%+ of pixels and on non-black borders; genuinely pitch-black
+    // scenes stay exact 0 because all inward taps also read black.
+    if (inpaint_border > 0.5) {
+        float edge_d = min(min(local_uv.x, 1.0 - local_uv.x), min(local_uv.y, 1.0 - local_uv.y));
+        if (edge_d < 0.045 && max(c.r, max(c.g, c.b)) < 0.004) {
+            float2 to_center = float2(0.5, 0.5) - local_uv;
+            float2 dir = to_center / max(length(to_center), 1e-4);
+            static const float kSteps[6] = { 0.008, 0.016, 0.025, 0.036, 0.048, 0.062 };
+            [unroll]
+            for (int s = 0; s < 6; ++s) {
+                float2 try_local = clamp(local_uv + dir * kSteps[s], float2(0.002, 0.002), float2(0.998, 0.998));
+                float3 sc = source.SampleLevel(linear_clamp, uv_offset + try_local * uv_scale, 0.0).rgb;
+                if (max(sc.r, max(sc.g, sc.b)) >= 0.006) {
+                    c.rgb = sc;
+                    break;
+                }
+            }
+        }
+    }
     if (encode_srgb > 0.5) {
         float3 x = saturate(c.rgb);
         float3 lo = 12.92 * x;
@@ -143,6 +172,7 @@ float4 ps(VsOut i) : SV_TARGET {
             values[2] = bounds.uMax - bounds.uMin;
             values[3] = bounds.vMax - bounds.vMin;
             values[4] = encode_srgb ? 1.0f : 0.0f;
+            values[7] = alpha_blend ? 0.0f : 1.0f;
             if (reproj != nullptr && reproj->active) {
                 values[5] = 1.0f;
                 values[6] = alpha_blend ? 0.0f : 1.0f;
@@ -210,6 +240,17 @@ private:
         }
     }
 
+public:
+    void evict_texture(ID3D11Texture2D* texture) {
+        if (texture == nullptr) return;
+        auto it = views_.find(texture);
+        if (it != views_.end()) {
+            if (it->second.view != nullptr) it->second.view->Release();
+            views_.erase(it);
+        }
+    }
+
+private:
     ID3D11ShaderResourceView* shader_view(ID3D11Device* device, ID3D11Texture2D* texture, bool& encode_srgb) {
         auto cached = views_.find(texture);
         if (cached != views_.end()) {

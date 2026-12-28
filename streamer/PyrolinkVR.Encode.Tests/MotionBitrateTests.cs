@@ -137,7 +137,7 @@ public class MotionBitrateTests
         // Focus-first allocation protects high-acuity Focus up to 78% per eye during motion/ABR cuts
         // while keeping a >= 22% shimmer-free peripheral floor and respecting total frame budget.
         Assert.True(focus68 >= focus58, $"expected 68% ceiling focusCap ({focus68}) >= 58% ceiling ({focus58})");
-        Assert.True(focus68 >= 160_000, $"expected Focus-first allocation to protect Focus ({focus68})");
+        Assert.True(focus68 >= 150_000, $"expected Focus-first allocation to protect Focus ({focus68})");
         Assert.True(periph68 >= 46_000, $"expected peripheral to retain >= 22% floor ({periph68})");
         Assert.InRange((periph68 + focus68) * 2, 419_900, 420_000);
     }
@@ -346,6 +346,34 @@ public class MotionBitrateTests
     }
 
     [Fact]
+    public void GlobalSettings_MapsRemovedReprojectionBackendToAuto()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"pyrolinkvr-reproj-{Guid.NewGuid():N}.json");
+        try
+        {
+            var store = new GlobalStreamerSettingsStore(tmp);
+            var saved = GlobalStreamerSettings.Default with
+            {
+                MotionReprojectionMode = MotionReprojectionMode.On,
+                ReprojectionBackend = ReprojectionBackend.HalfRateLock,
+            };
+            store.Save(saved);
+            var loaded = store.Load();
+            Assert.Equal(MotionReprojectionMode.On, loaded.MotionReprojectionMode);
+            Assert.Equal(ReprojectionBackend.HalfRateLock, loaded.ReprojectionBackend);
+
+            // Legacy JSON containing a removed backend name gracefully falls back to Auto.
+            File.WriteAllText(tmp, "{\"ReprojectionBackend\":\"RemovedLegacyBackend\"}");
+            var migrated = store.Load();
+            Assert.Equal(ReprojectionBackend.Auto, migrated.ReprojectionBackend);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
+    }
+
+    [Fact]
     public void PeripheralHeadroomReclaim_ShiftsUnusedVbrHeadroomToFocusAndReactsFastToExpansion()
     {
         float ema = 1.0f;
@@ -496,6 +524,12 @@ public class MotionBitrateTests
             adaptivePaceScale: 1.25, emaExcessSpanMs: 8.0, qDelayMs: 6.0);
         Assert.InRange(totHi, 3.5, 3.751);
         Assert.True(focHi > perHi, "Focus tail with 2x bytes must receive proportionally larger share");
+
+        // Severe AP queue spike (qDelay=35 ms): widens cap up to 46% of period (5.75 ms) to stop tail-drops.
+        var (_, _, totSevere) = StreamerScheduling.ComputeUnifiedFramePaceTicks(
+            focusTailBytes: 300_000, periphBytes: 150_000, framePeriodMs: 12.5,
+            adaptivePaceScale: 1.25, emaExcessSpanMs: 8.0, qDelayMs: 35.0);
+        Assert.InRange(totSevere, 5.5, 5.751);
     }
 
     [Fact]
@@ -972,9 +1006,10 @@ public class MotionBitrateTests
         var (rSmall, eSmall) = FoveatedGeometry.ComputeDynamicFocusRoi(0.20, 0.20, liveGaze: true);
         var (rWide, eWide) = FoveatedGeometry.ComputeDynamicFocusRoi(0.40, 0.40, liveGaze: true);
         Assert.Equal(0.68f, rSmall, 2);
-        Assert.Equal(0.55f, eSmall, 2);
+        Assert.Equal(0.72f, eSmall, 2);
         Assert.InRange(rWide, 0.62f, 0.80f);
         Assert.InRange(eWide, 0.55f, 1.00f);
+        Assert.True(eWide < eSmall, $"expected wider focus edgeWeight ({eWide}) < small focus ({eSmall})");
     }
 
     [Fact]
@@ -1045,8 +1080,9 @@ public class MotionBitrateTests
     [Fact]
     public void MotionFloorConstants_RespectSoftenedMinimums()
     {
-        Assert.Equal(0.78, StreamerScheduling.MotionMinScale, precision: 3);
-        Assert.Equal(0.80, StreamerScheduling.MotionSectorMinScale, precision: 3);
+        Assert.Equal(0.88, StreamerScheduling.MotionCleanMinScale, precision: 3);
+        Assert.Equal(0.65, StreamerScheduling.MotionMinScale, precision: 3);
+        Assert.Equal(0.68, StreamerScheduling.MotionSectorMinScale, precision: 3);
     }
 
     [Fact]

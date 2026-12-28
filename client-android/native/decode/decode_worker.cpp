@@ -18,7 +18,8 @@ DecodeWorker::~DecodeWorker() {
     Stop();
 }
 
-bool DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled) {
+std::future<bool> DecodeWorker::StartAsync(Presenter& presenter, HostOps ops,
+                                           int initial_target_slot, bool start_enabled) {
     Stop();
     presenter_ = &presenter;
     ops_ = std::move(ops);
@@ -26,6 +27,8 @@ bool DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_s
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = false;
         decode_enabled_ = start_enabled;
+        presenter_active_ = false;
+        bg_resize_active_ = false;
         ready_notify_pending_ = false;
         decode_in_flight_ = false;
         queue_count_ = 0;
@@ -50,7 +53,11 @@ bool DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_s
     thread_ = std::thread([this, promise = std::move(start_promise)]() mutable {
         RunWorker(std::move(promise));
     });
-    const bool started = start_future.get();
+    return start_future;
+}
+
+bool DecodeWorker::FinishStart(std::future<bool>& start_future) {
+    const bool started = start_future.valid() ? start_future.get() : false;
     if (!started) {
         if (thread_.joinable()) {
             thread_.join();
@@ -62,11 +69,18 @@ bool DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_s
     return true;
 }
 
+bool DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled) {
+    std::future<bool> start_future = StartAsync(presenter, std::move(ops), initial_target_slot, start_enabled);
+    return FinishStart(start_future);
+}
+
 void DecodeWorker::Stop() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
         decode_enabled_ = false;
+        presenter_active_ = false;
+        bg_resize_active_ = false;
         ready_notify_pending_ = false;
         decode_in_flight_ = false;
         queue_count_ = 0;
@@ -172,6 +186,10 @@ bool DecodeWorker::TryConsume(DecodedFrame& out_frame, Presenter& presenter, dou
     bool waited = false;
     if (out_planned_hold) *out_planned_hold = false;
     std::unique_lock<std::mutex> lk(mu_);
+    presenter_active_ = true;
+    if (bg_resize_active_ && !stop_) {
+        consume_cv_.wait(lk, [&] { return !bg_resize_active_ || stop_; });
+    }
     if (queue_count_ == 0 && grace_wait_ms > 0.0 &&
         (decode_in_flight_ || allow_near_miss_wait) && !stop_) {
         waited = true;
@@ -342,9 +360,65 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             uint32_t drop_frame = UINT32_MAX;
             ReadyMeta drop_meta{};
             bool drop_skipped = false;
-            ops_.pick_ready_frame(50.0, UINT32_MAX, drop_frame, drop_meta, drop_skipped);
+            if (ops_.pick_ready_frame(50.0, UINT32_MAX, drop_frame, drop_meta, drop_skipped) &&
+                ops_.is_inter_frame && ops_.is_inter_frame() && ops_.on_decode_failed) {
+                // Dropping inter-frame P-frames while paused invalidates reference state;
+                // flush & request an IDR so resuming from pause starts cleanly.
+                ops_.on_decode_failed(drop_frame);
+            }
             continue;
         }
+
+        // Service any pending live codec switch (or geometry change) promptly even if
+        // incoming frames pause briefly while the PC streamer reconfigures its encoder.
+        auto service_idle_resize_or_codec_switch = [&]() -> bool {
+            uint16_t pw = 0, ph = 0, fw = 0, fh = 0;
+            bool focus_444 = false, focus_cdf97 = false, ycocg = false;
+            if (!ops_.needs_foveated_resize ||
+                !ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg)) {
+                return true;
+            }
+            bool need_render_sync = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                need_render_sync = presenter_active_;
+                if (!need_render_sync) {
+                    bg_resize_active_ = true;
+                }
+            }
+            if (need_render_sync) {
+                if (!RequestResizeAndWait()) return false;
+            }
+            const bool ok = ops_.resize_foveated_views &&
+                            ops_.resize_foveated_views(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg);
+            if (need_render_sync) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    resize_requested_.store(false, std::memory_order_release);
+                    resize_acked_ = false;
+                }
+                cv_.notify_all();
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    bg_resize_active_ = false;
+                }
+                consume_cv_.notify_all();
+            }
+            if (ok) {
+                std::lock_guard<std::mutex> lk(mu_);
+                next_wait_draw_seq_ = 0;
+                queue_count_ = 0;
+                prime_hold_pending_ = false;
+                starved_single_streak_ = 0;
+            }
+            pre_focus_frame = UINT32_MAX;
+            pre_periph0_frame = UINT32_MAX;
+            pre_focus_slot = -1;
+            pre_focus_wait_draw_seq = 0;
+            return true;
+        };
+        if (!service_idle_resize_or_codec_switch()) break;
 
         uint32_t frame_index = UINT32_MAX;
         ReadyMeta meta{};
@@ -352,6 +426,12 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
         bool got_full = ops_.pick_ready_frame(0.0, pre_focus_frame, frame_index, meta, had_skipped);
         bool is_focus_predecode = false;
         bool is_periph0_predecode = false;
+        if (!got_full && ops_.push_pending_hybrid_periph) {
+            uint32_t hybrid_p0_frame = UINT32_MAX;
+            if (ops_.push_pending_hybrid_periph(hybrid_p0_frame)) {
+                continue;
+            }
+        }
         if (!got_full && check_pre_focus && ops_.pick_pending_focus) {
             uint32_t focus_frame = UINT32_MAX;
             double focus_ready_ms = 0.0;
@@ -371,6 +451,12 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             if (!wait_for_ready) continue;
             got_full = ops_.pick_ready_frame(50.0, pre_focus_frame, frame_index, meta, had_skipped);
             if (!got_full) {
+                if (ops_.push_pending_hybrid_periph) {
+                    uint32_t hybrid_p0_frame = UINT32_MAX;
+                    if (ops_.push_pending_hybrid_periph(hybrid_p0_frame)) {
+                        continue;
+                    }
+                }
                 if (ops_.pick_pending_focus) {
                     uint32_t focus_frame = UINT32_MAX;
                     double focus_ready_ms = 0.0;
@@ -386,12 +472,17 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
                     is_periph0_predecode = true;
                     frame_index = pre_focus_frame;
                 }
-                if (!is_focus_predecode && !is_periph0_predecode) continue;
+                if (!is_focus_predecode && !is_periph0_predecode) {
+                    if (!service_idle_resize_or_codec_switch()) break;
+                    continue;
+                }
             }
         }
 
-        if (got_full && cur_target_depth <= 1) {
-            // Newest-wins re-pick in low-latency single-slot mode: absorb burst completions before GPU work.
+        const bool is_inter = ops_.is_inter_frame && ops_.is_inter_frame();
+        if (got_full && cur_target_depth <= 1 && AllowNewestWinsFrameSkip(is_inter)) {
+            // Newest-wins re-pick in low-latency single-slot mode (intra-frame only; inter-frame
+            // P-frames must be decoded in order to preserve MediaCodec's reference picture buffer).
             uint32_t newer_index = UINT32_MAX;
             ReadyMeta newer_meta{};
             bool newer_skipped = false;
@@ -574,9 +665,28 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
         bool focus_cdf97 = false;
         bool ycocg = false;
         if (ops_.needs_foveated_resize && ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg)) {
-            if (!RequestResizeAndWait()) { clear_in_flight(); break; }
-            resize_guard.Arm(mu_, cv_, resize_requested_, resize_acked_);
+            bool need_render_sync = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                need_render_sync = presenter_active_;
+                if (!need_render_sync) {
+                    bg_resize_active_ = true;
+                }
+            }
+            if (need_render_sync) {
+                if (!RequestResizeAndWait()) { clear_in_flight(); break; }
+                resize_guard.Arm(mu_, cv_, resize_requested_, resize_acked_);
+            }
+            const uint64_t codec_gen_before = ops_.codec_generation ? ops_.codec_generation() : 0u;
             const bool ok = ops_.resize_foveated_views && ops_.resize_foveated_views(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg);
+            const uint64_t codec_gen_after = ops_.codec_generation ? ops_.codec_generation() : 0u;
+            if (!need_render_sync) {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    bg_resize_active_ = false;
+                }
+                consume_cv_.notify_all();
+            }
             if (ok) {
                 std::lock_guard<std::mutex> lk(mu_);
                 next_wait_draw_seq_ = 0;
@@ -590,11 +700,19 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             pre_focus_slot = -1;
             pre_focus_wait_draw_seq = 0;
             overlapped_periph_only = false;
+            // Release the render-thread resize barrier as soon as Vulkan planes/descriptors are
+            // recreated so the render thread is never held across MediaCodec/decode calls.
+            resize_guard.Release();
             if (!ok) {
-                resize_guard.Release();
                 clear_in_flight();
                 failed_count_.fetch_add(1, std::memory_order_relaxed);
                 if (ops_.on_decode_failed) ops_.on_decode_failed(frame_index);
+                continue;
+            }
+            if (codec_gen_after != codec_gen_before) {
+                // Live codec backend switched: discard this stale pre-switch frame instead
+                // of feeding old bitstream/meta.single_warped into the newly created decoder.
+                clear_in_flight();
                 continue;
             }
         }
@@ -626,8 +744,8 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
             prep_ms = SteadyNowMs() - prep_start;
 
             const bool overlapped_periph1_only = overlapped_periph_only && (pre_periph0_frame == frame_index);
-            const int rec_start_view = meta.focus_only ? 2 : (overlapped_periph1_only ? 1 : 0);
-            const int rec_view_count = meta.focus_only ? 2 : (overlapped_periph1_only ? 1 : (overlapped_periph_only ? 2 : -1));
+            const int rec_start_view = meta.single_warped ? 0 : (meta.focus_only ? 2 : (overlapped_periph1_only ? 1 : 0));
+            const int rec_view_count = meta.single_warped ? 1 : (meta.focus_only ? 2 : (overlapped_periph1_only ? 1 : (overlapped_periph_only ? 2 : -1)));
             if (!ops_.push_and_record_decode(frame_index, cmd, target_slot, rec_start_view, rec_view_count,
                                              push_ms, rec_ms, has_focus, focus_rects) ||
                 !presenter_->SubmitDecodeRecording()) {
@@ -665,6 +783,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
         DecodedFrame published{};
         published.valid = true;
         published.focus_only = meta.focus_only;
+        published.single_warped = meta.single_warped;
         published.frame_index = frame_index;
         published.plane_slot = target_slot;
         published.ready_ms = meta.ready_ms;

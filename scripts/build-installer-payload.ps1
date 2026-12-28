@@ -101,6 +101,17 @@ if (-not (Test-Path $codecDll)) {
 Copy-Item $codecDll $payload -Force
 Write-Host ("  libpyrowave-shared-0.dll ({0:N0} bytes)" -f (Get-Item $codecDll).Length)
 
+# Hardware codec DLL (D3D11 + Media Foundation H.264 / HEVC / AV1 encoder).
+$hwCodecDll = Join-Path $repo 'codec\build-pc\bin\pyrolinkvr_hwcodec.dll'
+if (-not (Test-Path $hwCodecDll)) {
+    & (Join-Path $PSScriptRoot 'build-hwcodec.ps1')
+    if ($LASTEXITCODE -ne 0) { Fail 'build-hwcodec.ps1 failed' }
+}
+if (Test-Path $hwCodecDll) {
+    Copy-Item $hwCodecDll $payload -Force
+    Write-Host ("  pyrolinkvr_hwcodec.dll ({0:N0} bytes)" -f (Get-Item $hwCodecDll).Length)
+}
+
 # ---------------------------------------------------------------------------------------
 Step 'staging the licence files'
 # ---------------------------------------------------------------------------------------

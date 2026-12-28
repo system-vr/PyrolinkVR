@@ -99,7 +99,7 @@ Write-Host "== 1/8 compile shaders to SPIR-V"
 # The shaders are embedded as byte arrays (shaders\spv_data.inc) so there is no asset to
 # load at runtime and no way for the built APK to carry a stale shader. Always regenerated.
 $shaderSrc = Join-Path $native 'shaders'
-foreach ($shader in @(@('quad.vert', 'vertex', 'kQuadVertSpv'), @('yuv2rgb.frag', 'fragment', 'kYuv2RgbFragSpv'), @('hud.vert', 'vertex', 'kHudVertSpv'), @('hud.frag', 'fragment', 'kHudFragSpv'), @('vortex.vert', 'vertex', 'kVortexVertSpv'), @('vortex.frag', 'fragment', 'kVortexFragSpv'), @('vortex_copy.vert', 'vertex', 'kVortexCopyVertSpv'), @('vortex_copy.frag', 'fragment', 'kVortexCopyFragSpv'), @('lobby_quad.vert', 'vertex', 'kLobbyQuadVertSpv'), @('lobby_quad.frag', 'fragment', 'kLobbyQuadFragSpv'), @('optical_flow.comp', 'compute', 'kOpticalFlowCompSpv'))) {
+foreach ($shader in @(@('quad.vert', 'vertex', 'kQuadVertSpv'), @('yuv2rgb.frag', 'fragment', 'kYuv2RgbFragSpv'), @('hud.vert', 'vertex', 'kHudVertSpv'), @('hud.frag', 'fragment', 'kHudFragSpv'), @('vortex.vert', 'vertex', 'kVortexVertSpv'), @('vortex.frag', 'fragment', 'kVortexFragSpv'), @('vortex_copy.vert', 'vertex', 'kVortexCopyVertSpv'), @('vortex_copy.frag', 'fragment', 'kVortexCopyFragSpv'), @('lobby_quad.vert', 'vertex', 'kLobbyQuadVertSpv'), @('lobby_quad.frag', 'fragment', 'kLobbyQuadFragSpv'), @('optical_flow.comp', 'compute', 'kOpticalFlowCompSpv'), @('ahb_to_yuv.comp', 'compute', 'kAhbToYuvCompSpv'), @('ahb_direct.frag', 'fragment', 'kAhbDirectFragSpv'))) {
     & $glslc -O "-fshader-stage=$($shader[1])" (Join-Path $shaderSrc $shader[0]) `
         -o (Join-Path $shaderSrc ($shader[0] + '.spv'))
     if ($LASTEXITCODE -ne 0) { throw "glslc failed: $($shader[0])" }
@@ -110,7 +110,7 @@ $sb = New-Object System.Text.StringBuilder
 [void]$sb.AppendLine('#pragma once')
 [void]$sb.AppendLine('#include <cstdint>')
 [void]$sb.AppendLine('#include <cstddef>')
-foreach ($shader in @(@('quad.vert', 'kQuadVertSpv'), @('yuv2rgb.frag', 'kYuv2RgbFragSpv'), @('hud.vert', 'kHudVertSpv'), @('hud.frag', 'kHudFragSpv'), @('vortex.vert', 'kVortexVertSpv'), @('vortex.frag', 'kVortexFragSpv'), @('vortex_copy.vert', 'kVortexCopyVertSpv'), @('vortex_copy.frag', 'kVortexCopyFragSpv'), @('lobby_quad.vert', 'kLobbyQuadVertSpv'), @('lobby_quad.frag', 'kLobbyQuadFragSpv'), @('optical_flow.comp', 'kOpticalFlowCompSpv'))) {
+foreach ($shader in @(@('quad.vert', 'kQuadVertSpv'), @('yuv2rgb.frag', 'kYuv2RgbFragSpv'), @('hud.vert', 'kHudVertSpv'), @('hud.frag', 'kHudFragSpv'), @('vortex.vert', 'kVortexVertSpv'), @('vortex.frag', 'kVortexFragSpv'), @('vortex_copy.vert', 'kVortexCopyVertSpv'), @('vortex_copy.frag', 'kVortexCopyFragSpv'), @('lobby_quad.vert', 'kLobbyQuadVertSpv'), @('lobby_quad.frag', 'kLobbyQuadFragSpv'), @('optical_flow.comp', 'kOpticalFlowCompSpv'), @('ahb_to_yuv.comp', 'kAhbToYuvCompSpv'), @('ahb_direct.frag', 'kAhbDirectFragSpv'))) {
     $bytes = [IO.File]::ReadAllBytes((Join-Path $shaderSrc ($shader[0] + '.spv')))
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine("const uint32_t $($shader[1])[] = {")
@@ -147,6 +147,9 @@ $sources = @(
     (Join-Path $native 'net\feedback_sender.cpp'),
     (Join-Path $native 'net\log_uploader.cpp'),
     (Join-Path $native 'decode\decode_worker.cpp'),
+    (Join-Path $native 'decode\pyrowave_video_decoder.cpp'),
+    (Join-Path $native 'decode\mediacodec_video_decoder.cpp'),
+    (Join-Path $native 'decode\hybrid_video_decoder.cpp'),
     (Join-Path $native 'client_engine.cpp'),
     (Join-Path $native 'jni\client_jni.cpp')
 )
@@ -164,7 +167,7 @@ Write-Host "== 3/8 link libpyrolinkvr-client.so"
 $clientSo = Join-Path $staging 'lib\arm64-v8a\libpyrolinkvr-client.so'
 & $clang --target=aarch64-linux-android29 -shared -static-libstdc++ `
     @objects $codecSo $sodiumLib $xrLoader `
-    -o $clientSo -llog -landroid -lvulkan -laaudio -ljnigraphics
+    -o $clientSo -llog -landroid -lvulkan -laaudio -ljnigraphics -lmediandk
 if ($LASTEXITCODE -ne 0) { throw "link failed" }
 & $strip --strip-unneeded $clientSo
 Copy-Item $codecSo (Join-Path $staging 'lib\arm64-v8a\libpyrowave-shared-0.so')

@@ -71,20 +71,23 @@ public sealed class ReplayWindow
         }
 
         // Older than the window: not distinguishable from a duplicate replay.
-        var behind = -distance;
-        if (behind >= _bits)
+        // Use unsigned subtraction so sequence - _highest == 0x8000_0000 (int.MinValue) never
+        // overflows unary negation into a negative bitmap index.
+        var behind = _highest - sequence;
+        if (behind >= (uint)_bits)
         {
             Rejected++;
             return false;
         }
 
-        if (IsBitSet(behind))
+        var behindInt = (int)behind;
+        if (IsBitSet(behindInt))
         {
             Rejected++;
             return false;
         }
 
-        SetBit(behind);
+        SetBit(behindInt);
         Accepted++;
         return true;
     }

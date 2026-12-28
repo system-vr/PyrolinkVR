@@ -281,7 +281,8 @@ void SessionKeys::ClearCryptoStates() noexcept {
     sodium_memzero(recv_key.data(), recv_key.size());
     sodium_memzero(recv_nonce_prefix.data(), recv_nonce_prefix.size());
     sodium_memzero(recv_state_.data(), recv_state_.size());
-    states_ready_ = false;
+    send_state_ready_ = false;
+    recv_state_ready_ = false;
     recv_epoch_ = 0;
     recv_next_.Clear();
     recv_prev_.Clear();
@@ -331,11 +332,13 @@ bool DeriveKeys(const uint8_t* own_private, const uint8_t* peer_public,
         auto* recv_ctx = reinterpret_cast<crypto_aead_aes256gcm_state*>(out.recv_state_.data());
         crypto_aead_aes256gcm_beforenm(send_ctx, out.send_key.data());
         crypto_aead_aes256gcm_beforenm(recv_ctx, out.recv_key.data());
-        out.states_ready_ = true;
+        out.send_state_ready_ = true;
+        out.recv_state_ready_ = true;
     } else {
         sodium_memzero(out.send_state_.data(), out.send_state_.size());
         sodium_memzero(out.recv_state_.data(), out.recv_state_.size());
-        out.states_ready_ = false;
+        out.send_state_ready_ = false;
+        out.recv_state_ready_ = false;
     }
     out.InitEpochState();
     return true;
@@ -355,7 +358,7 @@ bool OpenDatagramRawAad(const SessionKeys& keys, const uint8_t* raw_aad20,
 
     // libsodium's combined mode expects ciphertext||tag, which is exactly the wire layout.
     unsigned long long mlen = 0;
-    const int rc = keys.states_ready_
+    const int rc = keys.recv_state_ready_
         ? crypto_aead_aes256gcm_decrypt_afternm(
               plaintext, &mlen, nullptr, ciphertext, ciphertext_len,
               raw_aad20, kDatagramHeaderSize, nonce,
@@ -386,7 +389,7 @@ void ProtectDatagram(const SessionKeys& keys, const DatagramHeader& header,
     uint8_t aad[kDatagramHeaderSize];
     header.WriteTo(aad);
     unsigned long long clen = 0;
-    if (keys.states_ready_) {
+    if (keys.send_state_ready_) {
         crypto_aead_aes256gcm_encrypt_afternm(
             dest, &clen, plaintext, plaintext_len,
             aad, kDatagramHeaderSize, nullptr, nonce,
@@ -430,14 +433,14 @@ bool OpenDatagramRawAadWithEpoch(SessionKeys& keys, const uint8_t* raw_aad20,
         keys.recv_prev_.key = keys.recv_key;
         keys.recv_prev_.nonce_prefix = keys.recv_nonce_prefix;
         keys.recv_prev_.state = keys.recv_state_;
-        keys.recv_prev_.state_ready = keys.states_ready_;
+        keys.recv_prev_.state_ready = keys.recv_state_ready_;
         keys.recv_prev_.epoch = keys.recv_epoch_;
         keys.recv_prev_.valid = true;
 
         keys.recv_key = keys.recv_next_.key;
         keys.recv_nonce_prefix = keys.recv_next_.nonce_prefix;
         keys.recv_state_ = keys.recv_next_.state;
-        keys.states_ready_ = keys.recv_next_.state_ready;
+        keys.recv_state_ready_ = keys.recv_next_.state_ready;
         keys.recv_epoch_ = keys.recv_next_.epoch;
 
         const uint32_t next_ep = keys.recv_epoch_ + 1u;
@@ -489,8 +492,7 @@ void ProtectDatagramWithEpoch(SessionKeys& keys, DatagramHeader& header,
         memcpy(keys.send_nonce_prefix.data(), next_prefix, kNoncePrefixSize);
         sodium_memzero(next_key, sizeof(next_key));
         sodium_memzero(next_prefix, sizeof(next_prefix));
-        bool ready = false;
-        PrepareAesGcmState(keys.send_key.data(), keys.send_state_.data(), ready);
+        PrepareAesGcmState(keys.send_key.data(), keys.send_state_.data(), keys.send_state_ready_);
         keys.send_epoch_ = next_ep;
         std::memset(keys.send_seq_, 0, sizeof(keys.send_seq_));
     }
@@ -506,7 +508,7 @@ void ProtectDatagramWithEpoch(SessionKeys& keys, DatagramHeader& header,
     uint8_t nonce[kNonceSize];
     BuildNonce(keys.send_nonce_prefix.data(), header, nonce);
     unsigned long long clen = 0;
-    if (keys.states_ready_) {
+    if (keys.send_state_ready_) {
         crypto_aead_aes256gcm_encrypt_afternm(
             out_wire_dgram + kDatagramHeaderSize, &clen, plaintext, plaintext_len,
             out_wire_dgram, kDatagramHeaderSize, nullptr, nonce,
@@ -559,7 +561,8 @@ void WriteDeviceBlock(uint8_t* dst, const HandshakeDeviceProfile& p) {
     dst[4] = p.family;
     dst[5] = p.prefer_stage_space ? 1 : 0;
     dst[6] = static_cast<uint8_t>(0x01 | kClientCapYCoCg | kClientCapHostVersion | kClientCapHeaderYCoCg | kClientCapLogQuantCompact1 |
-                                  (p.is_wired_ethernet ? kClientCapWiredEthernet : 0));
+                                  (p.is_wired_ethernet ? kClientCapWiredEthernet : 0) |
+                                  (p.supports_hybrid_hevc ? kClientCapHybridHevc : 0));
     dst[7] = 0;
     WriteFixedCString(dst + 8, 32, p.manufacturer);
     WriteFixedCString(dst + 40, 48, p.model);
@@ -607,15 +610,23 @@ bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
                    uint8_t* public_key, int& width, int& height, uint8_t& layout,
                    uint8_t* focus_x_pct, uint8_t* focus_y_pct, uint8_t* periph_pct,
                    uint8_t* focus_mult_pct, bool* chroma444, uint8_t* extra_flags,
-                   std::string* streamer_version) {
+                   std::string* streamer_version,
+                   uint8_t* video_codec_id) {
     if (streamer_version) streamer_version->clear();
+    if (video_codec_id) *video_codec_id = 0;
     if (len < (size_t)kHandshakeSize) return false;
     if (data[0] != kHandshakeMagic || data[1] != kHandshakeVersion) return false;
     role = data[2];
     if (role != kRoleClientHello && role != kRoleHostReply && role != kRolePairingPending) return false;
 
     size_t base_len = len;
-    if (role == kRoleHostReply && len > (size_t)kHandshakeSize) {
+    if (role == kRoleHostReply && base_len > (size_t)kHandshakeSize) {
+        // Strip optional trailing 'COD1' + codecId (5 B) before checking 'VER1'.
+        if (base_len >= (size_t)kHandshakeSize + kHostCodecTrailerSize &&
+            LoadU32(data + base_len - kHostCodecTrailerSize) == kHostCodecMagic) {
+            if (video_codec_id) *video_codec_id = data[base_len - 1];
+            base_len -= kHostCodecTrailerSize;
+        }
         static constexpr size_t kBaseCandidates[4] = {
             (size_t)(kHandshakeSize + kHandshakeFoveatedExtra),
             (size_t)(kHandshakeSize + 4),
@@ -623,9 +634,9 @@ bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
             (size_t)kHandshakeSize
         };
         for (size_t cand : kBaseCandidates) {
-            if (len >= cand + 5 && LoadU32(data + cand) == kHostVersionMagic) {
+            if (base_len >= cand + 5 && LoadU32(data + cand) == kHostVersionMagic) {
                 const uint8_t vlen = data[cand + 4];
-                if (vlen <= kMaxHostVersionBytes && len == cand + 5 + vlen) {
+                if (vlen <= kMaxHostVersionBytes && base_len == cand + 5 + vlen) {
                     if (streamer_version && vlen > 0) {
                         streamer_version->assign(reinterpret_cast<const char*>(data + cand + 5), vlen);
                     }

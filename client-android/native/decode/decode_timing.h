@@ -212,4 +212,18 @@ private:
     bool finalized_ = false;
 };
 
+// Inter-frame codec (H.264/HEVC/AV1) ready-queue policy: never silently skip queued
+// P-frames (which corrupts MediaCodec's reference picture buffer until the next IDR),
+// and retain up to 4 frames before declaring overflow and triggering a flush + KEYR.
+inline constexpr size_t kInterFrameReadyQueueDepth = 4u;
+
+inline size_t ResolveReadyQueueKeepDepth(bool is_inter_frame, int intra_keep_depth) {
+    if (is_inter_frame) return kInterFrameReadyQueueDepth;
+    return static_cast<size_t>(std::clamp(intra_keep_depth, 1, 3));
+}
+
+inline bool AllowNewestWinsFrameSkip(bool is_inter_frame) {
+    return !is_inter_frame;
+}
+
 } // namespace pyrolinkvr

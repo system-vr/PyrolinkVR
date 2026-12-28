@@ -112,6 +112,12 @@ public sealed partial class App : Application
         _session.SetMotionReprojectionMode(initialGlobal.MotionReprojectionMode);
         _session.SetReprojectionBackend(initialGlobal.ReprojectionBackend);
         var defaultProfile = new HeadsetProfileStore().ResolveByKey(HeadsetProfileStore.DefaultKey).Settings;
+        var initialCodec = PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(
+            !string.IsNullOrWhiteSpace(defaultProfile.VideoCodec) ? defaultProfile.VideoCodec : initialGlobal.VideoCodec);
+        var initialWarp = FoveatedGeometry.ParseHardwareWarpMode(
+            !string.IsNullOrWhiteSpace(defaultProfile.HardwareWarpMode) ? defaultProfile.HardwareWarpMode : initialGlobal.HardwareWarpMode);
+        _session.SetVideoCodec(initialCodec);
+        _session.SetHardwareWarpMode(initialWarp);
         _session.SyncInitialLiveState(defaultProfile.BitrateMbps, defaultProfile.HudOverlay, initialGlobal.MotionReprojectionMode);
 
         _session.TelemetryUpdated += snap =>
@@ -296,7 +302,9 @@ public sealed partial class App : Application
                 Console.WriteLine($"  profile     {resolvedKey} ({HeadsetProfileStore.FormatSourceLabel(resolved.Source)})");
                 return BuildForSettings(resolved.Settings, resolvedKey);
             },
-            ResolvedProfileKey: resolvedProfileKey);
+            ResolvedProfileKey: resolvedProfileKey,
+            HasExplicitProfileVideoCodec: !string.IsNullOrWhiteSpace(settings.VideoCodec),
+            HasExplicitProfileHardwareWarpMode: !string.IsNullOrWhiteSpace(settings.HardwareWarpMode));
 
         return BuildForSettings(profiles.ResolveByKey(HeadsetProfileStore.DefaultKey).Settings);
     }

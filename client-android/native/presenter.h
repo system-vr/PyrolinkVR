@@ -11,6 +11,7 @@
 
 #include "pyrowave.h"
 #include "decode/decode_timing.h"
+#include "../../codec/hwcodec/foveation_warp_math.h"
 
 #include <algorithm>
 #include <array>
@@ -50,6 +51,35 @@ public:
     // Records the plane transitions that let the fragment shader sample the result.
     void RecordAfterDecode(VkCommandBuffer cmd, int start_view = 0, int view_count = -1);
 
+    // Uploads a CPU-mapped YUV 4:2:0 frame (NV12 semi-planar or I420 planar) decoded by
+    // MediaCodec into view_planes_[plane_slot][view] via a persistent host-visible staging
+    // buffer + vkCmdCopyBufferToImage. Expects planes in DecodeLayout and leaves them in DecodeLayout.
+    bool UploadYuv420View(VkCommandBuffer cmd, int plane_slot, int view,
+                          const uint8_t* y_ptr, int y_stride,
+                          const uint8_t* uv_ptr, int uv_stride,
+                          const uint8_t* v_ptr, int v_stride,
+                          bool is_semi_planar, uint32_t src_w, uint32_t src_h);
+
+    struct ViewStorageTargets {
+        VkImageView y_view = VK_NULL_HANDLE;
+        VkImageView u_view = VK_NULL_HANDLE;
+        VkImageView v_view = VK_NULL_HANDLE;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        bool dual_chroma = false;
+    };
+    ViewStorageTargets GetViewStorageTargets(int plane_slot, int view) const {
+        ViewStorageTargets out{};
+        if (plane_slot < 0 || plane_slot >= kPlaneSlots || view < 0 || view >= view_count_) return out;
+        out.y_view = view_planes_[plane_slot][view][0].view;
+        out.u_view = view_planes_[plane_slot][view][1].view;
+        out.v_view = view_planes_[plane_slot][view][2].view;
+        out.width = view_planes_[plane_slot][view][0].width;
+        out.height = view_planes_[plane_slot][view][0].height;
+        out.dual_chroma = (out.v_view == VK_NULL_HANDLE && out.u_view != VK_NULL_HANDLE);
+        return out;
+    }
+
     // How the decoded canvas carries the two eyes.
     enum class Layout {
         // One image shown to both eyes: the desktop-mirror bring-up, and the fallback when
@@ -65,8 +95,8 @@ public:
     void set_layout(Layout layout) { layout_ = layout; }
     void set_chroma444(bool chroma444) { chroma444_ = chroma444; }
     void set_focus_cdf97(bool cdf97) { focus_cdf97_ = cdf97; }
-    void set_ycocg(bool ycocg) { ycocg_ = ycocg; }
-    bool ycocg() const { return ycocg_; }
+    void set_ycocg(bool ycocg) { ycocg_.store(ycocg, std::memory_order_release); }
+    bool ycocg() const { return ycocg_.load(std::memory_order_acquire); }
     bool SetYCoCgLive(bool ycocg);
     void set_frame_period_ms(float period_ms) { if (period_ms > 1.0f && period_ms < 100.0f) frame_period_ms_ = period_ms; }
     void SetLumaSharpen(bool enabled) { luma_sharpen_.store(enabled, std::memory_order_relaxed); }
@@ -82,6 +112,41 @@ public:
     uint32_t focus_h() const { return focus_h_; }
     const float* focus_region(uint32_t eye) const { return focus_regions_[eye & 1]; }
     bool ResizeFoveatedViews(int start_view, uint32_t width, uint32_t height, bool force_recreate = false);
+    bool ConfigureSingleWarpedView(uint32_t stereo_width, uint32_t stereo_height);
+    bool DisableSingleWarpedView();
+    bool single_warped_stereo() const { return single_warped_stereo_; }
+    bool ConfigureHybridPeriphStereoView(uint32_t stereo_width, uint32_t stereo_height);
+    bool DisableHybridPeriphStereoView();
+    bool hybrid_periph_stereo() const { return hybrid_periph_stereo_; }
+    void SetActiveWarpParams(const SingleWarpParams& params) {
+        active_warp_params_ = params;
+        if (single_warped_stereo_) {
+            const float fx = params.effective_fovea_x();
+            const float fy = params.effective_fovea_y();
+            focus_regions_[0][0] = std::clamp(params.left_ax, 0.0f, 1.0f - fx);
+            focus_regions_[0][1] = std::clamp(params.left_ay, 0.0f, 1.0f - fy);
+            focus_regions_[0][2] = fx;
+            focus_regions_[0][3] = fy;
+            focus_regions_[1][0] = std::clamp(params.right_ax, 0.0f, 1.0f - fx);
+            focus_regions_[1][1] = std::clamp(params.right_ay, 0.0f, 1.0f - fy);
+            focus_regions_[1][2] = fx;
+            focus_regions_[1][3] = fy;
+        }
+    }
+    // Direct 1-pass AHardwareBuffer -> Eye swapchain sampling (bypasses ahb_to_yuv.comp double conversion).
+    bool ConfigureDirectAhbPipeline(uint64_t external_format, VkSampler immutable_ycbcr_sampler);
+    void BindDirectAhbSlot(int plane_slot, VkImageView ahb_view,
+                           uint32_t active_w, uint32_t active_h,
+                           uint32_t ahb_w, uint32_t ahb_h,
+                           VkImage foreign_image = VK_NULL_HANDLE,
+                           bool use_general_layout = false);
+    void ClearDirectAhbBindings();
+    bool direct_ahb_active() const { return direct_ahb_pipeline_ != VK_NULL_HANDLE; }
+    bool direct_ahb_focus_active() const { return direct_ahb_focus_pipeline_ != VK_NULL_HANDLE; }
+    // Returns true and the exact 1:1 coded fovea pixel extent when single-stream warped direct AHB
+    // should submit its foveal rect on OpenXR Layer 1 (dedicated supersample + sharpen focus layer).
+    bool SingleWarpedFocusExtent(uint32_t& out_w, uint32_t& out_h) const;
+    bool SingleWarpedPeriphExtent(uint32_t& out_w, uint32_t& out_h) const;
     void set_focus_region(uint32_t eye, float off_x, float off_y, float scale_x, float scale_y) {
         if (eye < 2) {
             focus_regions_[eye][0] = off_x;
@@ -111,6 +176,8 @@ public:
                              VkImageView dst_mv_view, uint32_t dst_w, uint32_t dst_h,
                              VkImage dst_mv_img = VK_NULL_HANDLE);
     uint64_t LastDrawSeqForSlot(int plane_slot) const;
+    bool WaitForPlaneSlotDraw(uint64_t wait_seq);
+    bool WaitForPlaneSlotDecode(int plane_slot);
     void AbortDrawWaits();
     std::mutex& queue_mutex() { return queue_mutex_; }
     void LockQueue() { queue_mutex_.lock(); }
@@ -186,6 +253,14 @@ public:
     // Critical-path decode latency added after the frame's final packet arrives (for HUD,
     // phase lead, and total latency; excludes pre-decoded work overlapped with Wi-Fi RX).
     double gpu_decode_latency_ms() const { return gpu_decode_latency_ms_.load(std::memory_order_relaxed); }
+    // Records real off-Vulkan hardware decoder latency (e.g. MediaCodec Venus DSP) so the
+    // VR HUD, client log, and session.json report true decode time when direct AHB bypasses
+    // Vulkan compute shaders (leaves gpu_decode_busy_ms_ untouched for Adreno 3D DVFS).
+    void ReportExternalDecodeMs(double decode_ms);
+    // Reports post-arrival decode wall time (push + remaining MediaCodec wait + record)
+    // for Hybrid mode so gpu_decode_latency_ms() reflects true critical-path post-arrival
+    // decode latency max(post_arrival_ms, gpu_decode_busy_ms) instead of pre-push Venus time.
+    void ReportHybridPostArrivalDecodeMs(double post_arrival_ms);
     // Non-overlapping GPU interval-union decode busy time across a frame's submits (for
     // ClientGpuGovernor, DVFS perf tiers, and GPU headroom gates).
     double gpu_decode_busy_ms() const { return gpu_decode_busy_ms_.load(std::memory_order_relaxed); }
@@ -305,7 +380,7 @@ private:
     Layout layout_ = Layout::Mono;
     bool chroma444_ = false;
     bool focus_cdf97_ = false;
-    bool ycocg_ = false;
+    std::atomic<bool> ycocg_{false};
     float frame_period_ms_ = 12.5f;
     bool foveation_fdm_ = false;
     bool direct_fdm_ = false;
@@ -351,7 +426,37 @@ private:
     VkPipeline pipeline_periph_ = VK_NULL_HANDLE;
     VkPipeline pipeline_focus_ = VK_NULL_HANDLE;
     VkPipeline pipeline_focus_layer_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_single_warped_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_single_warped_focus_ = VK_NULL_HANDLE;
     bool pipeline_focus_dual_chroma_ = false;
+    bool single_warped_stereo_ = false;
+    uint32_t single_warped_w_ = 0;
+    uint32_t single_warped_h_ = 0;
+    bool hybrid_periph_stereo_ = false;
+    uint32_t hybrid_periph_w_ = 0;
+    uint32_t hybrid_periph_h_ = 0;
+    SingleWarpParams active_warp_params_{};
+
+    // Direct 1-pass AHB external Ycbcr graphics pipeline (eliminates RGB->YUV->RGB double conversion).
+    struct DirectAhbSlotInfo {
+        bool bound = false;
+        uint32_t active_w = 0;
+        uint32_t active_h = 0;
+        uint32_t ahb_w = 0;
+        uint32_t ahb_h = 0;
+        VkImage image = VK_NULL_HANDLE;
+        bool foreign_transfer = false;
+    };
+    VkImage recording_foreign_image_ = VK_NULL_HANDLE;
+    uint64_t direct_ahb_ext_format_ = 0;
+    VkSampler direct_ahb_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout direct_ahb_ds_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout direct_ahb_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipeline direct_ahb_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline direct_ahb_focus_pipeline_ = VK_NULL_HANDLE;
+    VkDescriptorPool direct_ahb_ds_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet direct_ahb_ds_[kPlaneSlots][2]{};
+    DirectAhbSlotInfo direct_ahb_slots_[kPlaneSlots]{};
 
     // Optical-flow compute resources & internal RGBA16F motion-vector textures for motion reprojection.
     VkPipeline optical_flow_pipeline_ = VK_NULL_HANDLE;
@@ -371,6 +476,13 @@ private:
     bool mv_layout_inited_ = false;
     void CreateOpticalFlowResources();
     void DestroyOpticalFlowResources();
+
+    VkBuffer yuv_staging_[kPlaneSlots][4]{};
+    VkDeviceMemory yuv_staging_mem_[kPlaneSlots][4]{};
+    void* yuv_staging_mapped_[kPlaneSlots][4]{};
+    VkDeviceSize yuv_staging_size_[kPlaneSlots][4]{};
+    bool EnsureYuvStaging(int plane_slot, int view, VkDeviceSize needed_bytes);
+    void DestroyYuvStaging(int plane_slot, int view);
 
     static constexpr uint32_t kDirectFdmSize = 64;
     VkImage direct_fdm_images_[2]{};
@@ -451,6 +563,7 @@ private:
     VkCommandBuffer decode_cmds_[kDecodeSlots] = {};
     VkFence decode_fences_[kDecodeSlots] = {};
     bool decode_fence_in_flight_[kDecodeSlots] = {};
+    int plane_last_decode_slot_[kPlaneSlots] = {-1, -1, -1, -1};
     int decode_slot_ = 0;
     bool decode_recording_ = false;
     int decode_recording_plane_slot_ = 0;
@@ -482,7 +595,6 @@ private:
     uint64_t completed_draw_seq_ = 0;
     uint64_t ring_slot_seq_[kFlightSlots] = {};
     uint64_t slot_last_draw_seq_[kPlaneSlots] = {};
-    bool WaitForPlaneSlotDraw(uint64_t wait_seq);
 
     // GPU timestamps: 3 queries per slot (decode start, decode end, draw end), buffered
     // alongside the fences so a read never races a submit still in flight.
@@ -491,6 +603,8 @@ private:
     bool timestamps_ok_ = false;
     std::atomic<double> gpu_decode_latency_ms_{0.0};
     std::atomic<double> gpu_decode_busy_ms_{0.0};
+    std::atomic<double> external_decode_ema_ms_{0.0};
+    std::atomic<double> hybrid_post_decode_ema_ms_{0.0};
     std::atomic<bool> gpu_lost_{false};
     double gpu_draw_ms_ = 0.0;
     // Whether the frame being recorded actually decoded; a re-present has no decode span.

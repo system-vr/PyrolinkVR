@@ -49,6 +49,20 @@ public static class StreamerScheduling
         EncodeFlagControlPayload("SHRP"u8, flags, seq, destination);
     }
 
+    /// <summary>
+    /// Computes per-eye Focus and Peripheral bitrates (bps) for 4-view hardware encoding
+    /// (H.264 / HEVC / AV1). Allocates 70% to the gaze-tracked focus pair and 30% to the
+    /// peripheral pair (split equally across L/R eyes) since hardware encoders do not have
+    /// PyroWave's peripheral donut ROI mask.
+    /// </summary>
+    public static (int FocusEyeBps, int PeriphEyeBps) ComputeHardwareFoveatedEyeBitrates(double activeMbps)
+    {
+        var totalBps = Math.Clamp((long)(activeMbps * 1_000_000.0), 4_000_000L, 600_000_000L);
+        var focusEyeBps = (int)Math.Clamp((totalBps * 70L) / 200L, 2_000_000L, 250_000_000L);
+        var periphEyeBps = (int)Math.Clamp((totalBps * 30L) / 200L, 1_500_000L, 150_000_000L);
+        return (focusEyeBps, periphEyeBps);
+    }
+
     /// <summary>Size of a <c>LOGR</c> payload: tag, request sequence, reserved, max KB.</summary>
     public const int LogRequestSize = 8;
 
@@ -284,10 +298,14 @@ public static class StreamerScheduling
         if (totalPacedBytes <= 0 || !double.IsFinite(framePeriodMs) || framePeriodMs <= 0.0)
             return (0L, 0L, 0.0);
 
-        var maxTotalPaceMs = framePeriodMs * 0.30;
         var minTotalPaceMs = Math.Min(1.2, framePeriodMs * 0.10);
         var excess = double.IsFinite(emaExcessSpanMs) ? Math.Max(0.0, emaExcessSpanMs) : 0.0;
         var qDelay = double.IsFinite(qDelayMs) ? Math.Max(0.0, qDelayMs) : 0.0;
+        // Keep deliberate pacing strictly capped at 30% of frame period during normal operation
+        // (qDelay <= 12 ms), and smoothly widen up to 46% only during severe AP queue spikes
+        // (12..35 ms, e.g. 6 GHz head-turn beamforming dips) to prevent router TX buffer tail-drops.
+        var severeQueueFrac = Math.Clamp((qDelay - 12.0) / 23.0, 0.0, 1.0);
+        var maxTotalPaceMs = framePeriodMs * (0.30 + 0.16 * severeQueueFrac);
         var congestionSignalMs = Math.Max(excess, qDelay);
         var congestionFrac = Math.Clamp(congestionSignalMs / (framePeriodMs * 0.35), 0.0, 1.0);
 
@@ -380,9 +398,9 @@ public static class StreamerScheduling
                 return Math.Clamp(Math.Max(current + 0.10, floorScale + 0.10), floorScale, 1.15);
             }
 
-            // Moderate RTT/queue shift without any packet loss or FEC repairs: smooth up toward
-            // 1.00x (nominal frame-pacing budget) without stretching past 1.0x and self-inflating RTT.
-            floorScale = Math.Min(MaxPaceFloor, floorScale + 0.01);
+            // Moderate RTT/queue shift without any packet loss or FEC repairs (e.g., client buf=1
+            // queue latency): adjust transient pacing up toward 1.00x without ratcheting floorScale
+            // so pacing relaxes back to MinPaceFloor as soon as the link is clean.
             return Math.Clamp(Math.Min(1.00, Math.Max(current + 0.05, floorScale + 0.05)), floorScale, 1.00);
         }
 
@@ -601,8 +619,8 @@ public static class StreamerScheduling
     public const double MotionDeadzoneRadPerSec = 1.00;
     public const double MotionMaxTurnRadPerSec = 4.50;
     public const double MotionCleanMinScale = 0.88;
-    public const double MotionMinScale = 0.78;        // was 0.58
-    public const double MotionSectorMinScale = 0.80;  // was 0.68
+    public const double MotionMinScale = 0.65;        // closed-loop pressure floor (clean turns stay at 0.88)
+    public const double MotionSectorMinScale = 0.68;  // closed-loop blind-spot sector floor
     public const double MotionAttackTauSec = 0.025;
     public const double MotionReleaseTauSec = 0.055;
     public const double MotionFloorMbps = 120.0;

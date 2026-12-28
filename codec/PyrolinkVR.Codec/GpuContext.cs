@@ -29,7 +29,7 @@ internal sealed unsafe class GpuContext : IDisposable
 
     private GpuContext(
         nint device, nint physicalDevice, nint queue, ulong commandPool, nint commandBuffer,
-        in Vulkan.VkPhysicalDeviceMemoryProperties memoryProperties, string? deviceName)
+        in Vulkan.VkPhysicalDeviceMemoryProperties memoryProperties, string? deviceName, byte[]? deviceLuid)
     {
         _device = device;
         _physicalDevice = physicalDevice;
@@ -38,10 +38,12 @@ internal sealed unsafe class GpuContext : IDisposable
         _commandBuffer = commandBuffer;
         _memoryProperties = memoryProperties;
         DeviceName = deviceName;
+        DeviceLuid = deviceLuid;
     }
 
     internal nint Device => _device;
     internal string? DeviceName { get; }
+    internal byte[]? DeviceLuid { get; }
 
     internal static GpuContext Create(nint codecDevice)
     {
@@ -59,6 +61,25 @@ internal sealed unsafe class GpuContext : IDisposable
             while (len < 255 && props[20 + len] != 0) len++;
             if (len > 0)
                 deviceName = System.Text.Encoding.UTF8.GetString(props + 20, len).Trim();
+        }
+
+        byte[]? deviceLuid = null;
+        if (Vulkan.vkGetPhysicalDeviceProperties2 != null)
+        {
+            var idProps = new Vulkan.VkPhysicalDeviceIDProperties
+            {
+                SType = Vulkan.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+            };
+            var props2 = stackalloc byte[1024];
+            new Span<byte>(props2, 1024).Clear();
+            *(uint*)props2 = Vulkan.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            *(nint*)(props2 + 8) = (nint)(&idProps);
+            Vulkan.vkGetPhysicalDeviceProperties2(physicalDevice, props2);
+            if (idProps.DeviceLuidValid != 0)
+            {
+                deviceLuid = new byte[8];
+                for (var i = 0; i < 8; i++) deviceLuid[i] = idProps.DeviceLuid[i];
+            }
         }
 
         // The codec picks the queue family; find the compute one so our uploads land on
@@ -118,7 +139,7 @@ internal sealed unsafe class GpuContext : IDisposable
         Vulkan.VkPhysicalDeviceMemoryProperties memProps;
         Vulkan.vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
 
-        return new GpuContext(device, physicalDevice, queue, pool, commandBuffer, in memProps, deviceName);
+        return new GpuContext(device, physicalDevice, queue, pool, commandBuffer, in memProps, deviceName, deviceLuid);
     }
 
     /// <summary>

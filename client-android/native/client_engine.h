@@ -24,7 +24,7 @@
 #include "tracking/tracking_uplink.h"
 
 #include <vulkan/vulkan.h>
-#include <pyrowave.h>
+#include "decode/video_decoder.h"
 #include <netinet/in.h>
 #include <atomic>
 #include <condition_variable>
@@ -159,6 +159,7 @@ private:
                         bool& out_had_skipped);
     bool PickPendingFocus(uint32_t& out_frame_index, double& out_focus_ready_ms);
     bool PickPendingPeriph0(uint32_t expected_frame_index);
+    bool PushPendingHybridPeriph(uint32_t& out_frame_index);
     void SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_views[2],
                           const XrFovf eye_fov[2], const XrVector3f& linear_velocity,
                           const XrVector3f& angular_velocity, bool have_velocity,
@@ -238,6 +239,16 @@ private:
     bool smooth_jitter_buffer_ = true;
     float last_presenter_hz_ = 0.0f;
     uint8_t last_sharp_seq_ = 0;
+    uint16_t last_codec_seq_ = 0;
+    std::atomic<uint8_t> pending_codec_id_{0};
+    std::atomic<bool> codec_switch_pending_{false};
+    std::atomic<bool> active_codec_is_inter_frame_{false};
+    std::atomic<bool> active_codec_is_hybrid_{false};
+    std::atomic<bool> inter_frame_loss_pending_{false};
+    std::atomic<double> last_keyr_sent_ms_{0.0};
+    void MarkInterFrameLossFromAnyThread(uint32_t frame_index);
+    bool ApplyPendingCodecSwitchOnCodecThread();
+    void SendKeyframeRequest(uint32_t frame_index);
     void ApplyRemoteSharpnessOptions(uint8_t flags, uint8_t seq);
     void EnqueueRemoteSharpnessOptions(uint8_t flags, uint8_t seq);
     void DrainPendingRemoteConfigOnRenderThread();
@@ -284,6 +295,13 @@ private:
     }
     EpochReplayWindow control_replay_window_;
     static constexpr int kAssemblerSlots = 8;
+    using SharedViewBuf = std::shared_ptr<std::vector<uint8_t>>;
+    static std::vector<uint8_t>& EnsureWritableViewBuf(SharedViewBuf& buf) {
+        if (!buf || buf.use_count() > 1) {
+            buf = std::make_shared<std::vector<uint8_t>>();
+        }
+        return *buf;
+    }
     struct ReadyFrame {
         uint32_t frame_index = UINT32_MAX;
         double ready_ms = 0.0;
@@ -295,7 +313,8 @@ private:
         bool is_partial = false;
         bool focus_only = false;
         bool skip_all = false;
-        std::vector<uint8_t> views[4];
+        bool single_warped = false;
+        SharedViewBuf views[4];
         size_t view_bytes[4]{};
     };
     struct AssemblerSlot {
@@ -313,6 +332,7 @@ private:
         bool completed = false;
         bool focus_staged = false;
         bool periph0_staged = false;
+        bool is_single_warped = false;
         ReadyFrame staged;
         bool view_copied[4]{};
     };
@@ -346,22 +366,22 @@ private:
         bool valid = false;
         uint32_t frame_index = UINT32_MAX;
         double focus_ready_ms = 0.0;
-        std::vector<uint8_t> views[2];
+        SharedViewBuf views[2];
         size_t view_bytes[2]{};
     };
     PendingFocusFrame pending_focus_;
     struct PendingPeriph0Frame {
         bool valid = false;
         uint32_t frame_index = UINT32_MAX;
-        std::vector<uint8_t> view;
+        SharedViewBuf view;
         size_t view_bytes = 0;
     };
     PendingPeriph0Frame pending_periph0_;
-    std::vector<uint8_t> focus_decode_views_[2];
+    SharedViewBuf focus_decode_views_[2];
     size_t focus_decode_view_bytes_[2]{};
-    std::vector<uint8_t> periph0_decode_view_;
+    SharedViewBuf periph0_decode_view_;
     size_t periph0_decode_view_bytes_ = 0;
-    std::vector<uint8_t> decode_views_[4];
+    SharedViewBuf decode_views_[4];
     size_t decode_view_bytes_[4]{};
     bool decode_view_is_partial_ = false;
     bool focus_decode_is_partial_ = false;
@@ -400,8 +420,19 @@ private:
     std::vector<uint8_t> bitstream_;
 
     // codec (created, warmed up, resized, decoded, and destroyed strictly on DecodeWorker)
-    pyrowave_device codec_device_ = nullptr;
-    pyrowave_decoder decoders_[4]{};
+    VideoCodecId active_codec_id_ = VideoCodecId::PyroWave;
+    std::atomic<uint64_t> codec_switch_generation_{0};
+    bool decode_frame_is_single_warped_ = false;
+    bool single_warped_active_ = false;
+    uint32_t single_warped_w_ = 0;
+    uint32_t single_warped_h_ = 0;
+    bool hybrid_periph_active_ = false;
+    uint32_t hybrid_periph_w_ = 0;
+    uint32_t hybrid_periph_h_ = 0;
+    std::atomic<uint32_t> hybrid_pre_pushed_frame_{UINT32_MAX};
+    int last_push_failed_view_ = -1;
+    SingleWarpParams slot_warp_params_[Presenter::kPlaneSlots]{};
+    std::unique_ptr<IVideoDecoderBackend> decoder_backend_;
     std::thread::id codec_thread_id_{};
     bool use_dual_chroma_ = false;
     uint32_t periph_w_ = 0, periph_h_ = 0, focus_w_ = 0, focus_h_ = 0;
@@ -452,11 +483,6 @@ private:
         std::memcpy(&snap, &raw, sizeof(snap));
         return snap;
     }
-    // The codec shares the OpenXR-created Vulkan device; these create-infos must outlive
-    // the codec device (it keeps pointers into them).
-    pyrowave_device_create_info codec_info_{};
-    pyrowave_device_create_queue_info codec_queue_{};
-
     bool RenderVortexFrame(float white_fade = 0.0f, bool lobby_backdrop = false,
                            const VortexRenderer::OverlayQuad* eye0_overlays = nullptr, uint32_t eye0_count = 0,
                            const VortexRenderer::OverlayQuad* eye1_overlays = nullptr, uint32_t eye1_count = 0,
@@ -498,7 +524,7 @@ private:
     // datagram. The handshake port is a different socket and discards tracking silently.
     std::atomic<bool> video_peer_known_{false};
     bool device_profile_sent_ = false;
-    uint32_t control_tx_seq_ = 1;
+    std::atomic<uint32_t> control_tx_seq_{1};
     struct PendingHaptic {
         bool pending = false;
         float duration_s = 0.0f;
@@ -633,6 +659,7 @@ private:
     double hud_rx_span_ema_ms_ = 0.0;
     std::mutex lifecycle_mutex_;
     bool session_return_to_lobby_ = false;
+    bool suppress_connect_failure_report_ = false;
     double slack_sum_ms_ = 0.0;
     double slack_min_ms_ = 1e9;
     double slack_max_ms_ = 0.0;
@@ -687,6 +714,7 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> cancel_connect_requested_{false};
     std::atomic<bool> clean_bye_received_{false};
+    std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> debug_log_{false};
     uint8_t last_log_seq_ = 0;
     void ApplyRemoteLogLevel(bool debug, uint8_t seq);

@@ -1,7 +1,15 @@
 using System.Buffers.Binary;
+using PyrolinkVR.Protocol;
 using PyrolinkVR.Video;
 
 namespace PyrolinkVR.Encode;
+
+public enum HardwareFoveationWarpMode : byte
+{
+    Full = 0,     // 5:1 peripheral compression (0.42/0.20 static, 0.36/0.18 eye-tracked)
+    Gentle = 1,   // 2:1 peripheral compression (0.50/0.50 static, 0.42/0.45 eye-tracked)
+    Unwarped = 2, // 1:1 uniform identity pass (zero geometric warp)
+}
 
 public enum FocusCapReason
 {
@@ -9,7 +17,8 @@ public enum FocusCapReason
     GameRenderResolution = 1,   // Requested > 1.00x while in-game (capped at 1.00x of L0 game eye)
     SourceNativeResolution = 2, // Requested > 1.00x in compositor-only mode (capped at 1.00x canvas)
     HeadsetGpuGovernor = 3,     // Stepped down by ClientGpuGovernor to hold target Hz
-    HeadsetSwapchainMax = 4     // Clamped by OpenXR runtime maxImageRectWidth/Height
+    HeadsetSwapchainMax = 4,    // Clamped by OpenXR runtime maxImageRectWidth/Height
+    HardwareEncoderBudget = 5   // Single-stream H.264/HEVC/AV1 pixel budget caps center density
 }
 
 public readonly record struct FocusResolutionStatus(
@@ -142,6 +151,8 @@ public readonly record struct FocusResolutionStatus(
                 $"{s.RequestedMultiplier:0.00}× → {s.EffectiveMultiplier:0.00}× ({s.EffectiveFocusW}×{s.EffectiveFocusH}) — Headset GPU limit",
             FocusCapReason.HeadsetSwapchainMax =>
                 $"{s.RequestedMultiplier:0.00}× → {s.EffectiveMultiplier:0.00}× ({s.EffectiveFocusW}×{s.EffectiveFocusH}) — Headset max ({s.RuntimeMaxFocusW}×{s.RuntimeMaxFocusH})",
+            FocusCapReason.HardwareEncoderBudget =>
+                $"{s.RequestedMultiplier:0.00}× → {s.EffectiveMultiplier:0.00}× ({s.EffectiveFocusW}×{s.EffectiveFocusH}) — HW budget ({s.RuntimeMaxFocusW}×{s.RuntimeMaxFocusH})",
             _ => baseText
         };
     }
@@ -166,6 +177,8 @@ public readonly record struct FocusResolutionStatus(
                 $"Capped at {s.EffectiveMultiplier:0.00}× (headset GPU limit · game {s.ActiveGameEyeW}×{s.ActiveGameEyeH})",
             FocusCapReason.HeadsetGpuGovernor =>
                 $"Capped at {s.EffectiveMultiplier:0.00}× (headset GPU limit)",
+            FocusCapReason.HardwareEncoderBudget =>
+                $"Capped at {s.EffectiveMultiplier:0.00}× (HW budget {s.RuntimeMaxFocusW}×{s.RuntimeMaxFocusH})",
             _ => null
         };
     }
@@ -193,6 +206,10 @@ public readonly record struct FocusResolutionStatus(
             FocusCapReason.HeadsetSwapchainMax =>
                 $"Focus resolution reached the headset OpenXR runtime's maximum swapchain size ({s.RuntimeMaxFocusW}×{s.RuntimeMaxFocusH}). " +
                 "Your slider setting is preserved.",
+            FocusCapReason.HardwareEncoderBudget =>
+                $"Hardware single-stream encoding is auto-calibrated to {s.RuntimeMaxFocusW}×{s.RuntimeMaxFocusH} to hold your target refresh rate. " +
+                $"At your current Peripheral Scale and Focus box size, the center reaches {s.EffectiveMultiplier:0.00}× ({s.EffectiveFocusW}×{s.EffectiveFocusH}/eye). " +
+                "Lower Peripheral Scale or Horiz/Vert Focus to pack more pixel density into the center. Your slider setting is preserved.",
             _ => string.Empty
         };
     }
@@ -506,8 +523,10 @@ public static class FoveatedGeometry
             return ComputeFoveatedCapsFocusPriority(perEyeBudget, periphW, periphH, focusW, focusH);
 
         // During ABR trims or fast head turns, fund Focus up to the higher of the configured
-        // Focus-priority allocation and the active Focus-priority split, capped at 78% per eye
-        // so periphery keeps >= 22% budget and never falls into wavelet shimmering.
+        // Focus-priority allocation and the active Focus-priority split, bounded by
+        // focusShareCeilingPercent (unless the active Focus-priority split for a wide focus
+        // section already requires more) and capped by ComputeMaxFocusBytes so periphery
+        // always retains its comfort floor.
         var (_, nomFocusCap) = ComputeFoveatedCapsFocusPriority(
             Math.Max(8192, configuredBudgetBytes / 2), periphW, periphH, focusW, focusH);
         var (priorityPeriph, priorityFocus) = ComputeFoveatedCapsFocusPriority(
@@ -516,9 +535,12 @@ public static class FoveatedGeometry
         int abrPeriphFloor = ComputePeriphFloorBytes(perEyeBudget, abrPeriphPx, 0.29);
         var maxFocusBytes = Math.Max(4096, ComputeMaxFocusBytes(
             perEyeBudget, abrPeriphFloor, 4096, focusW, focusH, periphW, periphH));
+        var ceilingFrac = Math.Clamp(focusShareCeilingPercent, 50, 92) / 100.0;
+        var policyCeilingBytes = Math.Max(priorityFocus, (int)Math.Round(perEyeBudget * ceilingFrac));
+        var effectiveMaxFocus = Math.Min(maxFocusBytes, policyCeilingBytes);
         var maxFocusLeavingPeriphFloor = Math.Max(4096, (perEyeBudget - 4096) & ~3);
-        var targetFocus = Math.Max(priorityFocus, Math.Min(nomFocusCap, maxFocusBytes));
-        var focusCap = Math.Clamp(targetFocus, 4096, Math.Min(maxFocusBytes, maxFocusLeavingPeriphFloor)) & ~3;
+        var targetFocus = Math.Max(priorityFocus, Math.Min(nomFocusCap, effectiveMaxFocus));
+        var focusCap = Math.Clamp(targetFocus, 4096, Math.Min(effectiveMaxFocus, maxFocusLeavingPeriphFloor)) & ~3;
         var periphCap = Math.Max(4096, (perEyeBudget - focusCap) & ~3);
         return (periphCap, focusCap);
     }
@@ -539,9 +561,8 @@ public static class FoveatedGeometry
 
         float meanSection = (float)(0.5 * (focusSectionX + focusSectionY));
         float sectionRatio = Math.Clamp(meanSection / 0.22f, 1.0f, 2.2f);
-        float baseEdge = liveGaze ? 0.50f : 0.55f;
         float radius = Math.Clamp(0.68f / MathF.Sqrt(sectionRatio), 0.62f, 0.80f);
-        float edgeWeight = Math.Clamp(baseEdge / sectionRatio, 0.55f, 1.00f);
+        float edgeWeight = Math.Clamp(0.72f / MathF.Sqrt(sectionRatio), 0.55f, 1.00f);
         return (radius, edgeWeight);
     }
 
@@ -700,7 +721,7 @@ public static class FoveatedGeometry
         // Otherwise measure against nominalFocusCapBytes to prevent proportional feedback droop/oscillation.
         var util = (focusCapBytes > 0 && avgBytes >= focusCapBytes * 0.985f)
             ? 1.00f
-            : Math.Clamp(avgBytes / denom, 0.50f, 1.05f);
+            : Math.Clamp(avgBytes / denom, 0.25f, 1.05f);
         var alpha = util > currentEma ? 0.45f : 0.10f;
         return currentEma + alpha * (util - currentEma);
     }
@@ -900,6 +921,462 @@ public static class FoveatedGeometry
             buffer = new byte[length];
         WriteFoveatedHeader(buffer.AsSpan(0, FoveatedViewHeaderSize), offsetX, offsetY, width, height, codedWidth, codedHeight, chroma444);
         encodedBytes.CopyTo(buffer.AsSpan(FoveatedViewHeaderSize));
+    }
+
+    public const byte SingleStreamWarpViewIndex = 4;
+    public const ushort SingleStreamWarpMagic = 0x5746; // 'F', 'W'
+    public const int SingleStreamWarpHeaderSize = 20;
+    public const ushort SingleStreamWarpHeightPcCasFlag = 0x8000;
+    public const ushort SingleStreamWarpHeightRectFoveaFlag = 0x4000;
+
+    /// <summary>
+    /// Computes 64-pixel CTU/superblock-aligned side-by-side stereo coded dimensions
+    /// capped to <paramref name="maxStereoPixels"/> and 4K hardware limits.
+    /// </summary>
+    public static (int StereoW, int StereoH) ComputeSingleStreamWarpedStereoExtent(
+        int eyeW, int eyeH, int maxStereoPixels = 8_000_000, int maxWidth = 3840, int maxHeight = 2160)
+    {
+        double srcW = Math.Max(64, eyeW) * 2.0;
+        double srcH = Math.Max(64, eyeH);
+        double scale = 1.0;
+        if (srcW > maxWidth) scale = Math.Min(scale, maxWidth / srcW);
+        if (srcH > maxHeight) scale = Math.Min(scale, maxHeight / srcH);
+        double curPx = (srcW * scale) * (srcH * scale);
+        if (curPx > maxStereoPixels) scale *= Math.Sqrt(maxStereoPixels / curPx);
+        int sw = Math.Max(128, ((int)Math.Floor(srcW * scale)) & ~63);
+        int sh = Math.Max(64, ((int)Math.Floor(srcH * scale)) & ~63);
+        return (sw, sh);
+    }
+
+    /// <summary>
+    /// Splits total link bitrate between View 0 packed stereo HEVC periphery (25%, clamped to 25-50 Mbps)
+    /// and Views 2 &amp; 3 PyroWave focus tiles (remaining 75%+, min 15 Mbps).
+    /// </summary>
+    public static (int PeriphHevcBps, int FocusPyroWaveBps) SplitHybridBitrateBps(int totalBitrateBps)
+    {
+        int clampedTotal = Math.Clamp(totalBitrateBps, 40_000_000, 600_000_000);
+        int periphBps = Math.Clamp((int)Math.Round(clampedTotal * 0.25), 25_000_000, 50_000_000);
+        int focusBps = Math.Max(15_000_000, clampedTotal - periphBps);
+        return (periphBps, focusBps);
+    }
+
+    /// <summary>
+    /// Dynamically allocates View 0 HEVC periphery bitrate from its active coded pixel rate
+    /// (<paramref name="periphStereoW"/> × <paramref name="periphStereoH"/> × <paramref name="targetFps"/>)
+    /// and Focus bitrate headroom so small peripheral scales never waste bitrate (down to 12 Mbps)
+    /// while high-res 90 Hz / 4K+ peripheries unlock up to 90 Mbps (capped at 25–28% of link).
+    /// </summary>
+    public static (int PeriphHevcBps, int FocusPyroWaveBps) SplitHybridBitrateBps(
+        int totalBitrateBps,
+        int periphStereoW,
+        int periphStereoH,
+        int targetFps,
+        int focusEyeW = 0,
+        int focusEyeH = 0)
+    {
+        int clampedTotal = Math.Clamp(totalBitrateBps, 40_000_000, 600_000_000);
+        double fps = Math.Clamp(targetFps > 0 ? targetFps : 90, 60, 144);
+        long periphPx = Math.Max(640L * 256L, (long)Math.Max(64, periphStereoW) * Math.Max(64, periphStereoH));
+        double periphPxPerSec = periphPx * fps;
+
+        double targetBpp = 0.120;
+        if (focusEyeW > 0 && focusEyeH > 0)
+        {
+            double estBasePeriph = Math.Min(clampedTotal * 0.28, periphPxPerSec * 0.120);
+            double remFocusBps = Math.Max(15_000_000.0, clampedTotal - estBasePeriph);
+            double focusBpp = remFocusBps / (2.0 * focusEyeW * focusEyeH * fps);
+            if (focusBpp < 1.20)
+            {
+                double t = Math.Clamp((focusBpp - 0.60) / 0.60, 0.0, 1.0);
+                targetBpp = 0.095 + 0.025 * t;
+            }
+            else if (focusBpp > 2.00)
+            {
+                double t = Math.Clamp((focusBpp - 2.00) / 1.50, 0.0, 1.0);
+                targetBpp = 0.120 + 0.020 * t;
+            }
+        }
+
+        int demandBps = (int)Math.Round(periphPxPerSec * targetBpp);
+        double maxShare = targetBpp < 0.115 ? 0.25 : 0.28;
+        int maxPeriphBps = Math.Min(90_000_000, (int)Math.Round(clampedTotal * maxShare));
+        int minPeriphBps = Math.Min(maxPeriphBps, 12_000_000);
+        int periphBps = Math.Clamp(demandBps, minPeriphBps, maxPeriphBps);
+        int focusBps = Math.Max(15_000_000, clampedTotal - periphBps);
+        return (periphBps, focusBps);
+    }
+
+    /// <summary>
+    /// Computes 64-px CTU-aligned packed side-by-side stereo dimensions for Hybrid mode View 0
+    /// (HEVC periphery, capped at ~4.2 Mpx and 3200x1280 / 3328x1408 so Qualcomm Venus decodes in ~3 ms).
+    /// </summary>
+    public static (int StereoW, int StereoH) ComputeHybridPeriphStereoExtent(
+        int eyeW, int eyeH, int maxStereoPixels = 4_200_000, int maxWidth = 3200, int maxHeight = 1280)
+    {
+        return ComputeSingleStreamWarpedStereoExtent(eyeW, eyeH, maxStereoPixels, maxWidth, maxHeight);
+    }
+
+    /// <summary>
+    /// Computes 64-px CTU-aligned packed side-by-side stereo dimensions for Hybrid mode View 0
+    /// directly from the user's <paramref name="peripheralScale"/> slider, capped at a safe
+    /// headset hardware-decoder ceiling (default 7.5 Mpx / 4480x1792) so Qualcomm Venus stays fast.
+    /// </summary>
+    public static (int StereoW, int StereoH) ComputeHybridPeriphStereoExtent(
+        int eyeW, int eyeH, double peripheralScale,
+        int maxStereoPixels = 7_500_000, int maxWidth = 4480, int maxHeight = 1792)
+    {
+        double scale = Math.Clamp(peripheralScale, ViewSplitSettings.MinPeripheralScale, ViewSplitSettings.MaxPeripheralScale);
+        int safeEyeW = Math.Max(64, eyeW);
+        int safeEyeH = Math.Max(64, eyeH);
+        double rawW = safeEyeW * scale * 2.0;
+        double rawH = safeEyeH * scale;
+        int ceilingW = Math.Max(640, maxWidth & ~63);
+        int ceilingH = Math.Max(256, maxHeight & ~63);
+        double fit = 1.0;
+        if (rawW > ceilingW) fit = Math.Min(fit, ceilingW / rawW);
+        if (rawH > ceilingH) fit = Math.Min(fit, ceilingH / rawH);
+        double scaledPx = rawW * fit * rawH * fit;
+        if (maxStereoPixels > 0 && scaledPx > maxStereoPixels)
+            fit *= Math.Sqrt(maxStereoPixels / scaledPx);
+        int w = Math.Clamp(((int)Math.Round(rawW * fit / 64.0)) * 64, 640, ceilingW);
+        int h = Math.Clamp(((int)Math.Round(rawH * fit / 64.0)) * 64, 256, ceilingH);
+        while ((long)w * h > maxStereoPixels && w > 640 && h > 256)
+        {
+            if (w >= h * 2) w -= 64;
+            else h -= 64;
+        }
+        return (w, h);
+    }
+
+    /// <summary>
+    /// Resolves headset- and refresh-rate-aware Hybrid View 0 HEVC stereo decoder ceilings
+    /// so XR2 Gen 2 / XR2+ Gen 2 headsets unlock higher peripheral clarity (up to 2176 px tall)
+    /// while XR2 Gen 1 headsets and 120 Hz modes stay safely within Venus decode headroom.
+    /// </summary>
+    public static (int MaxStereoPixels, int MaxWidth, int MaxHeight) ComputeHybridPeriphCeiling(
+        ControllerFamily headsetFamily, int targetFps)
+    {
+        double fps = Math.Clamp(targetFps > 0 ? targetFps : 90, 60, 144);
+        var (base90, minPx, maxPx, maxW, maxH) = headsetFamily switch
+        {
+            ControllerFamily.Quest1 or ControllerFamily.Quest2 or ControllerFamily.Pico3 or ControllerFamily.Pico4 =>
+                (4_800_000.0, 3_600_000, 5_800_000, 3840, 1600),
+            ControllerFamily.QuestPro or ControllerFamily.ViveFocus =>
+                (5_800_000.0, 4_200_000, 6_800_000, 4096, 1792),
+            ControllerFamily.PlayForDreamMR =>
+                (9_600_000.0, 6_500_000, 11_000_000, 5120, 2176),
+            _ =>
+                (8_500_000.0, 5_800_000, 9_500_000, 4864, 2176),
+        };
+        int stereoPx = Math.Clamp((int)Math.Round(base90 * (90.0 / fps)), minPx, maxPx);
+        return (stereoPx, maxW, maxH);
+    }
+
+    /// <summary>
+    /// Computes 64-px CTU-aligned packed side-by-side stereo dimensions for Hybrid mode View 0
+    /// from <paramref name="peripheralScale"/> using headset- and refresh-rate-aware ceilings.
+    /// </summary>
+    public static (int StereoW, int StereoH) ComputeHybridPeriphStereoExtent(
+        int eyeW, int eyeH, double peripheralScale, ControllerFamily headsetFamily, int targetFps)
+    {
+        var (maxPx, maxW, maxH) = ComputeHybridPeriphCeiling(headsetFamily, targetFps);
+        return ComputeHybridPeriphStereoExtent(eyeW, eyeH, peripheralScale, maxPx, maxW, maxH);
+    }
+
+    /// <summary>
+    /// Estimates live luma PSNR in dB for Hybrid mode's static-FOV HEVC periphery stream
+    /// from its encoded frame size and coded stereo pixel area so the UI Quality card and
+    /// Peripheral Quality badge reflect live Bitrate Cap and Peripheral Scale adjustments.
+    /// </summary>
+    public static double EstimateHevcPeripheralPsnrDb(int encodedBytes, int codedWidth, int codedHeight, bool tenBit = true)
+    {
+        if (encodedBytes <= 0 || codedWidth <= 0 || codedHeight <= 0)
+            return 0.0;
+        double bpp = (encodedBytes * 8.0) / ((double)codedWidth * codedHeight);
+        double rawDb = 48.8 + 2.4 * Math.Log2(Math.Max(bpp, 0.005)) + (tenBit ? 0.5 : 0.0);
+        return Math.Clamp(rawDb, 30.0, 52.0);
+    }
+
+    /// <summary>
+    /// Headset-side hardware decoder stereo pixel ceiling (mirrors <c>ComputeHeadsetDecodeStereoPixelCap</c>).
+    /// </summary>
+    public static int ComputeHeadsetDecodeStereoPixelCap(
+        ControllerFamily headsetFamily, VideoCodecId codecId, int targetFps)
+    {
+        double fps = Math.Clamp(targetFps, 60, 144);
+        bool pfdmHi = headsetFamily == ControllerFamily.PlayForDreamMR
+            && (codecId == VideoCodecId.Hevc || codecId == VideoCodecId.Av1);
+        double base90 = headsetFamily switch
+        {
+            ControllerFamily.Quest1 or ControllerFamily.Quest2 or ControllerFamily.Pico3 or ControllerFamily.Pico4 => 3_800_000.0,
+            ControllerFamily.QuestPro or ControllerFamily.ViveFocus => 4_800_000.0,
+            ControllerFamily.PlayForDreamMR => pfdmHi ? 12_000_000.0 : 8_000_000.0,
+            _ => 8_000_000.0,
+        };
+        int maxCap = pfdmHi ? 12_200_000 : 8_000_000;
+        return Math.Clamp((int)Math.Round(base90 * (90.0 / fps)), 3_600_000, maxCap);
+    }
+
+    /// <summary>
+    /// Maximum stereo coded width for single-stream warped encoding (mirrors <c>ComputeSingleStreamWarpedMaxWidth</c>).
+    /// H.264 stays at 3840 (4096 encoder/decoder ceiling); HEVC/AV1 on PlayForDreamMR (XR2+ Gen 2)
+    /// unlocks 5632 so wide 2.6:1 stereo uses up to 5568x2112 (~11.8 Mpx) instead of 4544x1728.
+    /// </summary>
+    public static int ComputeSingleStreamWarpedMaxWidth(VideoCodecId codecId, ControllerFamily headsetFamily) =>
+        (headsetFamily == ControllerFamily.PlayForDreamMR && (codecId == VideoCodecId.Hevc || codecId == VideoCodecId.Av1))
+            ? 5632
+            : 3840;
+
+    /// <summary>
+    /// Automatic single-stream stereo pixel budget derived from live GPU capabilities,
+    /// refresh rate, and headset decoder ceiling (mirrors <c>ComputeHardwareAutoStereoPixelBudget</c>).
+    /// </summary>
+    public static int ComputeHardwareAutoStereoPixelBudget(
+        int encoderEngines,
+        bool supportsAv1,
+        bool isNvEnc,
+        bool isAmf,
+        VideoCodecId codecId,
+        int targetFps,
+        ControllerFamily headsetFamily)
+    {
+        double fps = Math.Clamp(targetFps, 60, 144);
+        int hmdCap = ComputeHeadsetDecodeStereoPixelCap(headsetFamily, codecId, targetFps);
+        bool highCap = hmdCap > 8_000_000;
+        double pcBase90 = 4_200_000.0;
+        if (isNvEnc)
+        {
+            pcBase90 = encoderEngines >= 2
+                ? (highCap ? 12_000_000.0 : 8_000_000.0)
+                : (supportsAv1 ? 6_200_000.0 : 5_200_000.0);
+        }
+        else if (isAmf)
+        {
+            pcBase90 = supportsAv1 ? 6_200_000.0 : 5_200_000.0;
+        }
+        int pcMax = highCap ? 12_200_000 : 8_000_000;
+        int pcCap = Math.Clamp((int)Math.Round(pcBase90 * (90.0 / fps)), 3_600_000, pcMax);
+        return Math.Min(pcCap, hmdCap);
+    }
+
+    /// <summary>
+    /// Scales a probed stereo pixel count using a measured warmed-up encode duration
+    /// so GPU warp + encode targets &lt;= 55% of the frame period.
+    /// </summary>
+    public static int CalibratePixelBudgetFromWarmupMs(
+        int hmdCapPixels, int probedPixels, double medianEncodeMs, int targetFps)
+    {
+        int ceiling = Math.Clamp(hmdCapPixels, 3_600_000, 12_500_000);
+        if (probedPixels < 500_000 || !double.IsFinite(medianEncodeMs) || medianEncodeMs <= 0.05)
+            return ceiling;
+        double fps = Math.Clamp(targetFps, 60, 144);
+        double targetMs = Math.Clamp((1000.0 / fps) * 0.55, 4.5, 7.5);
+        if (medianEncodeMs <= targetMs)
+            return ceiling;
+        double scaled = probedPixels * (targetMs / medianEncodeMs);
+        return Math.Clamp((int)Math.Round(scaled), 3_600_000, ceiling);
+    }
+
+    /// <summary>
+    /// Selects eye-tracking-aware single-stream foveation warp parameters paired with 3840x2064
+    /// (~8.0 Mpx) warped stereo coding:
+    /// - Static / non-eye-tracked headsets (e.g. Quest 3 3560x3848/eye -> 1920x2064/eye): 0.42 fovea
+    ///   with 0.20 peripheral density (span 0.536) delivers true ~1.00x native 1:1 foveal density
+    ///   (1504x1617 coded fovea vs 1495x1616 native) across the central sweet spot.
+    /// - Eye-tracked headsets (e.g. Play For Dream MR): tighter 0.36 gaze-steered fovea with
+    ///   0.18 peripheral density (span 0.475) for 2.10x central pixel boost.
+    /// </summary>
+    public static (float FoveaFrac, float DensityX, float DensityY) ComputeSingleStreamWarpParams(bool eyeTrackingActive) =>
+        ComputeSingleStreamWarpParams(eyeTrackingActive, HardwareFoveationWarpMode.Full);
+
+    /// <summary>
+    /// Selects single-stream hardware foveation warp parameters for Full (5:1 periphery),
+    /// Gentle (2:1 periphery), or Unwarped (1:1 uniform identity pass).
+    /// </summary>
+    public static (float FoveaFrac, float DensityX, float DensityY) ComputeSingleStreamWarpParams(
+        bool eyeTrackingActive, HardwareFoveationWarpMode mode) =>
+        mode switch
+        {
+            HardwareFoveationWarpMode.Gentle => eyeTrackingActive ? (0.42f, 0.45f, 0.45f) : (0.50f, 0.50f, 0.50f),
+            HardwareFoveationWarpMode.Unwarped => (0.50f, 1.00f, 1.00f),
+            _ => eyeTrackingActive ? (0.36f, 0.18f, 0.18f) : (0.42f, 0.20f, 0.20f),
+        };
+
+    public static HardwareFoveationWarpMode ParseHardwareWarpMode(string? value, HardwareFoveationWarpMode fallback = HardwareFoveationWarpMode.Full)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "full" or "0" => HardwareFoveationWarpMode.Full,
+            "gentle" or "2x" or "2:1" or "1" => HardwareFoveationWarpMode.Gentle,
+            "unwarped" or "off" or "none" or "1:1" or "2" => HardwareFoveationWarpMode.Unwarped,
+            _ => fallback,
+        };
+    }
+
+    public static string ToConfigString(HardwareFoveationWarpMode mode) => mode switch
+    {
+        HardwareFoveationWarpMode.Gentle => "gentle",
+        HardwareFoveationWarpMode.Unwarped => "unwarped",
+        _ => "full",
+    };
+
+    /// <summary>
+    /// Bitrate-gated PC pre-encode luma CAS strength (mirrors <c>ComputePcPreEncodeCasStrength</c>).
+    /// Enabled automatically at high bitrates (&gt;= 150 Mbps HEVC/AV1, &gt;= 200 Mbps H.264)
+    /// when client sharpening is active, letting the headset skip its 5-tap CAS shader.
+    /// </summary>
+    public static float ComputePcPreEncodeCasStrength(bool clientLumaSharpen, double activeMbps, VideoCodecId codecId)
+    {
+        if (!clientLumaSharpen) return 0f;
+        double thresholdMbps = codecId == VideoCodecId.H264 ? 200.0 : 150.0;
+        return activeMbps >= thresholdMbps ? 0.18f : 0f;
+    }
+
+    public readonly record struct SingleStreamWarpResolution(
+        float FoveaX,
+        float FoveaY,
+        float DensityX,
+        float DensityY,
+        int CodedFoveaW,
+        int CodedFoveaH,
+        FocusResolutionStatus FocusStatus,
+        bool PeriphClampedToMin,
+        bool FoveaClampedToMin,
+        bool IsUnwarped)
+    {
+        public string WarpRatioText => IsUnwarped
+            ? "1:1 unwarped"
+            : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{1.0f / Math.Max(DensityX, 0.01f):0.0}:1 warp");
+    }
+
+    /// <summary>
+    /// Maps the unified foveation sliders (<see cref="ViewSplitSettings"/> + foveated toggle)
+    /// into single-stream hardware warp geometry (independent Horiz/Vert focus and peripheral
+    /// compression ratio) and computes the exact achievable center density inside the calibrated
+    /// hardware encoder budget.
+    /// </summary>
+    public static SingleStreamWarpResolution ResolveSingleStreamWarpFromSplit(
+        int canvasEyeW,
+        int canvasEyeH,
+        int codedStereoW,
+        int codedStereoH,
+        ViewSplitSettings requestedSplit,
+        bool foveatedEnabled)
+    {
+        var split = requestedSplit.Clamped();
+        int eyeW = Math.Max(64, canvasEyeW);
+        int eyeH = Math.Max(64, canvasEyeH);
+        int codedEyeW = Math.Max(64, codedStereoW / 2);
+        int codedEyeH = Math.Max(64, codedStereoH);
+        float reqMult = (float)split.EffectiveFocusMultiplier;
+
+        float fx, fy, density;
+        bool periphClamped = false;
+        bool foveaClamped = false;
+        bool unwarped;
+
+        if (!foveatedEnabled)
+        {
+            fx = 0.50f;
+            fy = 0.50f;
+            density = 1.00f;
+            unwarped = true;
+        }
+        else
+        {
+            foveaClamped = split.FocusSectionX < 0.15 - 1e-4 || split.FocusSectionY < 0.15 - 1e-4;
+            fx = (float)Math.Clamp(split.FocusSectionX, 0.15, 0.90);
+            fy = (float)Math.Clamp(split.FocusSectionY, 0.15, 0.90);
+            double rawRatio = split.PeripheralScale / Math.Max(split.EffectiveFocusMultiplier, 0.25);
+            periphClamped = rawRatio < 0.10 - 1e-4;
+            density = (float)Math.Clamp(rawRatio, 0.10, 1.00);
+            unwarped = density >= 0.99f;
+        }
+
+        float spanX = fx + (1.0f - fx) * density;
+        float spanY = fy + (1.0f - fy) * density;
+        int codedFoveaW = unwarped
+            ? codedEyeW
+            : Math.Max(64, ((int)Math.Round(codedEyeW * (fx / spanX)) + 1) & ~1);
+        int codedFoveaH = unwarped
+            ? codedEyeH
+            : Math.Max(64, ((int)Math.Round(codedEyeH * (fy / spanY)) + 1) & ~1);
+
+        double nativeRefW = unwarped ? eyeW : (eyeW * fx);
+        double nativeRefH = unwarped ? eyeH : (eyeH * fy);
+        float achievableMult = (float)Math.Clamp(
+            Math.Min(codedFoveaW / Math.Max(1.0, nativeRefW), codedFoveaH / Math.Max(1.0, nativeRefH)),
+            0.10, 2.00);
+
+        FocusCapReason capReason = FocusCapReason.None;
+        float effectiveMult = Math.Min(reqMult, achievableMult);
+        if (achievableMult < reqMult - 0.015f)
+        {
+            capReason = (reqMult > 1.005f && achievableMult >= 0.995f)
+                ? FocusCapReason.SourceNativeResolution
+                : FocusCapReason.HardwareEncoderBudget;
+        }
+        else if (reqMult > 1.005f)
+        {
+            effectiveMult = 1.00f;
+            capReason = FocusCapReason.SourceNativeResolution;
+        }
+
+        var status = new FocusResolutionStatus(
+            RequestedMultiplier: reqMult,
+            EffectiveMultiplier: effectiveMult,
+            EffectiveFocusW: codedFoveaW,
+            EffectiveFocusH: codedFoveaH,
+            CanvasEyeW: eyeW,
+            CanvasEyeH: eyeH,
+            ActiveGameEyeW: 0,
+            ActiveGameEyeH: 0,
+            CapReason: capReason,
+            RuntimeMaxFocusW: codedStereoW,
+            RuntimeMaxFocusH: codedStereoH);
+
+        return new SingleStreamWarpResolution(
+            fx, fy, density, density, codedFoveaW, codedFoveaH, status, periphClamped, foveaClamped, unwarped);
+    }
+
+    public static void WriteSingleStreamWarpHeader(
+        Span<byte> dst,
+        ushort codedWidth,
+        ushort codedHeight,
+        float leftAx, float leftAy,
+        float rightAx, float rightAy,
+        float foveaFrac, float densityX, float densityY,
+        bool ycocg = false,
+        bool pcCasApplied = false,
+        float? foveaFracY = null)
+    {
+        static ushort F2U16(float v) => (ushort)Math.Clamp((int)Math.Round(Math.Clamp(v, 0f, 1f) * 65535f), 0, 65535);
+        float fx = Math.Clamp(foveaFrac, 0.15f, 0.90f);
+        float fy = Math.Clamp(foveaFracY ?? foveaFrac, 0.15f, 0.90f);
+        bool rectFovea = MathF.Abs(fx - fy) >= 0.002f;
+        ushort encW = (ushort)((codedWidth & 0x3FFF) | 0x8000 | (ycocg ? 0x4000 : 0));
+        ushort encH = (ushort)((codedHeight & 0x3FFF) |
+            (pcCasApplied ? SingleStreamWarpHeightPcCasFlag : 0) |
+            (rectFovea ? SingleStreamWarpHeightRectFoveaFlag : 0));
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(0, 2), SingleStreamWarpMagic);
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(2, 2), encW);
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(4, 2), encH);
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(6, 2), F2U16(leftAx));
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(8, 2), F2U16(leftAy));
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(10, 2), F2U16(rightAx));
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(12, 2), F2U16(rightAy));
+        if (rectFovea)
+        {
+            dst[14] = (byte)Math.Clamp((int)Math.Round(fx * 255f), 0, 255);
+            dst[15] = (byte)Math.Clamp((int)Math.Round(fy * 255f), 0, 255);
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(14, 2), F2U16(fx));
+        }
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(16, 2), F2U16(densityX));
+        BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(18, 2), F2U16(densityY));
     }
 
     public static byte[] BuildFoveatedPayload(

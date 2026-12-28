@@ -45,6 +45,7 @@ public:
     void stop_publish_thread();
 
     uint64_t frames() const { return frames_; }
+    uint64_t compositor_presents() const { return frames_; }
     uint64_t published() const { return published_.load(); }
     uint64_t pose_matched() const { return pose_matched_.load(); }
     uint64_t pose_missed() const { return pose_missed_.load(); }
@@ -120,7 +121,7 @@ private:
     std::mutex publish_mutex_;
     std::condition_variable publish_cv_;
     std::thread publish_thread_;
-    bool publish_running_ = false;
+    std::atomic<bool> publish_running_{false};
     bool have_pending_ = false;
     std::atomic<bool> fallback_busy_{false};
     int pending_slot_ = -1;

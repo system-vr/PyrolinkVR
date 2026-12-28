@@ -202,7 +202,8 @@ internal sealed unsafe class GpuPlane : IDisposable
         int width,
         int height,
         int format,
-        string handleName)
+        string handleName,
+        byte[]? expectedAdapterLuid = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
@@ -210,6 +211,13 @@ internal sealed unsafe class GpuPlane : IDisposable
             throw new ArgumentOutOfRangeException(nameof(format), "unsupported plane format");
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("D3D11 shared textures are Windows-only.");
+        if (expectedAdapterLuid is { Length: 8 } && context.DeviceLuid is { Length: 8 } &&
+            !expectedAdapterLuid.AsSpan().SequenceEqual(context.DeviceLuid))
+        {
+            throw new PyrowaveException(
+                PyrowaveResult.ErrorFailedExternalHandle,
+                $"D3D11 shared texture belongs to GPU LUID {Convert.ToHexString(expectedAdapterLuid)} but Vulkan encoder is on '{context.DeviceName ?? "unknown"}' (LUID {Convert.ToHexString(context.DeviceLuid)}); refusing cross-GPU import");
+        }
 
         var externalInfo = new Vulkan.VkExternalMemoryImageCreateInfo
         {

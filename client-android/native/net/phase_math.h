@@ -351,7 +351,7 @@ struct AdaptiveJitterController {
         }
     }
 
-    void OnNewFrame(double pkt_gap_max_ms, double period_ms, double decode_lead_ms) {
+    void OnNewFrame(double pkt_gap_max_ms, double period_ms, double decode_lead_ms, bool is_inter_frame = false) {
         const double safe_period = period_ms > 0.0 ? period_ms : 12.5;
         if (warmup_frames_remaining > 0) {
             warmup_frames_remaining--;
@@ -373,14 +373,22 @@ struct AdaptiveJitterController {
             const bool wide_gap = pkt_gap_max_ms >= safe_period * 0.58;
             const bool severe_gap = pkt_gap_max_ms >= safe_period * 0.72;
             const bool mild_gap = pkt_gap_max_ms >= safe_period * 0.45;
-            // Treat harmless post-wake grace catches (0..-0.15 * period, ~0..-1.7 ms at 90 Hz)
-            // on a gap-free link as normal overlapped-decode headroom; only penalize tight lead
-            // when it approaches grace exhaustion (< -0.15 * period) or coincides with an RF gap.
-            const bool tight_lead = (decode_lead_ms < -safe_period * 0.15) ||
+            // Treat harmless post-wake grace catches on a gap-free link as normal decode headroom.
+            // Hardware inter-frame decoders (MediaCodec H.264/HEVC/AV1) wait synchronously ~8-10 ms
+            // inside DecodeWorker, so clean frames routinely finish 2-3 ms past the wake anchor with
+            // zero repeats; require deeper lead depletion (-0.45*period) or an RF gap before latching buf=1.
+            const double tight_lead_thresh = is_inter_frame ? (-safe_period * 0.45) : (-safe_period * 0.15);
+            const bool tight_lead = (decode_lead_ms < tight_lead_thresh) ||
                                     (decode_lead_ms < 0.0 && mild_gap);
             if (severe_gap) {
                 jitter_score = std::min(4.0, jitter_score + 1.5);
-                clean_frames = 0;
+                if (target_extra_depth == 1) {
+                    // In buf=1, an isolated micro-gap absorbed with 0 repeats should decay
+                    // clean_frames rather than wiping it, preventing permanent buf=1 lock-in.
+                    clean_frames = (clean_frames > 16) ? (clean_frames - 16) : 0;
+                } else {
+                    clean_frames = 0;
+                }
             } else if (wide_gap) {
                 jitter_score = std::min(4.0, jitter_score + 1.0);
                 // Leaky decay on non-repeating Wi-Fi micro-gaps so isolated spikes
@@ -394,14 +402,24 @@ struct AdaptiveJitterController {
                 clean_frames = (clean_frames > 4) ? (clean_frames - 4) : 0;
             } else {
                 jitter_score = std::max(0.0, jitter_score - 0.03);
-                if (decode_lead_ms >= safe_period * 0.15) {
+                const double clean_lead_thresh = is_inter_frame ? 0.0 : (safe_period * 0.15);
+                if (decode_lead_ms >= clean_lead_thresh) {
                     clean_frames++;
                 } else {
                     clean_frames = (clean_frames > 2) ? (clean_frames - 2) : 0;
                 }
             }
 
-            if (tight_lead) {
+            // In buf=1, harmless sub-millisecond negative leads (-0.25 ms) absorbed by the extra
+            // frame with zero repeats must not wipe repeat_free_frames; only reset on actual
+            // repeats (OnBurstRepeat) or deep queue depletion (< -0.35 * period).
+            if (target_extra_depth == 1) {
+                if (decode_lead_ms < -safe_period * 0.35) {
+                    repeat_free_frames = 0;
+                } else {
+                    repeat_free_frames++;
+                }
+            } else if (tight_lead) {
                 repeat_free_frames = 0;
             } else if (decode_lead_ms >= safe_period * 0.05) {
                 repeat_free_frames++;

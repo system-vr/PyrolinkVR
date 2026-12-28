@@ -69,11 +69,15 @@ public sealed partial class MainWindow : Window
     private readonly LiveTuningTracker _liveTuning = new();
     private int _connectedEyeWidth;
     private int _connectedEyeHeight;
+    private PyrolinkVR.Protocol.ControllerFamily _connectedControllerFamily = PyrolinkVR.Protocol.ControllerFamily.Generic;
+    private int _connectedTargetFps;
     private int _activePeriphWidth;
     private int _activePeriphHeight;
     private int _activeFocusWidth;
     private int _activeFocusHeight;
     private FocusResolutionStatus _latestFocusStatus;
+    private readonly bool[] _codecSupported = [true, true];
+    private bool _codecAvailabilityProbed;
     private FocusQualityStatus _latestFocusQualityStatus;
     private PeripheralQualityStatus _latestPeriphQualityStatus;
     private bool _activeFoveatedStreaming;
@@ -106,7 +110,7 @@ public sealed partial class MainWindow : Window
         _ownsSession = ownsSession;
         _initializing = true;
         InitializeComponent();
-        _session.HealthChanged += report => Avalonia.Threading.Dispatcher.UIThread.Post(() => ApplyHealthReport(report));
+        _session.HealthChanged += OnSessionHealthChanged;
         if (VoidHandColorCombo is not null)
         {
             VoidHandColorCombo.ItemsSource = VoidHandColorItems;
@@ -117,11 +121,11 @@ public sealed partial class MainWindow : Window
             VersionBadgeText.Text = $"LINK v{ver.Major}.{ver.Minor:00}";
         CodecDevice.TryUseBuildTreeOutput();
 
-        _session.StatusChanged += status => Dispatcher.UIThread.Post(() => ApplySessionStatus(status));
-        _session.TelemetryUpdated += snap => Dispatcher.UIThread.Post(() => ApplyTelemetry(snap));
+        _session.StatusChanged += OnSessionStatusChanged;
+        _session.TelemetryUpdated += OnSessionTelemetryUpdated;
         _session.LiveStateChanged += OnSessionLiveStateChanged;
-        _session.LogMessage += line => Dispatcher.UIThread.Post(() => AppendLog(line));
-        _session.PairRequested += req => Dispatcher.UIThread.Post(() => ShowPairingRequest(req));
+        _session.LogMessage += OnSessionLogMessage;
+        _session.PairRequested += OnSessionPairRequested;
         _session.ConfirmSteamVrRestart = ConfirmSteamVrRestart;
 
         var micMeterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
@@ -134,15 +138,23 @@ public sealed partial class MainWindow : Window
         ApplyProfileSettingsToUi(_profiles.ResolveByKey(HeadsetProfileStore.DefaultKey), keepSelection: true);
         SyncControlsFromLiveSessionIfRunning();
         var savedGlobal = _globalSettings.Load();
+        var savedCodec = NormalizeUiVideoCodec(
+            PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(savedGlobal.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave));
         if (_ownsSession)
         {
             _session.SetLogLevel(savedGlobal.LogLevel);
             _session.SetMotionReprojectionMode(savedGlobal.MotionReprojectionMode);
             _session.SetReprojectionBackend(savedGlobal.ReprojectionBackend);
+            _session.SetVideoCodec(savedCodec);
         }
         LogLevelCombo.SelectedIndex = _session.LogLevel == StreamerLogLevel.Debug ? 1 : 0;
         MotionReprojectionModeCombo.SelectedIndex = (int)savedGlobal.MotionReprojectionMode;
-        ReprojectionBackendCombo.SelectedIndex = (int)savedGlobal.ReprojectionBackend;
+        ReprojectionBackendCombo.SelectedIndex = Math.Clamp((int)savedGlobal.ReprojectionBackend, 0, 3);
+        UpdateReprojectionMethodUi(savedGlobal.ReprojectionBackend);
+        var activeCodec = _session.VideoCodec;
+        SyncVideoCodecComboSelection(activeCodec);
+        UpdateVideoCodecUi(activeCodec);
+        RefreshVideoCodecAvailabilityAsync();
             LoadGlobalSettingsIntoControls();
         UpdateLabels();
         WireStandbyConfigHandlers();
@@ -217,6 +229,8 @@ public sealed partial class MainWindow : Window
                 };
                 if (MotionReprojectionModeCombo.SelectedIndex != reprojIdx)
                     MotionReprojectionModeCombo.SelectedIndex = reprojIdx;
+                SyncVideoCodecComboSelection(_session.VideoCodec);
+                UpdateVideoCodecUi(_session.VideoCodec);
                 ApplyAudioOutputModeUi(_session.AudioOutputMode);
                 UpdateLabels();
             }
@@ -230,9 +244,31 @@ public sealed partial class MainWindow : Window
         });
     }
 
+    private void OnSessionHealthChanged(SessionHealthReport report) =>
+        Dispatcher.UIThread.Post(() => ApplyHealthReport(report));
+
+    private void OnSessionStatusChanged(HostSessionStatus status) =>
+        Dispatcher.UIThread.Post(() => ApplySessionStatus(status));
+
+    private void OnSessionTelemetryUpdated(HostTelemetrySnapshot snap) =>
+        Dispatcher.UIThread.Post(() => ApplyTelemetry(snap));
+
+    private void OnSessionLogMessage(string line) =>
+        Dispatcher.UIThread.Post(() => AppendLog(line));
+
+    private void OnSessionPairRequested(DiscoveryPayload req) =>
+        Dispatcher.UIThread.Post(() => ShowPairingRequest(req));
+
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _session.HealthChanged -= OnSessionHealthChanged;
+        _session.StatusChanged -= OnSessionStatusChanged;
+        _session.TelemetryUpdated -= OnSessionTelemetryUpdated;
         _session.LiveStateChanged -= OnSessionLiveStateChanged;
+        _session.LogMessage -= OnSessionLogMessage;
+        _session.PairRequested -= OnSessionPairRequested;
+        if (_session.ConfirmSteamVrRestart == ConfirmSteamVrRestart)
+            _session.ConfirmSteamVrRestart = null;
         if (_updateMonitor is not null)
             _updateMonitor.AvailableReleaseChanged -= OnAvailableReleaseChanged;
         if (_ownsSession)
@@ -755,6 +791,161 @@ public sealed partial class MainWindow : Window
         _session.SetMotionReprojectionMode(mode);
     }
 
+    private static PyrolinkVR.Video.VideoCodecId NormalizeUiVideoCodec(PyrolinkVR.Video.VideoCodecId codec) => codec switch
+    {
+        PyrolinkVR.Video.VideoCodecId.PyroWave => PyrolinkVR.Video.VideoCodecId.PyroWave,
+        _ => PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave,
+    };
+
+    private static int VideoCodecToIndex(PyrolinkVR.Video.VideoCodecId codec) =>
+        NormalizeUiVideoCodec(codec) == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave ? 1 : 0;
+
+    private ComboBoxItem? GetVideoCodecItem(PyrolinkVR.Video.VideoCodecId codec) =>
+        NormalizeUiVideoCodec(codec) == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave
+            ? VideoCodecHybridItem
+            : VideoCodecPyroWaveItem;
+
+    private void SyncVideoCodecComboSelection(PyrolinkVR.Video.VideoCodecId codec)
+    {
+        if (VideoCodecCombo is null) return;
+        var normalized = NormalizeUiVideoCodec(codec);
+        var targetCodec = (normalized != PyrolinkVR.Video.VideoCodecId.PyroWave &&
+                           _codecAvailabilityProbed &&
+                           !_codecSupported[VideoCodecToIndex(normalized)])
+            ? PyrolinkVR.Video.VideoCodecId.PyroWave
+            : normalized;
+        var targetIdx = VideoCodecToIndex(targetCodec);
+        var prevApplying = _applyingProfile;
+        _applyingProfile = true;
+        try
+        {
+            var targetItem = GetVideoCodecItem(targetCodec);
+            if (targetItem is not null && !ReferenceEquals(VideoCodecCombo.SelectedItem, targetItem))
+                VideoCodecCombo.SelectedItem = targetItem;
+            if (VideoCodecCombo.SelectedIndex != targetIdx)
+                VideoCodecCombo.SelectedIndex = targetIdx;
+        }
+        finally
+        {
+            _applyingProfile = prevApplying;
+        }
+    }
+
+    private void ApplyCodecItemAvailability(ComboBoxItem? item, string baseLabel, bool supported, string supportedTooltip)
+    {
+        if (item is null) return;
+        item.IsEnabled = supported;
+        item.Content = supported ? baseLabel : $"{baseLabel} (Unsupported)";
+        ToolTip.SetShowOnDisabled(item, true);
+        ToolTip.SetTip(item, supported
+            ? supportedTooltip
+            : $"{baseLabel} hardware encoding is not supported by this PC's GPU.");
+    }
+
+    private void RefreshVideoCodecAvailabilityAsync()
+    {
+        _ = Task.Run(() =>
+        {
+            bool hybridOk = PyrolinkVR.Encode.Codecs.VideoEncoderFactory.IsSupportedOnThisMachine(PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave);
+            Dispatcher.UIThread.Post(() => ApplyVideoCodecAvailability(hybridOk));
+        });
+    }
+
+    private void ApplyVideoCodecAvailability(bool hybridOk)
+    {
+        _codecSupported[0] = true;
+        _codecSupported[1] = hybridOk;
+        _codecAvailabilityProbed = true;
+
+        ApplyCodecItemAvailability(VideoCodecHybridItem, "Hybrid (Default)", hybridOk,
+            "Parallel Hybrid Foveated mode: 10-bit HEVC periphery (View 0) + intra-frame PyroWave focus (Views 2 & 3).");
+
+        var activeCodec = NormalizeUiVideoCodec(_session.VideoCodec);
+        if (activeCodec != PyrolinkVR.Video.VideoCodecId.PyroWave && !hybridOk)
+        {
+            _session.SetVideoCodec(PyrolinkVR.Video.VideoCodecId.PyroWave);
+            activeCodec = _session.VideoCodec;
+        }
+        SyncVideoCodecComboSelection(activeCodec);
+        UpdateVideoCodecUi(activeCodec);
+    }
+
+    private void OnVideoCodecChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (VideoCodecCombo is null || _initializing || _applyingProfile) return;
+        var codec = VideoCodecCombo.SelectedIndex == 1
+            ? PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave
+            : PyrolinkVR.Video.VideoCodecId.PyroWave;
+        if (codec != PyrolinkVR.Video.VideoCodecId.PyroWave &&
+            _codecAvailabilityProbed &&
+            !_codecSupported[VideoCodecToIndex(codec)])
+        {
+            SyncVideoCodecComboSelection(_session.VideoCodec);
+            return;
+        }
+        _session.SetVideoCodec(codec);
+        var effectiveCodec = _session.VideoCodec;
+        if (effectiveCodec != codec)
+        {
+            if (codec != PyrolinkVR.Video.VideoCodecId.PyroWave)
+            {
+                var idx = VideoCodecToIndex(codec);
+                _codecSupported[idx] = false;
+                var baseLabel = PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(codec).DisplayName;
+                ApplyCodecItemAvailability(GetVideoCodecItem(codec), baseLabel, supported: false, string.Empty);
+            }
+            SyncVideoCodecComboSelection(effectiveCodec);
+            return;
+        }
+        var configStr = PyrolinkVR.Video.VideoCodecCatalog.ToConfigString(effectiveCodec);
+        UpdateGlobalSettings(s => s with { VideoCodec = configStr });
+        UpdateVideoCodecUi(effectiveCodec);
+        RefreshLatestSessionConfig();
+        UpdateProfileBadge();
+    }
+
+    private void UpdateVideoCodecUi(PyrolinkVR.Video.VideoCodecId codec)
+    {
+        var isPyroWave = codec == PyrolinkVR.Video.VideoCodecId.PyroWave;
+        var hasPyroWaveFocus = isPyroWave || codec == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave;
+        if (Chroma444Row is not null)
+        {
+            Chroma444Row.IsEnabled = hasPyroWaveFocus;
+            Chroma444Row.Opacity = hasPyroWaveFocus ? 1.0 : 0.45;
+        }
+        if (FocusCdf97Row is not null)
+        {
+            FocusCdf97Row.IsEnabled = hasPyroWaveFocus;
+            FocusCdf97Row.Opacity = hasPyroWaveFocus ? 1.0 : 0.45;
+        }
+        if (ConditionalReplenishmentRow is not null)
+        {
+            ConditionalReplenishmentRow.IsEnabled = hasPyroWaveFocus;
+            ConditionalReplenishmentRow.Opacity = hasPyroWaveFocus ? 1.0 : 0.45;
+        }
+        if (DynamicPeriphRow is not null)
+        {
+            DynamicPeriphRow.IsEnabled = isPyroWave;
+            DynamicPeriphRow.Opacity = isPyroWave ? 1.0 : 0.45;
+        }
+        if (FocusQualityRow is not null)
+        {
+            FocusQualityRow.IsEnabled = hasPyroWaveFocus;
+            FocusQualityRow.Opacity = hasPyroWaveFocus ? 1.0 : 0.45;
+        }
+        if (VideoCodecHintText is not null)
+        {
+            VideoCodecHintText.Text = NormalizeUiVideoCodec(codec) == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave
+                ? "Parallel Hybrid (default): 10-bit HEVC periphery + intra-frame PyroWave focus; switches live."
+                : "PyroWave: pure intra-frame GPU wavelet codec with progressive loss resilience; switches live.";
+        }
+        if (!_initializing)
+        {
+            ApplyControlLockState();
+            UpdateFoveatedResolutionBadge();
+        }
+    }
+
     private void OnReprojectionBackendChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (ReprojectionBackendCombo is null || _initializing) return;
@@ -767,6 +958,21 @@ public sealed partial class MainWindow : Window
         };
         UpdateGlobalSettings(s => s with { ReprojectionBackend = backend });
         _session.SetReprojectionBackend(backend);
+        UpdateReprojectionMethodUi(backend);
+    }
+
+    private void UpdateReprojectionMethodUi(ReprojectionBackend backend)
+    {
+        if (MotionReprojectionMethodHint is not null)
+        {
+            MotionReprojectionMethodHint.Text = backend switch
+            {
+                ReprojectionBackend.OpenXrSpaceWarp => "Method: OpenXR SpaceWarp (Headset)",
+                ReprojectionBackend.OpticalFlow => "Method: Optical Flow (Headset)",
+                ReprojectionBackend.HalfRateLock => "Method: Half-Rate Lock (ATW Only)",
+                _ => "Method: Auto (configure in Advanced > Reprojection Backend)",
+            };
+        }
     }
 
     /// <summary>
@@ -1069,6 +1275,75 @@ public sealed partial class MainWindow : Window
             FoveatedResBadge.BorderBrush = Brush.Parse("#194262");
             return;
         }
+        var split = ViewSplitSettings.Default with
+        {
+            PeripheralScale = PeriphSlider.Value,
+            FocusMultiplier = FocusMultSlider.Value,
+            FocusSectionX = FocusXSlider.Value,
+            FocusSectionY = FocusYSlider.Value,
+        };
+        var isHwInterFrame = PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(_session.VideoCodec).IsInterFrame;
+        if (isHwInterFrame)
+        {
+            var codedStereoW = _activePeriphWidth > 0 ? _activePeriphWidth : FoveatedGeometry.ComputeSingleStreamWarpedStereoExtent(_connectedEyeWidth, _connectedEyeHeight).StereoW;
+            var codedStereoH = _activePeriphHeight > 0 ? _activePeriphHeight : FoveatedGeometry.ComputeSingleStreamWarpedStereoExtent(_connectedEyeWidth, _connectedEyeHeight).StereoH;
+            var hwWarp = FoveatedGeometry.ResolveSingleStreamWarpFromSplit(
+                _connectedEyeWidth, _connectedEyeHeight, codedStereoW, codedStereoH, split,
+                foveatedEnabled: FoveatedStreamingToggle.IsChecked == true);
+
+            FocusMultLabel.Text = FocusResolutionStatus.FormatFocusMultiplierReadout(hwWarp.FocusStatus);
+            FoveatedResBadgeText.Text = hwWarp.IsUnwarped
+                ? $"Stream {codedStereoW}×{codedStereoH}  ·  Unwarped (1:1)"
+                : $"Stream {codedStereoW}×{codedStereoH}  ·  Focus {hwWarp.CodedFoveaW}×{hwWarp.CodedFoveaH} ({hwWarp.WarpRatioText})";
+            FoveatedResBadgeText.Foreground = Brush.Parse("#22D3EE");
+            FoveatedResBadge.BorderBrush = Brush.Parse("#0E7490");
+
+            if (FocusCapBadge is not null && FocusCapBadgeText is not null)
+            {
+                var hwCapBadge = FocusResolutionStatus.FormatFocusCapBadge(hwWarp.FocusStatus);
+                if (hwCapBadge is not null)
+                {
+                    FocusCapBadgeText.Text = hwCapBadge;
+                    Avalonia.Controls.ToolTip.SetTip(FocusCapBadge, FocusResolutionStatus.FormatFocusCapTooltip(hwWarp.FocusStatus));
+                    FocusCapBadge.IsVisible = true;
+                }
+                else
+                {
+                    FocusCapBadge.IsVisible = false;
+                }
+            }
+            if (PeriphQualityStatusBadge is not null && PeriphQualityStatusBadgeText is not null)
+            {
+                if (hwWarp.PeriphClampedToMin)
+                {
+                    PeriphQualityStatusBadge.Background = Brush.Parse("#2B2111");
+                    PeriphQualityStatusBadge.BorderBrush = Brush.Parse("#B45309");
+                    PeriphQualityStatusBadgeText.Foreground = Brush.Parse("#FBBF24");
+                    PeriphQualityStatusBadgeText.Text = "Clamped to 0.10× (HW warp min)";
+                    Avalonia.Controls.ToolTip.SetTip(PeriphQualityStatusBadge,
+                        "Single-stream hardware foveation warp clamps peripheral density to a minimum of 0.10× (10:1) to prevent extreme peripheral aliasing. Your slider value is preserved.");
+                    PeriphQualityStatusBadge.IsVisible = true;
+                }
+                else if (hwWarp.IsUnwarped)
+                {
+                    PeriphQualityStatusBadge.Background = Brush.Parse("#071B26");
+                    PeriphQualityStatusBadge.BorderBrush = Brush.Parse("#0E7490");
+                    PeriphQualityStatusBadgeText.Foreground = Brush.Parse("#38BDF8");
+                    PeriphQualityStatusBadgeText.Text = "Unwarped (1:1)";
+                    Avalonia.Controls.ToolTip.SetTip(PeriphQualityStatusBadge,
+                        "Peripheral density matches center density (1:1 uniform downscale, zero geometric warp).");
+                    PeriphQualityStatusBadge.IsVisible = true;
+                }
+                else
+                {
+                    PeriphQualityStatusBadge.IsVisible = false;
+                }
+            }
+            if (FocusQualityStatusBadge is not null) FocusQualityStatusBadge.IsVisible = false;
+            UpdateTelemetryQualityCard();
+            return;
+        }
+
         if (!_activeFoveatedStreaming || _activePeriphWidth <= 0)
         {
             FoveatedResBadgeText.Text = $"Full Frame {_connectedEyeWidth * 2}×{_connectedEyeHeight}";
@@ -1077,15 +1352,20 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        // Reflect slider focus changes immediately while streaming rather than waiting for the 1 Hz telemetry tick.
-        var split = ViewSplitSettings.Default with
+        // Reflect slider focus/periph changes immediately while streaming rather than waiting for the 1 Hz telemetry tick.
+        int livePeriphW, livePeriphH;
+        if (_session.VideoCodec == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave)
         {
-            PeripheralScale = PeriphSlider.Value,
-            FocusMultiplier = FocusMultSlider.Value,
-            FocusSectionX = FocusXSlider.Value,
-            FocusSectionY = FocusYSlider.Value,
-        };
-        var (livePeriphW, livePeriphH) = FoveatedGeometry.ComputePeriphCodedExtent(_connectedEyeWidth, _connectedEyeHeight, split);
+            var (hybridStereoW, hybridStereoH) = FoveatedGeometry.ComputeHybridPeriphStereoExtent(
+                _connectedEyeWidth, _connectedEyeHeight, split.PeripheralScale,
+                _connectedControllerFamily, _connectedTargetFps > 0 ? _connectedTargetFps : 90);
+            livePeriphW = hybridStereoW / 2;
+            livePeriphH = hybridStereoH;
+        }
+        else
+        {
+            (livePeriphW, livePeriphH) = FoveatedGeometry.ComputePeriphCodedExtent(_connectedEyeWidth, _connectedEyeHeight, split);
+        }
         var gpuGovCap = _latestFocusStatus.CapReason == FocusCapReason.HeadsetGpuGovernor
             ? _latestFocusStatus.EffectiveMultiplier
             : double.PositiveInfinity;
@@ -1333,7 +1613,9 @@ public sealed partial class MainWindow : Window
             Continuous: true,
             ReloadConfig: () => _latestSessionConfig ?? BuildSessionConfig(HeadsetProfileSettings.Default),
             ResolveConfigForClient: ResolveConfigForConnectedClient,
-            ResolvedProfileKey: resolvedProfileKey);
+            ResolvedProfileKey: resolvedProfileKey,
+            HasExplicitProfileVideoCodec: !string.IsNullOrWhiteSpace(settings.VideoCodec),
+            HasExplicitProfileHardwareWarpMode: !string.IsNullOrWhiteSpace(settings.HardwareWarpMode));
     }
 
     internal HostSessionConfig? CurrentSessionConfig => _latestSessionConfig;
@@ -1371,7 +1653,9 @@ public sealed partial class MainWindow : Window
             Continuous: true,
             ReloadConfig: () => _latestSessionConfig ?? BuildSessionConfig(HeadsetProfileSettings.Default),
             ResolveConfigForClient: ResolveConfigForConnectedClient,
-            ResolvedProfileKey: profileLabel);
+            ResolvedProfileKey: profileLabel,
+            HasExplicitProfileVideoCodec: !string.IsNullOrWhiteSpace(resolved.Settings.VideoCodec),
+            HasExplicitProfileHardwareWarpMode: !string.IsNullOrWhiteSpace(resolved.Settings.HardwareWarpMode));
         _latestSessionConfig = cfg;
         return cfg;
     }
@@ -1411,6 +1695,8 @@ public sealed partial class MainWindow : Window
                 EnsureProfileHydratedForSession(status.ResolvedProfileKey);
                 _connectedEyeWidth = status.CodedWidth > 0 ? (status.CodedWidth / 2) & ~1 : 0;
                 _connectedEyeHeight = status.CodedHeight & ~1;
+                _connectedControllerFamily = ParseControllerFamily(status.ControllerFamily);
+                _connectedTargetFps = status.TargetFps;
                 _activeFoveatedStreaming = status.FoveatedPeriphWidth > 0 && status.FoveatedPeriphHeight > 0;
                 _activePeriphWidth = status.FoveatedPeriphWidth;
                 _activePeriphHeight = status.FoveatedPeriphHeight;
@@ -1444,10 +1730,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private static PyrolinkVR.Protocol.ControllerFamily ParseControllerFamily(string? name) =>
+        string.Equals(name, "PicoNeo3", StringComparison.OrdinalIgnoreCase)
+            ? PyrolinkVR.Protocol.ControllerFamily.Pico3
+            : Enum.TryParse<PyrolinkVR.Protocol.ControllerFamily>(name, ignoreCase: true, out var fam)
+                ? fam
+                : PyrolinkVR.Protocol.ControllerFamily.Generic;
+
     private void ClearConnectedResolutionState()
     {
         _connectedEyeWidth = 0;
         _connectedEyeHeight = 0;
+        _connectedControllerFamily = PyrolinkVR.Protocol.ControllerFamily.Generic;
+        _connectedTargetFps = 0;
         _activeFoveatedStreaming = false;
         _activePeriphWidth = 0;
         _activePeriphHeight = 0;
@@ -1585,6 +1880,7 @@ public sealed partial class MainWindow : Window
         AudioSystemTabPanel.IsVisible = tag == "audio";
         AdvancedTabPanel.IsVisible = tag == "advanced";
         LogsTabPanel.IsVisible = tag == "logs";
+        if (tag == "advanced") SyncVideoCodecComboSelection(_session.VideoCodec);
         if (tag == "logs") RefreshBundleList();
 
         var tabs = new[]
@@ -2074,6 +2370,9 @@ public sealed partial class MainWindow : Window
             if (MotionReprojectionModeCombo.SelectedIndex != reprojIdx)
                 MotionReprojectionModeCombo.SelectedIndex = reprojIdx;
 
+            SyncVideoCodecComboSelection(_session.VideoCodec);
+            UpdateVideoCodecUi(_session.VideoCodec);
+
             UpdateLabels();
         }
         finally
@@ -2203,11 +2502,13 @@ public sealed partial class MainWindow : Window
         var canLiveTune = !autoWaiting && (editableSettings || (running && streamingActive));
 
         var isVrFoveated = FoveatedStreamingToggle.IsChecked == true;
+        var isPyroWave = _session.VideoCodec == PyrolinkVR.Video.VideoCodecId.PyroWave;
+        var hasPyroWaveFocus = isPyroWave || _session.VideoCodec == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave;
         VrModeRow.IsVisible = false;
         VrModeRow.IsEnabled = false;
         FoveatedStreamingRow.IsEnabled = editableSettings;
-        Chroma444Row.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
-        FocusCdf97Row.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        Chroma444Row.IsEnabled = hasPyroWaveFocus && !autoWaiting && (editableSettings || isVrFoveated);
+        FocusCdf97Row.IsEnabled = hasPyroWaveFocus && !autoWaiting && (editableSettings || isVrFoveated);
         CompositorFilterRow.IsEnabled = !autoWaiting;
         ClientLumaSharpenRow.IsEnabled = !autoWaiting;
         var isWiredStreaming = running && streamingActive &&
@@ -2252,9 +2553,9 @@ public sealed partial class MainWindow : Window
         }
         AdaptiveBitrateRow.IsEnabled = !autoWaiting;
         MotionBitrateRow.IsEnabled = !autoWaiting;
-        DynamicPeriphRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        DynamicPeriphRow.IsEnabled = isPyroWave && !autoWaiting && (editableSettings || isVrFoveated);
         GpuGovernorRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
-        ConditionalReplenishmentRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+        ConditionalReplenishmentRow.IsEnabled = hasPyroWaveFocus && !autoWaiting && (editableSettings || isVrFoveated);
         HudOverlayRow.IsEnabled = !autoWaiting;
         MbpsRow.IsEnabled = canLiveTune;
         FpsRow.IsEnabled = editableSettings;
@@ -2263,7 +2564,7 @@ public sealed partial class MainWindow : Window
         FocusXRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         FocusYRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         if (FocusQualityRow is not null)
-            FocusQualityRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
+            FocusQualityRow.IsEnabled = hasPyroWaveFocus && !autoWaiting && (editableSettings || isVrFoveated);
         AudioOutputRow.IsEnabled = canLiveTune;
         MicTargetRow.IsEnabled = canLiveTune;
         MicGainRow.IsEnabled = canLiveTune;
@@ -2477,6 +2778,18 @@ public sealed partial class MainWindow : Window
                 VoidHandColorCombo.SelectedIndex = colorIdx >= 0 ? colorIdx : 1;
             }
             AutoApproveToggle.IsChecked = s.AutoApprovePairing;
+            var resolvedGlobal = _session.GlobalSettings ?? _globalSettings.Load();
+            var profCodec = NormalizeUiVideoCodec(!string.IsNullOrWhiteSpace(s.VideoCodec)
+                ? PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(s.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave)
+                : PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(resolvedGlobal.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave));
+            if (profCodec != PyrolinkVR.Video.VideoCodecId.PyroWave &&
+                _codecAvailabilityProbed &&
+                !_codecSupported[VideoCodecToIndex(profCodec)])
+            {
+                profCodec = PyrolinkVR.Video.VideoCodecId.PyroWave;
+            }
+            SyncVideoCodecComboSelection(profCodec);
+            UpdateVideoCodecUi(profCodec);
 
             if (AudioOutputCombo.ItemsSource is List<ComboChoice> outs)
             {
@@ -2570,6 +2883,16 @@ public sealed partial class MainWindow : Window
             _session.ApplyLiveCommand(next.Chroma444 ? "chroma444 on" : "chroma444 off", out _);
         if (previous.FocusCdf97 != next.FocusCdf97)
             _session.ApplyLiveCommand(next.FocusCdf97 ? "focuscdf97 on" : "focuscdf97 off", out _);
+        var prevWarp = FoveatedGeometry.ParseHardwareWarpMode(previous.HardwareWarpMode);
+        var nextWarp = FoveatedGeometry.ParseHardwareWarpMode(next.HardwareWarpMode);
+        if (prevWarp != nextWarp)
+            _session.SetHardwareWarpMode(nextWarp);
+        var prevCodec = NormalizeUiVideoCodec(
+            PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(previous.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave));
+        var nextCodec = NormalizeUiVideoCodec(
+            PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(next.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave));
+        if (prevCodec != nextCodec)
+            _session.SetVideoCodec(nextCodec);
     }
 
     private void UpdateProfileBadge()
@@ -2645,6 +2968,7 @@ public sealed partial class MainWindow : Window
             (AutoApproveToggle.IsChecked == true) != defProfile.AutoApprovePairing;
 
         bool globalAdvancedDiff =
+            !string.Equals(curGlobal.VideoCodec, defGlobal.VideoCodec, StringComparison.OrdinalIgnoreCase) ||
             curGlobal.ReprojectionBackend != defGlobal.ReprojectionBackend ||
             curGlobal.ShowInSteamVrDashboard != defGlobal.ShowInSteamVrDashboard ||
             curGlobal.CheckForUpdates != defGlobal.CheckForUpdates ||
@@ -2691,7 +3015,16 @@ public sealed partial class MainWindow : Window
                 FocusQualitySlider.Value = Math.Clamp(defProfile.FocusQualityCeilingDb, FocusQualitySlider.Minimum, FocusQualitySlider.Maximum);
             AutoApproveToggle.IsChecked = defProfile.AutoApprovePairing;
 
+            var resetCodec = NormalizeUiVideoCodec(
+                !string.IsNullOrWhiteSpace(defProfile.VideoCodec)
+                    ? PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(defProfile.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave)
+                    : PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(defGlobal.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave));
+            if (resetCodec != PyrolinkVR.Video.VideoCodecId.PyroWave && _codecAvailabilityProbed && !_codecSupported[VideoCodecToIndex(resetCodec)])
+                resetCodec = PyrolinkVR.Video.VideoCodecId.PyroWave;
+            SyncVideoCodecComboSelection(resetCodec);
+            UpdateVideoCodecUi(resetCodec);
             ReprojectionBackendCombo.SelectedIndex = (int)defGlobal.ReprojectionBackend;
+            UpdateReprojectionMethodUi(defGlobal.ReprojectionBackend);
             SteamVrDashboardTrayToggle.IsChecked = defGlobal.ShowInSteamVrDashboard;
             if (CheckUpdatesToggle is not null)
                 CheckUpdatesToggle.IsChecked = defGlobal.CheckForUpdates;
@@ -2722,6 +3055,8 @@ public sealed partial class MainWindow : Window
 
         UpdateGlobalSettings(s => s with
         {
+            VideoCodec = defGlobal.VideoCodec,
+            HardwareWarpMode = defGlobal.HardwareWarpMode,
             ReprojectionBackend = defGlobal.ReprojectionBackend,
             ShowInSteamVrDashboard = defGlobal.ShowInSteamVrDashboard,
             CheckForUpdates = defGlobal.CheckForUpdates,
@@ -2732,6 +3067,12 @@ public sealed partial class MainWindow : Window
             SessionLogRetentionCount = defGlobal.SessionLogRetentionCount,
             ClientLogMaxKb = defGlobal.ClientLogMaxKb,
         });
+        var targetResetCodec = NormalizeUiVideoCodec(
+            !string.IsNullOrWhiteSpace(defProfile.VideoCodec)
+                ? PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(defProfile.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave)
+                : PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(defGlobal.VideoCodec, PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave));
+        _session.SetVideoCodec(targetResetCodec);
+        _session.SetHardwareWarpMode(HardwareFoveationWarpMode.Full);
         _session.SetReprojectionBackend(defGlobal.ReprojectionBackend);
         _session.SetLogLevel(defGlobal.LogLevel);
         if (Avalonia.Application.Current is App app)
@@ -2796,5 +3137,9 @@ public sealed partial class MainWindow : Window
         HandTrackingMode = SelectedHandTrackingMode(),
         VoidHandColor = (VoidHandColorCombo?.SelectedItem as VoidHandColorItem)?.Value ?? VoidHandColor.StealthCarbon,
         AutoApprovePairing = AutoApproveToggle.IsChecked == true,
+        VideoCodec = PyrolinkVR.Video.VideoCodecCatalog.ToConfigString(
+            (VideoCodecCombo?.SelectedIndex ?? 1) == 1
+                ? PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave
+                : PyrolinkVR.Video.VideoCodecId.PyroWave),
     };
 }

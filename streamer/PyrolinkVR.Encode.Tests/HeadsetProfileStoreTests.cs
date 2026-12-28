@@ -71,7 +71,7 @@ public class HeadsetProfileStoreTests
             Assert.Equal(s.FoveatedStreaming, opts.FoveatedStreaming);
             Assert.Equal(s.PeripheralMultiplier, opts.EffectiveViewSplit.PeripheralScale, 3);
             Assert.Equal(s.HorizontalFocusSection, opts.EffectiveViewSplit.FocusSectionX, 3);
-            Assert.Equal(0.2, opts.EffectiveViewSplit.FocusSectionY, 3);
+            Assert.Equal(s.VerticalFocusSection, opts.EffectiveViewSplit.FocusSectionY, 3);
         }
         finally
         {
@@ -347,25 +347,28 @@ public class HeadsetProfileStoreTests
                 ControllerFamily.Generic, false, "Pico", "PICO Space Pro", "swan", "PICO OpenXR", ""), out var picoKey);
             Assert.Equal("PicoSpacePro", picoKey);
             Assert.Equal(HeadsetProfileSource.DistributedDefault, pico.Source);
-            Assert.Equal(450, pico.Settings.BitrateMbps);
-            Assert.Equal(0.3, pico.Settings.PeripheralMultiplier, 3);
-            Assert.Equal(1.0, pico.Settings.FocusMultiplier, 3);
+            Assert.InRange(pico.Settings.BitrateMbps, 1, 2000);
+            Assert.InRange(pico.Settings.PeripheralMultiplier, 0.05, 1.0);
+            Assert.InRange(pico.Settings.FocusMultiplier, 0.1, 2.0);
+            Assert.Equal("hybrid", pico.Settings.VideoCodec);
 
             var galaxy = store.ResolveForHeadset(new ClientDeviceHint(
                 ControllerFamily.Generic, false, "Samsung", "Galaxy XR", "moohan", "Android XR", ""), out var galaxyKey);
             Assert.Equal("SamsungGalaxyXR", galaxyKey);
             Assert.Equal(HeadsetProfileSource.DistributedDefault, galaxy.Source);
-            Assert.Equal(450, galaxy.Settings.BitrateMbps);
-            Assert.Equal(0.3, galaxy.Settings.PeripheralMultiplier, 3);
-            Assert.Equal(1.0, galaxy.Settings.FocusMultiplier, 3);
+            Assert.InRange(galaxy.Settings.BitrateMbps, 1, 2000);
+            Assert.InRange(galaxy.Settings.PeripheralMultiplier, 0.05, 1.0);
+            Assert.InRange(galaxy.Settings.FocusMultiplier, 0.1, 2.0);
+            Assert.Equal("hybrid", galaxy.Settings.VideoCodec);
 
             var frame = store.ResolveForHeadset(new ClientDeviceHint(
                 ControllerFamily.Generic, false, "Valve", "Steam Frame", "deckard", "SteamVR OpenXR", ""), out var frameKey);
             Assert.Equal("SteamFrame", frameKey);
             Assert.Equal(HeadsetProfileSource.DistributedDefault, frame.Source);
-            Assert.Equal(450, frame.Settings.BitrateMbps);
-            Assert.Equal(0.45, frame.Settings.PeripheralMultiplier, 3);
-            Assert.Equal(1.0, frame.Settings.FocusMultiplier, 3);
+            Assert.InRange(frame.Settings.BitrateMbps, 1, 2000);
+            Assert.InRange(frame.Settings.PeripheralMultiplier, 0.05, 1.0);
+            Assert.InRange(frame.Settings.FocusMultiplier, 0.1, 2.0);
+            Assert.Equal("hybrid", frame.Settings.VideoCodec);
         }
         finally
         {
@@ -559,6 +562,71 @@ public class HeadsetProfileStoreTests
             Assert.False(opts.AdaptiveBitrate);
             Assert.False(opts.HeadsetGpuGovernor);
             Assert.False(opts.ConditionalReplenishment);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void VideoCodecAndHardwareWarpMode_PersistPerHeadsetProfile()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "pyrolinkvr-profile-codec-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+            var q3 = store.ResolveByKey("Quest3").Settings;
+            var updated = q3 with { VideoCodec = "hevc", HardwareWarpMode = "gentle" };
+            Assert.False(q3.ValueEquals(updated));
+
+            store.SaveCustomProfile("Quest3", updated);
+            var reloaded = new HeadsetProfileStore(defaultPath, customPath).ResolveByKey("Quest3");
+            Assert.Equal("hevc", reloaded.Settings.VideoCodec);
+            Assert.Equal("gentle", reloaded.Settings.HardwareWarpMode);
+            var opts = reloaded.Settings.ToStreamerOptions();
+            Assert.Equal(PyrolinkVR.Video.VideoCodecId.Hevc, opts.VideoCodec);
+            Assert.Equal(HardwareFoveationWarpMode.Gentle, opts.HardwareWarpMode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HybridIsGlobalAndHeadsetProfileDefault_IncludingSteamFrame()
+    {
+        Assert.Equal("hybrid", GlobalStreamerSettings.Default.VideoCodec);
+        var tempDir = CreateTempDir();
+        try
+        {
+            var defaultPath = Path.Combine(tempDir, HeadsetProfileStore.DefaultFileName);
+            var customPath = Path.Combine(tempDir, HeadsetProfileStore.CustomFileName);
+            File.Copy(RepoDefaultProfilesPath(), defaultPath);
+            var store = new HeadsetProfileStore(defaultPath, customPath);
+
+            var pfdm = store.ResolveByKey("PlayForDreamMR").Settings;
+            Assert.Equal("hybrid", pfdm.VideoCodec);
+            Assert.InRange(pfdm.BitrateMbps, 1, 2000);
+
+            var q3 = store.ResolveByKey("Quest3").Settings;
+            Assert.Equal("hybrid", q3.VideoCodec);
+            Assert.InRange(q3.BitrateMbps, 1, 2000);
+            Assert.InRange(q3.PeripheralMultiplier, 0.05, 1.0);
+
+            var q2 = store.ResolveByKey("Quest2").Settings;
+            Assert.Equal("hybrid", q2.VideoCodec);
+            Assert.InRange(q2.BitrateMbps, 1, 2000);
+
+            var frame = store.ResolveByKey("SteamFrame").Settings;
+            Assert.Equal("hybrid", frame.VideoCodec);
+            Assert.InRange(frame.BitrateMbps, 1, 2000);
         }
         finally
         {

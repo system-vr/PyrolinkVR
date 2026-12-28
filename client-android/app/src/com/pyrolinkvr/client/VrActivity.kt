@@ -422,38 +422,43 @@ class VrActivity : Activity() {
                 NativeBridge.recenterLobby()
             },
             onExportLog = {
-                val savedLocal = NativeBridge.exportLog(this)
                 val primaryHost = lobbyUi?.hostIp?.trim().orEmpty()
                     .ifEmpty { prefs.getString(KEY_HOST, "")?.trim().orEmpty() }
                 val usbReady = lastUsbAvailable
                 val initialHost = primaryHost.ifEmpty { if (usbReady) "127.0.0.1" else "" }
-                if (initialHost.isNotEmpty()) {
-                    lobbyUi?.setStatus("Uploading log to $initialHost...", isError = false)
-                    lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
-                    Thread {
-                        var targetHost = initialHost
-                        var uploaded = NativeBridge.uploadLogToHost(this, targetHost)
+                lobbyUi?.setStatus(
+                    if (initialHost.isNotEmpty()) "Exporting & uploading log to $initialHost..."
+                    else "Exporting log...",
+                    isError = false
+                )
+                lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
+                Thread {
+                    val (logText, savedLocal) = NativeBridge.saveLogToDownloads(this)
+                    var targetHost = initialHost
+                    var uploaded = false
+                    if (initialHost.isNotEmpty()) {
+                        uploaded = NativeBridge.uploadLogToHost(this, targetHost)
                         if (!uploaded && usbReady && targetHost != "127.0.0.1") {
                             targetHost = "127.0.0.1"
                             uploaded = NativeBridge.uploadLogToHost(this, targetHost)
                         }
-                        handler.post {
-                            val msg = when {
+                    }
+                    handler.post {
+                        NativeBridge.copyLogToClipboard(this, logText)
+                        val msg = if (initialHost.isNotEmpty()) {
+                            when {
                                 uploaded -> "Log uploaded to PC ($targetHost)!"
                                 savedLocal -> "Saved locally (PC unreachable)."
                                 else -> "Log export failed (PC unreachable)."
                             }
-                            lobbyUi?.setStatus(msg, isError = !uploaded && !savedLocal)
-                            lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
+                        } else {
+                            if (savedLocal) "Log copied to Downloads and clipboard."
+                            else "Select a PC first to upload the log."
                         }
-                    }.start()
-                } else {
-                    lobbyUi?.setStatus(
-                        if (savedLocal) "Log copied to Downloads and clipboard."
-                        else "Select a PC first to upload the log.",
-                        isError = !savedLocal
-                    )
-                }
+                        lobbyUi?.setStatus(msg, isError = !uploaded && !savedLocal)
+                        lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
+                    }
+                }.start()
             },
             onSpeedTest = { host ->
                 startSpeedTestInVortex(host)
@@ -492,7 +497,7 @@ class VrActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (!autoConnectMode && !inSpeedTestUi) {
+        if (!autoConnectMode && !inSpeedTestUi && (!started || wasInLobby)) {
             startDiscovery()
         }
     }

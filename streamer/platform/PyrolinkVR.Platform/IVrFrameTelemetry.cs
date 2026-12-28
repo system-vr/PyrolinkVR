@@ -57,6 +57,12 @@ public interface IVrFrameTelemetry
     int LastActiveGameEyeHeight => 0;
 
     /// <summary>
+    /// 8-byte Win32 DXGI AdapterLuid of the GPU owning the driver's zero-copy D3D11 textures,
+    /// or null when unknown / non-Windows.
+    /// </summary>
+    byte[]? AdapterLuid => null;
+
+    /// <summary>
     /// Shared Linux OPAQUE_FD timeline semaphore descriptor for GPU-to-GPU VR sync, or -1 when unavailable.
     /// </summary>
     int LinuxSemaphoreFd => -1;

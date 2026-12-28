@@ -46,8 +46,11 @@ constexpr uint8_t kClientCapHostVersion = 0x08;        // DEV1 reserved capabili
 constexpr uint8_t kClientCapHeaderYCoCg = 0x10;        // DEV1 reserved capability byte (+6) bit 4 (per-frame YCoCg flag in FoveatedViewHeader.coded_width)
 constexpr uint8_t kClientCapLogQuantCompact1 = 0x20;        // DEV1 reserved capability byte (+6) bit 5 (Fast 128-way LogQuant + Compact1)
 constexpr uint8_t kClientCapWiredEthernet = 0x40;      // DEV1 reserved capability byte (+6) bit 6 (client connected via wired Ethernet adapter)
+constexpr uint8_t kClientCapHybridHevc = 0x80;         // DEV1 reserved capability byte (+6) bit 7 (client supports Hybrid HEVC + PyroWave)
 constexpr uint32_t kHostVersionMagic = 0x31524556u;    // 'VER1' little-endian (4B magic + 1B len + UTF-8)
 constexpr size_t kMaxHostVersionBytes = 32;
+constexpr uint32_t kHostCodecMagic = 0x31444F43u;      // 'COD1' little-endian (4B magic + 1B VideoCodecId)
+constexpr size_t kHostCodecTrailerSize = 5;
 constexpr uint8_t kHostFlagLogQuantCompact1 = 0x02;         // RoleHostReply extra_flags bit 1 (host uses LogQuant + Compact1)
 constexpr uint8_t kHostFlagYCoCg = 0x80;               // RoleHostReply extra_flags bit 7
 constexpr int kHandshakeIdn1Extra = 100;             // 'IDN1'(4) + ed25519_pk(32) + sig(64)
@@ -136,7 +139,8 @@ struct SessionKeys {
     // Precomputed 16-byte aligned libsodium crypto_aead_aes256gcm_state buffers (512 bytes each).
     alignas(16) std::array<uint8_t, 512> send_state_{};
     alignas(16) std::array<uint8_t, 512> recv_state_{};
-    bool states_ready_ = false;
+    bool send_state_ready_ = false; // protected by send_mutex_
+    bool recv_state_ready_ = false; // owned by RX thread
 
     // Bidirectional KeyEpoch rotation state (send protected by send_mutex_; recv owned by RX thread).
     mutable std::mutex send_mutex_;
@@ -225,6 +229,7 @@ struct HandshakeDeviceProfile {
     uint8_t family = 0; // Matches ControllerFamily in pyrolinkvr.fbs
     bool prefer_stage_space = false;
     bool is_wired_ethernet = false;
+    bool supports_hybrid_hevc = false;
     char manufacturer[32]{};
     char model[48]{};
     char device[32]{};
@@ -252,7 +257,8 @@ bool ReadHandshake(const uint8_t* data, size_t len, uint8_t& role,
                    uint8_t* focus_x_pct = nullptr, uint8_t* focus_y_pct = nullptr,
                    uint8_t* periph_pct = nullptr, uint8_t* focus_mult_pct = nullptr,
                    bool* chroma444 = nullptr, uint8_t* extra_flags = nullptr,
-                   std::string* streamer_version = nullptr);
+                   std::string* streamer_version = nullptr,
+                   uint8_t* video_codec_id = nullptr);
 
 // ---- Frame reassembly ----
 

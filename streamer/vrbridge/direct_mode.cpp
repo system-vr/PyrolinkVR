@@ -79,52 +79,74 @@ void DirectMode::ensure_targets(uint32_t eye_width, uint32_t eye_height) {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    // Probe shared ID3D11Fence first: when available, prefer fence-only shared NT handles
+    // (SHARED | SHARED_NTHANDLE without KEYEDMUTEX) to avoid per-frame WDDM keyed-mutex
+    // stalls between vrserver.exe and external D3D11/NVENC encoders, falling back cleanly
+    // to SHARED_NTHANDLE | SHARED_KEYEDMUTEX if a driver rejects fence-only NT handles.
+    bool have_fence = false;
+    if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D11Device5), reinterpret_cast<void**>(&d3d_device5_))) &&
+        SUCCEEDED(context_->QueryInterface(__uuidof(ID3D11DeviceContext4), reinterpret_cast<void**>(&d3d_context4_))) &&
+        SUCCEEDED(d3d_device5_->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence),
+                                            reinterpret_cast<void**>(&d3d_fence_))) &&
+        SUCCEEDED(d3d_fence_->CreateSharedHandle(nullptr, GENERIC_ALL, pyrolinkvr::kFrameFenceHandleName, &fence_handle_))) {
+        have_fence = true;
+    }
+    fence_sync_ = have_fence;
 
-    bool zero_copy_ok = true;
-    for (int i = 0; i < kTargets; ++i) {
-        HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &targets_[i]);
-        if (FAILED(hr)) {
-            std::ostringstream err;
-            err << "zero-copy CreateTexture2D failed hr=0x" << std::hex << hr;
-            log(err.str());
-            zero_copy_ok = false;
-            break;
+    auto try_create_shared_targets = [&](UINT misc_flags) -> bool {
+        desc.MiscFlags = misc_flags;
+        for (int i = 0; i < kTargets; ++i) {
+            HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &targets_[i]);
+            if (FAILED(hr)) {
+                std::ostringstream err;
+                err << "zero-copy CreateTexture2D(flags=0x" << std::hex << misc_flags << ") failed hr=0x" << hr;
+                log(err.str());
+                for (int j = 0; j <= i; ++j) {
+                    if (target_mutexes_[j] != nullptr) { target_mutexes_[j]->Release(); target_mutexes_[j] = nullptr; }
+                    if (target_handles_[j] != nullptr) { CloseHandle(target_handles_[j]); target_handles_[j] = nullptr; }
+                    if (targets_[j] != nullptr) { targets_[j]->Release(); targets_[j] = nullptr; }
+                }
+                return false;
+            }
+            IDXGIResource1* res1 = nullptr;
+            hr = targets_[i]->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&res1));
+            if (FAILED(hr) ||
+                FAILED(hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                                     pyrolinkvr::kFrameTargetHandleNames[i], &target_handles_[i]))) {
+                std::ostringstream err;
+                err << "zero-copy CreateSharedHandle(flags=0x" << std::hex << misc_flags << ") failed hr=0x" << hr;
+                log(err.str());
+                if (res1 != nullptr) res1->Release();
+                for (int j = 0; j <= i; ++j) {
+                    if (target_mutexes_[j] != nullptr) { target_mutexes_[j]->Release(); target_mutexes_[j] = nullptr; }
+                    if (target_handles_[j] != nullptr) { CloseHandle(target_handles_[j]); target_handles_[j] = nullptr; }
+                    if (targets_[j] != nullptr) { targets_[j]->Release(); targets_[j] = nullptr; }
+                }
+                return false;
+            }
+            res1->Release();
+            if ((misc_flags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0) {
+                targets_[i]->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&target_mutexes_[i]));
+            }
         }
-        IDXGIResource1* res1 = nullptr;
-        hr = targets_[i]->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&res1));
-        if (FAILED(hr) ||
-            FAILED(hr = res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-                                                 pyrolinkvr::kFrameTargetHandleNames[i], &target_handles_[i]))) {
-            std::ostringstream err;
-            err << "zero-copy CreateSharedHandle failed hr=0x" << std::hex << hr;
-            log(err.str());
-            if (res1 != nullptr) res1->Release();
-            zero_copy_ok = false;
-            break;
-        }
-        res1->Release();
-        targets_[i]->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&target_mutexes_[i]));
+        return true;
+    };
+
+    bool zero_copy_ok = false;
+    if (fence_sync_) {
+        zero_copy_ok = try_create_shared_targets(D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE);
+    }
+    if (!zero_copy_ok) {
+        zero_copy_ok = try_create_shared_targets(D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
     }
 
-    if (zero_copy_ok) {
-        bool have_fence = false;
-        if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D11Device5), reinterpret_cast<void**>(&d3d_device5_))) &&
-            SUCCEEDED(context_->QueryInterface(__uuidof(ID3D11DeviceContext4), reinterpret_cast<void**>(&d3d_context4_))) &&
-            SUCCEEDED(d3d_device5_->CreateFence(0, D3D11_FENCE_FLAG_SHARED, __uuidof(ID3D11Fence),
-                                                reinterpret_cast<void**>(&d3d_fence_))) &&
-            SUCCEEDED(d3d_fence_->CreateSharedHandle(nullptr, GENERIC_ALL, pyrolinkvr::kFrameFenceHandleName, &fence_handle_))) {
-            have_fence = true;
-        }
-        fence_sync_ = have_fence;
-        if (!fence_sync_) {
-            for (int i = 0; i < kTargets; ++i) {
-                D3D11_QUERY_DESC qdesc = {};
-                qdesc.Query = D3D11_QUERY_EVENT;
-                if (FAILED(device_->CreateQuery(&qdesc, &target_queries_[i]))) {
-                    zero_copy_ok = false;
-                    break;
-                }
+    if (zero_copy_ok && !fence_sync_) {
+        for (int i = 0; i < kTargets; ++i) {
+            D3D11_QUERY_DESC qdesc = {};
+            qdesc.Query = D3D11_QUERY_EVENT;
+            if (FAILED(device_->CreateQuery(&qdesc, &target_queries_[i]))) {
+                zero_copy_ok = false;
+                break;
             }
         }
     }
@@ -170,7 +192,7 @@ void DirectMode::ensure_targets(uint32_t eye_width, uint32_t eye_height) {
     std::ostringstream text;
     text << "targets " << pub_eye_width * 2 << "x" << pub_eye_height << " (each eye "
          << pub_eye_width << "x" << pub_eye_height << ")"
-         << (zero_copy_ ? (fence_sync_ ? " [zero-copy NT handles + D3D11Fence]" : " [zero-copy NT handles + query]") : " [CPU staging]");
+         << (zero_copy_ ? (fence_sync_ ? (target_mutexes_[0] ? " [zero-copy NT handles + D3D11Fence + KeyedMutex]" : " [zero-copy NT handles + D3D11Fence (lock-free)]") : " [zero-copy NT handles + query]") : " [CPU staging]");
     if (pub_eye_width != eye_width || pub_eye_height != eye_height) {
         text << " from rendered " << eye_width * 2 << "x" << eye_height
              << " (publish_scale " << publish_scale << "; the blit downscales)";
@@ -215,6 +237,10 @@ void DirectMode::CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* 
     for (int i = 0; i < 3; ++i) {
         if (FAILED(device_->CreateTexture2D(&texture_desc, nullptr, &set->textures[i]))) {
             log("CreateTexture2D failed");
+            for (int j = 0; j < i; ++j) {
+                sets_.erase(set->handles[j]);
+                if (set->textures[j]) set->textures[j]->Release();
+            }
             delete set;
             return;
         }
@@ -223,6 +249,8 @@ void DirectMode::CreateSwapTextureSet(uint32_t pid, const SwapTextureSetDesc_t* 
             FAILED(resource->GetSharedHandle(&set->handles[i]))) {
             log("GetSharedHandle failed");
             if (resource != nullptr) resource->Release();
+            for (int j = 0; j < i; ++j) sets_.erase(set->handles[j]);
+            for (int j = 0; j <= i; ++j) if (set->textures[j]) set->textures[j]->Release();
             delete set;
             return;
         }
@@ -241,8 +269,21 @@ void DirectMode::DestroySwapTextureSet(SharedTextureHandle_t handle) {
     auto found = sets_.find(reinterpret_cast<HANDLE>(handle));
     if (found == sets_.end()) return;
     TextureSet* set = found->second.first;
-    for (HANDLE h : set->handles) sets_.erase(h);
-    for (ID3D11Texture2D* texture : set->textures) if (texture) texture->Release();
+    for (HANDLE h : set->handles) {
+        sets_.erase(h);
+        auto oh = opened_handles_.find(h);
+        if (oh != opened_handles_.end()) {
+            if (blitter_) blitter_->evict_texture(oh->second);
+            if (oh->second) oh->second->Release();
+            opened_handles_.erase(oh);
+        }
+    }
+    for (ID3D11Texture2D* texture : set->textures) {
+        if (texture) {
+            if (blitter_) blitter_->evict_texture(texture);
+            texture->Release();
+        }
+    }
     delete set;
 }
 
@@ -258,15 +299,31 @@ void DirectMode::DestroyAllSwapTextureSets(uint32_t pid) {
     }
     has_prev_pub_ = false;
     prev_pub_layers_ = 0;
+    std::vector<TextureSet*> to_destroy;
     for (auto it = sets_.begin(); it != sets_.end();) {
         TextureSet* set = it->second.first;
         if (set->pid != pid) { ++it; continue; }
-        const bool last = it->second.second == 2;
-        it = sets_.erase(it);
-        if (last) {
-            for (ID3D11Texture2D* texture : set->textures) if (texture) texture->Release();
-            delete set;
+        if (std::find(to_destroy.begin(), to_destroy.end(), set) == to_destroy.end()) {
+            to_destroy.push_back(set);
         }
+        it = sets_.erase(it);
+    }
+    for (TextureSet* set : to_destroy) {
+        for (HANDLE h : set->handles) {
+            auto oh = opened_handles_.find(h);
+            if (oh != opened_handles_.end()) {
+                if (blitter_) blitter_->evict_texture(oh->second);
+                if (oh->second) oh->second->Release();
+                opened_handles_.erase(oh);
+            }
+        }
+        for (ID3D11Texture2D* texture : set->textures) {
+            if (texture) {
+                if (blitter_) blitter_->evict_texture(texture);
+                texture->Release();
+            }
+        }
+        delete set;
     }
 }
 
@@ -414,6 +471,40 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
     const uint32_t l0_pid = (layers > 0)
         ? texture_pid(reinterpret_cast<HANDLE>(submitted_layers_[0][0].hTexture))
         : 0;
+    const bool in_steamvr_void = (compositor_pid_ != 0) && (l0_pid == compositor_pid_);
+    if (pose_) {
+        pose_->in_steamvr_void.store(l0_pid == 0 || in_steamvr_void, std::memory_order_relaxed);
+    }
+
+    // Tier-1 deterministic duplicate check evaluated up-front so PC Depth-Assisted Forward Warp
+    // can replace the stale blit directly on alternating half-rate slots.
+    const int dup_layers = std::min(layers, kMaxSubmittedLayers);
+    bool is_dup_candidate = has_prev_pub_ &&
+                            dup_layers > 0 &&
+                            dup_layers == prev_pub_layers_ &&
+                            frame_pose_id_ != 0 &&
+                            frame_pose_id_ == prev_pub_pose_id_;
+    if (is_dup_candidate) {
+        for (int i = 0; i < dup_layers; ++i) {
+            const auto& cur_l = submitted_layers_[i][0];
+            const auto& cur_r = submitted_layers_[i][1];
+            const auto& prev_i = prev_pub_layer_id_[i];
+            if (cur_l.hTexture != prev_i.left_handle ||
+                cur_r.hTexture != prev_i.right_handle ||
+                cur_l.bounds.uMin != prev_i.left_bounds.uMin ||
+                cur_l.bounds.uMax != prev_i.left_bounds.uMax ||
+                cur_l.bounds.vMin != prev_i.left_bounds.vMin ||
+                cur_l.bounds.vMax != prev_i.left_bounds.vMax ||
+                cur_r.bounds.uMin != prev_i.right_bounds.uMin ||
+                cur_r.bounds.uMax != prev_i.right_bounds.uMax ||
+                cur_r.bounds.vMin != prev_i.right_bounds.vMin ||
+                cur_r.bounds.vMax != prev_i.right_bounds.vMax) {
+                is_dup_candidate = false;
+                break;
+            }
+        }
+    }
+
     for (int layer = 0; layer < layers; ++layer) {
         for (int eye = 0; eye < 2; ++eye) {
             const auto& sub = submitted_layers_[layer][eye];
@@ -485,10 +576,6 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         }
     }
     bool drew_void_hands = false;
-    const bool in_steamvr_void = (compositor_pid_ != 0) && (l0_pid == compositor_pid_);
-    if (pose_) {
-        pose_->in_steamvr_void.store(l0_pid == 0 || in_steamvr_void, std::memory_order_relaxed);
-    }
     if (drawn > 0 && in_steamvr_void && pose_ != nullptr &&
         (pose_->bare_hand_active[0].load(std::memory_order_acquire) ||
          pose_->bare_hand_active[1].load(std::memory_order_acquire))) {
@@ -512,6 +599,8 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         return;
     }
 
+    bool is_dup = !drew_void_hands && is_dup_candidate;
+
     if (zero_copy_ && target_mutexes_[target_index_] != nullptr) {
         target_mutexes_[target_index_]->ReleaseSync(0);
     }
@@ -526,35 +615,6 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         context_->Flush();
     }
 
-    // Tier-1 deterministic duplicate detection across all active layers (0 .. layers - 1):
-    // every layer must match the previous published frame's pose, texture handles, and UV bounds.
-    const int dup_layers = std::min(layers, kMaxSubmittedLayers);
-    bool is_dup = !drew_void_hands &&
-                  has_prev_pub_ &&
-                  dup_layers > 0 &&
-                  dup_layers == prev_pub_layers_ &&
-                  frame_pose_id_ != 0 &&
-                  frame_pose_id_ == prev_pub_pose_id_;
-    if (is_dup) {
-        for (int i = 0; i < dup_layers; ++i) {
-            const auto& cur_l = submitted_layers_[i][0];
-            const auto& cur_r = submitted_layers_[i][1];
-            const auto& prev_i = prev_pub_layer_id_[i];
-            if (cur_l.hTexture != prev_i.left_handle ||
-                cur_r.hTexture != prev_i.right_handle ||
-                cur_l.bounds.uMin != prev_i.left_bounds.uMin ||
-                cur_l.bounds.uMax != prev_i.left_bounds.uMax ||
-                cur_l.bounds.vMin != prev_i.left_bounds.vMin ||
-                cur_l.bounds.vMax != prev_i.left_bounds.vMax ||
-                cur_r.bounds.uMin != prev_i.right_bounds.uMin ||
-                cur_r.bounds.uMax != prev_i.right_bounds.uMax ||
-                cur_r.bounds.vMin != prev_i.right_bounds.vMin ||
-                cur_r.bounds.vMax != prev_i.right_bounds.vMax) {
-                is_dup = false;
-                break;
-            }
-        }
-    }
     has_prev_pub_ = (dup_layers > 0);
     prev_pub_layers_ = dup_layers;
     prev_pub_pose_id_ = frame_pose_id_;
@@ -584,6 +644,9 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         active_game_eye_h = latched_game_eye_h_;
     }
 
+    compositor_presents_.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t pub_frame_idx = frames_.fetch_add(1, std::memory_order_relaxed) + 1u;
+
     if (zero_copy_ && fval > 0 && !fallback_busy_.load(std::memory_order_acquire)) {
         const uint64_t pres_us = now_us();
         if (submit_time_us_ > 0 && pres_us >= submit_time_us_) {
@@ -591,7 +654,7 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         }
         const uint32_t game_gpu = game_gpu_10us_.load(std::memory_order_relaxed);
         const bool full_rate = full_rate_presents_.load(std::memory_order_relaxed);
-        publisher_->publish_zero_copy(static_cast<uint32_t>(target_index_), ++frames_,
+        publisher_->publish_zero_copy(static_cast<uint32_t>(target_index_), pub_frame_idx,
                                       frame_pose_id_, submit_time_us_, fval, game_gpu, is_dup,
                                       active_game_eye_w, active_game_eye_h, full_rate);
         published_++;
@@ -603,7 +666,7 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
         std::lock_guard<std::mutex> lock(publish_mutex_);
         if (have_pending_) overwritten_++;
         pending_slot_ = target_index_;
-        pending_frame_ = ++frames_;
+        pending_frame_ = pub_frame_idx;
         pending_pose_ = frame_pose_id_;
         pending_submit_us_ = submit_time_us_;
         pending_fence_value_ = fval;
@@ -679,6 +742,14 @@ void DirectMode::stop_publish_thread() {
     }
     publish_cv_.notify_all();
     if (publish_thread_.joinable()) publish_thread_.join();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto& kv : opened_handles_) {
+            if (blitter_) blitter_->evict_texture(kv.second);
+            if (kv.second != nullptr) kv.second->Release();
+        }
+        opened_handles_.clear();
+    }
     release_zero_copy();
     void_hand_renderer_.release();
 }
@@ -704,9 +775,7 @@ void DirectMode::PostPresent(const Throttling_t*) {
         std::lock_guard<std::mutex> lock(post_present_mutex_);
         wait_fn = post_present_wait_;
     }
-    if (wait_fn) {
-        wait_fn();
-    }
+    if (wait_fn) wait_fn();
 }
 
 void DirectMode::GetFrameTiming(DriverDirectMode_FrameTiming* timing) {
@@ -714,8 +783,6 @@ void DirectMode::GetFrameTiming(DriverDirectMode_FrameTiming* timing) {
     timing->m_nNumFramePresents = 1;
     timing->m_nNumMisPresented = 0;
     timing->m_nNumDroppedFrames = 0;
-    // OpenVR passes VRCompositor_ReprojectionMotion_XXX flags in m_nReprojectionFlags; leaving
-    // them uncleared overlaps VRCompositor_ThrottleMask (>> 8 = 1) and forces +1 throttled frame!
     timing->m_nReprojectionFlags = 0;
 }
 

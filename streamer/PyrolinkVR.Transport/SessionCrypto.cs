@@ -404,7 +404,7 @@ public sealed class SessionKeys : IDisposable
         // keeps the per-channel arrays power-of-two sized.
         private const int ChannelSlots = 8;
 
-        private sealed class SendEpochSlot : IDisposable
+        internal sealed class SendEpochSlot : IDisposable
         {
             public readonly uint Epoch;
             public readonly byte[] Key;
@@ -529,12 +529,27 @@ public sealed class SessionKeys : IDisposable
         }
 
         /// <summary>
+        /// Opaque handle pinning the exact send-epoch key slot reserved by
+        /// <see cref="ReserveSequenceRange(Channel, int, out SendEpochHandle)"/> so concurrent
+        /// epoch rotations on other threads cannot encrypt reserved sequences under a newer key.
+        /// </summary>
+        public readonly struct SendEpochHandle
+        {
+            internal readonly SendEpochSlot? Slot;
+            internal SendEpochHandle(SendEpochSlot slot) => Slot = slot;
+        }
+
+        /// <summary>
         /// Atomically reserves a contiguous range of <paramref name="count"/> outgoing sequence
         /// numbers on <paramref name="channel"/> and returns the first reserved sequence number.
         /// Rotates to the next key epoch before reserving if the range would cross the threshold,
         /// ensuring no reserved range ever straddles an epoch boundary.
         /// </summary>
-        public uint ReserveSequenceRange(Channel channel, int count)
+        public uint ReserveSequenceRange(Channel channel, int count) =>
+            ReserveSequenceRange(channel, count, out _);
+
+        /// <inheritdoc cref="ReserveSequenceRange(Channel, int)"/>
+        public uint ReserveSequenceRange(Channel channel, int count, out SendEpochHandle epochHandle)
         {
             ThrowIfDisposed();
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
@@ -547,23 +562,26 @@ public sealed class SessionKeys : IDisposable
                     RotateSendEpochLocked();
                 var start = _sendSequence[idx] + 1u;
                 _sendSequence[idx] += (uint)count;
+                epochHandle = new SendEpochHandle(_sendCurr);
                 return start;
             }
         }
 
         /// <summary>
         /// Thread-safe encryption using a caller-reserved sequence number from
-        /// <see cref="ReserveSequenceRange"/>. <see cref="AesGcm.Encrypt"/> is stateless per call.
+        /// <see cref="ReserveSequenceRange(Channel, int, out SendEpochHandle)"/>.
+        /// <see cref="AesGcm.Encrypt"/> is stateless per call.
         /// </summary>
         public void ProtectWithSequence(
             ref DatagramHeader header,
             uint sequence,
             ReadOnlySpan<byte> plaintext,
-            Span<byte> destination)
+            Span<byte> destination,
+            SendEpochHandle epochHandle = default)
         {
             ThrowIfDisposed();
             ValidateChannel(header.Channel);
-            var slot = Volatile.Read(ref _sendCurr);
+            var slot = epochHandle.Slot ?? Volatile.Read(ref _sendCurr);
             header = StampEpochAndSequence(header, slot.Epoch, sequence);
             SessionCrypto.Protect(slot.Aead.Value!, slot.NoncePrefix, header, plaintext, destination);
         }

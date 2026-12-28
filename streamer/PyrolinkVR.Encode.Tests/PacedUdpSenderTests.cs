@@ -983,10 +983,10 @@ public class PacedUdpSenderTests
                 Assert.Equal(1, eye);
                 Assert.Equal(nextR++, idx);
             }
-            if (k == 11)
+            if (k == 7)
             {
-                // By packet 12 (30% of total), both eyes already have >= 6 packets (30%).
-                Assert.True(nextL >= 6 && nextR >= 6);
+                // By packet 8 (20% of total), both eyes already have >= 4 packets (20% partial-decode threshold).
+                Assert.True(nextL >= 4 && nextR >= 4);
             }
         }
         Assert.Equal(n, nextL);
@@ -996,9 +996,9 @@ public class PacedUdpSenderTests
     }
 
     [Fact]
-    public void InterleaveFocusDatagrams_AlternatesLeftAndRightPreservingPerEyeOrder()
+    public void InterleaveFocusDatagrams_InterleavesCriticalPrefixThenFinishesLeftFirst()
     {
-        const int nL = 10, nR = 8;
+        const int nL = 20, nR = 20;
         var leftBuf = new byte[nL * 4];
         var rightBuf = new byte[nR * 4];
         var leftLens = new int[nL];
@@ -1014,15 +1014,27 @@ public class PacedUdpSenderTests
         Assert.Equal(nL + nR, written);
         var nextL = 0;
         var nextR = 0;
+        var leftDoneAt = -1;
         for (var k = 0; k < written; k++)
         {
             var eye = destBuf[k * 4];
             var idx = destBuf[k * 4 + 1];
-            if (eye == 2) Assert.Equal(nextL++, idx);
-            else { Assert.Equal(3, eye); Assert.Equal(nextR++, idx); }
-            if (k == 9) Assert.True(nextL == 5 && nextR == 5);
+            if (eye == 2)
+            {
+                Assert.Equal(nextL++, idx);
+                if (nextL == nL) leftDoneAt = k;
+            }
+            else
+            {
+                Assert.Equal(3, eye);
+                Assert.Equal(nextR++, idx);
+            }
+            // Critical LL prefix (15% of 40 = 6 packets) is interleaved symmetrically (3 L + 3 R).
+            if (k == 5) Assert.True(nextL == 3 && nextR == 3);
         }
         Assert.Equal(nL, nextL);
         Assert.Equal(nR, nextR);
+        // Focus L finishes well before Focus R so Android Stage 1a can overlap Focus L GPU decode with Focus R transit.
+        Assert.True(leftDoneAt < written - 10);
     }
 }

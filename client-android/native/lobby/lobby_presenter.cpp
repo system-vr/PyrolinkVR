@@ -185,8 +185,9 @@ int LobbyPresenter::SampleControllerRays(XrSessionManager& xr, const float p00[3
         if (use_bare_hand && opt_hand != nullptr) {
             const auto& aim = xr.GetHandAimState(h);
             if (aim.valid) {
+                // aim.aim_pose is already in raw reference_space_ (no floor_height_offset applied).
                 rays[h].origin[0] = aim.aim_pose.position.x;
-                rays[h].origin[1] = aim.aim_pose.position.y - floor_off;
+                rays[h].origin[1] = aim.aim_pose.position.y;
                 rays[h].origin[2] = aim.aim_pose.position.z;
                 const float q_aim[4] = {
                     aim.aim_pose.orientation.x,

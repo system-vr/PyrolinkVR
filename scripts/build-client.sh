@@ -86,6 +86,8 @@ shader_pairs=(
     "lobby_quad.vert:vertex:kLobbyQuadVertSpv"
     "lobby_quad.frag:fragment:kLobbyQuadFragSpv"
     "optical_flow.comp:compute:kOpticalFlowCompSpv"
+    "ahb_to_yuv.comp:compute:kAhbToYuvCompSpv"
+    "ahb_direct.frag:fragment:kAhbDirectFragSpv"
 )
 for item in "${shader_pairs[@]}"; do
     IFS=':' read -r fname stage sym <<< "$item"
@@ -160,6 +162,9 @@ sources=(
     "$native/net/feedback_sender.cpp"
     "$native/net/log_uploader.cpp"
     "$native/decode/decode_worker.cpp"
+    "$native/decode/pyrowave_video_decoder.cpp"
+    "$native/decode/mediacodec_video_decoder.cpp"
+    "$native/decode/hybrid_video_decoder.cpp"
     "$native/client_engine.cpp"
     "$native/jni/client_jni.cpp"
 )

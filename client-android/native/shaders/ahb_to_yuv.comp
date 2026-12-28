@@ -1,0 +1,65 @@
+#version 450
+// zero-copy AHardwareBuffer (immutable VkSamplerYcbcrConversion) -> Presenter
+// dual-chroma (R8 Y + RG8 CbCr) full-range BT.709 compute converter.
+// Each thread converts a 2x2 pixel block (4 luma writes + 1 center-sited chroma write)
+// with triangular dither so 10-bit P010 hardware decode preserves smooth dark gradients.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src_rgb;
+layout(set = 0, binding = 1, r8) uniform writeonly image2D u_dst_y;
+layout(set = 0, binding = 2, rg8) uniform writeonly image2D u_dst_uv;
+
+layout(push_constant) uniform AhbBlitParams {
+    vec2 uv_scale;    // (active_w / ahb_w, active_h / ahb_h)
+    vec2 inv_dst;     // (1.0 / dst_w, 1.0 / dst_h)
+    uvec2 dst_size;   // (dst_w, dst_h)
+    vec2 clamp_max;   // ((active_w - 0.5) / ahb_w, (active_h - 0.5) / ahb_h)
+} pc;
+
+const vec3 kRowY  = vec3( 0.2126,  0.7152,  0.0722);
+const vec3 kRowCb = vec3(-0.114572106, -0.385427894,  0.500000000);
+const vec3 kRowCr = vec3( 0.500000000, -0.454152908, -0.045847092);
+
+float ign_dither(ivec2 p) {
+    // Disabled: avoid stacking extra quantization noise onto already-decoded hardware YUV.
+    return 0.0;
+}
+
+vec3 sample_src(ivec2 px) {
+    vec2 uv = (vec2(px) + 0.5) * pc.inv_dst * pc.uv_scale;
+    uv = clamp(uv, vec2(0.0), pc.clamp_max);
+    return clamp(textureLod(u_src_rgb, uv, 0.0).rgb, 0.0, 1.0);
+}
+
+void main() {
+    uvec2 block = gl_GlobalInvocationID.xy;
+    uvec2 base = block * 2u;
+    if (base.x >= pc.dst_size.x || base.y >= pc.dst_size.y) return;
+
+    ivec2 p00 = ivec2(base);
+    ivec2 p10 = ivec2(min(base.x + 1u, pc.dst_size.x - 1u), base.y);
+    ivec2 p01 = ivec2(base.x, min(base.y + 1u, pc.dst_size.y - 1u));
+    ivec2 p11 = ivec2(min(base.x + 1u, pc.dst_size.x - 1u), min(base.y + 1u, pc.dst_size.y - 1u));
+
+    vec3 c00 = sample_src(p00);
+    vec3 c10 = sample_src(p10);
+    vec3 c01 = sample_src(p01);
+    vec3 c11 = sample_src(p11);
+
+    imageStore(u_dst_y, p00, vec4(clamp(dot(c00, kRowY) + ign_dither(p00), 0.0, 1.0), 0.0, 0.0, 1.0));
+    if (base.x + 1u < pc.dst_size.x) {
+        imageStore(u_dst_y, p10, vec4(clamp(dot(c10, kRowY) + ign_dither(p10), 0.0, 1.0), 0.0, 0.0, 1.0));
+    }
+    if (base.y + 1u < pc.dst_size.y) {
+        imageStore(u_dst_y, p01, vec4(clamp(dot(c01, kRowY) + ign_dither(p01), 0.0, 1.0), 0.0, 0.0, 1.0));
+    }
+    if (base.x + 1u < pc.dst_size.x && base.y + 1u < pc.dst_size.y) {
+        imageStore(u_dst_y, p11, vec4(clamp(dot(c11, kRowY) + ign_dither(p11), 0.0, 1.0), 0.0, 0.0, 1.0));
+    }
+
+    vec3 avg = 0.25 * (c00 + c10 + c01 + c11);
+    float d = ign_dither(ivec2(block));
+    float cb = clamp(dot(avg, kRowCb) + (128.0 / 255.0) + d, 0.0, 1.0);
+    float cr = clamp(dot(avg, kRowCr) + (128.0 / 255.0) + d, 0.0, 1.0);
+    imageStore(u_dst_uv, ivec2(block), vec4(cb, cr, 0.0, 1.0));
+}

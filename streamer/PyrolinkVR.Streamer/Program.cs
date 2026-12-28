@@ -170,7 +170,10 @@ if (source == FrameSource.Vr && !args.Contains("--mbps")) mbps = 1500;
 var foveatedStreaming = source == FrameSource.Vr && !args.Contains("--single-view");
 var chroma444 = args.Contains("--444") && !args.Contains("--420") && !args.Contains("--no-444");
 var enableAudio = hostMode && !args.Contains("--no-audio");
-options = options with { FramesPerSecond = fps, BitrateMbps = mbps, Source = source, FoveatedStreaming = foveatedStreaming, ViewSplit = viewSplit, Chroma444 = chroma444, EnableAudio = enableAudio, LogLevel = logLevel };
+var codecArgIdx = Array.IndexOf(args, "--codec");
+var videoCodec = PyrolinkVR.Video.VideoCodecCatalog.ParseOrDefault(
+    codecArgIdx >= 0 && codecArgIdx + 1 < args.Length ? args[codecArgIdx + 1] : null);
+options = options with { FramesPerSecond = fps, BitrateMbps = mbps, Source = source, FoveatedStreaming = foveatedStreaming, ViewSplit = viewSplit, Chroma444 = chroma444, EnableAudio = enableAudio, LogLevel = logLevel, VideoCodec = videoCodec };
 
 return hostMode
     ? RunHostWithService(options, bindAddress, port, args)
@@ -196,6 +199,7 @@ static int RunHostWithService(StreamerOptions options, IPAddress bindAddress, in
 
     using var service = new HostSessionService();
     service.SetLogLevel(options.LogLevel);
+    service.SetVideoCodec(options.VideoCodec);
     using var cts = new CancellationTokenSource();
     service.LogMessage += Console.WriteLine;
     Console.CancelKeyPress += (_, e) =>

@@ -572,6 +572,16 @@ public class HandshakeTests
             out _, out _, out _, out _, out _, out _, out var ethDev));
         Assert.True(ethDev!.Value.SupportsWiredEthernet);
         Assert.True(ethDev!.Value.SupportsHeaderYCoCg);
+        Assert.False(ethDev!.Value.SupportsHybridHevc);
+
+        // Hybrid HEVC capability bit (DEV1 +6 bit 7 = 0x80) round-trips cleanly for Steam Frame & Android.
+        raw[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + 6] =
+            (byte)(BringUpHandshake.ClientCapSkipFrames | BringUpHandshake.ClientCapHybridHevc);
+        Assert.True(BringUpHandshake.TryRead(
+            raw, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out var hybDev));
+        Assert.True(hybDev!.Value.SupportsHybridHevc);
+        Assert.False(hybDev!.Value.SupportsWiredEthernet);
         var hostReplyV2 = new byte[BringUpHandshake.Size + BringUpHandshake.FoveatedStreamingExtraSize];
         BringUpHandshake.Write(hostReplyV2, BringUpHandshake.RoleHostReply, own.PublicKey,
             3840, 2160, BringUpHandshake.LayoutFoveated, ycocg: true, logQuantCompact1: true);

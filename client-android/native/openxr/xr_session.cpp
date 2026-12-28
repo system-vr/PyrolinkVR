@@ -623,6 +623,7 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     vk_device_extensions_.clear();
     has_vk_fdm_ = false;
     has_nonsub_fdm_ = false;
+    supports_ahb_ycbcr_ = false;
 
     VkPhysicalDeviceProperties phys_props{};
     vkGetPhysicalDeviceProperties(physical_, &phys_props);
@@ -663,8 +664,26 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     const bool has_sync2_ext = has_dev_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     const bool has_subgroup_ext = has_dev_ext(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     const bool dev_has_fdm_ext = has_dev_ext(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+#ifdef __ANDROID__
+    const bool has_ahb_ext = has_dev_ext(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+    const bool has_ycbcr_ext = has_dev_ext(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+    const bool has_ext_mem_ext = has_dev_ext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+    const bool has_ded_alloc_ext = has_dev_ext(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+    const bool has_get_mr2_ext = has_dev_ext(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+    const bool has_bind_mem2_ext = has_dev_ext(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME);
+    const bool has_foreign_q_ext = has_dev_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+#endif
 #if defined(__linux__) && !defined(__ANDROID__)
     const bool has_global_priority_ext = has_dev_ext(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+    const bool has_ycbcr_ext = has_dev_ext(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+    const bool has_ext_mem_ext = has_dev_ext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+    const bool has_ext_mem_fd_ext = has_dev_ext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    const bool has_dmabuf_ext = has_dev_ext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    const bool has_drm_mod_ext = has_dev_ext(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+    const bool has_foreign_q_ext = has_dev_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+    const bool has_ded_alloc_ext = has_dev_ext(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+    const bool has_get_mr2_ext = has_dev_ext(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+    const bool has_bind_mem2_ext = has_dev_ext(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME);
 #endif
 
     // Query supported features using a spec-compliant pNext chain for Vulkan 1.1 vs 1.2/1.3.
@@ -679,6 +698,7 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     VkPhysicalDeviceSynchronization2FeaturesKHR supported_sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
     VkPhysicalDeviceSubgroupSizeControlFeaturesEXT supported_subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceFragmentDensityMapFeaturesEXT supported_fdm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures supported_ycbcr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
 
     void** query_tail = &supported_features2.pNext;
     auto chain_query = [&](auto& s) {
@@ -704,6 +724,11 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     if (dev_has_fdm_ext) {
         chain_query(supported_fdm);
     }
+#if defined(__ANDROID__) || defined(__linux__)
+    if (!is_vk12 && has_ycbcr_ext) {
+        chain_query(supported_ycbcr);
+    }
+#endif
     vkGetPhysicalDeviceFeatures2(physical_, &supported_features2);
 
     VkPhysicalDeviceDriverProperties driver_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
@@ -767,6 +792,7 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
     vk_sync2_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR};
     vk_subgroup_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT};
     vk_fdm_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+    vk_ycbcr_features_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
 
     void** enable_tail = &vk_features2_.pNext;
     auto chain_enable = [&](auto& s) {
@@ -850,6 +876,49 @@ bool XrSessionManager::CreateVulkanDevice(std::string& error) {
         has_vk_fdm_ = false;
         has_nonsub_fdm_ = false;
     }
+
+#ifdef __ANDROID__
+    const VkBool32 can_ycbcr = is_vk12 ? supported_vk11.samplerYcbcrConversion : supported_ycbcr.samplerYcbcrConversion;
+    if (has_ahb_ext && can_ycbcr == VK_TRUE && (is_vk12 || (has_ycbcr_ext && has_ext_mem_ext))) {
+        add_dev_ext(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+        if (has_foreign_q_ext) {
+            add_dev_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+            supports_foreign_queue_ = true;
+        }
+        if (!is_vk12) {
+            add_dev_ext(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+            add_dev_ext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+            if (has_ded_alloc_ext) add_dev_ext(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+            if (has_get_mr2_ext) add_dev_ext(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+            if (has_bind_mem2_ext) add_dev_ext(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME);
+            vk_ycbcr_features_.samplerYcbcrConversion = VK_TRUE;
+            chain_enable(vk_ycbcr_features_);
+        }
+        supports_ahb_ycbcr_ = true;
+        CLOG("xr: zero-copy Android AHardwareBuffer + VkSamplerYcbcrConversion enabled");
+    }
+#elif defined(__linux__)
+    const VkBool32 can_ycbcr = is_vk12 ? supported_vk11.samplerYcbcrConversion : supported_ycbcr.samplerYcbcrConversion;
+    if (can_ycbcr == VK_TRUE && has_ext_mem_fd_ext && has_dmabuf_ext && has_drm_mod_ext &&
+        has_foreign_q_ext && (is_vk12 || (has_ycbcr_ext && has_ext_mem_ext))) {
+        add_dev_ext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        add_dev_ext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        add_dev_ext(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+        add_dev_ext(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+        if (!is_vk12) {
+            add_dev_ext(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+            add_dev_ext(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+            if (has_ded_alloc_ext) add_dev_ext(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+            if (has_get_mr2_ext) add_dev_ext(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+            if (has_bind_mem2_ext) add_dev_ext(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME);
+            vk_ycbcr_features_.samplerYcbcrConversion = VK_TRUE;
+            chain_enable(vk_ycbcr_features_);
+        }
+        supports_foreign_queue_ = true;
+        supports_dmabuf_ycbcr_ = true;
+        CLOG("xr: zero-copy Linux DMA-BUF + DRM modifier + VkSamplerYcbcrConversion enabled");
+    }
+#endif
 
     vk_queue_info_ = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     vk_queue_info_.queueFamilyIndex = queue_family_;
@@ -1984,6 +2053,9 @@ bool XrSessionManager::AcquireEye(uint32_t eye, uint32_t& image_index) {
     if (r != XR_SUCCESS) {
         LOGE("xrWaitSwapchainImage(%u): %s", eye, XrResultString(r));
         CLOG("xrWaitSwapchainImage(%u) failed: %s (%d)", eye, XrResultString(r), (int)r);
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        auto qlk = LockQueue();
+        xrReleaseSwapchainImage(e.swapchain, &rel);
         return false;
     }
 
@@ -2011,6 +2083,9 @@ bool XrSessionManager::AcquireFocusEye(uint32_t eye, uint32_t& image_index) {
     r = xrWaitSwapchainImage(fe.swapchain, &wait);
     if (r != XR_SUCCESS) {
         LOGE("xrWaitSwapchainImage(focus %u): %s", eye, XrResultString(r));
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        auto qlk = LockQueue();
+        xrReleaseSwapchainImage(fe.swapchain, &rel);
         return false;
     }
     image_index = index;

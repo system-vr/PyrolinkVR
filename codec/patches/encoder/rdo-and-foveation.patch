@@ -183,7 +183,7 @@ index e69de7a..118035e 100644
 +	for (int i = 0; i < 3; i++)
 +		sinfo.output_planes[i] = &encoder->scaler_planes[i]->get_view();
 +	sinfo.num_output_planes = 3;
-+	encoder->scaler.set_ycbcr_chroma_midpoint(0.5f);
++	encoder->scaler.set_ycbcr_chroma_midpoint(128.0f / 255.0f);
 +	encoder->scaler.rescale(*cmd, sinfo);
 +
 +	for (int i = 0; i < 3; i++)
@@ -296,11 +296,11 @@ index fcaeb32..6308f6d 100644
 -	constexpr float cpd_nyquist = 0.34f * viewing_distance * dpi;
 +	// VR headset CSF model:
 +	// Upstream's 96 dpi @ 1 m monitor model (32.6 cpd) discounted level-0 detail up to 10x-75x.
-+	// Apply the VR headset model for real VR view heights (>= 480 px); tiny test crops keep 32.64 cpd.
++	// Apply the VR headset model for real VR view heights (>= 256 px, covering dynamically scaled periphery); tiny test crops keep 32.64 cpd.
 +	static const float cpd_override = [] { const char *v = getenv("PYROWAVE_CPD_NYQUIST"); return v ? float(atof(v)) : 0.0f; }();
 +	// Foveated focus views keep constant PPD regardless of crop height: cap at 8 cpd (no panel_scale penalty).
 +	const float cpd_nyquist = cpd_override > 0.0f ? cpd_override
-+	                        : (height >= 480 ? std::min(8.0f, 0.5f * float(height) / 99.0f)
++	                        : (height >= 256 ? std::min(8.0f, 0.5f * float(height) / 99.0f)
 +	                                         : 0.34f * 1.0f * 96.0f);
  
  	float cpd = std::sqrt(horiz_midpoint * horiz_midpoint + vert_midpoint * vert_midpoint) *
@@ -309,7 +309,7 @@ index fcaeb32..6308f6d 100644
  
  	float csf = 2.6f * (0.0192f + 0.114f * cpd) * std::exp(-std::pow(0.114f * cpd, 1.1f));
  
-+	if (height >= 480 && level >= 3)
++	if (height >= 256 && level >= 3)
 +		csf *= 6.0f;
 +
 +	auto env_f = [](const char *k, float lo, float hi, float def) {
@@ -322,7 +322,7 @@ index fcaeb32..6308f6d 100644
 +	// Oblique-effect attenuation on diagonal (HH, band == 3) sub-bands (L0=0.65, L1=0.82).
 +	static const float hh_l0_csf = env_f("PYROWAVE_HH_CSF", 0.2f, 1.5f, 0.65f);
 +	static const float hh_l1_csf = env_f("PYROWAVE_HH_L1_CSF", 0.2f, 1.5f, 0.82f);
-+	if (height >= 480 && band == 3) {
++	if (height >= 256 && band == 3) {
 +		if (level == 0) csf *= hh_l0_csf;
 +		else if (level == 1) csf *= hh_l1_csf;
 +	}
@@ -332,8 +332,8 @@ index fcaeb32..6308f6d 100644
 +	static const float chroma_csf_444 = env_f("PYROWAVE_CHROMA444_CSF", 0.1f, 4.0f, 0.75f);
 +	static const float chroma_csf_l2  = env_f("PYROWAVE_CHROMA_L2_CSF", 0.1f, 4.0f, 1.0f);
 +	float chroma_scale = (chroma == ChromaSubsampling::Chroma420)
-+		? (height >= 480 ? (level <= 1 ? chroma_csf_420 : (level == 2 ? chroma_csf_l2 : 1.0f)) : 0.6f)
-+		: (height >= 480 && level <= 1 ? chroma_csf_444 : (height >= 480 && level == 2 ? chroma_csf_l2 : 1.0f));
++		? (height >= 256 ? (level <= 1 ? chroma_csf_420 : (level == 2 ? chroma_csf_l2 : 1.0f)) : 0.6f)
++		: (height >= 256 && level <= 1 ? chroma_csf_444 : (height >= 256 && level == 2 ? chroma_csf_l2 : 1.0f));
  	// Heavily discount chroma quality.
  	if (component != 0 && level != DecompositionLevels - 1)
  	{
@@ -360,7 +360,7 @@ index fcaeb32..6308f6d 100644
 +				quant_resolution_table[level][component][band] = 1.0f / decode_quant(encode_quant(1.0f / qres));
 +				float scale = get_quant_rdo_distortion_scale(level, component, band) * (1.0f / 256.0f);
 +				rdo_distortion_scale_table[level][component][band] = scale;
-+				rdo_skip_weight_table[level][component][band] = height >= 480 ? scale : 1.0f;
++				rdo_skip_weight_table[level][component][band] = height >= 256 ? scale : 1.0f;
 +			}
 +		}
 +	}
@@ -455,7 +455,7 @@ index fcaeb32..6308f6d 100644
 +					}
 +					return 3.5f;
 +				}();
-+				if (height >= 480 && level >= 3 && spatial_roi.mode == 1)
++				if (height >= 256 && level >= 3 && spatial_roi.mode == 1)
 +				{
 +					const float coarse_ratio = focus_coarse_csf / 6.0f;
 +					const float coarse_power = coarse_ratio * coarse_ratio;
@@ -465,7 +465,7 @@ index fcaeb32..6308f6d 100644
  
  				int blocks_x = (push.resolution.x + 31) / 32;
  				int blocks_y = (push.resolution.y + 31) / 32;
-@@ -492,6 +577,78 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
+@@ -492,6 +577,86 @@ bool Encoder::Impl::quant(CommandBuffer &cmd, float quant_scale)
  				push.block_offset = block_meta[component][level][band].block_offset_8x8;
  				push.block_stride = block_meta[component][level][band].block_stride_8x8;
  
@@ -491,6 +491,10 @@ index fcaeb32..6308f6d 100644
 +						if (level <= 1)
 +						{
 +							float chroma_rdo = (spatial_roi.mode == 2) ? 0.78f : (chroma == ChromaSubsampling::Chroma444 && level == 0 ? 0.72f : 0.85f);
++							// Asymmetric Co (component 1) vs Cg (component 2) chromatic CSF: red-cyan
++							// fine detail has lower visibility than green-magenta, saving ~2-3% bitrate.
++							if (component == 1)
++								chroma_rdo *= 0.85f;
 +							push.rdo_distortion_scale *= chroma_rdo;
 +							push.rdo_skip_weight *= chroma_rdo;
 +						}
@@ -536,6 +540,10 @@ index fcaeb32..6308f6d 100644
 +					else if (level == 1 && band >= 1)
 +						outer_weight *= (0.5f + 0.5f * efficiency_tuning.periph_hf_outer_scale);
 +					outer_weight = std::max(0.01f, outer_weight);
++					// Bit 4: hard-zero L0 HH (finest diagonal) in far outer periphery (sd > 0.25)
++					// where pancake lens MTF and oblique acuity are minimal (~3-5% periph savings).
++					if (level == 0 && band == 3 && efficiency_tuning.periph_hf_outer_scale < 0.99f)
++						push.mask_flags |= 16;
 +				}
 +				push.roi_weights = apply_roi
 +					? vec4(spatial_roi.weights[0], spatial_roi.weights[1], outer_weight, spatial_roi.weights[3])
@@ -657,7 +665,7 @@ index 3d1f855..1b9ddbe 100644
  #include "dwt_quant_scale.h"
  #include "constants.h"
  
-@@ -68,8 +72,55 @@ layout(push_constant) uniform Registers
+@@ -68,8 +72,58 @@ layout(push_constant) uniform Registers
      int block_stride;
      float rdo_distortion_scale;
      float rdo_skip_weight;
@@ -696,6 +704,9 @@ index 3d1f855..1b9ddbe 100644
 +        float w_out = mix(registers.roi_weights.y, registers.roi_weights.z,
 +                          smoothstep(0.025, outer_end, sd));
 +        float w = max(sd < 0.02 ? w_in : w_out, 0.01);
++        // Bit 4: hard-zero L0 HH (diagonal) in far outer periphery (sd > 0.25).
++        if ((registers.mask_flags & 16) != 0 && sd > 0.25)
++            zero_core = true;
 +        // Bit 0: radial lens-corner (HAM) attenuation + hard-zero beyond circular pancake aperture.
 +        if ((registers.mask_flags & 1) != 0)
 +        {

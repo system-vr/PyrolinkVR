@@ -50,13 +50,13 @@ public static partial class SessionBundleHealthAnalyzer
     [GeneratedRegex(@"\beyes\s{2,}(?<res>\d+x\d+)\s+each", RegexOptions.IgnoreCase)]
     private static partial Regex StreamerEyesRegex();
 
-    [GeneratedRegex(@"foveated\s{2,}periph\s+(?<periph>\d+x\d+)[^\r\n]*?\+\s*focus\s+(?<focus>\d+x\d+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:foveated|hybrid)\s{2,}periph\s+(?<periph>\d+x\d+)[^\r\n]*?\+\s*focus\s+(?<focus>\d+x\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex StreamerFoveatedInitRegex();
 
-    [GeneratedRegex(@"foveated\s{2,}periph\s+resized\s*->\s*(?<periph>\d+x\d+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?:foveated|hybrid)\s{2,}periph\s+resized\s*->\s*(?<periph>\d+x\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex StreamerPeriphResizedRegex();
 
-    [GeneratedRegex(@"foveated\s{2,}focus\s+resized\s*->\s*(?<focus>\d+x\d+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"foveated\s{2,}(?:hybrid\s+)?focus\s+resized\s*->\s*(?<focus>\d+x\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex StreamerFocusResizedRegex();
 
     [GeneratedRegex(@"\bcolor\s+(?<color>[A-Za-z0-9._-]+),\s*bitstream\s+(?<bitstream>[A-Za-z0-9+._-]+)", RegexOptions.IgnoreCase)]

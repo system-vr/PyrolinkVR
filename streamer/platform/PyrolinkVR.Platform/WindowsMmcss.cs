@@ -33,6 +33,11 @@ public struct MmcssScope : IDisposable
         {
             uint taskIndex = 0;
             var handle = AvSetMmThreadCharacteristicsW(taskName, ref taskIndex);
+            if (handle != nint.Zero)
+            {
+                // Elevate within the MMCSS task group (AVRT_PRIORITY_HIGH = 1) for deterministic wakeups.
+                try { AvSetMmThreadPriority(handle, 1); } catch { }
+            }
             return handle != nint.Zero ? new MmcssScope(handle) : default;
         }
         catch (DllNotFoundException)
@@ -69,6 +74,10 @@ public struct MmcssScope : IDisposable
 
     [DllImport("avrt.dll", EntryPoint = "AvSetMmThreadCharacteristicsW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint AvSetMmThreadCharacteristicsW(string taskName, ref uint taskIndex);
+
+    [DllImport("avrt.dll", EntryPoint = "AvSetMmThreadPriority", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AvSetMmThreadPriority(nint avrtHandle, int priority);
 
     [DllImport("avrt.dll", EntryPoint = "AvRevertMmThreadCharacteristics", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

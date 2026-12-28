@@ -247,4 +247,45 @@ public class ReleaseUpdateCheckerTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    private sealed class BlockingHttpHandler : HttpMessageHandler
+    {
+        public TaskCompletionSource RequestStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestStarted.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
+
+    [Fact]
+    public async Task ReleaseUpdateMonitor_DisposeDuringInFlightRequestDoesNotThrow()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var store = new GlobalStreamerSettingsStore(Path.Combine(tempDir, GlobalStreamerSettingsStore.FileName));
+            store.Save(GlobalStreamerSettings.Default with { CheckForUpdates = true });
+
+            using var handler = new BlockingHttpHandler();
+            var monitor = new ReleaseUpdateMonitor(
+                store,
+                new Version(0, 119, 0, 0),
+                startBackgroundTimer: false,
+                handler: handler);
+
+            var checkTask = monitor.CheckNowAsync();
+            await handler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            monitor.Dispose();
+            var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(ReleaseCheckStatus.Skipped, result.Status);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

@@ -49,6 +49,7 @@ fi
 OUT_BIN="/tmp/vulkan_steam_frame_test"
 echo "== [2/3] Compile headless Steam Frame Vulkan validation suite"
 g++ -std=c++17 -O1 -g -rdynamic -DPYROLINK_NATIVE_LINUX=1 \
+  -I"$REPO_ROOT/client-linux" \
   -I"$REPO_ROOT/client-android/native" \
   -I"$REPO_ROOT/client-android/native/shaders" \
   -I"$PYROWAVE_INC" \
@@ -56,6 +57,8 @@ g++ -std=c++17 -O1 -g -rdynamic -DPYROLINK_NATIVE_LINUX=1 \
   "$REPO_ROOT/tests/native/vulkan_steam_frame_test.cpp" \
   "$REPO_ROOT/client-android/native/presenter.cpp" \
   "$REPO_ROOT/client-android/native/vortex_renderer.cpp" \
+  "$REPO_ROOT/client-android/native/decode/v4l2_video_decoder.cpp" \
+  "$REPO_ROOT/client-linux/platform_linux.cpp" \
   "$REPO_ROOT/client-android/native/log.cpp" \
   -lvulkan -lpthread -ldl -o "$OUT_BIN"
 

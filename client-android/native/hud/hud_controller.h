@@ -31,6 +31,10 @@ struct HudRuntimeInputs {
     double rt_repeat_load_percent = 0.0;
     uint64_t rt_frames_dropped = 0;
     double rt_decode_ms = 0.0;
+    // Optional post-submit GPU decode time (ms) used for HUD decode_spill_ms when >= 0;
+    // in Hybrid mode View 0 HEVC finishes before DecodeWorker publishes the frame, so
+    // only Adreno's post-submit PyroWave Focus compute can spill past wakeup.
+    double post_submit_decode_ms = -1.0;
     float xr_refresh_hz = 0.0f;
     bool have_gaze = false;
     bool layout_foveated = false;

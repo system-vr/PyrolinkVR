@@ -66,6 +66,9 @@ public:
     SteamOsScanGuard& operator=(const SteamOsScanGuard&) = delete;
 
     void Acquire(const std::string& peer_ip = "");
+    void AcquireWithOverrides(const std::string& socket_path,
+                              const std::string& sysfs_net_root,
+                              const std::string& peer_ip = "");
     void Release();
     bool IsActive() const { return sock_fd_ >= 0; }
 

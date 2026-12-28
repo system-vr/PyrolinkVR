@@ -191,8 +191,11 @@ bool Presenter::Init(VkInstance instance, VkPhysicalDevice physical, VkDevice de
         for (int i = 0; i < kFlightSlots; ++i) ring_slot_seq_[i] = 0;
         for (int i = 0; i < kPlaneSlots; ++i) slot_last_draw_seq_[i] = 0;
     }
+    for (int i = 0; i < kPlaneSlots; ++i) plane_last_decode_slot_[i] = -1;
     gpu_decode_latency_ms_.store(0.0, std::memory_order_relaxed);
     gpu_decode_busy_ms_.store(0.0, std::memory_order_relaxed);
+    external_decode_ema_ms_.store(0.0, std::memory_order_relaxed);
+    hybrid_post_decode_ema_ms_.store(0.0, std::memory_order_relaxed);
     decode_timing_tracker_.Reset();
     gpu_draw_ms_ = 0.0;
 
@@ -304,9 +307,40 @@ void Presenter::ReadTimestamps(int slot) {
     if (slot_drew_[slot] && ts[2] > ts[1]) gpu_draw_ms_ = double(ts[2] - ts[1]) * ns_per_tick / 1e6;
 }
 
+void Presenter::ReportExternalDecodeMs(double decode_ms) {
+    if (!std::isfinite(decode_ms) || decode_ms <= 0.0) return;
+    const double clamped = std::clamp(decode_ms, 0.05, 50.0);
+    const double prev = external_decode_ema_ms_.load(std::memory_order_relaxed);
+    const double next = (prev > 0.0) ? (prev * 0.75 + clamped * 0.25) : clamped;
+    external_decode_ema_ms_.store(next, std::memory_order_relaxed);
+    // In Hybrid mode View 0 HEVC is early-pushed while Focus packets arrive over Wi-Fi;
+    // keep gpu_decode_latency_ms_ driven by true post-arrival decode latency once sampled.
+    if (!hybrid_periph_stereo_ ||
+        hybrid_post_decode_ema_ms_.load(std::memory_order_relaxed) <= 0.0) {
+        gpu_decode_latency_ms_.store(next, std::memory_order_relaxed);
+    }
+}
+
+void Presenter::ReportHybridPostArrivalDecodeMs(double post_arrival_ms) {
+    if (!std::isfinite(post_arrival_ms) || post_arrival_ms <= 0.0) return;
+    const double clamped = std::clamp(post_arrival_ms, 0.05, 50.0);
+    const double prev = hybrid_post_decode_ema_ms_.load(std::memory_order_relaxed);
+    const double next = (prev > 0.0) ? (prev * 0.75 + clamped * 0.25) : clamped;
+    hybrid_post_decode_ema_ms_.store(next, std::memory_order_relaxed);
+    const double busy = gpu_decode_busy_ms_.load(std::memory_order_relaxed);
+    gpu_decode_latency_ms_.store(std::max(next, busy), std::memory_order_relaxed);
+}
+
 void Presenter::ReadDecodeTimestamps(int dslot) {
     if (!timestamps_ok_ || dslot < 0 || dslot >= kDecodeSlots || !decode_slot_timed_[dslot] ||
         decode_query_pool_ == VK_NULL_HANDLE) {
+        return;
+    }
+    // Pure single-warped Direct 1-pass AHB->Eye records only a pipeline barrier in the decode
+    // command buffer; in Hybrid mode Views 2 & 3 still run PyroWave Focus compute on Adreno,
+    // so keep measuring gpu_decode_busy_ms_ whenever !single_warped_stereo_.
+    if (single_warped_stereo_ && direct_ahb_active()) {
+        gpu_decode_busy_ms_.store(0.0, std::memory_order_relaxed);
         return;
     }
     uint64_t ts[2] = {0, 0};
@@ -318,7 +352,17 @@ void Presenter::ReadDecodeTimestamps(int dslot) {
                 decode_slot_frame_[dslot], ts[0], ts[1], decode_slot_submit_ms_[dslot],
                 decode_slot_final_[dslot], double(timestamp_period_), timings)) {
             gpu_decode_busy_ms_.store(timings.busy_ms, std::memory_order_relaxed);
-            gpu_decode_latency_ms_.store(timings.latency_ms, std::memory_order_relaxed);
+            // In Hybrid mode report critical-path post-arrival decode latency:
+            // max(post-arrival MediaCodec wait EMA, Adreno PyroWave Focus GPU busy).
+            // In pure single-warped HW mode preserve total VPU decode time from ReportExternalDecodeMs().
+            const double hybrid_post = hybrid_periph_stereo_
+                ? hybrid_post_decode_ema_ms_.load(std::memory_order_relaxed)
+                : 0.0;
+            if (hybrid_post > 0.0) {
+                gpu_decode_latency_ms_.store(std::max(hybrid_post, timings.busy_ms), std::memory_order_relaxed);
+            } else if (external_decode_ema_ms_.load(std::memory_order_relaxed) <= 0.0) {
+                gpu_decode_latency_ms_.store(timings.latency_ms, std::memory_order_relaxed);
+            }
         }
     }
 }
@@ -442,6 +486,7 @@ bool Presenter::CreateViewPlanes(int s, int v, uint32_t vw, uint32_t vh, VkImage
 }
 
 void Presenter::DestroyViewPlanes(int s, int v) {
+    DestroyYuvStaging(s, v);
     for (int i = 0; i < 3; i++) {
         Plane& p = view_planes_[s][v][i];
         if (p.view != VK_NULL_HANDLE) { vkDestroyImageView(device_, p.view, nullptr); p.view = VK_NULL_HANDLE; }
@@ -611,6 +656,7 @@ bool Presenter::ResizeFoveatedViews(int start_view, uint32_t width, uint32_t hei
         std::lock_guard<std::mutex> dlk(draw_sync_mutex_);
         for (int s = 0; s < kPlaneSlots; s++) slot_last_draw_seq_[s] = 0;
     }
+    for (int s = 0; s < kPlaneSlots; ++s) plane_last_decode_slot_[s] = -1;
     decode_timing_tracker_.Reset();
     CLOG("presenter: resized %s views to %ux%u (x%d slots%s%s)", kind, cur_w, cur_h, kPlaneSlots,
          start_view == 2 ? (chroma444_ ? ", 4:4:4" : ", 4:2:0") : "",
@@ -618,10 +664,9 @@ bool Presenter::ResizeFoveatedViews(int start_view, uint32_t width, uint32_t hei
     return true;
 }
 
-bool Presenter::SetYCoCgLive(bool ycocg) {
-    if (ycocg_ == ycocg) return true;
-    if (device_ == VK_NULL_HANDLE) {
-        ycocg_ = ycocg;
+bool Presenter::ConfigureSingleWarpedView(uint32_t stereo_width, uint32_t stereo_height) {
+    if (stereo_width < 64 || stereo_height < 64) return false;
+    if (single_warped_stereo_ && single_warped_w_ == stereo_width && single_warped_h_ == stereo_height) {
         return true;
     }
     WaitForDecodePending();
@@ -629,11 +674,404 @@ bool Presenter::SetYCoCgLive(bool ycocg) {
         std::lock_guard<std::mutex> qlk(queue_mutex_);
         vkQueueWaitIdle(queue_);
     }
-    const bool prev = ycocg_;
-    ycocg_ = ycocg;
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        (fragment_path_ ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT);
+    std::string err;
+    for (int s = 0; s < kPlaneSlots; ++s) {
+        DestroyViewPlanes(s, 0);
+        if (!CreateViewPlanes(s, 0, stereo_width, stereo_height, usage, err)) {
+            CLOG("presenter: ConfigureSingleWarpedView(%ux%u) failed: %s", stereo_width, stereo_height, err.c_str());
+            return false;
+        }
+    }
+    single_warped_stereo_ = true;
+    single_warped_w_ = stereo_width;
+    single_warped_h_ = stereo_height;
+    ClearDecodePlanesNeutral(0, 1);
+    for (int s = 0; s < kPlaneSlots; ++s) {
+        for (int eye = 0; eye < 2; ++eye) {
+            UpdateEyeDescriptors(s, eye);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> dlk(draw_sync_mutex_);
+        for (int s = 0; s < kPlaneSlots; ++s) slot_last_draw_seq_[s] = 0;
+    }
+    for (int s = 0; s < kPlaneSlots; ++s) plane_last_decode_slot_[s] = -1;
+    decode_timing_tracker_.Reset();
+    CLOG("presenter: configured single-stream warped stereo view 0 -> %ux%u", stereo_width, stereo_height);
+    return true;
+}
+
+bool Presenter::DisableSingleWarpedView() {
+    ClearDirectAhbBindings();
+    if (!single_warped_stereo_) return true;
+    single_warped_stereo_ = false;
+    single_warped_w_ = 0;
+    single_warped_h_ = 0;
+    if (layout_ == Layout::Foveated && periph_w_ >= 2 && periph_h_ >= 2) {
+        return ResizeFoveatedViews(0, periph_w_, periph_h_, /*force_recreate=*/true);
+    }
+    return true;
+}
+
+bool Presenter::ConfigureHybridPeriphStereoView(uint32_t stereo_width, uint32_t stereo_height) {
+    if (stereo_width < 64 || stereo_height < 64) return false;
+    if (hybrid_periph_stereo_ && hybrid_periph_w_ == stereo_width && hybrid_periph_h_ == stereo_height) {
+        return true;
+    }
+    WaitForDecodePending();
+    if (queue_ != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> qlk(queue_mutex_);
+        vkQueueWaitIdle(queue_);
+    }
+    ClearDirectAhbBindings();
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        (fragment_path_ ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_STORAGE_BIT);
+    std::string err;
+    for (int s = 0; s < kPlaneSlots; ++s) {
+        DestroyViewPlanes(s, 0);
+        if (!CreateViewPlanes(s, 0, stereo_width, stereo_height, usage, err)) {
+            CLOG("presenter: ConfigureHybridPeriphStereoView(%ux%u) failed: %s", stereo_width, stereo_height, err.c_str());
+            return false;
+        }
+    }
+    hybrid_periph_stereo_ = true;
+    hybrid_periph_w_ = stereo_width;
+    hybrid_periph_h_ = stereo_height;
+    periph_w_ = stereo_width;
+    periph_h_ = stereo_height;
+    ClearDecodePlanesNeutral(0, 1);
+    for (int s = 0; s < kPlaneSlots; ++s) {
+        for (int eye = 0; eye < 2; ++eye) {
+            UpdateEyeDescriptors(s, eye);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> dlk(draw_sync_mutex_);
+        for (int s = 0; s < kPlaneSlots; ++s) slot_last_draw_seq_[s] = 0;
+    }
+    for (int s = 0; s < kPlaneSlots; ++s) plane_last_decode_slot_[s] = -1;
+    decode_timing_tracker_.Reset();
+    CLOG("presenter: configured hybrid packed stereo periphery view 0 -> %ux%u", stereo_width, stereo_height);
+    return true;
+}
+
+bool Presenter::DisableHybridPeriphStereoView() {
+    ClearDirectAhbBindings();
+    if (!hybrid_periph_stereo_) return true;
+    hybrid_periph_stereo_ = false;
+    hybrid_periph_w_ = 0;
+    hybrid_periph_h_ = 0;
+    if (layout_ == Layout::Foveated && periph_w_ >= 2 && periph_h_ >= 2) {
+        return ResizeFoveatedViews(0, periph_w_, periph_h_, /*force_recreate=*/true);
+    }
+    return true;
+}
+
+void Presenter::ClearDirectAhbBindings() {
+    for (int s = 0; s < kPlaneSlots; ++s) {
+        direct_ahb_slots_[s] = {};
+        direct_ahb_ds_[s][0] = VK_NULL_HANDLE;
+        direct_ahb_ds_[s][1] = VK_NULL_HANDLE;
+    }
+    if (device_ == VK_NULL_HANDLE) {
+        direct_ahb_ext_format_ = 0;
+        direct_ahb_sampler_ = VK_NULL_HANDLE;
+        return;
+    }
+    const bool had_res = (direct_ahb_pipeline_ != VK_NULL_HANDLE ||
+                          direct_ahb_focus_pipeline_ != VK_NULL_HANDLE ||
+                          direct_ahb_ds_pool_ != VK_NULL_HANDLE ||
+                          direct_ahb_pipe_layout_ != VK_NULL_HANDLE ||
+                          direct_ahb_ds_layout_ != VK_NULL_HANDLE);
+    if (had_res) {
+        WaitForDecodePending();
+        if (queue_ != VK_NULL_HANDLE) {
+            std::lock_guard<std::mutex> qlk(queue_mutex_);
+            vkQueueWaitIdle(queue_);
+        }
+    }
+    if (direct_ahb_focus_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, direct_ahb_focus_pipeline_, nullptr); direct_ahb_focus_pipeline_ = VK_NULL_HANDLE; }
+    if (direct_ahb_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, direct_ahb_pipeline_, nullptr); direct_ahb_pipeline_ = VK_NULL_HANDLE; }
+    if (direct_ahb_pipe_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, direct_ahb_pipe_layout_, nullptr); direct_ahb_pipe_layout_ = VK_NULL_HANDLE; }
+    if (direct_ahb_ds_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(device_, direct_ahb_ds_pool_, nullptr); direct_ahb_ds_pool_ = VK_NULL_HANDLE; }
+    if (direct_ahb_ds_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(device_, direct_ahb_ds_layout_, nullptr); direct_ahb_ds_layout_ = VK_NULL_HANDLE; }
+    direct_ahb_ext_format_ = 0;
+    direct_ahb_sampler_ = VK_NULL_HANDLE;
+    external_decode_ema_ms_.store(0.0, std::memory_order_relaxed);
+    hybrid_post_decode_ema_ms_.store(0.0, std::memory_order_relaxed);
+}
+
+bool Presenter::ConfigureDirectAhbPipeline(uint64_t external_format, VkSampler immutable_ycbcr_sampler) {
+    if (device_ == VK_NULL_HANDLE || render_pass_ == VK_NULL_HANDLE ||
+        external_format == 0 || immutable_ycbcr_sampler == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (direct_ahb_pipeline_ != VK_NULL_HANDLE &&
+        direct_ahb_ext_format_ == external_format &&
+        direct_ahb_sampler_ == immutable_ycbcr_sampler) {
+        return true;
+    }
+    ClearDirectAhbBindings();
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[0].pImmutableSamplers = &immutable_ycbcr_sampler;
+
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dlci.bindingCount = 2;
+    dlci.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(device_, &dlci, nullptr, &direct_ahb_ds_layout_) != VK_SUCCESS) {
+        ClearDirectAhbBindings();
+        return false;
+    }
+
+    VkPushConstantRange push_range{};
+    push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    push_range.offset = 0;
+    push_range.size = sizeof(float) * 29;
+
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &direct_ahb_ds_layout_;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &push_range;
+    if (vkCreatePipelineLayout(device_, &plci, nullptr, &direct_ahb_pipe_layout_) != VK_SUCCESS) {
+        ClearDirectAhbBindings();
+        return false;
+    }
+
+    VkShaderModule vert = MakeShaderModule(device_, kQuadVertSpv, kQuadVertSpvSize);
+    VkShaderModule frag = MakeShaderModule(device_, kAhbDirectFragSpv, kAhbDirectFragSpvSize);
+    if (vert == VK_NULL_HANDLE || frag == VK_NULL_HANDLE) {
+        if (vert != VK_NULL_HANDLE) vkDestroyShaderModule(device_, vert, nullptr);
+        if (frag != VK_NULL_HANDLE) vkDestroyShaderModule(device_, frag, nullptr);
+        ClearDirectAhbBindings();
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo visci{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo iasci{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    iasci.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vsci{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vsci.viewportCount = 1;
+    vsci.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rsci{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rsci.polygonMode = VK_POLYGON_MODE_FILL;
+    rsci.cullMode = VK_CULL_MODE_NONE;
+    rsci.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rsci.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo msci{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    msci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cbci.attachmentCount = 1;
+    cbci.pAttachments = &blend;
+    const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dsci{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dsci.dynamicStateCount = 2;
+    dsci.pDynamicStates = dynamic;
+
+    VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &visci;
+    gpci.pInputAssemblyState = &iasci;
+    gpci.pViewportState = &vsci;
+    gpci.pRasterizationState = &rsci;
+    gpci.pMultisampleState = &msci;
+    gpci.pColorBlendState = &cbci;
+    gpci.pDynamicState = &dsci;
+    gpci.layout = direct_ahb_pipe_layout_;
+    gpci.renderPass = render_pass_;
+    gpci.subpass = 0;
+
+    const VkResult pr = vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &direct_ahb_pipeline_);
+    if (pr == VK_SUCCESS && focus_render_pass_ != VK_NULL_HANDLE) {
+        gpci.renderPass = focus_render_pass_;
+        if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &direct_ahb_focus_pipeline_) != VK_SUCCESS) {
+            direct_ahb_focus_pipeline_ = VK_NULL_HANDLE;
+        }
+    }
+    vkDestroyShaderModule(device_, vert, nullptr);
+    vkDestroyShaderModule(device_, frag, nullptr);
+    if (pr != VK_SUCCESS) {
+        ClearDirectAhbBindings();
+        return false;
+    }
+
+    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u * kPlaneSlots};
+    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpci.maxSets = 2u * kPlaneSlots;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &pool_size;
+    if (vkCreateDescriptorPool(device_, &dpci, nullptr, &direct_ahb_ds_pool_) != VK_SUCCESS) {
+        ClearDirectAhbBindings();
+        return false;
+    }
+
+    VkDescriptorSetLayout layouts[2 * kPlaneSlots];
+    for (int i = 0; i < 2 * kPlaneSlots; ++i) layouts[i] = direct_ahb_ds_layout_;
+    VkDescriptorSet flat_sets[2 * kPlaneSlots]{};
+    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dsai.descriptorPool = direct_ahb_ds_pool_;
+    dsai.descriptorSetCount = 2 * kPlaneSlots;
+    dsai.pSetLayouts = layouts;
+    if (vkAllocateDescriptorSets(device_, &dsai, flat_sets) != VK_SUCCESS) {
+        ClearDirectAhbBindings();
+        return false;
+    }
+    for (int s = 0; s < kPlaneSlots; ++s) {
+        direct_ahb_ds_[s][0] = flat_sets[s * 2 + 0];
+        direct_ahb_ds_[s][1] = flat_sets[s * 2 + 1];
+        direct_ahb_slots_[s] = {};
+    }
+    direct_ahb_ext_format_ = external_format;
+    direct_ahb_sampler_ = immutable_ycbcr_sampler;
+    CLOG("presenter: direct 1-pass YCbCr->Eye graphics pipeline ready (ext_fmt=%llu, focus_layer=%d)",
+         (unsigned long long)external_format, direct_ahb_focus_pipeline_ != VK_NULL_HANDLE ? 1 : 0);
+    return true;
+}
+
+bool Presenter::SingleWarpedFocusExtent(uint32_t& out_w, uint32_t& out_h) const {
+    out_w = 0;
+    out_h = 0;
+    if (!single_warped_stereo_) return false;
+    const float sx = std::clamp(active_warp_params_.density_x, 0.10f, 1.0f);
+    const float sy = std::clamp(active_warp_params_.density_y, 0.10f, 1.0f);
+    // Skip Layer-1 focus split in Unwarped mode (1:1 density has no extra center resolution).
+    if (sx >= 0.95f && sy >= 0.95f) return false;
+    const DirectAhbSlotInfo& slot = direct_ahb_slots_[active_decode_slot_ % kPlaneSlots];
+    const bool use_direct = (direct_ahb_focus_pipeline_ != VK_NULL_HANDLE && slot.bound && slot.active_w >= 64u && slot.active_h >= 64u);
+    const bool use_planes = (!use_direct && pipeline_single_warped_focus_ != VK_NULL_HANDLE && single_warped_w_ >= 64u && single_warped_h_ >= 64u);
+    if (!use_direct && !use_planes) return false;
+    const uint32_t active_w = use_direct ? slot.active_w : single_warped_w_;
+    const uint32_t active_h = use_direct ? slot.active_h : single_warped_h_;
+    const float fx = active_warp_params_.effective_fovea_x();
+    const float fy = active_warp_params_.effective_fovea_y();
+    const float span_x = fx + (1.0f - fx) * sx;
+    const float span_y = fy + (1.0f - fy) * sy;
+    const float eye_coded_w = float(active_w) * 0.5f;
+    const float eye_coded_h = float(active_h);
+    const uint32_t fw = std::max<uint32_t>(64u, (uint32_t(std::lround(eye_coded_w * (fx / span_x))) + 1u) & ~1u);
+    const uint32_t fh = std::max<uint32_t>(64u, (uint32_t(std::lround(eye_coded_h * (fy / span_y))) + 1u) & ~1u);
+    out_w = fw;
+    out_h = fh;
+    return true;
+}
+
+bool Presenter::SingleWarpedPeriphExtent(uint32_t& out_w, uint32_t& out_h) const {
+    out_w = 0;
+    out_h = 0;
+    if (!single_warped_stereo_) return false;
+    const DirectAhbSlotInfo& slot = direct_ahb_slots_[active_decode_slot_ % kPlaneSlots];
+    const uint32_t active_w = (slot.bound && slot.active_w >= 64u) ? slot.active_w : single_warped_w_;
+    const uint32_t active_h = (slot.bound && slot.active_h >= 64u) ? slot.active_h : single_warped_h_;
+    if (active_w < 64u || active_h < 64u) return false;
+    const float sx = std::clamp(active_warp_params_.density_x, 0.10f, 1.0f);
+    const float sy = std::clamp(active_warp_params_.density_y, 0.10f, 1.0f);
+    const float fx = active_warp_params_.effective_fovea_x();
+    const float fy = active_warp_params_.effective_fovea_y();
+    const float span_x = fx + (1.0f - fx) * sx;
+    const float span_y = fy + (1.0f - fy) * sy;
+    const float eye_coded_w = float(active_w) * 0.5f;
+    const float eye_coded_h = float(active_h);
+    // Full-FOV equivalent pixel resolution at the active peripheral warp density.
+    const uint32_t pw = std::max<uint32_t>(512u, (uint32_t(std::lround(eye_coded_w * (sx / span_x))) + 1u) & ~1u);
+    const uint32_t ph = std::max<uint32_t>(512u, (uint32_t(std::lround(eye_coded_h * (sy / span_y))) + 1u) & ~1u);
+    out_w = pw;
+    out_h = ph;
+    return true;
+}
+
+void Presenter::BindDirectAhbSlot(int plane_slot, VkImageView ahb_view,
+                                  uint32_t active_w, uint32_t active_h,
+                                  uint32_t ahb_w, uint32_t ahb_h,
+                                  VkImage foreign_image,
+                                  bool use_general_layout) {
+    if (device_ == VK_NULL_HANDLE || direct_ahb_pipeline_ == VK_NULL_HANDLE ||
+        ahb_view == VK_NULL_HANDLE || active_w < 2 || active_h < 2) {
+        return;
+    }
+    const int s = plane_slot % kPlaneSlots;
+    for (int eye = 0; eye < 2; ++eye) {
+        if (direct_ahb_ds_[s][eye] == VK_NULL_HANDLE) continue;
+        VkDescriptorImageInfo infos[2]{};
+        infos[0].sampler = VK_NULL_HANDLE; // immutable Ycbcr sampler in layout
+        infos[0].imageView = ahb_view;
+        infos[0].imageLayout = use_general_layout
+            ? VK_IMAGE_LAYOUT_GENERAL
+            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkImageView mv_iv = mv_view_[s & 1][eye & 1];
+        infos[1].sampler = sampler_;
+        infos[1].imageView = (mv_iv != VK_NULL_HANDLE) ? mv_iv : view_planes_[s][0][0].view;
+        infos[1].imageLayout = (mv_iv != VK_NULL_HANDLE) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = direct_ahb_ds_[s][eye];
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &infos[0];
+
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = direct_ahb_ds_[s][eye];
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[1].pImageInfo = &infos[1];
+        vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    }
+    direct_ahb_slots_[s].bound = true;
+    direct_ahb_slots_[s].active_w = active_w;
+    direct_ahb_slots_[s].active_h = active_h;
+    direct_ahb_slots_[s].ahb_w = std::max(active_w, ahb_w);
+    direct_ahb_slots_[s].ahb_h = std::max(active_h, ahb_h);
+    direct_ahb_slots_[s].image = foreign_image;
+    direct_ahb_slots_[s].foreign_transfer = (foreign_image != VK_NULL_HANDLE);
+}
+
+bool Presenter::SetYCoCgLive(bool ycocg) {
+    if (ycocg_.load(std::memory_order_acquire) == ycocg) return true;
+    if (device_ == VK_NULL_HANDLE) {
+        ycocg_.store(ycocg, std::memory_order_release);
+        return true;
+    }
+    WaitForDecodePending();
+    if (queue_ != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> qlk(queue_mutex_);
+        vkQueueWaitIdle(queue_);
+    }
+    const bool prev = ycocg_.load(std::memory_order_acquire);
+    ycocg_.store(ycocg, std::memory_order_release);
     std::string err;
     if (!RebuildGraphicsPipelines(err)) {
-        ycocg_ = prev;
+        ycocg_.store(prev, std::memory_order_release);
         CLOG("presenter: SetYCoCgLive(%s) rebuild failed: %s", ycocg ? "YCoCg" : "BT.709", err.c_str());
         return false;
     }
@@ -642,7 +1080,8 @@ bool Presenter::SetYCoCgLive(bool ycocg) {
 }
 
 bool Presenter::CreateDirectFdm(std::string& error) {
-    const VkDeviceSize staging_bytes = VkDeviceSize(kDirectFdmSize) * kDirectFdmSize * 2;
+    const VkDeviceSize slot_bytes = VkDeviceSize(kDirectFdmSize) * kDirectFdmSize * 2;
+    const VkDeviceSize staging_bytes = slot_bytes * kFlightSlots;
     for (int i = 0; i < 2; i++) {
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;
@@ -723,7 +1162,9 @@ void Presenter::UpdateDirectFdmIfNeeded(VkCommandBuffer cmd, uint32_t eye, bool 
     const float y0 = f[1] - 0.06f;
     const float x1 = f[0] + f[2] + 0.06f;
     const float y1 = f[1] + f[3] + 0.06f;
-    uint8_t* dst = direct_fdm_staging_mapped_[e];
+    const size_t slot_bytes = (size_t)kDirectFdmSize * kDirectFdmSize * 2;
+    const size_t slot_offset = (size_t)(current_ % kFlightSlots) * slot_bytes;
+    uint8_t* dst = direct_fdm_staging_mapped_[e] + slot_offset;
     if (all_half_density) {
         std::memset(dst, 128, (size_t)kDirectFdmSize * kDirectFdmSize * 2);
     } else {
@@ -754,6 +1195,7 @@ void Presenter::UpdateDirectFdmIfNeeded(VkCommandBuffer cmd, uint32_t eye, bool 
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
     VkBufferImageCopy region{};
+    region.bufferOffset = slot_offset;
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {kDirectFdmSize, kDirectFdmSize, 1};
     vkCmdCopyBufferToImage(cmd, direct_fdm_staging_[e], direct_fdm_images_[e],
@@ -911,6 +1353,8 @@ bool Presenter::CreatePipeline(std::string& error) {
 }
 
 bool Presenter::RebuildGraphicsPipelines(std::string& error) {
+    if (pipeline_single_warped_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_single_warped_focus_, nullptr); pipeline_single_warped_focus_ = VK_NULL_HANDLE; }
+    if (pipeline_single_warped_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_single_warped_, nullptr); pipeline_single_warped_ = VK_NULL_HANDLE; }
     if (pipeline_focus_layer_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_layer_, nullptr); pipeline_focus_layer_ = VK_NULL_HANDLE; }
     if (pipeline_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_, nullptr); pipeline_focus_ = VK_NULL_HANDLE; }
     if (pipeline_periph_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_periph_, nullptr); pipeline_periph_ = VK_NULL_HANDLE; }
@@ -925,24 +1369,26 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
     const int periph_view = 0;
     const int focus_view = (layout_ == Layout::Foveated) ? 2 : 0;
     const bool focus_dual = view_uses_dual_chroma(focus_view);
-    VkBool32 spec_vals[6] = {
+    VkBool32 spec_vals[7] = {
         view_uses_dual_chroma(periph_view) ? VK_TRUE : VK_FALSE,
         focus_dual ? VK_TRUE : VK_FALSE,
         (layout_ == Layout::Mono) ? VK_TRUE : VK_FALSE,
         (layout_ == Layout::Foveated) ? VK_TRUE : VK_FALSE,
         0, // kPassMode: 0 = full/blend, 1 = periph only, 2 = focus only, 3 = dedicated focus layer
-        ycocg_ ? VK_TRUE : VK_FALSE,
+        ycocg_.load(std::memory_order_acquire) ? VK_TRUE : VK_FALSE,
+        VK_FALSE, // kIsSingleWarped
     };
-    const VkSpecializationMapEntry spec_entries[6] = {
+    const VkSpecializationMapEntry spec_entries[7] = {
         {0, 0 * sizeof(VkBool32), sizeof(VkBool32)},
         {1, 1 * sizeof(VkBool32), sizeof(VkBool32)},
         {2, 2 * sizeof(VkBool32), sizeof(VkBool32)},
         {3, 3 * sizeof(VkBool32), sizeof(VkBool32)},
         {4, 4 * sizeof(VkBool32), sizeof(VkBool32)},
         {5, 5 * sizeof(VkBool32), sizeof(VkBool32)},
+        {6, 6 * sizeof(VkBool32), sizeof(VkBool32)},
     };
     VkSpecializationInfo spec_info{};
-    spec_info.mapEntryCount = 6;
+    spec_info.mapEntryCount = 7;
     spec_info.pMapEntries = spec_entries;
     spec_info.dataSize = sizeof(spec_vals);
     spec_info.pData = spec_vals;
@@ -1031,6 +1477,20 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
             gpci.renderPass = render_pass_;
         }
         spec_vals[4] = 0;
+        spec_vals[6] = VK_TRUE;
+        if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_single_warped_) != VK_SUCCESS) {
+            pipeline_single_warped_ = VK_NULL_HANDLE;
+        }
+        if (focus_render_pass_ != VK_NULL_HANDLE) {
+            spec_vals[4] = 3;
+            gpci.renderPass = focus_render_pass_;
+            if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_single_warped_focus_) != VK_SUCCESS) {
+                pipeline_single_warped_focus_ = VK_NULL_HANDLE;
+            }
+            gpci.renderPass = render_pass_;
+        }
+        spec_vals[4] = 0;
+        spec_vals[6] = VK_FALSE;
     }
     vkDestroyShaderModule(device_, vert, nullptr);
     vkDestroyShaderModule(device_, frag, nullptr);
@@ -1111,6 +1571,202 @@ void Presenter::RecordAfterDecode(VkCommandBuffer cmd, int start_view, int view_
         vkCmdPipelineBarrier(cmd, src_stage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
                              0, nullptr, 0, nullptr, count, barriers);
     }
+}
+
+bool Presenter::EnsureYuvStaging(int plane_slot, int view, VkDeviceSize needed_bytes) {
+    if (plane_slot < 0 || plane_slot >= kPlaneSlots || view < 0 || view >= 4) return false;
+    if (yuv_staging_[plane_slot][view] != VK_NULL_HANDLE &&
+        yuv_staging_size_[plane_slot][view] >= needed_bytes) {
+        return true;
+    }
+    DestroyYuvStaging(plane_slot, view);
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = needed_bytes;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &bci, nullptr, &yuv_staging_[plane_slot][view]) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements mr{};
+    vkGetBufferMemoryRequirements(device_, yuv_staging_[plane_slot][view], &mr);
+    const uint32_t mtype = FindMemoryType(
+        physical_, mr.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mtype == UINT32_MAX) {
+        DestroyYuvStaging(plane_slot, view);
+        return false;
+    }
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mtype;
+    if (vkAllocateMemory(device_, &mai, nullptr, &yuv_staging_mem_[plane_slot][view]) != VK_SUCCESS) {
+        DestroyYuvStaging(plane_slot, view);
+        return false;
+    }
+    if (vkBindBufferMemory(device_, yuv_staging_[plane_slot][view], yuv_staging_mem_[plane_slot][view], 0) != VK_SUCCESS ||
+        vkMapMemory(device_, yuv_staging_mem_[plane_slot][view], 0, needed_bytes, 0, &yuv_staging_mapped_[plane_slot][view]) != VK_SUCCESS) {
+        DestroyYuvStaging(plane_slot, view);
+        return false;
+    }
+    yuv_staging_size_[plane_slot][view] = needed_bytes;
+    return true;
+}
+
+void Presenter::DestroyYuvStaging(int plane_slot, int view) {
+    if (plane_slot < 0 || plane_slot >= kPlaneSlots || view < 0 || view >= 4) return;
+    if (yuv_staging_mapped_[plane_slot][view] && yuv_staging_mem_[plane_slot][view] != VK_NULL_HANDLE) {
+        vkUnmapMemory(device_, yuv_staging_mem_[plane_slot][view]);
+        yuv_staging_mapped_[plane_slot][view] = nullptr;
+    }
+    if (yuv_staging_[plane_slot][view] != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device_, yuv_staging_[plane_slot][view], nullptr);
+        yuv_staging_[plane_slot][view] = VK_NULL_HANDLE;
+    }
+    if (yuv_staging_mem_[plane_slot][view] != VK_NULL_HANDLE) {
+        vkFreeMemory(device_, yuv_staging_mem_[plane_slot][view], nullptr);
+        yuv_staging_mem_[plane_slot][view] = VK_NULL_HANDLE;
+    }
+    yuv_staging_size_[plane_slot][view] = 0;
+}
+
+bool Presenter::UploadYuv420View(VkCommandBuffer cmd, int plane_slot, int view,
+                                 const uint8_t* y_ptr, int y_stride,
+                                 const uint8_t* uv_ptr, int uv_stride,
+                                 const uint8_t* v_ptr, int v_stride,
+                                 bool is_semi_planar, uint32_t src_w, uint32_t src_h) {
+    if (plane_slot < 0 || plane_slot >= kPlaneSlots || view < 0 || view >= view_count_) return false;
+    if (!y_ptr || !uv_ptr) return false;
+    const Plane& py = view_planes_[plane_slot][view][0];
+    const Plane& pu = view_planes_[plane_slot][view][1];
+    const Plane& pv = view_planes_[plane_slot][view][2];
+    if (py.image == VK_NULL_HANDLE || pu.image == VK_NULL_HANDLE) return false;
+
+    const bool dual_dst = (pv.image == VK_NULL_HANDLE);
+    const uint32_t copy_w = std::min(py.width, src_w);
+    const uint32_t copy_h = std::min(py.height, src_h);
+    const uint32_t copy_cw = std::min(pu.width, (copy_w + 1) / 2);
+    const uint32_t copy_ch = std::min(pu.height, (copy_h + 1) / 2);
+
+    const VkDeviceSize y_bytes = static_cast<VkDeviceSize>(py.width) * py.height;
+    const VkDeviceSize uv_offset = (y_bytes + 15u) & ~VkDeviceSize(15u);
+    const VkDeviceSize u_plane_bytes = static_cast<VkDeviceSize>(pu.width) * pu.height;
+    const VkDeviceSize v_offset = (uv_offset + (dual_dst ? u_plane_bytes * 2u : u_plane_bytes) + 15u) & ~VkDeviceSize(15u);
+    const VkDeviceSize total_bytes = dual_dst ? (uv_offset + u_plane_bytes * 2u) : (v_offset + u_plane_bytes);
+    if (!EnsureYuvStaging(plane_slot, view, total_bytes)) return false;
+
+    uint8_t* dst_base = static_cast<uint8_t*>(yuv_staging_mapped_[plane_slot][view]);
+    // Copy Y plane (fast single bulk memcpy when tightly packed)
+    if (y_stride == static_cast<int>(py.width) && copy_w == py.width) {
+        std::memcpy(dst_base, y_ptr, static_cast<size_t>(copy_h) * py.width);
+    } else {
+        for (uint32_t r = 0; r < copy_h; ++r) {
+            std::memcpy(dst_base + static_cast<size_t>(r) * py.width,
+                        y_ptr + static_cast<size_t>(r) * y_stride, copy_w);
+        }
+    }
+    if (dual_dst) {
+        uint8_t* dst_uv = dst_base + uv_offset;
+        if (is_semi_planar) {
+            if (uv_stride == static_cast<int>(pu.width * 2u) && copy_cw == pu.width) {
+                std::memcpy(dst_uv, uv_ptr, static_cast<size_t>(copy_ch) * pu.width * 2u);
+            } else {
+                for (uint32_t r = 0; r < copy_ch; ++r) {
+                    std::memcpy(dst_uv + static_cast<size_t>(r) * pu.width * 2u,
+                                uv_ptr + static_cast<size_t>(r) * uv_stride, copy_cw * 2u);
+                }
+            }
+        } else if (v_ptr) {
+            for (uint32_t r = 0; r < copy_ch; ++r) {
+                const uint8_t* su = uv_ptr + static_cast<size_t>(r) * uv_stride;
+                const uint8_t* sv = v_ptr + static_cast<size_t>(r) * v_stride;
+                uint8_t* duv = dst_uv + static_cast<size_t>(r) * pu.width * 2u;
+                for (uint32_t c = 0; c < copy_cw; ++c) {
+                    duv[c * 2u] = su[c];
+                    duv[c * 2u + 1u] = sv[c];
+                }
+            }
+        }
+    } else {
+        uint8_t* dst_u = dst_base + uv_offset;
+        uint8_t* dst_v = dst_base + v_offset;
+        if (is_semi_planar) {
+            for (uint32_t r = 0; r < copy_ch; ++r) {
+                const uint8_t* suv = uv_ptr + static_cast<size_t>(r) * uv_stride;
+                uint8_t* du = dst_u + static_cast<size_t>(r) * pu.width;
+                uint8_t* dv = dst_v + static_cast<size_t>(r) * pv.width;
+                for (uint32_t c = 0; c < copy_cw; ++c) {
+                    du[c] = suv[c * 2u];
+                    dv[c] = suv[c * 2u + 1u];
+                }
+            }
+        } else if (v_ptr) {
+            for (uint32_t r = 0; r < copy_ch; ++r) {
+                std::memcpy(dst_u + static_cast<size_t>(r) * pu.width,
+                            uv_ptr + static_cast<size_t>(r) * uv_stride, copy_cw);
+                std::memcpy(dst_v + static_cast<size_t>(r) * pv.width,
+                            v_ptr + static_cast<size_t>(r) * v_stride, copy_cw);
+            }
+        }
+    }
+
+    const VkImageLayout dec_layout = DecodeLayout(fragment_path_);
+    VkImageMemoryBarrier pre[3]{};
+    uint32_t bcount = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (view_planes_[plane_slot][view][i].image == VK_NULL_HANDLE) continue;
+        VkImageMemoryBarrier& b = pre[bcount++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = dec_layout;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = view_planes_[plane_slot][view][i].image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, bcount, pre);
+
+    VkBufferImageCopy reg_y{};
+    reg_y.bufferOffset = 0;
+    reg_y.bufferRowLength = py.width;
+    reg_y.bufferImageHeight = py.height;
+    reg_y.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg_y.imageExtent = {copy_w, copy_h, 1};
+    vkCmdCopyBufferToImage(cmd, yuv_staging_[plane_slot][view], py.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg_y);
+
+    VkBufferImageCopy reg_u{};
+    reg_u.bufferOffset = uv_offset;
+    reg_u.bufferRowLength = pu.width;
+    reg_u.bufferImageHeight = pu.height;
+    reg_u.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg_u.imageExtent = {copy_cw, copy_ch, 1};
+    vkCmdCopyBufferToImage(cmd, yuv_staging_[plane_slot][view], pu.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg_u);
+
+    if (!dual_dst) {
+        VkBufferImageCopy reg_v{};
+        reg_v.bufferOffset = v_offset;
+        reg_v.bufferRowLength = pv.width;
+        reg_v.bufferImageHeight = pv.height;
+        reg_v.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg_v.imageExtent = {copy_cw, copy_ch, 1};
+        vkCmdCopyBufferToImage(cmd, yuv_staging_[plane_slot][view], pv.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg_v);
+    }
+
+    VkImageMemoryBarrier post[3]{};
+    for (uint32_t i = 0; i < bcount; ++i) {
+        post[i] = pre[i];
+        post[i].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        post[i].newLayout = dec_layout;
+        post[i].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, bcount, post);
+    return true;
 }
 
 bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width, uint32_t height,
@@ -1204,6 +1860,32 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
     }
     rbi.framebuffer = fb;
 
+    // Acquire foreign DMA-BUF ownership once per draw command buffer (before Eye 0's
+    // render pass); SubmitAndWait() emits the paired release back to FOREIGN_EXT after Eye 1.
+    const int pre_eye_slot = periph_only ? recording_periph_slot_ : recording_plane_slot_;
+    const DirectAhbSlotInfo& pre_ahb = direct_ahb_slots_[pre_eye_slot % kPlaneSlots];
+    if ((single_warped_stereo_ || hybrid_periph_stereo_) &&
+        direct_ahb_pipeline_ != VK_NULL_HANDLE && pre_ahb.bound &&
+        pre_ahb.foreign_transfer && pre_ahb.image != VK_NULL_HANDLE &&
+        recording_foreign_image_ != pre_ahb.image) {
+#ifdef VK_QUEUE_FAMILY_FOREIGN_EXT
+        VkImageMemoryBarrier acq{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        acq.srcAccessMask = 0;
+        acq.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        acq.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        acq.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        acq.dstQueueFamilyIndex = queue_family_;
+        acq.image = pre_ahb.image;
+        acq.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &acq);
+        recording_foreign_image_ = pre_ahb.image;
+#endif
+    }
+
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
     const int eye_slot = periph_only ? recording_periph_slot_ : recording_plane_slot_;
@@ -1257,28 +1939,64 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         float mono_inv_half[4];
         float dim_factor;
     } region{};
-    region.periph_offset[0] = uv_offset_x;
+    const DirectAhbSlotInfo& ahb_slot = direct_ahb_slots_[eye_slot % kPlaneSlots];
+    const bool direct_ahb_ready = (direct_ahb_pipeline_ != VK_NULL_HANDLE &&
+                                   ahb_slot.bound &&
+                                   direct_ahb_ds_[eye_slot % kPlaneSlots][eye & 1] != VK_NULL_HANDLE);
+    const bool use_single_warped_direct_ahb = single_warped_stereo_ && direct_ahb_ready;
+    const bool use_hybrid_direct_ahb = hybrid_periph_stereo_ && direct_ahb_ready;
+    const bool use_direct_ahb = use_single_warped_direct_ahb || use_hybrid_direct_ahb;
+    const bool use_single_warped = use_single_warped_direct_ahb || (single_warped_stereo_ && pipeline_single_warped_ != VK_NULL_HANDLE);
+    float ahb_uv_sx = 1.0f;
+    float ahb_uv_sy = 1.0f;
+    if (use_direct_ahb && ahb_slot.ahb_w > 0 && ahb_slot.ahb_h > 0) {
+        ahb_uv_sx = std::min(1.0f, float(ahb_slot.active_w) / float(ahb_slot.ahb_w));
+        ahb_uv_sy = std::min(1.0f, float(ahb_slot.active_h) / float(ahb_slot.ahb_h));
+    }
+    const bool stereo_periph_packed = use_single_warped || hybrid_periph_stereo_;
+    region.periph_offset[0] = stereo_periph_packed ? ((eye == 0) ? 0.0f : (0.5f * ahb_uv_sx)) : uv_offset_x;
     region.periph_offset[1] = 0.0f;
-    region.periph_scale[0] = uv_scale_x;
-    region.periph_scale[1] = 1.0f;
-    region.focus_offset[0] = (layout_ == Layout::Foveated) ? focus[0] : 0.0f;
-    region.focus_offset[1] = (layout_ == Layout::Foveated) ? focus[1] : 0.0f;
-    region.focus_scale[0] = (layout_ == Layout::Foveated) ? focus[2] : 0.0f;
-    region.focus_scale[1] = (layout_ == Layout::Foveated) ? focus[3] : 0.0f;
+    region.periph_scale[0] = stereo_periph_packed ? (0.5f * ahb_uv_sx) : uv_scale_x;
+    region.periph_scale[1] = use_direct_ahb ? ahb_uv_sy : 1.0f;
+    if (use_single_warped) {
+        region.focus_offset[0] = (eye == 0) ? active_warp_params_.left_ax : active_warp_params_.right_ax;
+        region.focus_offset[1] = (eye == 0) ? active_warp_params_.left_ay : active_warp_params_.right_ay;
+        region.focus_scale[0]  = active_warp_params_.density_x;
+        region.focus_scale[1]  = active_warp_params_.density_y;
+    } else if (use_hybrid_direct_ahb) {
+        // Hybrid View 0 is unwarped packed side-by-side stereo: pass exact 1:1 identity warp.
+        region.focus_offset[0] = 0.0f;
+        region.focus_offset[1] = 0.0f;
+        region.focus_scale[0]  = 1.0f;
+        region.focus_scale[1]  = 1.0f;
+    } else {
+        region.focus_offset[0] = (layout_ == Layout::Foveated) ? focus[0] : 0.0f;
+        region.focus_offset[1] = (layout_ == Layout::Foveated) ? focus[1] : 0.0f;
+        region.focus_scale[0] = (layout_ == Layout::Foveated) ? focus[2] : 0.0f;
+        region.focus_scale[1] = (layout_ == Layout::Foveated) ? focus[3] : 0.0f;
+    }
     const float rc_eye[3] = {0.5f * (tan_r + tan_l), 0.5f * (tan_u + tan_d), -1.0f};
     const float rx_eye[3] = {0.5f * span_x, 0.0f, 0.0f};
     const float ry_eye[3] = {0.0f, -0.5f * span_y, 0.0f};
     rotate_vec(opt.rel_quat, rc_eye, region.basis_c);
     rotate_vec(opt.rel_quat, rx_eye, region.basis_rx);
     rotate_vec(opt.rel_quat, ry_eye, region.basis_ry);
-    region.mono_eye_dist[0] = opt.head_offset[0];
-    region.mono_eye_dist[1] = opt.head_offset[1];
-    region.mono_eye_dist[2] = opt.head_offset[2];
-    region.mono_eye_dist[3] = (layout_ == Layout::Mono) ? 3.0f : 0.0f;
+    if (use_direct_ahb && ahb_slot.ahb_w > 0 && ahb_slot.ahb_h > 0) {
+        region.mono_eye_dist[0] = 1.0f / float(ahb_slot.ahb_w);
+        region.mono_eye_dist[1] = 1.0f / float(ahb_slot.ahb_h);
+        region.mono_eye_dist[2] = (float(ahb_slot.active_w) - 0.5f) / float(ahb_slot.ahb_w);
+        region.mono_eye_dist[3] = (float(ahb_slot.active_h) - 0.5f) / float(ahb_slot.ahb_h);
+    } else {
+        region.mono_eye_dist[0] = opt.head_offset[0];
+        region.mono_eye_dist[1] = opt.head_offset[1];
+        region.mono_eye_dist[2] = opt.head_offset[2];
+        region.mono_eye_dist[3] = (layout_ == Layout::Mono) ? 3.0f : 0.0f;
+    }
     const float k_base = luma_sharpen_.load(std::memory_order_relaxed) ? 0.22f : 0.0f;
     float k_periph = k_base;
     if (layout_ == Layout::Foveated && canvas_width_ > 0 && periph_w_ > 0) {
-        const float p_scale = float(periph_w_) / float(std::max<uint32_t>(1u, canvas_width_ / 2u));
+        const float eye_periph_w = hybrid_periph_stereo_ ? (float(periph_w_) * 0.5f) : float(periph_w_);
+        const float p_scale = eye_periph_w / float(std::max<uint32_t>(1u, canvas_width_ / 2u));
         const float t = std::clamp((p_scale - 0.35f) / 0.35f, 0.0f, 1.0f);
         k_periph = k_base * t;
     }
@@ -1293,20 +2011,25 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
             k_periph = 0.0f;
         }
     }
+    if (hybrid_periph_stereo_ && periph_only) {
+        // Keep Layer 0 HEVC periphery clean and noise-free while Layer 1 PyroWave Focus carries all sharpening.
+        k_periph = 0.0f;
+    }
     region.basis_c[3] = k_periph;
     region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
+    region.basis_ry[3] = use_single_warped ? active_warp_params_.effective_fovea_x() : (use_hybrid_direct_ahb ? 0.5f : 0.0f);
     region.dim_factor = dim_factor_;
-    region.mono_inv_half[0] = 1.0f / mono_w;
-    region.mono_inv_half[1] = 1.0f / mono_h;
+    region.mono_inv_half[0] = use_single_warped ? active_warp_params_.effective_fovea_x() : (use_hybrid_direct_ahb ? 0.5f : (1.0f / mono_w));
+    region.mono_inv_half[1] = use_single_warped ? active_warp_params_.effective_fovea_y() : (use_hybrid_direct_ahb ? 0.5f : (1.0f / mono_h));
     region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
-    region.mono_inv_half[3] = k_base;
+    region.mono_inv_half[3] = (use_hybrid_direct_ahb || (use_single_warped && active_warp_params_.pc_cas_applied)) ? 0.0f : k_base;
     region.dim_factor = dim_factor_;
 
     // Expand VkViewport to (pad_w, pad_h) so Vulkan's NDC clip volume does not clip the
     // 8-pixel guard band before rasterization, and compensate push-constant UVs so every
     // pixel inside [0, render_w) x [0, render_h) samples the exact same texel while the
     // guard band evaluates UV > 1.0 and clamps to 0.999 in yuv2rgb.frag.
-    if (layout_ != Layout::Mono && (pad_w != render_w || pad_h != render_h)) {
+    if (layout_ != Layout::Mono && !use_single_warped && !use_hybrid_direct_ahb && (pad_w != render_w || pad_h != render_h)) {
         const float sx = static_cast<float>(pad_w) / static_cast<float>(render_w);
         const float sy = static_cast<float>(pad_h) / static_cast<float>(render_h);
         region.periph_scale[0] *= sx;
@@ -1315,18 +2038,53 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         region.focus_offset[1] /= sy;
         region.focus_scale[0]  /= sx;
         region.focus_scale[1]  /= sy;
+    } else if (use_single_warped || use_hybrid_direct_ahb) {
+        // Pass exact guard-band UV scale in basis_c.xy (unused outside Mono) so
+        // [0, render_w) x [0, render_h) maps to exact [0, 1] x [0, 1] on Layer 0,
+        // aligning Layer 0 with OpenXR Layer 1 Focus to 0.0 pixels.
+        region.basis_c[0] = (render_w > 0) ? (static_cast<float>(pad_w) / static_cast<float>(render_w)) : 1.0f;
+        region.basis_c[1] = (render_h > 0) ? (static_cast<float>(pad_h) / static_cast<float>(render_h)) : 1.0f;
     }
-
-    vkCmdPushConstants(cmd, pipeline_layout_,
-                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0, sizeof(region), &region);
 
     // Fill the WHOLE eye (plus the clamped 8-pixel guard band when rendering a sub-rect).
     VkViewport viewport{0.0f, 0.0f, (float)pad_w, (float)pad_h, 0.0f, 1.0f};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     (void)region_width;
 
-    if (periph_only && layout_ == Layout::Foveated && pipeline_periph_ != VK_NULL_HANDLE) {
+    if (use_direct_ahb) {
+        region.basis_c[3] = 0.0f; // Layer 0 full/peripheral eye pass
+        if (periph_only) {
+            // Layer 1 renders the sharp fovea; keep Layer 0 1-tap and still draw continuously
+            // across the full eye (render_pass_ uses LOAD_OP_DONT_CARE, so skipping the fovea
+            // interior leaves stale swapchain tiles that flash during eye-tracked saccades).
+            region.mono_inv_half[3] = 0.0f;
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, direct_ahb_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, direct_ahb_pipe_layout_, 0, 1,
+                                &direct_ahb_ds_[eye_slot % kPlaneSlots][eye & 1], 0, nullptr);
+        vkCmdPushConstants(cmd, direct_ahb_pipe_layout_,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(region), &region);
+        VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+    } else if (use_single_warped) {
+        if (periph_only) {
+            // Layer 1 renders the sharp fovea; keep Layer 0 1-tap.
+            region.mono_inv_half[3] = 0.0f;
+        }
+        vkCmdPushConstants(cmd, pipeline_layout_,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(region), &region);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_single_warped_);
+        VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+    } else {
+        vkCmdPushConstants(cmd, pipeline_layout_,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(region), &region);
+        if (periph_only && layout_ == Layout::Foveated && pipeline_periph_ != VK_NULL_HANDLE) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_periph_);
         const int32_t W = (int32_t)render_w;
         const int32_t H = (int32_t)render_h;
@@ -1335,7 +2093,8 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         if (focus[2] > 0.12f && focus[3] > 0.12f && periph_w_ > 0 && periph_h_ > 0) {
             // Scissor out the opaque interior strictly inside Layer 1's alpha-blend border
             // (inset by max(0.05, 3.0 * periph_texel_in_tile) > Layer 1's 0.04 / 2.5 texel feather).
-            const float margin_u = std::max(0.05f, 3.0f / std::max(float(periph_w_) * focus[2], 1.0f));
+            const float eye_pw = hybrid_periph_stereo_ ? (float(periph_w_) * 0.5f) : float(periph_w_);
+            const float margin_u = std::max(0.05f, 3.0f / std::max(eye_pw * focus[2], 1.0f));
             const float margin_v = std::max(0.05f, 3.0f / std::max(float(periph_h_) * focus[3], 1.0f));
             const int32_t cx0 = std::clamp((int32_t)std::ceil((focus[0] + margin_u * focus[2]) * float(W)), 0, W);
             const int32_t cy0 = std::clamp((int32_t)std::ceil((focus[1] + margin_v * focus[3]) * float(H)), 0, H);
@@ -1404,10 +2163,11 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
             draw_scissor(px0, py0, px1 - px0, py1 - py0);
         }
-    } else {
-        VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
+        } else {
+            VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
     }
     if (do_outer_clear) {
         VkClearAttachment clear_att{};
@@ -1487,7 +2247,14 @@ void Presenter::ClearFocusFramebuffers() {
 bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
                                uint32_t swapchain_w, uint32_t swapchain_h,
                                uint32_t rect_w, uint32_t rect_h, uint32_t eye) {
-    if (focus_render_pass_ == VK_NULL_HANDLE || pipeline_focus_layer_ == VK_NULL_HANDLE ||
+    const int ahb_slot_idx = recording_plane_slot_ % kPlaneSlots;
+    const DirectAhbSlotInfo& ahb_slot = direct_ahb_slots_[ahb_slot_idx];
+    const bool use_direct_ahb_focus = (single_warped_stereo_ && direct_ahb_focus_pipeline_ != VK_NULL_HANDLE &&
+                                       ahb_slot.bound && direct_ahb_ds_[ahb_slot_idx][eye & 1] != VK_NULL_HANDLE);
+    const bool use_plane_sw_focus = (single_warped_stereo_ && !use_direct_ahb_focus &&
+                                     pipeline_single_warped_focus_ != VK_NULL_HANDLE);
+    if (focus_render_pass_ == VK_NULL_HANDLE ||
+        (!use_direct_ahb_focus && !use_plane_sw_focus && pipeline_focus_layer_ == VK_NULL_HANDLE) ||
         focus_image == VK_NULL_HANDLE || rect_w < 2 || rect_h < 2) {
         return false;
     }
@@ -1535,10 +2302,6 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
     rbi.renderArea = {{0, 0}, {pad_rw, pad_rh}};
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_layer_);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
-                            &eye_descriptor_sets_[recording_plane_slot_][eye & 1], 0, nullptr);
-
     struct RegionPush {
         float periph_offset[2];
         float periph_scale[2];
@@ -1551,19 +2314,90 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
         float mono_inv_half[4];
         float dim_factor;
     } region{};
-    region.periph_scale[0] = 1.0f;
-    region.periph_scale[1] = 1.0f;
-    region.focus_offset[0] = focus_regions_[eye & 1][0];
-    region.focus_offset[1] = focus_regions_[eye & 1][1];
-    region.focus_scale[0] = focus_regions_[eye & 1][2];
-    region.focus_scale[1] = focus_regions_[eye & 1][3];
-    region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
-    region.mono_inv_half[3] = luma_sharpen_.load(std::memory_order_relaxed) ? 0.22f : 0.0f;
-    region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
-    region.dim_factor = dim_factor_;
-    vkCmdPushConstants(cmd, pipeline_layout_,
-                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                       0, sizeof(region), &region);
+    if (use_direct_ahb_focus) {
+        const float ahb_uv_sx = (ahb_slot.ahb_w > 0u) ? std::min(1.0f, float(ahb_slot.active_w) / float(ahb_slot.ahb_w)) : 1.0f;
+        const float ahb_uv_sy = (ahb_slot.ahb_h > 0u) ? std::min(1.0f, float(ahb_slot.active_h) / float(ahb_slot.ahb_h)) : 1.0f;
+        const float fx = active_warp_params_.effective_fovea_x();
+        const float fy = active_warp_params_.effective_fovea_y();
+        const float sx = std::clamp(active_warp_params_.density_x, 0.10f, 1.0f);
+        const float sy = std::clamp(active_warp_params_.density_y, 0.10f, 1.0f);
+        const float ax = std::clamp((eye == 0u) ? active_warp_params_.left_ax : active_warp_params_.right_ax, 0.0f, 1.0f - fx);
+        const float ay = std::clamp((eye == 0u) ? active_warp_params_.left_ay : active_warp_params_.right_ay, 0.0f, 1.0f - fy);
+        const float span_x = fx + (1.0f - fx) * sx;
+        const float span_y = fy + (1.0f - fy) * sy;
+        const float ex0 = (ax * sx) / span_x;
+        const float ey0 = (ay * sy) / span_y;
+        const float ex_span = fx / span_x;
+        const float ey_span = fy / span_y;
+        const float eye_base_u = (eye == 0u) ? 0.0f : (0.5f * ahb_uv_sx);
+        const float eye_scale_u = 0.5f * ahb_uv_sx;
+        region.periph_offset[0] = eye_base_u + ex0 * eye_scale_u;
+        region.periph_offset[1] = ey0 * ahb_uv_sy;
+        region.periph_scale[0] = ex_span * eye_scale_u;
+        region.periph_scale[1] = ey_span * ahb_uv_sy;
+        region.basis_c[3] = 1.0f; // OpenXR Layer-1 Focus pass in ahb_direct.frag
+        region.basis_rx[3] = 0.0f;
+        region.basis_ry[3] = fx;
+        region.mono_inv_half[0] = fx;
+        region.mono_inv_half[1] = fy;
+        region.mono_eye_dist[0] = (ahb_slot.ahb_w > 0u) ? (1.0f / float(ahb_slot.ahb_w)) : 0.0f;
+        region.mono_eye_dist[1] = (ahb_slot.ahb_h > 0u) ? (1.0f / float(ahb_slot.ahb_h)) : 0.0f;
+        region.mono_eye_dist[2] = (ahb_slot.ahb_w > 0u) ? ((float(ahb_slot.active_w) - 0.5f) / float(ahb_slot.ahb_w)) : 1.0f;
+        region.mono_eye_dist[3] = (ahb_slot.ahb_h > 0u) ? ((float(ahb_slot.active_h) - 0.5f) / float(ahb_slot.ahb_h)) : 1.0f;
+        region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
+        region.mono_inv_half[3] = (!active_warp_params_.pc_cas_applied && luma_sharpen_.load(std::memory_order_relaxed)) ? 0.22f : 0.0f;
+        region.dim_factor = dim_factor_;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, direct_ahb_focus_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, direct_ahb_pipe_layout_, 0, 1,
+                                &direct_ahb_ds_[ahb_slot_idx][eye & 1], 0, nullptr);
+        vkCmdPushConstants(cmd, direct_ahb_pipe_layout_,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(region), &region);
+    } else if (use_plane_sw_focus) {
+        const float fx = active_warp_params_.effective_fovea_x();
+        const float fy = active_warp_params_.effective_fovea_y();
+        const float sx = std::clamp(active_warp_params_.density_x, 0.10f, 1.0f);
+        const float sy = std::clamp(active_warp_params_.density_y, 0.10f, 1.0f);
+        const float ax = std::clamp((eye == 0u) ? active_warp_params_.left_ax : active_warp_params_.right_ax, 0.0f, 1.0f - fx);
+        const float ay = std::clamp((eye == 0u) ? active_warp_params_.left_ay : active_warp_params_.right_ay, 0.0f, 1.0f - fy);
+        const float span_x = fx + (1.0f - fx) * sx;
+        const float span_y = fy + (1.0f - fy) * sy;
+        const float ex0 = (ax * sx) / span_x;
+        const float ey0 = (ay * sy) / span_y;
+        const float ex_span = fx / span_x;
+        const float ey_span = fy / span_y;
+        const float eye_base_u = (eye == 0u) ? 0.0f : 0.5f;
+        region.periph_offset[0] = eye_base_u + ex0 * 0.5f;
+        region.periph_offset[1] = ey0;
+        region.periph_scale[0] = ex_span * 0.5f;
+        region.periph_scale[1] = ey_span;
+        region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
+        region.mono_inv_half[3] = (!active_warp_params_.pc_cas_applied && luma_sharpen_.load(std::memory_order_relaxed)) ? 0.22f : 0.0f;
+        region.dim_factor = dim_factor_;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_single_warped_focus_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
+                                &eye_descriptor_sets_[recording_plane_slot_][eye & 1], 0, nullptr);
+        vkCmdPushConstants(cmd, pipeline_layout_,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(region), &region);
+    } else {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_layer_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
+                                &eye_descriptor_sets_[recording_plane_slot_][eye & 1], 0, nullptr);
+        region.periph_scale[0] = 1.0f;
+        region.periph_scale[1] = 1.0f;
+        region.focus_offset[0] = focus_regions_[eye & 1][0];
+        region.focus_offset[1] = focus_regions_[eye & 1][1];
+        region.focus_scale[0] = focus_regions_[eye & 1][2];
+        region.focus_scale[1] = focus_regions_[eye & 1][3];
+        region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
+        region.mono_inv_half[3] = luma_sharpen_.load(std::memory_order_relaxed) ? 0.22f : 0.0f;
+        region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
+        region.dim_factor = dim_factor_;
+        vkCmdPushConstants(cmd, pipeline_layout_,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(region), &region);
+    }
 
     VkViewport viewport{0.0f, 0.0f, (float)rw, (float)rh, 0.0f, 1.0f};
     VkRect2D scissor{{0, 0}, {rw, rh}};
@@ -1676,6 +2510,7 @@ VkCommandBuffer Presenter::Begin(bool preserve_decode_timing) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS) return VK_NULL_HANDLE;
     recording_ = true;
+    recording_foreign_image_ = VK_NULL_HANDLE;
     timing_decode_ = false;
     slot_decoded_[current_] = false;
     slot_drew_[current_] = false;
@@ -1870,6 +2705,7 @@ void Presenter::Cancel() {
     // Nothing recorded here executed, so the planes are still in whatever layout the last
     // successful submit left them: plane_layout_ needs no adjustment. Discard the recording
     // so the next Begin() starts clean.
+    recording_foreign_image_ = VK_NULL_HANDLE;
     vkEndCommandBuffer(cmd_);
     vkResetCommandBuffer(cmd_, 0);
 }
@@ -1877,6 +2713,7 @@ void Presenter::Cancel() {
 bool Presenter::SubmitDecodeOnly() {
     if (!recording_) return false;
     recording_ = false;
+    recording_foreign_image_ = VK_NULL_HANDLE;
     if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) { CLOG("presenter: vkEndCommandBuffer failed"); return false; }
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1902,6 +2739,24 @@ bool Presenter::SubmitDecodeOnly() {
 bool Presenter::SubmitAndWait() {
     if (!recording_) return false;
     recording_ = false;
+    if (recording_foreign_image_ != VK_NULL_HANDLE) {
+#ifdef VK_QUEUE_FAMILY_FOREIGN_EXT
+        VkImageMemoryBarrier rel{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        rel.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        rel.dstAccessMask = 0;
+        rel.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rel.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rel.srcQueueFamilyIndex = queue_family_;
+        rel.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+        rel.image = recording_foreign_image_;
+        rel.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd_,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &rel);
+#endif
+        recording_foreign_image_ = VK_NULL_HANDLE;
+    }
     if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) { CLOG("presenter: vkEndCommandBuffer failed"); return false; }
 
     const uint64_t seq = next_draw_seq_;
@@ -2039,10 +2894,22 @@ bool Presenter::WaitForDecodeSlot(int dslot) {
     return true;
 }
 
+bool Presenter::WaitForPlaneSlotDecode(int plane_slot) {
+    if (plane_slot < 0 || plane_slot >= kPlaneSlots) return true;
+    const int dslot = plane_last_decode_slot_[plane_slot];
+    if (dslot < 0 || dslot >= kDecodeSlots) return true;
+    const bool ok = WaitForDecodeSlot(dslot);
+    if (ok && plane_last_decode_slot_[plane_slot] == dslot) {
+        plane_last_decode_slot_[plane_slot] = -1;
+    }
+    return ok;
+}
+
 bool Presenter::WaitForDecodePending() {
     for (int i = 0; i < kDecodeSlots; ++i) {
         if (!WaitForDecodeSlot(i)) return false;
     }
+    for (int s = 0; s < kPlaneSlots; ++s) plane_last_decode_slot_[s] = -1;
     return true;
 }
 
@@ -2124,7 +2991,9 @@ bool Presenter::SubmitDecodeRecording() {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     VkTimelineSemaphoreSubmitInfo tsi{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    // Wait at ALL_COMMANDS_BIT so PyroWave's initial TOP_OF_PIPE->GENERAL image layout transition
+    // (and Adreno UBWC metadata transitions) cannot race the prior draw's fragment reads.
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     if (wait_seq > 0 && draw_timeline_sem_ != VK_NULL_HANDLE) {
         tsi.waitSemaphoreValueCount = 1;
         tsi.pWaitSemaphoreValues = &wait_seq;
@@ -2142,6 +3011,9 @@ bool Presenter::SubmitDecodeRecording() {
         }
     }
     decode_fence_in_flight_[decode_slot_] = true;
+    if (decode_recording_plane_slot_ >= 0 && decode_recording_plane_slot_ < kPlaneSlots) {
+        plane_last_decode_slot_[decode_recording_plane_slot_] = decode_slot_;
+    }
     plane_layout_[decode_recording_plane_slot_] = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
     decode_slot_ = (decode_slot_ + 1) % kDecodeSlots;
     return true;
@@ -2217,7 +3089,7 @@ void Presenter::WaitForHudStagingIdle() {
 
 void Presenter::UpdateEyeDescriptors(int s, int eye) {
     if (eye_descriptor_sets_[s][eye] == VK_NULL_HANDLE) return;
-    const int periph_view = (layout_ == Layout::Foveated) ? eye : 0;
+    const int periph_view = (layout_ == Layout::Foveated && !single_warped_stereo_ && !hybrid_periph_stereo_) ? eye : 0;
     const int focus_view = (layout_ == Layout::Foveated) ? (2 + eye) : 0;
     VkDescriptorImageInfo infos[7]{};
     VkWriteDescriptorSet writes[7]{};
@@ -2563,6 +3435,7 @@ void Presenter::Shutdown() {
         completed_draw_seq_ = 0;
         for (int i = 0; i < kPlaneSlots; ++i) slot_last_draw_seq_[i] = 0;
     }
+    for (int i = 0; i < kPlaneSlots; ++i) plane_last_decode_slot_[i] = -1;
     if (decode_query_pool_ != VK_NULL_HANDLE) { vkDestroyQueryPool(device_, decode_query_pool_, nullptr); decode_query_pool_ = VK_NULL_HANDLE; }
     if (query_pool_ != VK_NULL_HANDLE) { vkDestroyQueryPool(device_, query_pool_, nullptr); query_pool_ = VK_NULL_HANDLE; }
     timestamps_ok_ = false;
@@ -2570,7 +3443,12 @@ void Presenter::Shutdown() {
     decode_timing_tracker_.Reset();
     gpu_decode_latency_ms_.store(0.0, std::memory_order_relaxed);
     gpu_decode_busy_ms_.store(0.0, std::memory_order_relaxed);
+    external_decode_ema_ms_.store(0.0, std::memory_order_relaxed);
+    hybrid_post_decode_ema_ms_.store(0.0, std::memory_order_relaxed);
+    ClearDirectAhbBindings();
     DestroyOpticalFlowResources();
+    if (pipeline_single_warped_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_single_warped_focus_, nullptr); pipeline_single_warped_focus_ = VK_NULL_HANDLE; }
+    if (pipeline_single_warped_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_single_warped_, nullptr); pipeline_single_warped_ = VK_NULL_HANDLE; }
     if (pipeline_focus_layer_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_layer_, nullptr); pipeline_focus_layer_ = VK_NULL_HANDLE; }
     if (pipeline_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_, nullptr); pipeline_focus_ = VK_NULL_HANDLE; }
     if (pipeline_periph_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_periph_, nullptr); pipeline_periph_ = VK_NULL_HANDLE; }
@@ -2626,7 +3504,7 @@ void Presenter::Shutdown() {
     foveation_fdm_ = false;
     chroma444_ = false;
     focus_cdf97_ = false;
-    ycocg_ = false;
+    ycocg_.store(false, std::memory_order_release);
     pipeline_focus_dual_chroma_ = false;
     device_ = VK_NULL_HANDLE;
 }

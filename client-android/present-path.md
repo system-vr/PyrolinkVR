@@ -76,6 +76,21 @@ Decoding and drawing run on separate threads sharing one Vulkan queue safely:
 3. Submit OpenXR projection layers using the rendered pose (`pose_ring_`) matched
    to the wire frame index so the runtime reprojects only the residual delta.
 
+### Hybrid Foveated Mode (`HybridHevcPyroWave`)
+
+In **Hybrid Foveated Mode**, `HybridVideoDecoderBackend` splits decode across separate
+headset silicon while keeping both layers locked to the same `wireFrameIndex` / pose:
+
+- **View 0 (packed stereo HEVC periphery):** Decoded asynchronously on Qualcomm Venus
+  via a single `MediaCodecDecoderBackend` session (dedicated `output_thread` +
+  `ahb_to_yuv.comp` into `view_planes_[slot][0]`), then sampled per eye on Layer 0
+  (`periph_offset = 0.0 / 0.5`, `periph_scale = 0.5`, Layer 0 sharpening off).
+- **Views 2 & 3 (PyroWave focus):** Decoded in parallel on Adreno Vulkan compute via
+  `PyroWaveDecoderBackend` into `view_planes_[slot][2..3]` and presented on Layer 1
+  with smooth edge alpha feathering.
+- **Decoupled loss recovery:** Packet loss on Views 2 & 3 recovers intra-frame without
+  requesting an HEVC IDR; only View 0 loss triggers an HEVC IDR request.
+
 **Never reuse stale poses across a reference-space change:** when OpenXR signals
 a recenter/space change (`space_generation()`), the pose ring is cleared so
 submitted layers never mix old and new tracking origins.

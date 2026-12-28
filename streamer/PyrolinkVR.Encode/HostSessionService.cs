@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using PyrolinkVR.Codec;
+using PyrolinkVR.Encode.Codecs;
 using PyrolinkVR.Platform;
 using PyrolinkVR.Protocol;
 using PyrolinkVR.Transport;
@@ -21,7 +22,9 @@ public sealed record HostSessionConfig(
     bool Continuous = false,
     Func<HostSessionConfig>? ReloadConfig = null,
     Func<ClientDeviceHint?, HostSessionConfig>? ResolveConfigForClient = null,
-    string? ResolvedProfileKey = null);
+    string? ResolvedProfileKey = null,
+    bool HasExplicitProfileVideoCodec = false,
+    bool HasExplicitProfileHardwareWarpMode = false);
 
 public enum HostSessionState
 {
@@ -276,9 +279,25 @@ public sealed class HostSessionService : IDisposable
 
         try
         {
-            // The streamer is still alive here: RunStreamingLoop has returned but the
-            // BringUpStreamer has not been disposed, so BYE has not gone out and the client
-            // is still reading the control channel.
+            // Skip the 3 s client-log pull when restarting solely for a codec switch so the
+            // host re-opens the handshake socket immediately before the headset reconnects.
+            var isCodecRestart = _skipFinalLogOnCodecRestart;
+            _skipFinalLogOnCodecRestart = false;
+            if (isCodecRestart)
+            {
+                var findings = _health.GetSessionHistoryFindings();
+                _ = collector.EndSessionBackground(
+                    clientLogText: null,
+                    clientLogNote: "skipped client log capture during codec-switch reconnect",
+                    liveHealthFindings: findings).ContinueWith(t =>
+                {
+                    if (t.IsCompletedSuccessfully && t.Result is { } bgBundle)
+                        EmitLog($"  logs        session bundle {bgBundle.Directory}");
+                    else if (t.IsFaulted && t.Exception is { } bgEx)
+                        EmitLog($"  logs        could not write the session log bundle: {bgEx.GetBaseException().Message}");
+                }, TaskScheduler.Default);
+                return;
+            }
             var (text, note) = CaptureClientLog(FinalClientLogTimeout);
             var bundle = collector.EndSession(clientLogText: text, clientLogNote: note, liveHealthFindings: _health.GetSessionHistoryFindings());
             if (bundle is not null)
@@ -292,6 +311,13 @@ public sealed class HostSessionService : IDisposable
 
     private MotionReprojectionMode _reprojectionMode = MotionReprojectionMode.Auto;
     private ReprojectionBackend _reprojectionBackend = ReprojectionBackend.Auto;
+    private PyrolinkVR.Video.VideoCodecId _videoCodec = OperatingSystem.IsWindows()
+        ? PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave
+        : PyrolinkVR.Video.VideoCodecId.PyroWave;
+    private HardwareFoveationWarpMode _hardwareWarpMode = HardwareFoveationWarpMode.Full;
+    private volatile bool _codecReconnectPending;
+    private volatile bool _preserveLiveCodecOnNextConnect;
+    private volatile bool _skipFinalLogOnCodecRestart;
 
     /// <summary>
     /// Updates the motion reprojection cadence lock mode for both future sessions and any active stream.
@@ -412,6 +438,78 @@ public sealed class HostSessionService : IDisposable
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// Currently selected video codec (PyroWave default, or hardware H.264 / HEVC / AV1).
+    /// </summary>
+    public PyrolinkVR.Video.VideoCodecId VideoCodec => _videoCodec;
+    public HardwareFoveationWarpMode HardwareWarpMode => _hardwareWarpMode;
+
+    /// <summary>
+    /// Switches the hardware single-stream foveation warp mode live (no reconnect required).
+    /// </summary>
+    public void SetHardwareWarpMode(HardwareFoveationWarpMode mode)
+    {
+        var changed = _hardwareWarpMode != mode;
+        _hardwareWarpMode = mode;
+        BringUpStreamer? s;
+        lock (_stateLock) s = _activeStreamer;
+        if (s is not null)
+        {
+            s.SetHardwareWarpModeLive(mode);
+            if (changed) EmitLog($"  hwcodec     foveation warp -> {mode} (applied live)");
+        }
+        else if (changed)
+        {
+            EmitLog($"  hwcodec     foveation warp -> {mode}");
+        }
+        LiveStateChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// Switches the video codec for future sessions and triggers a fast, clean headset
+    /// reconnect when a stream is currently active (avoids mid-stream decoder teardown churn).
+    /// </summary>
+    public void SetVideoCodec(PyrolinkVR.Video.VideoCodecId codecId)
+    {
+        if (codecId != PyrolinkVR.Video.VideoCodecId.PyroWave &&
+            !VideoEncoderFactory.IsSupportedOnThisMachine(codecId))
+        {
+            if (_videoCodec == codecId)
+                _videoCodec = PyrolinkVR.Video.VideoCodecId.PyroWave;
+            EmitLog($"  codec       {PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(codecId).DisplayName} is not supported by this GPU; keeping {PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(_videoCodec).DisplayName}");
+            LiveStateChanged?.Invoke();
+            return;
+        }
+        var changed = _videoCodec != codecId;
+        if (!changed)
+        {
+            LiveStateChanged?.Invoke();
+            return;
+        }
+        _videoCodec = codecId;
+        BringUpStreamer? s;
+        CancellationTokenSource? clientCts;
+        lock (_stateLock)
+        {
+            s = _activeStreamer;
+            clientCts = _activeClientCts;
+        }
+        if (s is not null && clientCts is not null)
+        {
+            EmitLog($"  codec       switching -> {PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(codecId).DisplayName} (clean reconnect)");
+            _codecReconnectPending = true;
+            _preserveLiveCodecOnNextConnect = true;
+            _skipFinalLogOnCodecRestart = true;
+            s.RequestClientReconnectForCodecSwitch();
+            try { clientCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        else
+        {
+            EmitLog($"  codec       {PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(codecId).DisplayName}");
+        }
+        LiveStateChanged?.Invoke();
     }
 
     /// <summary>
@@ -785,7 +883,76 @@ public sealed class HostSessionService : IDisposable
                     EmitLog($"  client opt  clamped invalid refresh rate {clientOptics.Value.RefreshHz:0.##} Hz -> {clampedHz:0.#} Hz");
                     clientOptics = clientOptics.Value with { RefreshHz = clampedHz };
                 }
-                options = config.StreamerOptions with { LogLevel = _logLevel, MotionReprojectionMode = _reprojectionMode, ReprojectionBackend = _reprojectionBackend };
+                var preserveLiveCodec = _preserveLiveCodecOnNextConnect;
+                _preserveLiveCodecOnNextConnect = false;
+                var effectiveCodec = _videoCodec;
+                if (!preserveLiveCodec && config.HasExplicitProfileVideoCodec)
+                {
+                    var profileCodec = config.StreamerOptions.VideoCodec;
+                    if (profileCodec == VideoCodecId.PyroWave || VideoEncoderFactory.IsSupportedOnThisMachine(profileCodec))
+                    {
+                        effectiveCodec = profileCodec;
+                        if (_videoCodec != profileCodec)
+                        {
+                            _videoCodec = profileCodec;
+                            LiveStateChanged?.Invoke();
+                        }
+                    }
+                    else
+                    {
+                        EmitLog($"  codec       profile requested {VideoCodecCatalog.GetCapabilities(profileCodec).DisplayName} (unsupported on this GPU); using {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName}");
+                    }
+                }
+                var isSteamFrameClient = clientDevice?.Family == ControllerFamily.SteamFrame ||
+                    string.Equals(HeadsetProfileStore.ResolveHeadsetKey(clientDevice), "SteamFrame", StringComparison.OrdinalIgnoreCase);
+                if (effectiveCodec == VideoCodecId.HybridHevcPyroWave && clientDevice?.SupportsHybridHevc != true)
+                {
+                    EmitLog(isSteamFrameClient
+                        ? $"  codec       Steam Frame client did not advertise V4L2 Hybrid HEVC support; falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName}"
+                        : $"  codec       headset client did not advertise Hybrid HEVC support (older APK?); falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName}");
+                    effectiveCodec = VideoCodecId.PyroWave;
+                    if (_videoCodec != effectiveCodec)
+                    {
+                        _videoCodec = effectiveCodec;
+                        LiveStateChanged?.Invoke();
+                    }
+                }
+                else if (isSteamFrameClient && effectiveCodec != VideoCodecId.PyroWave &&
+                    effectiveCodec != VideoCodecId.HybridHevcPyroWave)
+                {
+                    EmitLog($"  codec       Steam Frame (Linux client) requires Hybrid or PyroWave; falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName}");
+                    effectiveCodec = VideoCodecId.PyroWave;
+                    if (_videoCodec != effectiveCodec)
+                    {
+                        _videoCodec = effectiveCodec;
+                        LiveStateChanged?.Invoke();
+                    }
+                }
+                else if (isSteamFrameClient && effectiveCodec == VideoCodecId.HybridHevcPyroWave)
+                {
+                    EmitLog("  codec       Steam Frame advertised V4L2 DMA-BUF Hybrid HEVC support");
+                }
+                else if (effectiveCodec != VideoCodecId.PyroWave && !VideoEncoderFactory.IsSupportedOnThisMachine(effectiveCodec))
+                {
+                    EmitLog($"  codec       {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName} is not supported on this GPU; falling back to PyroWave");
+                    effectiveCodec = VideoCodecId.PyroWave;
+                    if (_videoCodec != effectiveCodec)
+                    {
+                        _videoCodec = effectiveCodec;
+                        LiveStateChanged?.Invoke();
+                    }
+                }
+                var effectiveWarp = _hardwareWarpMode;
+                if (!preserveLiveCodec && config.HasExplicitProfileHardwareWarpMode)
+                {
+                    effectiveWarp = config.StreamerOptions.HardwareWarpMode;
+                    if (_hardwareWarpMode != effectiveWarp)
+                    {
+                        _hardwareWarpMode = effectiveWarp;
+                        LiveStateChanged?.Invoke();
+                    }
+                }
+                options = config.StreamerOptions with { LogLevel = _logLevel, MotionReprojectionMode = _reprojectionMode, ReprojectionBackend = _reprojectionBackend, VideoCodec = effectiveCodec, HardwareWarpMode = effectiveWarp };
                 rateHz = options.FramesPerSecond > 0
                     ? options.FramesPerSecond
                     : (clientOptics is { RefreshHz: >= 59f and <= 145f } optHz
@@ -803,7 +970,11 @@ public sealed class HostSessionService : IDisposable
 
                 if (options.Source == FrameSource.Vr)
                 {
-                    layout = options.FoveatedStreaming ? BringUpHandshake.LayoutFoveated : BringUpHandshake.LayoutSideBySide;
+                    // Hardware inter-frame VR streams always use the single-stream warped transport
+                    // (entering Unwarped 1:1 mode when FoveatedStreaming is Off).
+                    layout = (options.FoveatedStreaming || options.VideoCodec != PyrolinkVR.Video.VideoCodecId.PyroWave)
+                        ? BringUpHandshake.LayoutFoveated
+                        : BringUpHandshake.LayoutSideBySide;
 
                     var syncResult = OpticsCacheSync.SyncFiles(stateDir, clientOptics, reqHeight, reqHz, clientDevice);
                     var handModeChanged = SyncHandTrackingConfig(stateDir, options.HandTrackingMode, EmitLog);
@@ -988,7 +1159,7 @@ public sealed class HostSessionService : IDisposable
                         : $"  capture     {canvasWidth}x{canvasHeight} ({preOpenedDesktop.Note})");
                 }
 
-                var announceScale = options.FoveatedStreaming
+                var announceScale = (options.FoveatedStreaming || (options.Source == FrameSource.Vr && options.VideoCodec != PyrolinkVR.Video.VideoCodecId.PyroWave))
                     ? 1.0
                     : (options.EncodeScale > 0
                         ? options.EncodeScale
@@ -1000,24 +1171,28 @@ public sealed class HostSessionService : IDisposable
                 FramedTcpDatagramChannel? ownedUsbCtrlChannel = null;
                 try
                 {
-                    var ycocgAllowed = !string.Equals(
+                    var isPureInterFrame = VideoCodecCatalog.GetCapabilities(options.VideoCodec).IsInterFrame;
+                    var isPurePyroWave = options.VideoCodec == PyrolinkVR.Video.VideoCodecId.PyroWave;
+                    var ycocgAllowed = isPurePyroWave && !string.Equals(
                         Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
                     var useYCoCg = ycocgAllowed && clientDevice?.SupportsYCoCg == true;
-                    var logQuantCompact1Allowed = !string.Equals(
-                        Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal);
+                    var logQuantCompact1Allowed = !isPureInterFrame && !string.Equals(
+                        Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal)
+                        && CodecDevice.DefaultDeviceSupportsLogQuantCompact1();
                     var useLogQuantCompact1 = logQuantCompact1Allowed && clientDevice?.SupportsLogQuantCompact1 == true;
                     handshake.SendHostReply(client, codedWidth, codedHeight, layout,
                         (byte)Math.Round(split.FocusSectionX * 100),
                         (byte)Math.Round(split.FocusSectionY * 100),
                         (byte)Math.Round(split.PeripheralScale * 100),
                         (byte)Math.Round(split.EffectiveFocusMultiplier * 100),
-                        options.Chroma444,
+                        !isPureInterFrame && options.Chroma444,
                         message => EmitLog($"  {message}"),
                         options.CompositorFilter,
                         options.ClientLumaSharpen,
                         options.SmoothJitterBuffer,
                         ycocg: useYCoCg,
-                        logQuantCompact1: useLogQuantCompact1);
+                        logQuantCompact1: useLogQuantCompact1,
+                        videoCodecId: (byte)options.VideoCodec);
 
                     var handedDesktop = preOpenedDesktop;
                     preOpenedDesktop = null;
@@ -1048,7 +1223,8 @@ public sealed class HostSessionService : IDisposable
                         out var note, handedDesktop, videoPayloadSize, clientSupportsSkipFrames, usbTcp, useYCoCg,
                         clientDevice?.MaxImageRectWidth ?? 0, clientDevice?.MaxImageRectHeight ?? 0, useLogQuantCompact1,
                         isWiredEthernet: clientWiredEthernet,
-                        clientSupportsHeaderYCoCg: clientSupportsHeaderYCoCg);
+                        clientSupportsHeaderYCoCg: clientSupportsHeaderYCoCg,
+                        clientFamily: clientDevice?.Family ?? ControllerFamily.Generic);
                     if (usbCtrlTcp is not null)
                     {
                         streamer.AttachControlTcpChannel(usbCtrlTcp);
@@ -1110,7 +1286,15 @@ public sealed class HostSessionService : IDisposable
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
-                    EmitLog("  client disconnected by host; returning to standby.");
+                    if (_codecReconnectPending)
+                    {
+                        _codecReconnectPending = false;
+                        EmitLog($"  codec       waiting for headset clean reconnect -> {PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(_videoCodec).DisplayName}...");
+                    }
+                    else
+                    {
+                        EmitLog("  client disconnected by host; returning to standby.");
+                    }
                 }
                 finally
                 {
@@ -1373,25 +1557,31 @@ public sealed class HostSessionService : IDisposable
                 var liveFocusChroma444 = streamer.ActiveFocusChroma444;
                 if (activeClientKey is not null && nextKey.AsSpan().SequenceEqual(activeClientKey))
                 {
+                    var sameKeyPureInter = VideoCodecCatalog.GetCapabilities(streamer.ActiveVideoCodec).IsInterFrame;
                     handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
-                        fxPct, fyPct, ppPct, fmPct, liveFocusChroma444,
+                        fxPct, fyPct, ppPct, fmPct, !sameKeyPureInter && liveFocusChroma444,
                         log: null, options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer,
-                        ycocg: streamer.UsesYCoCg, logQuantCompact1: streamer.UsesLogQuantCompact1);
+                        ycocg: streamer.UsesYCoCg, logQuantCompact1: streamer.UsesLogQuantCompact1,
+                        videoCodecId: (byte)streamer.ActiveVideoCodec);
                 }
                 else
                 {
-                    var ycocgAllowed = !string.Equals(
+                    var resumedPureInter = VideoCodecCatalog.GetCapabilities(streamer.ActiveVideoCodec).IsInterFrame;
+                    var resumedPurePyroWave = streamer.ActiveVideoCodec == PyrolinkVR.Video.VideoCodecId.PyroWave;
+                    var ycocgAllowed = resumedPurePyroWave && !string.Equals(
                         Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
                     var resumedYCoCg = ycocgAllowed && nextDev?.SupportsYCoCg == true;
-                    var logQuantCompact1Allowed = !string.Equals(
-                        Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal);
+                    var logQuantCompact1Allowed = !resumedPureInter && !string.Equals(
+                        Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal)
+                        && CodecDevice.DefaultDeviceSupportsLogQuantCompact1();
                     var resumedLogQuantCompact1 = logQuantCompact1Allowed && nextDev?.SupportsLogQuantCompact1 == true;
                     var resumedHeaderYCoCg = nextDev?.SupportsHeaderYCoCg == true;
                     handshake.SendHostReply(nextClient, codedWidth, codedHeight, layout,
-                        fxPct, fyPct, ppPct, fmPct, liveFocusChroma444,
+                        fxPct, fyPct, ppPct, fmPct, !resumedPureInter && liveFocusChroma444,
                         message => EmitLog($"  {message}"),
                         options.CompositorFilter, options.ClientLumaSharpen, options.SmoothJitterBuffer,
-                        ycocg: resumedYCoCg, logQuantCompact1: resumedLogQuantCompact1);
+                        ycocg: resumedYCoCg, logQuantCompact1: resumedLogQuantCompact1,
+                        videoCodecId: (byte)streamer.ActiveVideoCodec);
                     var resumedTcp = handshake.TakeUsbTcpChannel();
                     var resumedCtrlTcp = resumedTcp is not null ? handshake.TakeUsbControlTcpChannel(resumedTcp.RemoteEndPoint.Address) : null;
                     var resumedWiredEthernet = nextDev?.SupportsWiredEthernet == true;

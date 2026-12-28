@@ -26,6 +26,7 @@ void AudioPlayer::Stop() {
     last_sample_[1] = 0.0f;
     fade_in_rem_ = 0;
     clean_frames_ = 0;
+    startup_grace_frames_ = 0;
     adaptive_target_ms_.store(kMinTargetMs, std::memory_order_relaxed);
     sample_rate_ = 0;
     channels_ = 0;
@@ -64,6 +65,9 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     last_sample_[1] = 0.0f;
     fade_in_rem_ = 0;
     clean_frames_ = 0;
+    // Ignore transient underruns during the first 1.5 s of startup/route switch so lobby->stream
+    // transition stalls do not pin audio latency at 64 ms for the rest of the session.
+    startup_grace_frames_ = (size_t)sample_rate * 3 / 2;
     adaptive_target_ms_.store(kMinTargetMs, std::memory_order_relaxed);
 
     AAudioStreamBuilder* builder = nullptr;
@@ -82,6 +86,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
     AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
     AAudioStreamBuilder_setDataCallback(builder, &AudioPlayer::Callback, this);
+    AAudioStreamBuilder_setErrorCallback(builder, &AudioPlayer::ErrorCallback, this);
 
     AAudioStream* stream = nullptr;
     r = AAudioStreamBuilder_openStream(builder, &stream);
@@ -147,6 +152,14 @@ void AudioPlayer::NotifyPacketGapMs(double pkt_gap_max_ms) {
 
 int AudioPlayer::Callback(AAudioStreamStruct*, void* user_data, void* audio_data, int32_t num_frames) {
     return static_cast<AudioPlayer*>(user_data)->OnData(audio_data, num_frames);
+}
+
+void AudioPlayer::ErrorCallback(AAudioStreamStruct*, void* user_data, int32_t error) {
+    auto* self = static_cast<AudioPlayer*>(user_data);
+    if (!self) return;
+    CLOG("audio: AAudio error callback (%s, %d); scheduling output stream restart",
+         AAudio_convertResultToText(static_cast<aaudio_result_t>(error)), error);
+    self->needs_restart_.store(true, std::memory_order_release);
 }
 
 int AudioPlayer::OnData(void* audio_data, int32_t num_frames) {
@@ -224,20 +237,25 @@ int AudioPlayer::OnData(void* audio_data, int32_t num_frames) {
             out[i * ch + c] = (int16_t)std::clamp(int32_t(s), -32768, 32767);
         }
     }
+    if (startup_grace_frames_ > 0) {
+        startup_grace_frames_ = (startup_grace_frames_ > want) ? (startup_grace_frames_ - want) : 0;
+    }
     if (copy < want) {
         emit_decay_tail(copy, want);
         underruns_.fetch_add(1, std::memory_order_relaxed);
         fade_in_rem_ = kFadeInFrames;
         clean_frames_ = 0;
-        const int next_target_ms = std::min(kMaxTargetMs, cur_target_ms + 12);
-        adaptive_target_ms_.store(next_target_ms, std::memory_order_relaxed);
+        if (startup_grace_frames_ == 0) {
+            const int next_target_ms = std::min(kMaxTargetMs, cur_target_ms + 12);
+            adaptive_target_ms_.store(next_target_ms, std::memory_order_relaxed);
+        }
         if (copy == 0) primed_.store(false, std::memory_order_relaxed);
     } else if (cur_target_ms > kMinTargetMs) {
         clean_frames_ += want;
-        const size_t relax_threshold = (size_t)sample_rate_ * 15;
+        const size_t relax_threshold = (size_t)sample_rate_ * 8;
         if (clean_frames_ >= relax_threshold) {
-            clean_frames_ = (size_t)sample_rate_ * 10; // relax -2 ms every 5 s after 15 s clean
-            adaptive_target_ms_.store(std::max(kMinTargetMs, cur_target_ms - 2), std::memory_order_relaxed);
+            clean_frames_ = (size_t)sample_rate_ * 5; // relax -4 ms every 3 s after 8 s clean
+            adaptive_target_ms_.store(std::max(kMinTargetMs, cur_target_ms - 4), std::memory_order_relaxed);
         }
     }
     read_pos_.store(rp + copy, std::memory_order_release);

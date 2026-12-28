@@ -37,7 +37,8 @@ public readonly record struct ClientDeviceHint(
     bool SupportsHostVersion = false,
     bool SupportsLogQuantCompact1 = false,
     bool SupportsWiredEthernet = false,
-    bool SupportsHeaderYCoCg = false);
+    bool SupportsHeaderYCoCg = false,
+    bool SupportsHybridHevc = false);
 
 /// <summary>
 /// A deliberately minimal key exchange so the streamer and viewer can find each other
@@ -112,10 +113,16 @@ public static class BringUpHandshake
     public const byte ClientCapLogQuantCompact1 = 0x20;
     /// <summary>Bit 6 of <c>DEV1</c> reserved capability byte (+6): client is connected over a wired Ethernet adapter.</summary>
     public const byte ClientCapWiredEthernet = 0x40;
+    /// <summary>Client DEV1 capability bit 7: client supports Hybrid HEVC + PyroWave decode (Android MediaCodec or Linux V4L2 DMA-BUF).</summary>
+    public const byte ClientCapHybridHevc = 0x80;
     /// <summary>Magic marker (<c>'VER1'</c> LE) for optional streamer version trailer on <see cref="RoleHostReply"/>: 4B magic + 1B len + UTF-8.</summary>
     public const int HostVersionMagic = 0x31524556;
     /// <summary>Maximum UTF-8 byte length of the streamer version string in a <c>'VER1'</c> trailer.</summary>
     public const int MaxHostVersionBytes = 32;
+    /// <summary>Magic marker (<c>'COD1'</c> LE) for optional video codec trailer on <see cref="RoleHostReply"/>: 4B magic + 1B VideoCodecId.</summary>
+    public const int HostCodecMagic = 0x31444F43;
+    /// <summary>Byte length of the optional <c>'COD1'</c> host codec trailer.</summary>
+    public const int HostCodecTrailerSize = 5;
     /// <summary>Bit 1 of <see cref="RoleHostReply"/> extra flags byte: host encodes video planes with LogQuant + Compact1 parallel packing.</summary>
     public const byte HostFlagLogQuantCompact1 = 0x02;
     /// <summary>Bit 7 of <see cref="RoleHostReply"/> extra flags byte: host encodes video planes in full-range YCoCg.</summary>
@@ -167,6 +174,32 @@ public static class BringUpHandshake
         destination[4] = (byte)n;
         utf8.AsSpan(0, n).CopyTo(destination.Slice(5, n));
         return 5 + n;
+    }
+
+    /// <summary>
+    /// Encodes a <c>'COD1'</c> host video-codec trailer (4B magic + 1B codec id) into
+    /// <paramref name="destination"/>. Returns 5 if written, or 0 for default PyroWave (0).
+    /// </summary>
+    public static int WriteHostCodecTrailer(Span<byte> destination, byte videoCodecId)
+    {
+        if (videoCodecId == 0 || destination.Length < HostCodecTrailerSize) return 0;
+        BinaryPrimitives.WriteInt32LittleEndian(destination, HostCodecMagic);
+        destination[4] = videoCodecId;
+        return HostCodecTrailerSize;
+    }
+
+    /// <summary>
+    /// Extracts the optional <c>'COD1'</c> video codec id from a <see cref="RoleHostReply"/>
+    /// datagram, or returns 0 (PyroWave) if absent.
+    /// </summary>
+    public static byte TryReadHostCodecTrailer(ReadOnlySpan<byte> datagram)
+    {
+        if (datagram.Length < Size + HostCodecTrailerSize || datagram[0] != Magic || datagram[1] != Version || datagram[2] != RoleHostReply)
+            return 0;
+        var offset = datagram.Length - HostCodecTrailerSize;
+        return BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(offset, 4)) == HostCodecMagic
+            ? datagram[offset + 4]
+            : (byte)0;
     }
 
     /// <summary>
@@ -290,13 +323,19 @@ public static class BringUpHandshake
         {
             if (datagram.Length < Size + 5 || datagram[0] != Magic || datagram[1] != Version || datagram[2] != RoleHostReply)
                 return null;
+            var span = datagram;
+            if (span.Length >= Size + HostCodecTrailerSize &&
+                BinaryPrimitives.ReadInt32LittleEndian(span.Slice(span.Length - HostCodecTrailerSize, 4)) == HostCodecMagic)
+            {
+                span = span[..^HostCodecTrailerSize];
+            }
             foreach (var baseLen in new[] { Size + FoveatedStreamingExtraSize, Size + 4, Size + 1, Size })
             {
-                if (datagram.Length >= baseLen + 5 &&
-                    BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(baseLen, 4)) == HostVersionMagic)
+                if (span.Length >= baseLen + 5 &&
+                    BinaryPrimitives.ReadInt32LittleEndian(span.Slice(baseLen, 4)) == HostVersionMagic)
                 {
-                    var vlen = datagram[baseLen + 4];
-                    if (vlen > 0 && vlen <= MaxHostVersionBytes && datagram.Length == baseLen + 5 + vlen)
+                    var vlen = span[baseLen + 4];
+                    if (vlen > 0 && vlen <= MaxHostVersionBytes && span.Length == baseLen + 5 + vlen)
                     {
                         return System.Text.Encoding.UTF8.GetString(datagram.Slice(baseLen + 5, vlen));
                     }
@@ -433,14 +472,20 @@ public static class BringUpHandshake
                 var unpaddedLen = datagram.Length;
                 if (role == RoleHostReply)
                 {
+                    // Strip optional 'COD1' trailer (4B magic + 1B codecId) before checking 'VER1'.
+                    if (unpaddedLen >= Size + HostCodecTrailerSize &&
+                        BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(unpaddedLen - HostCodecTrailerSize, 4)) == HostCodecMagic)
+                    {
+                        unpaddedLen -= HostCodecTrailerSize;
+                    }
                     // Strip optional 'VER1' trailer (4B magic + 1B len + UTF-8) if present after base reply.
                     foreach (var baseLen in new[] { Size + FoveatedStreamingExtraSize, Size + 4, Size + 1, Size })
                     {
-                        if (datagram.Length >= baseLen + 5 &&
+                        if (unpaddedLen >= baseLen + 5 &&
                             BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(baseLen, 4)) == HostVersionMagic)
                         {
                             var vlen = datagram[baseLen + 4];
-                            if (vlen <= MaxHostVersionBytes && datagram.Length == baseLen + 5 + vlen)
+                            if (vlen <= MaxHostVersionBytes && unpaddedLen == baseLen + 5 + vlen)
                             {
                                 unpaddedLen = baseLen;
                                 break;
@@ -473,13 +518,18 @@ public static class BringUpHandshake
             var effectiveLen = datagram.Length;
             if (role == RoleHostReply)
             {
+                if (effectiveLen >= Size + HostCodecTrailerSize &&
+                    BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(effectiveLen - HostCodecTrailerSize, 4)) == HostCodecMagic)
+                {
+                    effectiveLen -= HostCodecTrailerSize;
+                }
                 foreach (var baseLen in new[] { Size + FoveatedStreamingExtraSize, Size + 4, Size + 1, Size })
                 {
-                    if (datagram.Length >= baseLen + 5 &&
+                    if (effectiveLen >= baseLen + 5 &&
                         BinaryPrimitives.ReadInt32LittleEndian(datagram.Slice(baseLen, 4)) == HostVersionMagic)
                     {
                         var vlen = datagram[baseLen + 4];
-                        if (vlen <= MaxHostVersionBytes && datagram.Length == baseLen + 5 + vlen)
+                        if (vlen <= MaxHostVersionBytes && effectiveLen == baseLen + 5 + vlen)
                         {
                             effectiveLen = baseLen;
                             break;
@@ -556,7 +606,8 @@ public static class BringUpHandshake
                         SupportsHostVersion: (dev[6] & ClientCapHostVersion) != 0,
                         SupportsLogQuantCompact1: (dev[6] & ClientCapLogQuantCompact1) != 0,
                         SupportsWiredEthernet: (dev[6] & ClientCapWiredEthernet) != 0,
-                        SupportsHeaderYCoCg: (dev[6] & ClientCapHeaderYCoCg) != 0);
+                        SupportsHeaderYCoCg: (dev[6] & ClientCapHeaderYCoCg) != 0,
+                        SupportsHybridHevc: (dev[6] & ClientCapHybridHevc) != 0);
                 }
                 if (cursor + Idn1TrailerSize <= datagram.Length &&
                     datagram.Slice(cursor, 4).SequenceEqual(Idn1Magic))
@@ -1186,7 +1237,8 @@ public sealed class BringUpHandshakeHost : IDisposable
         bool smoothJitterBuffer = true,
         bool ycocg = false,
         string? streamerVersion = null,
-        bool logQuantCompact1 = false)
+        bool logQuantCompact1 = false,
+        byte videoCodecId = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var baseLen = layout == BringUpHandshake.LayoutFoveated
@@ -1198,14 +1250,19 @@ public sealed class BringUpHandshakeHost : IDisposable
         var verUtf8Len = !string.IsNullOrWhiteSpace(verToSend)
             ? Math.Min(BringUpHandshake.MaxHostVersionBytes, System.Text.Encoding.UTF8.GetByteCount(verToSend.Trim()))
             : 0;
-        var replyLen = verUtf8Len > 0 ? baseLen + 5 + verUtf8Len : baseLen;
-        var reply = new byte[replyLen];
+        var verTrailerLen = verUtf8Len > 0 ? (5 + verUtf8Len) : 0;
+        var codecTrailerLen = videoCodecId != 0 ? BringUpHandshake.HostCodecTrailerSize : 0;
+        var reply = new byte[baseLen + verTrailerLen + codecTrailerLen];
         BringUpHandshake.Write(reply.AsSpan(0, baseLen), BringUpHandshake.RoleHostReply, _ownKeys.PublicKey,
             canvasWidth, canvasHeight, layout, focusXPct, focusYPct, periphPct, focusMultPct,
             chroma444, compositorFilter, clientLumaSharpen, smoothJitterBuffer, ycocg, logQuantCompact1);
         if (verUtf8Len > 0)
         {
             BringUpHandshake.WriteHostVersionTrailer(reply.AsSpan(baseLen), verToSend);
+        }
+        if (codecTrailerLen > 0)
+        {
+            BringUpHandshake.WriteHostCodecTrailer(reply.AsSpan(baseLen + verTrailerLen), videoCodecId);
         }
         if (LastHelloWasUsbTcp && _pendingTcpChannel is not null)
         {

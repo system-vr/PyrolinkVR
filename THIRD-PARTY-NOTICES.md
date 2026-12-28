@@ -16,6 +16,7 @@ and [codec/vendor/VENDORED.md](./codec/vendor/VENDORED.md).
 | volk Vulkan loader | fetched at build time (pinned commit) | © Arseny Kapoulkine | MIT |
 | Vulkan-Headers | fetched at build time (pinned commit) by `scripts/build-codec.*` / `scripts/build-driver.sh` | © The Khronos Group Inc. | Apache-2.0 OR MIT |
 | OpenVR driver header | `streamer/vrbridge/thirdparty/openvr/openvr_driver.h` | © 2015 Valve Corporation | BSD-3-Clause |
+| NVIDIA Video Codec SDK header (`nvEncodeAPI.h`) | `codec/hwcodec/third_party/nvEncodeAPI.h` | © 1993-2023 NVIDIA Corporation | MIT |
 | OpenXR SDK headers | `client-android/third_party/openxr/include/openxr/*.h` | © 2017-2026 The Khronos Group Inc. | Apache-2.0 OR MIT |
 | OpenXR loader (`libopenxr_loader.so`) | `client-android/third_party/openxr/lib/arm64-v8a/` — either the YVR OpenXR mobile SDK loader or the Khronos OpenXR-SDK loader (CI fallback) | © YVR / © The Khronos Group Inc. | YVR SDK terms, or Apache-2.0 for the Khronos build |
 | FlatBuffers C++ headers | `protocol/cpp/thirdparty/flatbuffers/include/` (licence copy alongside) | © Google LLC | Apache-2.0 |

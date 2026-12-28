@@ -47,7 +47,8 @@ public:
     void start_publish_thread();
     void stop_publish_thread();
 
-    uint64_t frames() const { return frames_; }
+    uint64_t frames() const { return frames_.load(std::memory_order_relaxed); }
+    uint64_t compositor_presents() const { return compositor_presents_.load(std::memory_order_relaxed); }
     uint64_t published() const { return published_.load(); }
     uint64_t pose_matched() const { return pose_matched_.load(); }
     uint64_t pose_missed() const { return pose_missed_.load(); }
@@ -115,7 +116,8 @@ private:
     SubmitLayerPerEye_t submitted_layers_[16][2] = {};
     int layers_ = 0;
     int target_index_ = 0;
-    uint64_t frames_ = 0;
+    std::atomic<uint64_t> frames_{0};
+    std::atomic<uint64_t> compositor_presents_{0};
     uint64_t frame_pose_id_ = 0;
     uint64_t frame_pose_recv_us_ = 0;
     uint64_t submit_time_us_ = 0;

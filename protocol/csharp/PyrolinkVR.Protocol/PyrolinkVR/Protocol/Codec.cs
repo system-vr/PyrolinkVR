@@ -11,6 +11,7 @@ public enum Codec : byte
   H264 = 1,
   H265 = 2,
   AV1 = 3,
+  HybridHevcPyroWave = 4,
 };
 
 

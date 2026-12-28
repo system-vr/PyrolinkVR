@@ -1,6 +1,9 @@
 // PyrolinkVR client engine implementation. See client_engine.h for the design.
 #include "client_engine.h"
 #include "clock.h"
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "decode/v4l2_video_decoder.h"
+#endif
 #include "log.h"
 #include "pyrolinkvr_generated.h"
 
@@ -271,6 +274,10 @@ void ClientEngine::SetError(const std::string& error) {
 }
 
 void ClientEngine::ReportSessionFailure(const std::string& reason) {
+    if (suppress_connect_failure_report_ && !stop_requested_.load() && !xr_.session_lost()) {
+        CLOG("codec switch: transient connect failure (will retry): %s", reason.c_str());
+        return;
+    }
     if (session_return_to_lobby_ && !stop_requested_.load() && !xr_.session_lost()) {
         CLOG("session ending, returning to lobby: %s", reason.c_str());
         std::lock_guard<std::mutex> lk(stats_mutex_);
@@ -335,6 +342,16 @@ void ClientEngine::ResetStreamSessionState() {
     use_ycocg_ = false;
     chroma444_.store(false, std::memory_order_relaxed);
     focus_cdf97_.store(false, std::memory_order_relaxed);
+    active_codec_id_ = VideoCodecId::PyroWave;
+    pending_codec_id_.store(0, std::memory_order_release);
+    codec_switch_pending_.store(false, std::memory_order_release);
+    active_codec_is_inter_frame_.store(false, std::memory_order_relaxed);
+    inter_frame_loss_pending_.store(false, std::memory_order_release);
+    last_codec_seq_ = 0;
+    decode_frame_is_single_warped_ = false;
+    single_warped_active_ = false;
+    single_warped_w_ = 0;
+    single_warped_h_ = 0;
     PublishFoveatedGeometry(0, 0, 0, 0);
     for (auto& s : slots_) {
         s.frame_index = UINT32_MAX;
@@ -361,6 +378,23 @@ void ClientEngine::ResetStreamSessionState() {
         std::lock_guard<std::mutex> lk(ready_mutex_);
         ready_queue_.clear();
         ready_pool_.clear();
+        pending_focus_.valid = false;
+        pending_periph0_.valid = false;
+    }
+    hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+    for (int v = 0; v < 4; ++v) {
+        decode_views_[v].reset();
+        decode_view_bytes_[v] = 0;
+    }
+    for (int f = 0; f < 2; ++f) {
+        focus_decode_views_[f].reset();
+        focus_decode_view_bytes_[f] = 0;
+    }
+    periph0_decode_view_.reset();
+    periph0_decode_view_bytes_ = 0;
+    decode_view_is_partial_ = false;
+    for (int s = 0; s < Presenter::kPlaneSlots; ++s) {
+        slot_warp_params_[s] = {};
     }
     have_decoded_frame_ = false;
     last_video_ms_.store(0.0);
@@ -468,6 +502,7 @@ void ClientEngine::ResetStreamSessionState() {
     pending_focus_.frame_index = UINT32_MAX;
     pending_periph0_.valid = false;
     pending_periph0_.frame_index = UINT32_MAX;
+    hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
     fec_repairs_reported_ = 0;
     evicted_incomplete_reported_ = 0;
     evict_focus_reported_ = 0;
@@ -614,9 +649,12 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
                 xr_.RequestRefreshRate(float(req_refresh_hz_));
             }
             bool xr_lost = false;
+            bool codec_switch_reconnect = false;
+            int codec_switch_retries_left = 0;
             constexpr int kMaxAutoReconnects = 2;
+            constexpr int kCodecSwitchMaxRetries = 12;
             for (int attempt = 0; attempt <= kMaxAutoReconnects; ++attempt) {
-                if (attempt > 0) {
+                if (attempt > 0 || codec_switch_reconnect) {
                     if (!vortex_.is_ready()) {
                         std::string vortex_err;
                         if (vortex_.Init(xr_.vk_physical(), xr_.vk_device(), xr_.queue_family(),
@@ -625,19 +663,51 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
                             vortex_yaw_inited_ = false;
                         }
                     }
-                    char rmsg[96];
-                    std::snprintf(rmsg, sizeof(rmsg), "reconnecting (%d/%d)...", attempt, kMaxAutoReconnects);
-                    SetState(rmsg);
-                    CLOG("stream interrupted; %s", rmsg);
+                    if (codec_switch_reconnect) {
+                        SetState("switching codec...");
+                        const int delay_ms = (codec_switch_retries_left == kCodecSwitchMaxRetries) ? 120 : 200;
+                        CLOG("codec switch: clean session reconnect starting (delay=%dms, retries_left=%d)",
+                             delay_ms, codec_switch_retries_left);
+                        codec_switch_reconnect = false;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                    } else {
+                        char rmsg[96];
+                        std::snprintf(rmsg, sizeof(rmsg), "reconnecting (%d/%d)...", attempt, kMaxAutoReconnects);
+                        SetState(rmsg);
+                        CLOG("stream interrupted; %s", rmsg);
+                    }
                 }
                 bool was_streaming = false;
-                const bool can_retry_after = (attempt < kMaxAutoReconnects);
+                const bool can_retry_after = (attempt < kMaxAutoReconnects) || (codec_switch_retries_left > 0);
+                suppress_connect_failure_report_ = (codec_switch_retries_left > 0);
                 RunConnectSession(host, port, !auto_connect, xr_lost, was_streaming,
                                   /*suppress_disconnect_report=*/can_retry_after);
+                suppress_connect_failure_report_ = false;
                 CleanupStreamSessionResources();
                 xr_.EndFrame(false);
-                if (stop_requested_.load() || xr_lost || xr_.session_lost()) {
+                if (was_streaming) {
+                    codec_switch_retries_left = 0;
+                }
+                if (stop_requested_.load() || xr_lost || xr_.session_lost() ||
+                    cancel_connect_requested_.load(std::memory_order_acquire)) {
                     break;
+                }
+                if (reconnect_requested_.exchange(false, std::memory_order_acq_rel)) {
+                    // Host requested an intentional clean reconnect (e.g. codec switch):
+                    // reset retry budget so unlimited codec switches never bounce to lobby,
+                    // and tolerate transient USB TCP EOF while the host re-binds port 40221.
+                    codec_switch_reconnect = true;
+                    codec_switch_retries_left = kCodecSwitchMaxRetries;
+                    attempt = -1;
+                    continue;
+                }
+                if (!was_streaming && !clean_bye_received_.load() && codec_switch_retries_left > 0) {
+                    --codec_switch_retries_left;
+                    codec_switch_reconnect = true;
+                    attempt = -1;
+                    CLOG("codec switch: host handshake port not ready yet; retrying (%d left)",
+                         codec_switch_retries_left);
+                    continue;
                 }
                 // Only auto-reconnect when an active stream dropped unexpectedly; never reconnect
                 // after an intentional BYE (e.g. user selected "Exit VR" in SteamVR) or if the
@@ -964,6 +1034,13 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
         p.family = family_to_wire(tr.controller_family);
         p.prefer_stage_space = tr.prefer_stage_space;
         p.is_wired_ethernet = is_wired_ethernet_;
+#ifdef __ANDROID__
+        p.supports_hybrid_hevc = true;
+#elif defined(__linux__)
+        p.supports_hybrid_hevc = xr_.supports_dmabuf_ycbcr() && V4l2HevcDecoderBackend::IsHardwareAvailable();
+#else
+        p.supports_hybrid_hevc = false;
+#endif
         auto copy_str = [](char* dst, size_t n, const std::string& src) {
             std::memset(dst, 0, n);
             if (!src.empty() && n > 1) {
@@ -1148,8 +1225,9 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
             bool c444 = false;
             uint8_t extra_flags = 0;
             std::string streamer_ver_raw;
+            uint8_t host_codec_raw = 0;
             if (ReadHandshake(buf, (size_t)n, role, peer_public, w, h, layout,
-                              &fx, &fy, &pp, &fm, &c444, &extra_flags, &streamer_ver_raw)) {
+                              &fx, &fy, &pp, &fm, &c444, &extra_flags, &streamer_ver_raw, &host_codec_raw)) {
                 if (role == kRolePairingPending) {
                     if (last_sent_hello_len >= kMtuProbeUdpPayload) {
                         mtu_probe_ok = true;
@@ -1174,9 +1252,17 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                     focus_y_pct_ = fy;
                     periph_pct_ = pp;
                     focus_mult_pct_ = fm;
-                    chroma444_ = c444;
-                    use_ycocg_ = (extra_flags & kHostFlagYCoCg) != 0;
-                    use_logquant_compact1_ = (extra_flags & kHostFlagLogQuantCompact1) != 0;
+                    const VideoCodecId negotiated_codec = (host_codec_raw <= static_cast<uint8_t>(VideoCodecId::HybridHevcPyroWave))
+                        ? static_cast<VideoCodecId>(host_codec_raw)
+                        : VideoCodecId::PyroWave;
+                    const bool negotiated_inter = IsInterFrameCodec(negotiated_codec);
+                    const bool negotiated_hybrid = IsHybridCodec(negotiated_codec);
+                    active_codec_id_ = negotiated_codec;
+                    active_codec_is_inter_frame_.store(negotiated_inter, std::memory_order_relaxed);
+                    active_codec_is_hybrid_.store(negotiated_hybrid, std::memory_order_relaxed);
+                    chroma444_ = negotiated_inter ? false : c444;
+                    use_ycocg_ = (negotiated_inter || negotiated_hybrid) ? false : ((extra_flags & kHostFlagYCoCg) != 0);
+                    use_logquant_compact1_ = negotiated_inter ? false : ((extra_flags & kHostFlagLogQuantCompact1) != 0);
                     // Bit 4 (0x10) marks extended sharpness bits present; legacy hosts default to compositor filter on.
                     if ((extra_flags & 0x10u) != 0) {
                         compositor_filter_ = (extra_flags & 0x04u) != 0;
@@ -1234,9 +1320,10 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
     // The codec requires even extents for 4:2:0.
     canvas_width_ &= ~1;
     canvas_height_ &= ~1;
-    CLOG("handshake ok, canvas %dx%d, layout %s", canvas_width_, canvas_height_,
+    CLOG("handshake ok, canvas %dx%d, layout %s, codec=%u", canvas_width_, canvas_height_,
          layout_ == kLayoutFoveated ? "foveated streaming stereo"
-         : (layout_ == kLayoutSideBySide ? "side-by-side stereo" : "mono (both eyes same image)"));
+         : (layout_ == kLayoutSideBySide ? "side-by-side stereo" : "mono (both eyes same image)"),
+         (unsigned)active_codec_id_);
 
     if (!DeriveKeys(own_keys_.private_key.data(), peer_public, own_keys_.public_key.data(),
                     kSessionId, /*role_is_client=*/true, keys_)) {
@@ -1250,7 +1337,6 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
 }
 
 bool ClientEngine::InitStreamingPipeline() {
-    std::string error;
     auto pump_once = [&]() {
         PumpVortexAudio();
         bool should_render = false;
@@ -1293,36 +1379,46 @@ bool ClientEngine::InitStreamingPipeline() {
     if (layout_ == kLayoutFoveated) {
         presenter_.set_foveated_extents(periph_w_, periph_h_, focus_w_, focus_h_);
     }
-    LogSetStage("InitStreamingPipeline:PresenterInit");
-    CLOG("stage: Presenter::Init (foveation_fdm=%d direct_fdm=%d)",
+    // Run Presenter::Init, InitCodec, and WarmupDecoders asynchronously on the DecodeWorker
+    // thread while the OpenXR render thread keeps pumping the transition vortex at full
+    // refresh rate (eliminating the ~650 ms render-thread freeze during lobby -> stream).
+    // All VkQueue submissions in Presenter::Init and WarmupDecoders share presenter_.queue_mutex()
+    // with VortexRenderer::EndAndSubmit(), so concurrent GPU work is Vulkan-spec-safe.
+    LogSetStage("InitStreamingPipeline:AsyncWorkerInit");
+    CLOG("stage: async Presenter::Init + InitCodec + Warmup (on DecodeWorker, foveation_fdm=%d direct_fdm=%d)",
          (int)xr_.has_foveation_fdm(), (int)xr_.has_nonsub_fdm());
     LogFlush();
-    const double t_pres0 = NowMs();
-    if (!presenter_.Init(xr_.vk_instance(), xr_.vk_physical(), xr_.vk_device(),
-                         xr_.queue_family(), xr_.queue(),
-                         (VkFormat)xr_.swapchain_format(),
-                         (uint32_t)canvas_width_, (uint32_t)canvas_height_, fragment, error)) {
-        ReportSessionFailure("Presenter: " + error); return false;
-    }
-    const double pres_ms = NowMs() - t_pres0;
-    CLOG("Presenter init ok (%s)",
-         layout_ == kLayoutFoveated ? "foveated" : (layout_ == kLayoutSideBySide ? "stereo" : "mono"));
-    LogFlush();
-    pump_once();
-
-    // Confine all pyrowave_* calls (device creation, decoder creation, warmup, live resizes,
-    // decode recording, and destruction) to the DecodeWorker thread so Granite's single-thread
-    // Device thread-index 0 matches every codec operation from birth to death.
-    LogSetStage("InitStreamingPipeline:InitCodec");
-    CLOG("stage: InitCodec + Warmup (on DecodeWorker)");
-    LogFlush();
-    std::string codec_error;
+    std::string init_error;
+    std::string init_stage = "InitCodec";
+    double pres_ms = 0.0;
     double codec_ms = 0.0;
     double warm_ms = 0.0;
+    const VkInstance vk_inst = xr_.vk_instance();
+    const VkPhysicalDevice vk_phys = xr_.vk_physical();
+    const VkDevice vk_dev = xr_.vk_device();
+    const uint32_t vk_qf = xr_.queue_family();
+    const VkQueue vk_q = xr_.queue();
+    const VkFormat swap_fmt = (VkFormat)xr_.swapchain_format();
+    const uint32_t cw = (uint32_t)canvas_width_;
+    const uint32_t ch = (uint32_t)canvas_height_;
     DecodeWorker::HostOps worker_ops = BuildDecodeWorkerOps();
-    worker_ops.on_start = [this, &codec_error, &codec_ms, &warm_ms]() -> bool {
+    worker_ops.on_start = [this, &init_error, &init_stage, &pres_ms, &codec_ms, &warm_ms,
+                           vk_inst, vk_phys, vk_dev, vk_qf, vk_q, swap_fmt, cw, ch, fragment]() -> bool {
+        const double t_pres0 = NowMs();
+        if (!presenter_.Init(vk_inst, vk_phys, vk_dev, vk_qf, vk_q,
+                             swap_fmt, cw, ch, fragment, init_error)) {
+            init_stage = "Presenter";
+            return false;
+        }
+        pres_ms = NowMs() - t_pres0;
+        CLOG("Presenter init ok (%s, %.0fms on DecodeWorker)",
+             layout_ == kLayoutFoveated ? "foveated" : (layout_ == kLayoutSideBySide ? "stereo" : "mono"),
+             pres_ms);
+        LogFlush();
+
         const double t_codec0 = NowMs();
-        if (!InitCodec(codec_error)) {
+        if (!InitCodec(init_error)) {
+            init_stage = "InitCodec";
             return false;
         }
         codec_ms = NowMs() - t_codec0;
@@ -1340,13 +1436,34 @@ bool ClientEngine::InitStreamingPipeline() {
     worker_ops.on_stop = [this]() {
         ShutdownCodec();
     };
-    if (!decode_worker_.Start(presenter_, std::move(worker_ops),
-                              1 - presenter_.active_decode_slot(),
-                              /*start_enabled=*/false)) {
-        ReportSessionFailure("InitCodec: " + codec_error);
+    // Presenter::Init resets active_decode_slot_ to 0, so initial_target_slot = 1.
+    std::future<bool> start_future = decode_worker_.StartAsync(
+        presenter_, std::move(worker_ops), /*initial_target_slot=*/1, /*start_enabled=*/false);
+    uint32_t init_vortex_frames = 0;
+    while (start_future.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        if (stop_requested_.load() || cancel_connect_requested_.load(std::memory_order_acquire) || xr_.session_lost()) {
+            decode_worker_.Stop();
+            presenter_.Shutdown();
+            return false;
+        }
+        PumpVortexAudio();
+        bool should_render = false;
+        if (xr_.WaitForFrame(should_render)) {
+            if (!should_render || !vortex_.is_ready() || !RenderVortexFrame()) {
+                xr_.EndFrame(false);
+            } else {
+                init_vortex_frames++;
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    if (!decode_worker_.FinishStart(start_future)) {
+        ReportSessionFailure(init_stage + ": " + init_error);
         return false;
     }
-    CLOG("vortex: post-handshake codec=%.0fms pres=%.0fms warm=%.0fms", codec_ms, pres_ms, warm_ms);
+    CLOG("vortex: post-handshake codec=%.0fms pres=%.0fms warm=%.0fms (pumped %u vortex frames)",
+         codec_ms, pres_ms, warm_ms, init_vortex_frames);
 
     feedback_.SetUsbTransport(use_usb_tcp_ || is_wired_ethernet_);
     tracking_.Init(sock_, peer_, keys_, use_usb_tcp_ ? (usb_ctrl_tcp_.IsOpen() ? &usb_ctrl_tcp_ : &usb_tcp_) : nullptr);
@@ -1361,6 +1478,7 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     out_xr_lost = false;
     out_was_streaming = false;
     clean_bye_received_.store(false);
+    reconnect_requested_.store(false, std::memory_order_release);
     cancel_connect_requested_.store(false, std::memory_order_release);
     last_log_activity_ms_.store(0.0, std::memory_order_relaxed);
     // Everything logged from here on belongs to this session, so the streamer can be sent
@@ -1381,6 +1499,7 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     }
 
     out_was_streaming = true;
+    suppress_connect_failure_report_ = false;
     running_.store(true);
     SetState("streaming");
     CLOG("streaming");
@@ -1401,7 +1520,10 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     LogFlush();
 
     if (rx_thread_.joinable()) rx_thread_.join();
-    decode_worker_.SetDecodeEnabled(transition_phase_ != TransitionPhase::Connecting);
+    // Enable DecodeWorker immediately so Frame 1 (and any initial CDF 9/7 or resolution resize)
+    // completes asynchronously in the background while the vortex animates smoothly, before
+    // FlashIn even starts.
+    decode_worker_.SetDecodeEnabled(true);
     rx_thread_ = std::thread([this] { ReceiveLoop(); });
     stream_started_ms_.store(NowMs(), std::memory_order_relaxed);
 
@@ -1422,7 +1544,8 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
         err = exit_error_;
         exit_error_.clear();
     }
-    if (!suppress_disconnect_report || clean_bye_received_.load() || stop_requested_.load() || out_xr_lost) {
+    if (!reconnect_requested_.load(std::memory_order_acquire) &&
+        (!suppress_disconnect_report || clean_bye_received_.load() || stop_requested_.load() || out_xr_lost)) {
         if (!err.empty()) {
             ReportSessionFailure(err);
         } else if (!stop_requested_.load() && !out_xr_lost) {
@@ -1462,11 +1585,14 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
                               out_frame, out_meta, out_skipped);
     };
     worker_ops.pick_pending_focus = [this, required_views](uint32_t& out_frame, double& out_focus_ready) {
+        if (active_codec_is_inter_frame_.load(std::memory_order_relaxed)) return false;
         return (layout_ == kLayoutFoveated && required_views == 4)
             ? PickPendingFocus(out_frame, out_focus_ready)
             : false;
     };
     worker_ops.pick_pending_periph0 = [this, required_views](uint32_t expected_frame) {
+        if (active_codec_is_inter_frame_.load(std::memory_order_relaxed) ||
+            active_codec_is_hybrid_.load(std::memory_order_relaxed)) return false;
         if (layout_ != kLayoutFoveated || required_views != 4) return false;
         // Only split Stage-1b (periph0) into a separate Vulkan submit when peripheral decode itself
         // is heavy (> 1.6 MP per eye and tail decode > 18% of frame period); lighter peripheral
@@ -1477,6 +1603,9 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
         if (gpu_dec > 0.0 && gpu_dec <= period_ms * 0.18) return false;
         return PickPendingPeriph0(expected_frame);
     };
+    worker_ops.push_pending_hybrid_periph = [this](uint32_t& out_frame) {
+        return PushPendingHybridPeriph(out_frame);
+    };
     worker_ops.needs_foveated_resize = [this, required_views](uint16_t& pw, uint16_t& ph,
                                                               uint16_t& fw, uint16_t& fh,
                                                               bool& focus_444, bool& focus_cdf97,
@@ -1485,13 +1614,91 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
     };
     worker_ops.resize_foveated_views = [this](uint16_t pw, uint16_t ph, uint16_t fw, uint16_t fh,
                                               bool focus_444, bool focus_cdf97, bool ycocg) {
-        std::string resize_err;
-        if (pw > 0 && ph > 0 && (pw != periph_w_ || ph != periph_h_)) {
-            if (!ResizeFoveatedPair(0, pw, ph, resize_err)) {
-                CLOG("foveated periph resize to %ux%u failed: %s", pw, ph, resize_err.c_str());
-                return false;
+        if (codec_switch_pending_.load(std::memory_order_acquire)) {
+            const bool was_single_warped = decode_frame_is_single_warped_;
+            ApplyPendingCodecSwitchOnCodecThread();
+            if (was_single_warped && !active_codec_is_inter_frame_.load(std::memory_order_relaxed)) {
+                // Stale single-warped pw/ph came from the previous inter-frame codec;
+                // ApplyPendingCodecSwitchOnCodecThread already restored 4-view PyroWave.
+                return true;
             }
-            jitter_ctrl_.SetWarmupFrames(std::max<uint64_t>(16, uint64_t(1.0 * std::max(60.0f, xr_.refresh_hz()))));
+        }
+        std::string resize_err;
+        if (decode_frame_is_single_warped_) {
+            if (pw >= 64 && ph >= 64) {
+                // Tear down views 1..3 so only 1 hardware MediaCodec instance runs.
+                if (decoder_backend_) {
+                    for (int v = 1; v < 4; ++v) decoder_backend_->DestroyViewDecoder(v);
+                }
+                if (!presenter_.ConfigureSingleWarpedView(pw, ph)) {
+                    CLOG("single-warped: presenter configure %ux%u failed", pw, ph);
+                    return false;
+                }
+                if (!single_warped_active_ || single_warped_w_ != pw || single_warped_h_ != ph) {
+                    if (!CreateFoveatedDecoder(0, pw, ph, resize_err)) {
+                        CLOG("single-warped: decoder create %ux%u failed: %s", pw, ph, resize_err.c_str());
+                        return false;
+                    }
+                    single_warped_active_ = true;
+                    single_warped_w_ = pw;
+                    single_warped_h_ = ph;
+                }
+            }
+            if (ycocg != presenter_.ycocg()) {
+                if (!presenter_.SetYCoCgLive(ycocg)) return false;
+                use_ycocg_ = ycocg;
+            }
+            return true;
+        }
+        if (single_warped_active_ || presenter_.single_warped_stereo()) {
+            single_warped_active_ = false;
+            single_warped_w_ = 0;
+            single_warped_h_ = 0;
+            if (!presenter_.DisableSingleWarpedView()) return false;
+            for (int v = 0; v < 4; ++v) {
+                if (active_codec_id_ == VideoCodecId::HybridHevcPyroWave && v == 1) continue;
+                const uint32_t vw = (v < 2) ? periph_w_ : focus_w_;
+                const uint32_t vh = (v < 2) ? periph_h_ : focus_h_;
+                if (!CreateFoveatedDecoder(v, vw, vh, resize_err)) return false;
+            }
+        }
+        if (active_codec_id_ == VideoCodecId::HybridHevcPyroWave) {
+            if (pw >= 64 && ph >= 64 &&
+                (!hybrid_periph_active_ || !presenter_.hybrid_periph_stereo() ||
+                 pw != hybrid_periph_w_ || ph != hybrid_periph_h_)) {
+                if (!presenter_.ConfigureHybridPeriphStereoView(pw, ph)) {
+                    CLOG("hybrid: presenter configure stereo periph %ux%u failed", pw, ph);
+                    return false;
+                }
+                if (!CreateFoveatedDecoder(0, pw, ph, resize_err)) {
+                    CLOG("hybrid: HEVC periph decoder create %ux%u failed: %s", pw, ph, resize_err.c_str());
+                    return false;
+                }
+                hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+                hybrid_periph_active_ = true;
+                hybrid_periph_w_ = pw;
+                hybrid_periph_h_ = ph;
+                periph_w_ = pw;
+                periph_h_ = ph;
+                PublishFoveatedGeometry(static_cast<uint16_t>(focus_w_),
+                                        static_cast<uint16_t>(focus_h_),
+                                        static_cast<uint16_t>(periph_w_),
+                                        static_cast<uint16_t>(periph_h_));
+            }
+        } else {
+            if (hybrid_periph_active_ || presenter_.hybrid_periph_stereo()) {
+                hybrid_periph_active_ = false;
+                hybrid_periph_w_ = 0;
+                hybrid_periph_h_ = 0;
+                if (!presenter_.DisableHybridPeriphStereoView()) return false;
+            }
+            if (pw > 0 && ph > 0 && (pw != periph_w_ || ph != periph_h_)) {
+                if (!ResizeFoveatedPair(0, pw, ph, resize_err)) {
+                    CLOG("foveated periph resize to %ux%u failed: %s", pw, ph, resize_err.c_str());
+                    return false;
+                }
+                jitter_ctrl_.SetWarmupFrames(std::max<uint64_t>(16, uint64_t(1.0 * std::max(60.0f, xr_.refresh_hz()))));
+            }
         }
         const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
         const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
@@ -1544,6 +1751,22 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
     };
     worker_ops.on_decode_failed = [this](uint32_t frame_index) {
         decoded_frame_ = frame_index;
+        hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+        const bool has_inter = active_codec_is_inter_frame_.load(std::memory_order_relaxed) ||
+                               active_codec_is_hybrid_.load(std::memory_order_relaxed);
+        if (has_inter) {
+            if (decoder_backend_) {
+                decoder_backend_->NotifyInterFrameLoss();
+            }
+            SendKeyframeRequest(frame_index);
+        }
+    };
+    worker_ops.is_inter_frame = [this]() {
+        return active_codec_is_inter_frame_.load(std::memory_order_relaxed) ||
+               active_codec_is_hybrid_.load(std::memory_order_relaxed);
+    };
+    worker_ops.codec_generation = [this]() {
+        return codec_switch_generation_.load(std::memory_order_acquire);
     };
     return worker_ops;
 }
@@ -1557,96 +1780,113 @@ void ClientEngine::AssertCodecThread(const char* caller) const {
 
 void ClientEngine::WarmupDecoders() {
     AssertCodecThread("WarmupDecoders");
+    if (!decoder_backend_) return;
     const int warm_views = (layout_ == kLayoutFoveated) ? 4 : 1;
-    VkCommandBuffer warm_cmd = VK_NULL_HANDLE;
-    if (presenter_.BeginDecodeRecording(0, warm_cmd, 0)) {
-        presenter_.RecordBeforeDecode(warm_cmd);
-        pyrowave_gpu_buffers bufs[4];
-        const pyrowave_gpu_buffers* ptrs[4];
-        for (int v = 0; v < warm_views; v++) {
-            bufs[v] = presenter_.slot_buffers(0, v);
-            ptrs[v] = &bufs[v];
-        }
-        pyrowave_device_set_command_buffer(codec_device_, warm_cmd);
-        const pyrowave_result wr = pyrowave_decoder_warmup(decoders_, ptrs, (size_t)warm_views);
-        pyrowave_device_set_command_buffer(codec_device_, VK_NULL_HANDLE);
-        presenter_.RecordAfterDecode(warm_cmd);
-        // Submit warmup asynchronously on queue_ so OpenXR WaitForFrame/EndFrame never stalls
-        // for ~450 ms waiting on shader warmup while the transition vortex is playing.
-        presenter_.SubmitDecodeRecording();
-        CLOG("decoder warmup queued (%d views, res=%d)", warm_views, (int)wr);
-    }
+    decoder_backend_->Warmup(presenter_, warm_views);
 }
 
 void ClientEngine::ShutdownCodec() {
-    bool has_codec = (codec_device_ != nullptr);
-    for (int v = 0; v < 4; v++) {
-        if (decoders_[v]) has_codec = true;
-    }
-    if (!has_codec) {
+    if (!decoder_backend_ || !decoder_backend_->HasAnyDecoder()) {
+        decoder_backend_.reset();
         codec_thread_id_ = {};
         return;
     }
     AssertCodecThread("ShutdownCodec");
-    // Ensure any in-flight decode/warmup GPU command buffers finish before destroying
-    // Granite decoders and device resources.
-    presenter_.DrainDecodeFencesForShutdown();
-    for (int v = 0; v < 4; v++) {
-        if (decoders_[v]) {
-            pyrowave_decoder_destroy(decoders_[v]);
-            decoders_[v] = nullptr;
-        }
-    }
-    if (codec_device_) {
-        pyrowave_device_destroy(codec_device_);
-        codec_device_ = nullptr;
-    }
+    decoder_backend_->Shutdown(presenter_);
+    decoder_backend_.reset();
     codec_thread_id_ = {};
 }
 
 bool ClientEngine::InitCodec(std::string& error) {
     codec_thread_id_ = std::this_thread::get_id();
-    // Enable FP16 arithmetic across the CDF 5/3 wavelet-profile iDWT and wavelet dequant on Adreno GPUs (~5% faster, verified 0 bands dropped).
-    setenv("PYROWAVE_PRECISION", "0", 1);
+    decoder_backend_ = CreateVideoDecoderBackend(active_codec_id_);
+    if (!decoder_backend_) {
+        error = "unsupported video codec backend (" + std::to_string((int)active_codec_id_) + ")";
+        return false;
+    }
 
-    // Share the OpenXR-created Vulkan device rather than creating a separate one. The
-    // create-info pointers must stay valid for the codec device's lifetime (members).
-    codec_queue_.queue = xr_.queue();
-    codec_queue_.familyIndex = xr_.queue_family();
-    codec_queue_.index = 0;
-
-    codec_info_ = {};
-    codec_info_.GetInstanceProcAddr = &vkGetInstanceProcAddr;
-    codec_info_.instance = xr_.vk_instance();
-    codec_info_.physical_device = xr_.vk_physical();
-    codec_info_.device = xr_.vk_device();
-    codec_info_.instance_create_info = xr_.vk_instance_create_info();
-    codec_info_.device_create_info = xr_.vk_device_create_info();
-    codec_info_.queue_info = &codec_queue_;
-    codec_info_.queue_info_count = 1;
-    codec_info_.userdata = &presenter_;
-    codec_info_.queue_lock_callback = [](void* u) { static_cast<Presenter*>(u)->LockQueue(); };
-    codec_info_.queue_unlock_callback = [](void* u) { static_cast<Presenter*>(u)->UnlockQueue(); };
-
-    const VkInstanceCreateInfo* ici = xr_.vk_instance_create_info();
-    const VkDeviceCreateInfo* dci = xr_.vk_device_create_info();
-    CLOG("InitCodec: creating pyrowave device (instApi=0x%x, devExts=%u, queueFamily=%u)",
-         (ici && ici->pApplicationInfo) ? ici->pApplicationInfo->apiVersion : 0u,
-         dci ? dci->enabledExtensionCount : 0u,
-         xr_.queue_family());
-
-    pyrowave_result r = pyrowave_create_device(&codec_info_, &codec_device_);
-    if (r != PYROWAVE_SUCCESS) {
-        CLOG("InitCodec: pyrowave_create_device failed (%d) — see [Granite] lines in logcat", (int)r);
-        error = "codec device create failed (" + std::to_string((int)r) + ")"; return false;
+    VideoDecoderDeviceContext ctx{};
+    ctx.instance = xr_.vk_instance();
+    ctx.physical = xr_.vk_physical();
+    ctx.device = xr_.vk_device();
+    ctx.instance_create_info = xr_.vk_instance_create_info();
+    ctx.device_create_info = xr_.vk_device_create_info();
+    ctx.queue = xr_.queue();
+    ctx.queue_family = xr_.queue_family();
+    ctx.presenter = &presenter_;
+    ctx.supports_ahb_ycbcr = xr_.supports_ahb_ycbcr();
+    ctx.supports_dmabuf_ycbcr = xr_.supports_dmabuf_ycbcr();
+    ctx.supports_foreign_queue = xr_.supports_foreign_queue();
+    // On YVR / Play For Dream MR, copy MediaCodec's live AHB once via ahb_to_yuv.comp
+    // (with paired FOREIGN_EXT acquire/release) into clean Vulkan planes so Adreno never
+    // hits live UBWC cache/recycling flashes across Layer 0 + Layer 1 Focus.
+    ctx.prefer_ahb_to_yuv_copy = xr_.device_traits().is_yvr_runtime;
+    if (!decoder_backend_->InitDevice(ctx, error)) {
+        decoder_backend_.reset();
+        return false;
     }
 
     const bool fragment = false;
     use_dual_chroma_ = !fragment && Presenter::DeviceSupportsDualChroma(xr_.vk_physical());
-    CLOG("codec device ok, fragment path: %s, wavelet profile: %s",
-         fragment ? "yes" : "no", use_dual_chroma_ ? "mode 4 (band-packed + dual RG8)" : "mode 3 (band-packed)");
+    CLOG("codec device ok (codec=%u), fragment path: %s, wavelet profile: %s",
+         (unsigned)active_codec_id_, fragment ? "yes" : "no",
+         use_dual_chroma_ ? "mode 4 (band-packed + dual RG8)" : "mode 3 (band-packed)");
 
-    if (layout_ == kLayoutFoveated) {
+    if (layout_ == kLayoutFoveated && decoder_backend_->caps().is_inter_frame) {
+        // Direct 1-view warped stereo init from handshake: avoids arming 4 unused MediaCodec
+        // views and eliminates the Frame-1 resize/teardown churn.
+        uint32_t sw = 0, sh = 0;
+        const bool yvr_hi = (active_codec_id_ != VideoCodecId::H264 && xr_.device_traits().is_yvr_runtime);
+        const uint32_t init_max_px = yvr_hi ? 12'200'000u : 8'000'000u;
+        const uint32_t init_max_w = yvr_hi ? 5632u : 3840u;
+        ComputeSingleStreamWarpedStereoExtent(
+            static_cast<uint32_t>(std::max(2, (canvas_width_ / 2) & ~1)),
+            static_cast<uint32_t>(std::max(2, canvas_height_ & ~1)),
+            sw, sh, init_max_px, init_max_w, 2160u);
+        CLOG("single-warped decoder init: %ux%u (codec=%u, 1 view)", sw, sh, (unsigned)active_codec_id_);
+        LogSetStage("InitCodec:SingleWarped");
+        LogFlush();
+        if (!presenter_.ConfigureSingleWarpedView(sw, sh)) {
+            error = "presenter ConfigureSingleWarpedView failed";
+            return false;
+        }
+        if (!CreateFoveatedDecoder(0, sw, sh, error)) return false;
+        decode_frame_is_single_warped_ = true;
+        single_warped_active_ = true;
+        single_warped_w_ = sw;
+        single_warped_h_ = sh;
+    } else if (layout_ == kLayoutFoveated && active_codec_id_ == VideoCodecId::HybridHevcPyroWave) {
+        // Direct Hybrid init from handshake: View 0 = packed stereo HEVC periphery (3200x1216),
+        // Views 2 & 3 = PyroWave focus tiles; avoids Frame-1 MediaCodec destroy/recreate churn.
+        if (focus_w_ == 0 || focus_h_ == 0) {
+            ComputeInitialFoveatedExtents();
+        }
+        uint32_t sw = 0, sh = 0;
+        ComputeSingleStreamWarpedStereoExtent(
+            static_cast<uint32_t>(std::max(2, (canvas_width_ / 2) & ~1)),
+            static_cast<uint32_t>(std::max(2, canvas_height_ & ~1)),
+            sw, sh, 4'200'000u, 3200u, 1280u);
+        CLOG("hybrid decoder init: periph %ux%u HEVC (View 0) + focus %ux%u (x2) PyroWave (Views 2,3)",
+             sw, sh, focus_w_, focus_h_);
+        LogSetStage("InitCodec:Hybrid");
+        LogFlush();
+        if (!presenter_.ConfigureHybridPeriphStereoView(sw, sh)) {
+            error = "presenter ConfigureHybridPeriphStereoView failed";
+            return false;
+        }
+        if (!CreateFoveatedDecoder(0, sw, sh, error)) return false;
+        if (!CreateFoveatedDecoder(2, focus_w_, focus_h_, error)) return false;
+        if (!CreateFoveatedDecoder(3, focus_w_, focus_h_, error)) return false;
+        hybrid_periph_active_ = true;
+        hybrid_periph_w_ = sw;
+        hybrid_periph_h_ = sh;
+        periph_w_ = sw;
+        periph_h_ = sh;
+        PublishFoveatedGeometry(static_cast<uint16_t>(focus_w_),
+                                static_cast<uint16_t>(focus_h_),
+                                static_cast<uint16_t>(periph_w_),
+                                static_cast<uint16_t>(periph_h_));
+    } else if (layout_ == kLayoutFoveated) {
         if (periph_w_ == 0 || periph_h_ == 0 || focus_w_ == 0 || focus_h_ == 0) {
             ComputeInitialFoveatedExtents();
         }
@@ -1665,71 +1905,37 @@ bool ClientEngine::InitCodec(std::string& error) {
             if (!CreateFoveatedDecoder(v, vw, vh, error)) return false;
         }
     } else {
-        const int profile_mode = (use_dual_chroma_ && !chroma444_) ? 4 : 3;
-        const int fallback_mode = (use_dual_chroma_ && !chroma444_) ? 2 : 1;
-        pyrowave_decoder_create_info di{};
-        di.device = codec_device_;
-        di.width = canvas_width_;
-        di.height = canvas_height_;
-        di.chroma = chroma444_ ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
-        di.fragment_path = false;
-        di.wavelet = PYROWAVE_WAVELET_CDF53;
-        r = pyrowave_decoder_create(&di, &decoders_[0]);
-        if (r != PYROWAVE_SUCCESS) {
-            CLOG("InitCodec: pyrowave_decoder_create(%dx%d, 444=%d) failed (%d)",
-                 di.width, di.height, (int)chroma444_, (int)r);
-            error = "decoder create failed (" + std::to_string((int)r) + ")"; return false;
-        }
-        if (pyrowave_decoder_set_wavelet_profile(decoders_[0], profile_mode) != PYROWAVE_SUCCESS) {
-            if (pyrowave_decoder_set_wavelet_profile(decoders_[0], fallback_mode) == PYROWAVE_SUCCESS) {
-                CLOG("decoder: set_wavelet_profile(%d) unavailable, fell back to mode %d", profile_mode, fallback_mode);
-            } else if (fallback_mode != 1 && pyrowave_decoder_set_wavelet_profile(decoders_[0], 1) == PYROWAVE_SUCCESS) {
-                CLOG("decoder: fell back to mode 1");
-            } else {
-                error = "decoder set_wavelet_profile(" + std::to_string(profile_mode) + ") failed"; return false;
-            }
-        }
-        pyrowave_decoder_set_logquant_compact1(decoders_[0], use_logquant_compact1_);
+        VideoDecoderViewConfig cfg{};
+        cfg.width = static_cast<uint32_t>(canvas_width_);
+        cfg.height = static_cast<uint32_t>(canvas_height_);
+        cfg.chroma444 = chroma444_.load(std::memory_order_relaxed);
+        cfg.focus_cdf97 = false;
+        cfg.use_dual_chroma = use_dual_chroma_;
+        cfg.use_logquant_compact1 = use_logquant_compact1_;
+        cfg.target_fps = xr_.refresh_hz() > 20.0f ? xr_.refresh_hz() : 90.0f;
+        if (!decoder_backend_->CreateViewDecoder(0, cfg, error)) return false;
         bitstream_.reserve((size_t)canvas_width_ * canvas_height_ * 3);
-        decode_views_[0].reserve((size_t)canvas_width_ * canvas_height_ * 3);
+        EnsureWritableViewBuf(decode_views_[0]).reserve((size_t)canvas_width_ * canvas_height_ * 3);
     }
     return true;
 }
 
 bool ClientEngine::CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::string& error) {
     AssertCodecThread("CreateFoveatedDecoder");
-    if (decoders_[v]) {
-        pyrowave_decoder_destroy(decoders_[v]);
-        decoders_[v] = nullptr;
-    }
-    const bool view_444 = chroma444_ && v >= 2;
-    const bool view_cdf97 = focus_cdf97_.load(std::memory_order_relaxed) && v >= 2;
-    const int profile_mode = (use_dual_chroma_ && !view_444) ? 4 : 3;
-    const int fallback_mode = (use_dual_chroma_ && !view_444) ? 2 : 1;
-    pyrowave_decoder_create_info di{};
-    di.device = codec_device_;
-    di.width = (int)w;
-    di.height = (int)h;
-    di.chroma = view_444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
-    di.fragment_path = false;
-    di.wavelet = view_cdf97 ? PYROWAVE_WAVELET_CDF97 : PYROWAVE_WAVELET_CDF53;
-    const pyrowave_result r = pyrowave_decoder_create(&di, &decoders_[v]);
-    if (r != PYROWAVE_SUCCESS) {
-        error = "foveated decoder create failed (" + std::to_string((int)r) + ")";
+    if (!decoder_backend_) {
+        error = "decoder backend not initialized";
         return false;
     }
-    if (!view_cdf97 && pyrowave_decoder_set_wavelet_profile(decoders_[v], profile_mode) != PYROWAVE_SUCCESS) {
-        if (pyrowave_decoder_set_wavelet_profile(decoders_[v], fallback_mode) == PYROWAVE_SUCCESS) {
-            CLOG("foveated decoder %d: set_wavelet_profile(%d) unavailable, fell back to mode %d", v, profile_mode, fallback_mode);
-        } else if (fallback_mode != 1 && pyrowave_decoder_set_wavelet_profile(decoders_[v], 1) == PYROWAVE_SUCCESS) {
-            CLOG("foveated decoder %d: fell back to mode 1", v);
-        } else {
-            error = "foveated decoder set_wavelet_profile(" + std::to_string(profile_mode) + ") failed";
-            return false;
-        }
-    }
-    pyrowave_decoder_set_logquant_compact1(decoders_[v], use_logquant_compact1_);
-    decode_views_[v].reserve((size_t)w * h * 3);
+    VideoDecoderViewConfig cfg{};
+    cfg.width = w;
+    cfg.height = h;
+    cfg.chroma444 = chroma444_.load(std::memory_order_relaxed) && v >= 2;
+    cfg.focus_cdf97 = focus_cdf97_.load(std::memory_order_relaxed) && v >= 2;
+    cfg.use_dual_chroma = use_dual_chroma_;
+    cfg.use_logquant_compact1 = use_logquant_compact1_;
+    cfg.target_fps = xr_.refresh_hz() > 20.0f ? xr_.refresh_hz() : 90.0f;
+    if (!decoder_backend_->CreateViewDecoder(v, cfg, error)) return false;
+    EnsureWritableViewBuf(decode_views_[v]).reserve((size_t)w * h * 3);
     return true;
 }
 
@@ -1764,7 +1970,9 @@ void ClientEngine::RetireIncompleteAssemblerSlot(AssemblerSlot& slot, int requir
     retired_frames_.Add(slot.frame_index);
     bool was_incomplete = false;
     uint16_t max_run = 0;
+    const bool is_hybrid = active_codec_is_hybrid_.load(std::memory_order_relaxed) && required_views == 4;
     for (int k = 0; k < required_views; k++) {
+        if (is_hybrid && k == 1) continue;
         if (!slot.views[k].IsComplete()) {
             was_incomplete = true;
             max_run = std::max(max_run, slot.views[k].MaxMissingRun());
@@ -1780,17 +1988,24 @@ void ClientEngine::RetireIncompleteAssemblerSlot(AssemblerSlot& slot, int requir
                 !slot.view_copied[3] && !slot.views[3].IsComplete()) {
                 evict_missing_focus_.fetch_add(1, std::memory_order_relaxed);
             }
-            if (!slot.view_copied[0] && !slot.views[0].IsComplete() ||
-                !slot.view_copied[1] && !slot.views[1].IsComplete()) {
+            if ((!slot.view_copied[0] && !slot.views[0].IsComplete()) ||
+                (!is_hybrid && !slot.view_copied[1] && !slot.views[1].IsComplete())) {
                 evict_missing_periph_.fetch_add(1, std::memory_order_relaxed);
             }
         }
         feedback_.RecordBurstLossRun(max_run);
+        if (active_codec_is_inter_frame_.load(std::memory_order_relaxed) || is_hybrid) {
+            // Retiring ANY incomplete Hybrid slot discards its View 0 HEVC P-frame before
+            // MediaCodec decodes it (even if View 0 itself arrived while Focus dropped a
+            // packet), invalidating the HEVC DPB; request an immediate IDR on View 0.
+            MarkInterFrameLossFromAnyThread(slot.frame_index);
+        }
     }
     slot.frame_index = UINT32_MAX;
     slot.completed = false;
     slot.focus_staged = false;
     slot.periph0_staged = false;
+    slot.is_single_warped = false;
 }
 
 void ClientEngine::RequestPartialFrameFlush() {
@@ -1803,6 +2018,8 @@ void ClientEngine::RequestPartialFrameFlush() {
 
 bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
     if (layout_ != kLayoutFoveated || required_views != 4) return false;
+    if (active_codec_is_inter_frame_.load(std::memory_order_relaxed) ||
+        active_codec_is_hybrid_.load(std::memory_order_relaxed)) return false;
     const uint32_t cur_decoded = decoded_frame_.load(std::memory_order_relaxed);
     {
         // Snapshot the newest in-flight frame so repeat diagnostics can show exactly why a
@@ -1901,46 +2118,49 @@ bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
         slot.staged.view_bytes[1] = 0;
     }
     const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
+    const auto fov_geom = LoadFoveatedGeometry();
     for (int k = start_extract; k < required_views; ++k) {
         if (slot.view_copied[k]) continue;
         if (slot.views[k].IsComplete()) {
             size_t taken_bytes = 0;
-            if (slot.views[k].TakeContiguous(slot.staged.views[k], taken_bytes)) {
+            auto& dst_vec = EnsureWritableViewBuf(slot.staged.views[k]);
+            if (slot.views[k].TakeContiguous(dst_vec, taken_bytes)) {
                 slot.staged.view_bytes[k] = taken_bytes;
             } else {
                 const size_t n = slot.views[k].ReceivedBytes();
-                slot.staged.views[k].resize(n);
-                slot.views[k].CopyTo(slot.staged.views[k].data());
+                dst_vec.resize(n);
+                slot.views[k].CopyTo(dst_vec.data());
                 slot.staged.view_bytes[k] = n;
             }
             slot.view_copied[k] = true;
         } else {
             const size_t raw_bytes = slot.views[k].ContiguousPrefixBytes();
             if (raw_bytes <= size_t(kFoveatedViewHeaderSize + 16)) return false;
-            slot.staged.views[k].resize(raw_bytes);
+            auto& dst_vec = EnsureWritableViewBuf(slot.staged.views[k]);
+            dst_vec.resize(raw_bytes);
             size_t copied = 0;
-            if (!slot.views[k].CopyContiguousPrefix(slot.staged.views[k].data(), copied) ||
+            if (!slot.views[k].CopyContiguousPrefix(dst_vec.data(), copied) ||
                 copied <= size_t(kFoveatedViewHeaderSize + 16)) {
                 return false;
             }
             // Never partial-flush across a resolution, chroma, or color-space change.
-            const uint16_t raw_vw = read_u16(slot.staged.views[k].data() + 8);
+            const uint16_t raw_vw = read_u16(dst_vec.data() + 8);
             const uint16_t vw = raw_vw & kCodedWidthMask;
-            const uint16_t raw_vh = read_u16(slot.staged.views[k].data() + 10);
+            const uint16_t raw_vh = read_u16(dst_vec.data() + 10);
             const uint16_t vh = raw_vh & kCodedHeightMask;
             if ((raw_vw & kCodedWidthColorFlagPresent) != 0 &&
                 (((raw_vw & kCodedWidthYCoCgFlag) != 0) != presenter_.ycocg())) {
                 return false;
             }
             if (k < 2) {
-                if (vw != periph_w_ || vh != periph_h_) return false;
+                if (vw != fov_geom.periph_w || vh != fov_geom.periph_h) return false;
             } else {
                 const bool v444 = (raw_vh & kCodedHeightChroma444Flag) != 0;
                 const bool vcdf97 = (raw_vh & kCodedHeightCdf97Flag) != 0;
-                if (vw != focus_w_ || vh != focus_h_ || v444 != cur_444 || vcdf97 != focus_cdf97_.load(std::memory_order_relaxed)) return false;
+                if (vw != fov_geom.focus_w || vh != fov_geom.focus_h || v444 != cur_444 || vcdf97 != focus_cdf97_.load(std::memory_order_relaxed)) return false;
             }
             const size_t trimmed = TrimPyrowaveBitstreamToCompleteBlocks(
-                slot.staged.views[k].data() + kFoveatedViewHeaderSize,
+                dst_vec.data() + kFoveatedViewHeaderSize,
                 copied - size_t(kFoveatedViewHeaderSize));
             if (trimmed < 16) return false;
             slot.staged.view_bytes[k] = size_t(kFoveatedViewHeaderSize) + trimmed;
@@ -2126,6 +2346,11 @@ void ClientEngine::ReceiveLoop() {
                     const int r = usb_tcp_.RecvDatagram(
                         rx_slab.data() + (size_t)got * kDatagramBufSize, kDatagramBufSize, 0);
                     if (r < 0) {
+                        if (got > 0) {
+                            // Process already-read control messages (e.g. RCON/BYE) in this batch
+                            // before exiting on video TCP EOF.
+                            break;
+                        }
                         CLOG("%s tcp: connection closed by peer; exiting session",
                              is_wired_ethernet_ ? "ethernet" : "usb");
                         {
@@ -2223,13 +2448,22 @@ void ClientEngine::ReceiveLoop() {
                 uint8_t plaintext[kMaxPayloadSize + 16];
                 size_t plaintext_len = 0;
                 uint32_t ctrl_epoch = 0;
-                if (OpenDatagramRawAadWithEpoch(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
+                if (payload_len >= kTagSize && (payload_len - kTagSize) <= sizeof(plaintext) &&
+                    OpenDatagramRawAadWithEpoch(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
                                                 plaintext, plaintext_len, &ctrl_epoch)) {
                     if (!control_replay_window_.TryAccept(ctrl_epoch, header.sequence)) {
                         rx_rejected_++;
                         continue;
                     }
                     adopt_udp_peer();
+                    if (plaintext_len >= 4 && memcmp(plaintext, "RCON", 4) == 0) {
+                        CLOG("received RCON from streamer; exiting session for clean reconnect");
+                        reconnect_requested_.store(true, std::memory_order_release);
+                        clean_bye_received_.store(false);
+                        running_.store(false);
+                        ready_cv_.notify_all();
+                        return;
+                    }
                     if (plaintext_len >= 3 && memcmp(plaintext, "BYE", 3) == 0) {
                         CLOG("received BYE from streamer; exiting session");
                         clean_bye_received_.store(true);
@@ -2263,6 +2497,26 @@ void ClientEngine::ReceiveLoop() {
                             std::lock_guard<std::mutex> lk(remote_config_mutex_);
                             pending_hand_tracking_mode_ = mode;
                             has_pending_hand_tracking_mode_ = true;
+                        }
+                    } else if (plaintext_len >= 8 && memcmp(plaintext, "CODC", 4) == 0) {
+                        const uint8_t req_codec = plaintext[4];
+                        const uint16_t seq = static_cast<uint16_t>(plaintext[6]) |
+                                             (static_cast<uint16_t>(plaintext[7]) << 8);
+                        if (seq != 0 && seq != last_codec_seq_ && req_codec <= static_cast<uint8_t>(VideoCodecId::HybridHevcPyroWave)) {
+                            last_codec_seq_ = seq;
+                            if (req_codec == static_cast<uint8_t>(active_codec_id_)) {
+                                // Already running this codec (negotiated via handshake 'COD1').
+                                continue;
+                            }
+                            const VideoCodecId req_id = static_cast<VideoCodecId>(req_codec);
+                            pending_codec_id_.store(req_codec, std::memory_order_release);
+                            active_codec_is_inter_frame_.store(IsInterFrameCodec(req_id), std::memory_order_relaxed);
+                            active_codec_is_hybrid_.store(IsHybridCodec(req_id), std::memory_order_relaxed);
+                            codec_switch_pending_.store(true, std::memory_order_release);
+                            ready_cv_.notify_all();
+                            decode_worker_.NotifyReadyFrame();
+                            CLOG("codec: received live switch command -> codec=%u (seq=%u)",
+                                 (unsigned)req_codec, (unsigned)seq);
                         }
                     } else if (plaintext_len >= 8 && memcmp(plaintext, "LOGR", 4) == 0) {
                         HandleLogRequest(plaintext, plaintext_len);
@@ -2337,7 +2591,8 @@ void ClientEngine::ReceiveLoop() {
                 const size_t payload_len = (size_t)n - kDatagramHeaderSize;
                 uint8_t plaintext[kMaxPayloadSize];
                 size_t plaintext_len = 0;
-                if (OpenDatagramRawAadWithEpoch(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
+                if (payload_len >= kTagSize && (payload_len - kTagSize) <= sizeof(plaintext) &&
+                    OpenDatagramRawAadWithEpoch(keys_, buffer, header, buffer + kDatagramHeaderSize, payload_len,
                                                 plaintext, plaintext_len) &&
                     plaintext_len > 8) {
                     adopt_udp_peer();
@@ -2359,7 +2614,8 @@ void ClientEngine::ReceiveLoop() {
             if (header.channel != Channel::Video) continue;
 
             const size_t payload_len = (size_t)n - kDatagramHeaderSize;
-            const int v = (layout_ == kLayoutFoveated) ? (header.view_index & 3) : 0;
+            const bool pkt_single_warped = (header.view_index == kViewIndexSingleWarpedStereo);
+            const int v = pkt_single_warped ? 0 : ((layout_ == kLayoutFoveated) ? (header.view_index & 3) : 0);
             const bool is_parity = (header.flags & kFlagParity) != 0;
             const uint16_t view_fec_group = (header.flags & kFlagFecBurst) != 0
                 ? FrameAssembler::kBurstFecGroupSize
@@ -2461,6 +2717,7 @@ void ClientEngine::ReceiveLoop() {
                 slots_[best].completed = false;
                 slots_[best].focus_staged = false;
                 slots_[best].periph0_staged = false;
+                slots_[best].is_single_warped = pkt_single_warped;
                 slot_idx = best;
             } else {
                 if (layout_ == kLayoutFoveated) {
@@ -2498,8 +2755,12 @@ void ClientEngine::ReceiveLoop() {
             }
 
             AssemblerSlot& slot = slots_[slot_idx];
+            const int slot_req_views = slot.is_single_warped ? 1 : required_views;
+            const bool slot_hybrid = (!slot.is_single_warped && layout_ == kLayoutFoveated && required_views == 4 &&
+                                      active_codec_is_hybrid_.load(std::memory_order_relaxed));
             bool all_complete_before = true;
-            for (int k = 0; k < required_views; k++) {
+            for (int k = 0; k < slot_req_views; k++) {
+                if (slot_hybrid && k == 1) continue;
                 if (!slot.view_copied[k] && !slot.views[k].IsComplete()) { all_complete_before = false; break; }
             }
             const uint32_t repairs_before = slot.views[v].fec_repairs();
@@ -2517,10 +2778,11 @@ void ClientEngine::ReceiveLoop() {
                 fec_repairs_total_ += delta;
             }
             auto extract_view = [&](int view_idx) {
-                if (!slot.views[view_idx].TakeContiguous(slot.staged.views[view_idx], slot.staged.view_bytes[view_idx])) {
+                auto& dst_vec = EnsureWritableViewBuf(slot.staged.views[view_idx]);
+                if (!slot.views[view_idx].TakeContiguous(dst_vec, slot.staged.view_bytes[view_idx])) {
                     const size_t total = slot.views[view_idx].ReceivedBytes();
-                    slot.staged.views[view_idx].resize(total);
-                    slot.views[view_idx].CopyTo(slot.staged.views[view_idx].data());
+                    dst_vec.resize(total);
+                    slot.views[view_idx].CopyTo(dst_vec.data());
                     slot.staged.view_bytes[view_idx] = total;
                 }
                 slot.view_copied[view_idx] = true;
@@ -2529,20 +2791,21 @@ void ClientEngine::ReceiveLoop() {
                 extract_view(v);
             }
             bool all_complete_after = true;
-            for (int k = 0; k < required_views; k++) {
+            for (int k = 0; k < slot_req_views; k++) {
+                if (slot_hybrid && k == 1) continue;
                 if (!slot.view_copied[k] && !slot.views[k].IsComplete()) { all_complete_after = false; break; }
             }
             // Overlapped foveated transit -> decode: stage completed focus views [2,3] immediately
             // while peripheral views [0,1] are still arriving over Wi-Fi.
-            if (!all_complete_after && layout_ == kLayoutFoveated && required_views == 4 &&
+            if (!all_complete_after && !slot.is_single_warped && layout_ == kLayoutFoveated && required_views == 4 &&
                 !slot.focus_staged && slot.view_copied[2] && slot.view_copied[3] &&
                 slot.staged.view_bytes[2] >= (size_t)kFoveatedViewHeaderSize &&
                 slot.staged.view_bytes[3] >= (size_t)kFoveatedViewHeaderSize) {
                 auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
-                const uint16_t raw_fw2 = read_u16(slot.staged.views[2].data() + 8);
-                const uint16_t raw_fh2 = read_u16(slot.staged.views[2].data() + 10);
-                const uint16_t raw_fw3 = read_u16(slot.staged.views[3].data() + 8);
-                const uint16_t raw_fh3 = read_u16(slot.staged.views[3].data() + 10);
+                const uint16_t raw_fw2 = read_u16(slot.staged.views[2]->data() + 8);
+                const uint16_t raw_fh2 = read_u16(slot.staged.views[2]->data() + 10);
+                const uint16_t raw_fw3 = read_u16(slot.staged.views[3]->data() + 8);
+                const uint16_t raw_fh3 = read_u16(slot.staged.views[3]->data() + 10);
                 const uint16_t fw2 = raw_fw2 & kCodedWidthMask;
                 const uint16_t fw3 = raw_fw3 & kCodedWidthMask;
                 const uint16_t fh2 = raw_fh2 & kCodedHeightMask;
@@ -2574,10 +2837,9 @@ void ClientEngine::ReceiveLoop() {
                         pending_focus_.frame_index = slot.frame_index;
                         pending_focus_.focus_ready_ms = now_focus_ms;
                         for (int f = 0; f < 2; ++f) {
-                            const size_t n = slot.staged.view_bytes[2 + f];
-                            pending_focus_.views[f].resize(n);
-                            std::memcpy(pending_focus_.views[f].data(), slot.staged.views[2 + f].data(), n);
-                            pending_focus_.view_bytes[f] = n;
+                            // Zero-copy ref-counted handoff: avoids ~1 MB memcpy on RX thread.
+                            pending_focus_.views[f] = slot.staged.views[2 + f];
+                            pending_focus_.view_bytes[f] = slot.staged.view_bytes[2 + f];
                         }
                         pending_focus_.valid = true;
                     }
@@ -2585,27 +2847,31 @@ void ClientEngine::ReceiveLoop() {
                     decode_worker_.NotifyReadyFrame();
                 }
             }
-            // Overlapped Stage 1b: stage periph L (view 0) at its arrival frontier while periph R (view 1) is in flight.
+            // Overlapped Stage 1b: stage View 0 immediately on arrival — either Hybrid packed
+            // stereo HEVC (sent first so Qualcomm Venus decodes concurrently with Focus Wi-Fi
+            // transit) or pure-PyroWave periph L after Focus has staged.
+            const bool can_stage_hybrid_p0 = slot_hybrid && !codec_switch_pending_.load(std::memory_order_acquire);
             if (!all_complete_after && layout_ == kLayoutFoveated && required_views == 4 &&
-                slot.focus_staged && !slot.periph0_staged && slot.view_copied[0] && !slot.view_copied[1] &&
+                (can_stage_hybrid_p0 || (slot.focus_staged && !slot.view_copied[1])) &&
+                !slot.periph0_staged && slot.view_copied[0] &&
                 slot.staged.view_bytes[0] >= (size_t)kFoveatedViewHeaderSize) {
                 auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
-                const uint16_t raw_pw0 = read_u16(slot.staged.views[0].data() + 8);
+                const uint16_t raw_pw0 = read_u16(slot.staged.views[0]->data() + 8);
                 const uint16_t pw0 = raw_pw0 & kCodedWidthMask;
-                const uint16_t raw_ph0 = read_u16(slot.staged.views[0].data() + 10);
+                const uint16_t raw_ph0 = read_u16(slot.staged.views[0]->data() + 10);
                 const uint16_t ph0 = raw_ph0 & kCodedHeightMask;
                 const bool pskip0 = (raw_ph0 & kCodedHeightSkipFlag) != 0;
                 const bool pcolor_ok = (raw_pw0 & kCodedWidthColorFlagPresent) == 0 ||
                                        (((raw_pw0 & kCodedWidthYCoCgFlag) != 0) == presenter_.ycocg());
-                if (!pskip0 && pcolor_ok && pw0 == periph_w_ && ph0 == periph_h_) {
+                const auto fov_geom = LoadFoveatedGeometry();
+                if (!pskip0 && pcolor_ok && pw0 == fov_geom.periph_w && ph0 == fov_geom.periph_h) {
                     slot.periph0_staged = true;
                     {
                         std::lock_guard<std::mutex> lk(ready_mutex_);
                         pending_periph0_.frame_index = slot.frame_index;
-                        const size_t n = slot.staged.view_bytes[0];
-                        pending_periph0_.view.resize(n);
-                        std::memcpy(pending_periph0_.view.data(), slot.staged.views[0].data(), n);
-                        pending_periph0_.view_bytes = n;
+                        // Zero-copy ref-counted handoff: avoids full peripheral memcpy on RX thread.
+                        pending_periph0_.view = slot.staged.views[0];
+                        pending_periph0_.view_bytes = slot.staged.view_bytes[0];
                         pending_periph0_.valid = true;
                     }
                     ready_cv_.notify_one();
@@ -2617,7 +2883,8 @@ void ClientEngine::ReceiveLoop() {
                 slot.focus_staged = false;
                 slot.periph0_staged = false;
                 retired_frames_.Add(slot.frame_index);
-                for (int k = 0; k < required_views; k++) {
+                for (int k = 0; k < slot_req_views; k++) {
+                    if (slot_hybrid && k == 1) continue;
                     if (!slot.view_copied[k]) {
                         extract_view(k);
                     }
@@ -2627,12 +2894,14 @@ void ClientEngine::ReceiveLoop() {
                 rf.ready_ms = NowMs();
                 rf.is_partial = false;
                 rf.focus_only = false;
-                bool all_skip = (layout_ == kLayoutFoveated && required_views == 4);
+                rf.single_warped = slot.is_single_warped;
+                bool all_skip = (!rf.single_warped && !slot_hybrid && layout_ == kLayoutFoveated && required_views == 4);
                 if (all_skip) {
                     auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
                     for (int k = 0; k < required_views; k++) {
                         if (rf.view_bytes[k] != size_t(kFoveatedViewHeaderSize) ||
-                            (read_u16(rf.views[k].data() + 10) & kCodedHeightSkipFlag) == 0) {
+                            !rf.views[k] ||
+                            (read_u16(rf.views[k]->data() + 10) & kCodedHeightSkipFlag) == 0) {
                             all_skip = false;
                             break;
                         }
@@ -2679,7 +2948,7 @@ void ClientEngine::ReceiveLoop() {
                 rf.pkt_gap_max_ms = slot.max_pkt_gap_ms;
                 rf.fec_repairs = slot.fec_repairs;
                 size_t sum_bytes = 0;
-                for (int k = 0; k < required_views; k++) sum_bytes += rf.view_bytes[k];
+                for (int k = 0; k < slot_req_views; k++) sum_bytes += rf.view_bytes[k];
                 rf.frame_kb = uint32_t((sum_bytes + 512) / 1024);
                 for (int k = 0; k < required_views; k++) {
                     slot.staged.view_bytes[k] = 0;
@@ -2692,10 +2961,18 @@ void ClientEngine::ReceiveLoop() {
                         ready_pool_.pop_front();
                         for (int k = 0; k < required_views; k++) slot.staged.view_bytes[k] = 0;
                     }
-                    // FIFO depth=2 absorbs VSync/capture phase drift between un-genlocked PC and headset
-                    // while capping queued decode latency to at most ~1 frame period.
-                    TrimReadyQueueLocked(1);
+                    // For intra-frame PyroWave keep FIFO depth=2 (1 queued + 1 incoming); for inter-frame
+                    // H.264/HEVC/AV1 keep up to 4 queued P-frames so normal jitter never silently drops
+                    // reference frames, and trigger flush + KEYR if the queue genuinely overflows.
+                    const bool has_inter = active_codec_is_inter_frame_.load(std::memory_order_relaxed) ||
+                                           active_codec_is_hybrid_.load(std::memory_order_relaxed);
+                    const size_t rx_keep = ResolveReadyQueueKeepDepth(has_inter, 1);
+                    const bool rx_evicted = TrimReadyQueueLocked(rx_keep);
+                    const uint32_t pushed_frame = rf.frame_index;
                     ready_queue_.push_back(std::move(rf));
+                    if (rx_evicted && has_inter) {
+                        MarkInterFrameLossFromAnyThread(pushed_frame);
+                    }
                     if (pending_focus_.valid && pending_focus_.frame_index == rf.frame_index) {
                         pending_focus_.valid = false;
                     }
@@ -2755,7 +3032,13 @@ bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t s
         return !ready_queue_.empty();
     };
     auto have_focus_work = [&]() {
-        return (pending_focus_.valid &&
+        const bool hybrid_early_p0 =
+            active_codec_is_hybrid_.load(std::memory_order_relaxed) &&
+            hybrid_pre_pushed_frame_.load(std::memory_order_acquire) == UINT32_MAX &&
+            pending_periph0_.valid &&
+            pending_periph0_.frame_index != decoded_frame_;
+        return hybrid_early_p0 ||
+               (pending_focus_.valid &&
                 pending_focus_.frame_index != decoded_frame_ &&
                 pending_focus_.frame_index != skip_focus_frame_index) ||
                (pending_periph0_.valid &&
@@ -2766,20 +3049,28 @@ bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t s
     if (wait_ms > 0.1 && !have_desired() && !have_focus_work()) {
         const auto wait_us = (int64_t)(wait_ms * 1000.0);
         ready_cv_.wait_for(lk, std::chrono::microseconds(wait_us), [&] {
-            return have_desired() || have_focus_work() || stop_requested_.load() || !running_.load();
+            return have_desired() || have_focus_work() ||
+                   codec_switch_pending_.load(std::memory_order_acquire) ||
+                   stop_requested_.load() || !running_.load();
         });
     }
     drop_already_decoded();
-    const size_t max_keep = size_t(std::clamp(ready_keep_depth_.load(std::memory_order_relaxed), 1, 3));
+    const bool has_inter = active_codec_is_inter_frame_.load(std::memory_order_relaxed) ||
+                           active_codec_is_hybrid_.load(std::memory_order_relaxed);
+    const size_t max_keep = ResolveReadyQueueKeepDepth(
+        has_inter, ready_keep_depth_.load(std::memory_order_relaxed));
     if (TrimReadyQueueLocked(max_keep)) {
         out_had_skipped = true;
+        if (has_inter) {
+            MarkInterFrameLossFromAnyThread(ready_queue_.empty() ? 0u : ready_queue_.front().frame_index);
+        }
     }
     if (ready_queue_.empty()) return false;
 
-    // Deadline-aware pick: when multiple complete frames are queued (e.g. buf=1 after jitter),
-    // prefer the newest assembled frame if we have enough time before display_deadline_ms_ to
-    // decode and present it, avoiding an unnecessary full-frame latency penalty.
-    if (ready_queue_.size() > 1) {
+    // Deadline-aware pick: for intra-frame codecs only, skip older queued frames when enough
+    // headroom remains; inter-frame P-frames (including Hybrid View 0 HEVC) must be decoded
+    // in order to avoid reference drift.
+    if (AllowNewestWinsFrameSkip(has_inter) && ready_queue_.size() > 1) {
         const double now_ms = NowMs();
         const double deadline_ms = display_deadline_ms_.load(std::memory_order_relaxed);
         const double projected_cost_ms = decode_cost_ema_ms_.load(std::memory_order_relaxed);
@@ -2802,6 +3093,8 @@ bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t s
     out_meta.frame_kb = front.frame_kb;
     out_meta.focus_only = front.focus_only;
     out_meta.skip_all = front.skip_all;
+    out_meta.single_warped = front.single_warped;
+    decode_frame_is_single_warped_ = front.single_warped;
     decode_view_is_partial_ = front.is_partial;
     if (front.skip_all) {
         skip_frames_honored_.fetch_add(1, std::memory_order_relaxed);
@@ -2815,7 +3108,8 @@ bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t s
             focus_decode_view_bytes_[f] = front.view_bytes[2 + f];
         }
     }
-    for (int v = 0; v < required_views; v++) {
+    const int copy_views = front.single_warped ? 1 : required_views;
+    for (int v = 0; v < copy_views; v++) {
         decode_views_[v].swap(front.views[v]);
         decode_view_bytes_[v] = front.view_bytes[v];
     }
@@ -2842,8 +3136,12 @@ bool ClientEngine::PickPendingFocus(uint32_t& out_frame_index, double& out_focus
     const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
     const bool cur_ycocg = presenter_.ycocg();
     for (int f = 0; f < 2; ++f) {
-        const uint16_t raw_cw = read_u16(pending_focus_.views[f].data() + 8);
-        const uint16_t raw_ch = read_u16(pending_focus_.views[f].data() + 10);
+        if (!pending_focus_.views[f]) {
+            pending_focus_.valid = false;
+            return false;
+        }
+        const uint16_t raw_cw = read_u16(pending_focus_.views[f]->data() + 8);
+        const uint16_t raw_ch = read_u16(pending_focus_.views[f]->data() + 10);
         const uint16_t cw = raw_cw & kCodedWidthMask;
         const uint16_t ch = raw_ch & kCodedHeightMask;
         const bool want_444 = (raw_ch & kCodedHeightChroma444Flag) != 0;
@@ -2862,6 +3160,7 @@ bool ClientEngine::PickPendingFocus(uint32_t& out_frame_index, double& out_focus
     focus_decode_is_partial_ = false;
     for (int f = 0; f < 2; ++f) {
         focus_decode_views_[f].swap(pending_focus_.views[f]);
+        pending_focus_.views[f].reset();
         focus_decode_view_bytes_[f] = pending_focus_.view_bytes[f];
         pending_focus_.view_bytes[f] = 0;
     }
@@ -2872,13 +3171,71 @@ bool ClientEngine::PickPendingFocus(uint32_t& out_frame_index, double& out_focus
 bool ClientEngine::PickPendingPeriph0(uint32_t expected_frame_index) {
     std::lock_guard<std::mutex> lk(ready_mutex_);
     if (!pending_periph0_.valid || pending_periph0_.frame_index != expected_frame_index ||
-        pending_periph0_.frame_index == decoded_frame_) {
+        pending_periph0_.frame_index == decoded_frame_ || !pending_periph0_.view) {
         return false;
     }
     periph0_decode_view_.swap(pending_periph0_.view);
+    pending_periph0_.view.reset();
     periph0_decode_view_bytes_ = pending_periph0_.view_bytes;
     pending_periph0_.view_bytes = 0;
     pending_periph0_.valid = false;
+    return true;
+}
+
+bool ClientEngine::PushPendingHybridPeriph(uint32_t& out_frame_index) {
+    AssertCodecThread("PushPendingHybridPeriph");
+    out_frame_index = UINT32_MAX;
+    if (active_codec_id_ != VideoCodecId::HybridHevcPyroWave || !decoder_backend_ ||
+        !hybrid_periph_active_ || codec_switch_pending_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    // Keep at most 1 early-pushed View 0 in flight (matching MediaCodec's single expected PTS)
+    // and never push ahead of an older complete frame still waiting in ready_queue_.
+    if (hybrid_pre_pushed_frame_.load(std::memory_order_acquire) != UINT32_MAX) {
+        return false;
+    }
+    uint32_t fidx = UINT32_MAX;
+    SharedViewBuf view_buf;
+    size_t view_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(ready_mutex_);
+        if (!ready_queue_.empty() || !pending_periph0_.valid || !pending_periph0_.view ||
+            pending_periph0_.frame_index == decoded_frame_) {
+            return false;
+        }
+        fidx = pending_periph0_.frame_index;
+        view_buf = pending_periph0_.view;
+        view_bytes = pending_periph0_.view_bytes;
+        pending_periph0_.view.reset();
+        pending_periph0_.view_bytes = 0;
+        pending_periph0_.valid = false;
+    }
+    if (view_bytes <= (size_t)kFoveatedViewHeaderSize || view_buf->size() < view_bytes) {
+        return false;
+    }
+    const uint8_t* raw = view_buf->data();
+    const uint16_t pw0 = uint16_t(raw[8] | (raw[9] << 8)) & kCodedWidthMask;
+    const uint16_t ph0 = uint16_t(raw[10] | (raw[11] << 8)) & kCodedHeightMask;
+    if (pw0 != hybrid_periph_w_ || ph0 != hybrid_periph_h_) {
+        // Dimensions changed; let NeedsFoveatedResize() reconfigure MediaCodec on full frame.
+        return false;
+    }
+    if (inter_frame_loss_pending_.exchange(false, std::memory_order_acq_rel)) {
+        decoder_backend_->NotifyInterFrameLoss();
+        SendKeyframeRequest(fidx);
+    }
+    PartialDecodeParams partial_params{};
+    int push_err = 0;
+    if (!decoder_backend_->PushViewBitstream(0, raw + kFoveatedViewHeaderSize,
+                                             view_bytes - kFoveatedViewHeaderSize,
+                                             partial_params, push_err)) {
+        if (push_err == -10) {
+            SendKeyframeRequest(fidx);
+        }
+        return false;
+    }
+    hybrid_pre_pushed_frame_.store(fidx, std::memory_order_release);
+    out_frame_index = fidx;
     return true;
 }
 
@@ -2892,18 +3249,56 @@ bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uin
     out_focus_444 = cur_444;
     out_focus_cdf97 = cur_cdf97;
     out_ycocg = cur_ycocg;
-    if (layout_ != kLayoutFoveated || required_views != 4) return false;
+    const bool codec_pending = codec_switch_pending_.load(std::memory_order_acquire);
+    if (decode_frame_is_single_warped_) {
+        bool need = codec_pending || !single_warped_active_ || !presenter_.single_warped_stereo();
+        if (decode_views_[0] && decode_view_bytes_[0] >= kSingleWarpHeaderSize) {
+            uint16_t sw = 0, sh = 0;
+            bool has_c = false, want_yc = false;
+            SingleWarpParams wp{};
+            if (ParseSingleStreamWarpHeader(decode_views_[0]->data(), decode_view_bytes_[0], sw, sh, has_c, want_yc, wp)) {
+                out_pw = sw;
+                out_ph = sh;
+                if (sw != single_warped_w_ || sh != single_warped_h_) need = true;
+                if (has_c && want_yc != cur_ycocg) { out_ycocg = want_yc; need = true; }
+            }
+        }
+        return need;
+    }
+    if (single_warped_active_ || presenter_.single_warped_stereo()) return true;
+    const bool is_hybrid = (active_codec_id_ == VideoCodecId::HybridHevcPyroWave);
+    if (!is_hybrid && (hybrid_periph_active_ || presenter_.hybrid_periph_stereo())) return true;
+    if (layout_ != kLayoutFoveated || required_views != 4) return codec_pending;
     auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
-    bool need = false;
+    bool need = codec_pending;
+    if (is_hybrid) {
+        if (cur_ycocg) {
+            out_ycocg = false;
+            need = true;
+        }
+        if (decode_views_[0] && decode_view_bytes_[0] >= (size_t)kFoveatedViewHeaderSize) {
+            const uint16_t cw0 = read_u16(decode_views_[0]->data() + 8) & kCodedWidthMask;
+            const uint16_t ch0 = read_u16(decode_views_[0]->data() + 10) & kCodedHeightMask;
+            if (cw0 >= 64 && ch0 >= 64 &&
+                (!hybrid_periph_active_ || !presenter_.hybrid_periph_stereo() ||
+                 cw0 != hybrid_periph_w_ || ch0 != hybrid_periph_h_)) {
+                out_pw = cw0;
+                out_ph = ch0;
+                need = true;
+            }
+        }
+    }
     for (int start_v : {0, 2}) {
+        if (is_hybrid && start_v == 0) continue;
         if (decode_view_bytes_[start_v] < (size_t)kFoveatedViewHeaderSize ||
-            decode_view_bytes_[start_v + 1] < (size_t)kFoveatedViewHeaderSize) {
+            decode_view_bytes_[start_v + 1] < (size_t)kFoveatedViewHeaderSize ||
+            !decode_views_[start_v] || !decode_views_[start_v + 1]) {
             continue;
         }
-        const uint16_t raw_cw0 = read_u16(decode_views_[start_v].data() + 8);
-        const uint16_t raw_ch0 = read_u16(decode_views_[start_v].data() + 10);
-        const uint16_t raw_cw1 = read_u16(decode_views_[start_v + 1].data() + 8);
-        const uint16_t raw_ch1 = read_u16(decode_views_[start_v + 1].data() + 10);
+        const uint16_t raw_cw0 = read_u16(decode_views_[start_v]->data() + 8);
+        const uint16_t raw_ch0 = read_u16(decode_views_[start_v]->data() + 10);
+        const uint16_t raw_cw1 = read_u16(decode_views_[start_v + 1]->data() + 8);
+        const uint16_t raw_ch1 = read_u16(decode_views_[start_v + 1]->data() + 10);
         const uint16_t cw0 = raw_cw0 & kCodedWidthMask;
         const uint16_t cw1 = raw_cw1 & kCodedWidthMask;
         const uint16_t ch0 = raw_ch0 & kCodedHeightMask;
@@ -2949,18 +3344,45 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
     const int ev = (view_count < 0) ? required_views : std::min(required_views, sv + view_count);
     const int n_views = ev - sv;
     if (n_views <= 0) return false;
-    const bool use_focus_staging = (layout_ == kLayoutFoveated && sv == 2 && n_views == 2);
-    const bool use_periph0_staging = (layout_ == kLayoutFoveated && sv == 0 && n_views == 1);
+    const bool use_focus_staging = (!decode_frame_is_single_warped_ && layout_ == kLayoutFoveated && sv == 2 && n_views == 2);
+    const bool use_periph0_staging = (!decode_frame_is_single_warped_ && layout_ == kLayoutFoveated && sv == 0 && n_views == 1);
 
+    const bool is_hybrid = (active_codec_id_ == VideoCodecId::HybridHevcPyroWave);
+    last_push_failed_view_ = -1;
+    if (inter_frame_loss_pending_.exchange(false, std::memory_order_acq_rel) &&
+        (active_codec_is_inter_frame_.load(std::memory_order_relaxed) || is_hybrid)) {
+        if (decoder_backend_) {
+            decoder_backend_->NotifyInterFrameLoss();
+        }
+        SendKeyframeRequest(frame_index);
+    }
+
+    const uint32_t pre_pushed_p0 = (is_hybrid && sv == 0)
+        ? hybrid_pre_pushed_frame_.exchange(UINT32_MAX, std::memory_order_acq_rel)
+        : UINT32_MAX;
+    const bool hybrid_view0_already_pushed = (is_hybrid && sv == 0 && pre_pushed_p0 == frame_index);
     const double push_start = NowMs();
     for (int v = sv; v < ev; v++) {
-        const uint8_t* ptr = use_focus_staging
-            ? focus_decode_views_[v - 2].data()
-            : (use_periph0_staging ? periph0_decode_view_.data() : decode_views_[v].data());
+        if (is_hybrid && v == 1) continue;
+        if (v == 0 && hybrid_view0_already_pushed) continue;
+        const SharedViewBuf& vbuf = use_focus_staging
+            ? focus_decode_views_[v - 2]
+            : (use_periph0_staging ? periph0_decode_view_ : decode_views_[v]);
         size_t len = use_focus_staging
             ? focus_decode_view_bytes_[v - 2]
             : (use_periph0_staging ? periph0_decode_view_bytes_ : decode_view_bytes_[v]);
-        if (layout_ == kLayoutFoveated) {
+        if (!vbuf || vbuf->size() < len) return false;
+        const uint8_t* ptr = vbuf->data();
+        if (decode_frame_is_single_warped_) {
+            uint16_t sw = 0, sh = 0;
+            bool has_c = false, want_yc = false;
+            SingleWarpParams wp{};
+            if (!ParseSingleStreamWarpHeader(ptr, len, sw, sh, has_c, want_yc, wp)) return false;
+            slot_warp_params_[plane_slot % Presenter::kPlaneSlots] = wp;
+            if (decoder_backend_) decoder_backend_->SetPendingWarpParams(0, wp);
+            ptr += kSingleWarpHeaderSize;
+            len -= kSingleWarpHeaderSize;
+        } else if (layout_ == kLayoutFoveated) {
             if (len < (size_t)kFoveatedViewHeaderSize) return false;
             const uint16_t off_x = uint16_t(ptr[0] | (ptr[1] << 8));
             const uint16_t off_y = uint16_t(ptr[2] | (ptr[3] << 8));
@@ -2987,7 +3409,7 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
             ptr += kFoveatedViewHeaderSize;
             len -= kFoveatedViewHeaderSize;
         }
-        if (layout_ == kLayoutFoveated && v < 2 && canvas_width_ > 0 && canvas_height_ > 0 &&
+        if (!decode_frame_is_single_warped_ && layout_ == kLayoutFoveated && v < 2 && canvas_width_ > 0 && canvas_height_ > 0 &&
             periph_w_ > 0 && periph_h_ > 0 && !decode_view_is_partial_ && !focus_decode_is_partial_) {
             // Skip final-level peripheral iDWT workgroups strictly inside the opaque Focus core
             // when the focus rect is valid and stationary (prevents stale pixels if a saccade
@@ -2997,8 +3419,9 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
             if (have_rect) {
                 for (int c = 0; c < 4; ++c) rect[c] = last_focus_rects_[v][c];
             } else if (!use_focus_staging && !use_periph0_staging &&
+                       decode_views_[2 + v] &&
                        decode_view_bytes_[2 + v] >= (size_t)kFoveatedViewHeaderSize) {
-                const uint8_t* fp = decode_views_[2 + v].data();
+                const uint8_t* fp = decode_views_[2 + v]->data();
                 const float eye_w = float(canvas_width_ / 2);
                 const float eye_h = float(canvas_height_);
                 rect[0] = float(uint16_t(fp[0] | (fp[1] << 8))) / eye_w;
@@ -3021,32 +3444,34 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
                 const float core_v0 = rect[1] + inset_v;
                 const float core_v1 = rect[1] + rect[3] - inset_v;
                 if (core_u1 > core_u0 && core_v1 > core_v0) {
-                    pyrowave_decoder_set_opaque_core_uv(
-                        decoders_[v], core_u0, core_v0, core_u1, core_v1);
+                    decoder_backend_->SetOpaqueCoreUv(v, core_u0, core_v0, core_u1, core_v1);
                 } else {
-                    pyrowave_decoder_set_opaque_core_uv(decoders_[v], 0.0f, 0.0f, 0.0f, 0.0f);
+                    decoder_backend_->SetOpaqueCoreUv(v, 0.0f, 0.0f, 0.0f, 0.0f);
                 }
             } else {
-                pyrowave_decoder_set_opaque_core_uv(decoders_[v], 0.0f, 0.0f, 0.0f, 0.0f);
+                decoder_backend_->SetOpaqueCoreUv(v, 0.0f, 0.0f, 0.0f, 0.0f);
             }
         } else {
-            pyrowave_decoder_set_opaque_core_uv(decoders_[v], 0.0f, 0.0f, 0.0f, 0.0f);
+            decoder_backend_->SetOpaqueCoreUv(v, 0.0f, 0.0f, 0.0f, 0.0f);
         }
-        pyrowave_decoder_clear(decoders_[v]);
-        const pyrowave_result pushed = pyrowave_decoder_push_packet(decoders_[v], ptr, len);
         const bool partial_periph = (decode_view_is_partial_ && !use_focus_staging && !use_periph0_staging &&
                                      layout_ == kLayoutFoveated && v < 2);
         const bool partial_focus = (layout_ == kLayoutFoveated && v >= 2 &&
                                     (use_focus_staging ? focus_decode_is_partial_ : decode_view_is_partial_));
         const PartialDecodeReadyPolicy partial_policy = GetPartialDecodeReadyPolicy(/*is_periph=*/partial_periph);
-        const bool is_ready = (partial_periph || partial_focus)
-            ? pyrowave_decoder_decode_is_ready_with_sideband(
-                  decoders_[v], /*allow_partial_frame=*/true,
-                  partial_policy.num_pristine_bands, partial_policy.minimum_packet_ratio, nullptr, 0)
-            : pyrowave_decoder_decode_is_ready(decoders_[v], /*allow_partial_frame=*/true);
-        if (pushed != PYROWAVE_SUCCESS || !is_ready) {
+        PartialDecodeParams partial_params{};
+        partial_params.allow_partial = partial_periph || partial_focus;
+        partial_params.num_pristine_bands = partial_policy.num_pristine_bands;
+        partial_params.minimum_packet_ratio = partial_policy.minimum_packet_ratio;
+        int push_err = 0;
+        if (!decoder_backend_ || !decoder_backend_->PushViewBitstream(v, ptr, len, partial_params, push_err)) {
+            last_push_failed_view_ = v;
+            if (push_err == -10 && (active_codec_is_inter_frame_.load(std::memory_order_relaxed) || (is_hybrid && v == 0))) {
+                // Waiting for clean IDR / CSD-0/1 after startup, switch, or loss: re-request IDR (rate-limited).
+                SendKeyframeRequest(frame_index);
+            }
             CLOG("view %d push/ready failed (%d, partial=%d/%d) for frame %u (%zu bytes)",
-                 v, (int)pushed, partial_periph ? 1 : 0, partial_focus ? 1 : 0, frame_index, len);
+                 v, push_err, partial_periph ? 1 : 0, partial_focus ? 1 : 0, frame_index, len);
             return false;
         }
     }
@@ -3059,33 +3484,30 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
     presenter_.WriteDecodeStart(cmd, sv, n_views);
     presenter_.RecordBeforeDecode(cmd, sv, n_views);
 
-    pyrowave_device_set_command_buffer(codec_device_, cmd);
-    pyrowave_result decoded = PYROWAVE_SUCCESS;
-    if (n_views > 1) {
-        pyrowave_gpu_buffers bufs[4];
-        const pyrowave_gpu_buffers* ptrs[4];
-        for (int i = 0; i < n_views; i++) {
-            bufs[i] = presenter_.slot_buffers(plane_slot, sv + i);
-            ptrs[i] = &bufs[i];
-        }
-        if (log_first) CLOG("first frame: decoding %d views (batched)", n_views);
-        decoded = pyrowave_decoder_decode_gpu_buffers_batch(&decoders_[sv], ptrs, (size_t)n_views);
-    } else {
-        if (log_first) CLOG("first frame: decoding view %d", sv);
-        decoded = pyrowave_decoder_decode_gpu_buffer(decoders_[sv], nullptr, nullptr, &presenter_.slot_buffers(plane_slot, sv));
-    }
-    pyrowave_device_set_command_buffer(codec_device_, VK_NULL_HANDLE);
+    int decode_err = 0;
+    const bool decoded_ok = decoder_backend_ &&
+        decoder_backend_->RecordDecodeViews(cmd, presenter_, plane_slot, sv, n_views, log_first, decode_err);
     if (log_first) {
-        CLOG("first frame: decode submitted (res=%d)", (int)decoded);
+        CLOG("first frame: decode submitted (res=%d)", decode_err);
         logged_first_worker_decode = true;
     }
-    if (decoded != PYROWAVE_SUCCESS) {
-        CLOG("decode_gpu_buffer failed (%d); dropping frame %u", (int)decoded, frame_index);
+    if (!decoded_ok) {
+        CLOG("decode_gpu_buffer failed (%d); dropping frame %u", decode_err, frame_index);
         return false;
+    }
+    if (decode_frame_is_single_warped_ && decoder_backend_) {
+        SingleWarpParams bound_wp{};
+        if (decoder_backend_->TryGetSlotWarpParams(0, plane_slot, bound_wp)) {
+            slot_warp_params_[plane_slot % Presenter::kPlaneSlots] = bound_wp;
+        }
     }
     presenter_.RecordAfterDecode(cmd, sv, n_views);
     presenter_.WriteDecodeEnd(cmd);
     out_rec_ms = NowMs() - decode_start;
+    if (is_hybrid && sv == 0) {
+        // Feed true post-arrival decode wait (excluding Wi-Fi overlap after early View 0 push).
+        presenter_.ReportHybridPostArrivalDecodeMs(out_push_ms + out_rec_ms);
+    }
     return true;
 }
 
@@ -3220,6 +3642,130 @@ void ClientEngine::SendLogChunk(uint8_t request_seq, uint16_t index, uint16_t co
     SendControlPayload(plain, kLogChunkHeaderSize + length);
 }
 
+void ClientEngine::MarkInterFrameLossFromAnyThread(uint32_t frame_index) {
+    inter_frame_loss_pending_.store(true, std::memory_order_release);
+    SendKeyframeRequest(frame_index);
+}
+
+void ClientEngine::SendKeyframeRequest(uint32_t frame_index) {
+    const double now_ms = NowMs();
+    const double prev_ms = last_keyr_sent_ms_.load(std::memory_order_relaxed);
+    if (now_ms - prev_ms < 150.0) return;
+    last_keyr_sent_ms_.store(now_ms, std::memory_order_relaxed);
+    uint8_t payload[8]{};
+    payload[0] = 'K';
+    payload[1] = 'E';
+    payload[2] = 'Y';
+    payload[3] = 'R';
+    payload[4] = static_cast<uint8_t>(frame_index & 0xFFu);
+    payload[5] = static_cast<uint8_t>((frame_index >> 8) & 0xFFu);
+    payload[6] = static_cast<uint8_t>((frame_index >> 16) & 0xFFu);
+    payload[7] = static_cast<uint8_t>((frame_index >> 24) & 0xFFu);
+    SendControlPayload(payload, sizeof(payload));
+}
+
+bool ClientEngine::ApplyPendingCodecSwitchOnCodecThread() {
+    AssertCodecThread("ApplyPendingCodecSwitchOnCodecThread");
+    if (!codec_switch_pending_.exchange(false, std::memory_order_acq_rel)) return true;
+    const VideoCodecId target = static_cast<VideoCodecId>(pending_codec_id_.load(std::memory_order_acquire));
+    if (target == active_codec_id_ && decoder_backend_ && decoder_backend_->HasAnyDecoder()) {
+        return true;
+    }
+    auto next_backend = CreateVideoDecoderBackend(target);
+    if (!next_backend) {
+        CLOG("codec: backend for codec=%u unavailable on this device; keeping codec=%u",
+             (unsigned)target, (unsigned)active_codec_id_);
+        active_codec_is_inter_frame_.store(
+            decoder_backend_ ? decoder_backend_->caps().is_inter_frame : false,
+            std::memory_order_relaxed);
+        return false;
+    }
+    const VideoCodecId prev_codec = active_codec_id_;
+    const bool target_is_inter = next_backend->caps().is_inter_frame;
+    if (target_is_inter) {
+        // Inter-frame codecs (H.264 / HEVC / AV1) always decode as NV12 4:2:0 BT.709.
+        // Update these flags before InitCodec so resize_foveated_views does not immediately
+        // tear down and recreate views 2 & 3 a second time.
+        if (chroma444_.load(std::memory_order_relaxed)) {
+            chroma444_.store(false, std::memory_order_relaxed);
+            presenter_.set_chroma444(false);
+        }
+        if (focus_cdf97_.load(std::memory_order_relaxed)) {
+            focus_cdf97_.store(false, std::memory_order_relaxed);
+            presenter_.set_focus_cdf97(false);
+        }
+    }
+    ShutdownCodec();
+    if (!target_is_inter) {
+        decode_frame_is_single_warped_ = false;
+        if (presenter_.single_warped_stereo()) {
+            // Restore 4-view peripheral plane extents BEFORE InitCodec creates 4-view PyroWave decoders.
+            presenter_.DisableSingleWarpedView();
+        }
+        single_warped_active_ = false;
+        single_warped_w_ = 0;
+        single_warped_h_ = 0;
+    }
+    if (!IsHybridCodec(target) && (hybrid_periph_active_ || presenter_.hybrid_periph_stereo())) {
+        presenter_.DisableHybridPeriphStereoView();
+        hybrid_periph_active_ = false;
+        hybrid_periph_w_ = 0;
+        hybrid_periph_h_ = 0;
+    }
+    decoder_backend_ = std::move(next_backend);
+    active_codec_id_ = target;
+    std::string init_err;
+    if (!InitCodec(init_err)) {
+        CLOG("codec: InitCodec for codec=%u failed (%s); reverting to codec=%u",
+             (unsigned)target, init_err.c_str(), (unsigned)prev_codec);
+        ShutdownCodec();
+        decoder_backend_ = CreateVideoDecoderBackend(prev_codec);
+        active_codec_id_ = prev_codec;
+        std::string revert_err;
+        InitCodec(revert_err);
+        active_codec_is_inter_frame_.store(
+            decoder_backend_ ? decoder_backend_->caps().is_inter_frame : false,
+            std::memory_order_relaxed);
+        active_codec_is_hybrid_.store(IsHybridCodec(prev_codec), std::memory_order_relaxed);
+        return false;
+    }
+    const bool is_inter = decoder_backend_->caps().is_inter_frame;
+    const bool is_hybrid = IsHybridCodec(target);
+    if (is_inter) {
+        single_warped_active_ = false;
+        single_warped_w_ = 0;
+        single_warped_h_ = 0;
+    }
+    if (is_hybrid) {
+        hybrid_periph_active_ = false;
+        hybrid_periph_w_ = 0;
+        hybrid_periph_h_ = 0;
+    }
+    // Flush any queued pre-switch frames assembled under the previous codec.
+    {
+        std::lock_guard<std::mutex> rlk(ready_mutex_);
+        ready_queue_.clear();
+        pending_focus_.valid = false;
+        pending_periph0_.valid = false;
+    }
+    hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+    codec_switch_generation_.fetch_add(1, std::memory_order_acq_rel);
+    inter_frame_loss_pending_.store(false, std::memory_order_release);
+    active_codec_is_inter_frame_.store(is_inter, std::memory_order_relaxed);
+    active_codec_is_hybrid_.store(is_hybrid, std::memory_order_relaxed);
+    if (is_inter || is_hybrid) {
+        if (presenter_.ycocg()) {
+            presenter_.SetYCoCgLive(false);
+            use_ycocg_ = false;
+        }
+        last_keyr_sent_ms_.store(0.0, std::memory_order_relaxed);
+        SendKeyframeRequest(0);
+    }
+    CLOG("codec: switched live decoder backend -> codec=%u (inter_frame=%d)",
+         (unsigned)target, is_inter ? 1 : 0);
+    return true;
+}
+
 void ClientEngine::SendControlPayload(const uint8_t* payload, size_t len) {
     if (!HasSessionTransport() || !video_peer_known_.load()) return;
     if (len > kMaxPayloadSize) return;
@@ -3342,12 +3888,16 @@ void ClientEngine::SendPoseSnapshot(const XrPosef& head_pose, const XrPosef eye_
         : 0.0;
     const double lead_margin_ms = std::clamp(frame_ms * 0.55, 4.5, 9.0);
     // Do not extrapolate head rotation across multi-frame Frame-Gen render queues (35-65 ms).
-    // Bound prediction by true network + codec latency (ping_min_rtt_ms + 1.25 frame periods),
-    // capped at 25.0 ms so rotational ATW stays crisp without overshoot/snap-back.
+    // Bound prediction by true network + codec latency plus any active adaptive jitter-buffer
+    // depth (buf=1 adds +1 frame_ms, 0 ms when buf=0 on wired/clean Wi-Fi), capped at 33.0 ms
+    // so rotational ATW stays crisp on fast turns without exposing black edges or overshooting.
     const double ping_min = ping_min_rtt_ms_.load(std::memory_order_relaxed);
+    const double jitter_buf_ms = double(jitter_ctrl_.target_extra_depth) * frame_ms;
     const double transport_budget_ms =
-        (ping_min > 0.5 && ping_min < 100.0) ? (ping_min + frame_ms * 1.25) : 25.0;
-    const double max_pred_ms = std::clamp(transport_budget_ms, 12.0, 25.0);
+        (ping_min > 0.5 && ping_min < 100.0)
+            ? (ping_min + frame_ms * 1.25 + jitter_buf_ms)
+            : (25.0 + jitter_buf_ms);
+    const double max_pred_ms = std::clamp(transport_budget_ms, 12.0, 33.0);
     const double pred_ms = std::clamp(smoothed_rtt_ms_ - excess_slack_ms - lead_margin_ms, 0.0, max_pred_ms);
     pred_sum_ms_ += pred_ms;
     if (pred_ms > pred_max_ms_) pred_max_ms_ = pred_ms;
@@ -4135,6 +4685,9 @@ HudRuntimeInputs ClientEngine::BuildHudInputs() const {
     in.rt_repeat_load_percent = rt_repeat_load_percent_;
     in.rt_frames_dropped = rt_frames_dropped_;
     in.rt_decode_ms = rt_decode_ms_;
+    in.post_submit_decode_ms = active_codec_is_hybrid_.load(std::memory_order_relaxed)
+        ? presenter_.gpu_decode_busy_ms()
+        : -1.0;
     in.xr_refresh_hz = xr_.refresh_hz();
     in.have_gaze = xr_.have_gaze;
     in.layout_foveated = (layout_ == kLayoutFoveated);
@@ -4142,7 +4695,9 @@ HudRuntimeInputs ClientEngine::BuildHudInputs() const {
     in.wifi_freq_mhz = wifi_freq_mhz_.load(std::memory_order_relaxed);
     in.wifi_link_mbps = wifi_link_mbps_.load(std::memory_order_relaxed);
     in.wifi_rssi_dbm = wifi_rssi_dbm_.load(std::memory_order_relaxed);
-    in.transport_mode = use_usb_tcp_ ? HudTransportMode::Usb : HudTransportMode::Wifi;
+    in.transport_mode = is_wired_ethernet_
+        ? HudTransportMode::Ethernet
+        : (use_usb_tcp_ ? HudTransportMode::Usb : HudTransportMode::Wifi);
     in.ping_rtt_ms = ping_rtt_ms_.load(std::memory_order_relaxed);
     in.ping_min_rtt_ms = ping_min_rtt_ms_.load(std::memory_order_relaxed);
     in.pose_rtt_mean_ms = pose_rtt_count_ > 0
@@ -4284,7 +4839,9 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         : (connect_from_lobby_ ? 1400.0 : 3800.0);
     constexpr double kFlashInMs = 260.0;
     if (transition_phase_ == TransitionPhase::Connecting) {
-        if (HasReadyFrame() && (NowMs() - vortex_start_ms_) >= min_vortex_ms) {
+        // Wait until DecodeWorker has finished decoding Frame 1 (including any initial CDF 9/7
+        // or resolution resize) so the 260 ms white flash runs stutter-free and reveals a ready frame.
+        if (decode_worker_.HasDecodedFrame() && (NowMs() - vortex_start_ms_) >= min_vortex_ms) {
             if (turn_off_animation_.load(std::memory_order_relaxed)) {
                 transition_phase_ = TransitionPhase::Streaming;
                 transition_phase_start_ms_ = NowMs();
@@ -4292,14 +4849,12 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
                 presenter_.SetWhiteFade(0.0f);
                 stream_started_ms_.store(NowMs(), std::memory_order_relaxed);
                 vortex_sfx_active_.store(false, std::memory_order_release);
-                decode_worker_.SetDecodeEnabled(true);
-                CLOG("transition: first stream frame locked -> black void direct reveal");
+                CLOG("transition: first stream frame decoded -> black void direct reveal");
             } else {
                 transition_phase_ = TransitionPhase::FlashIn;
                 transition_phase_start_ms_ = NowMs();
                 PumpVortexAudio(true);
-                decode_worker_.SetDecodeEnabled(true);
-                CLOG("transition: first stream frame locked -> braindance white flash");
+                CLOG("transition: first stream frame decoded -> braindance white flash");
             }
         }
         if (transition_phase_ == TransitionPhase::Connecting) {
@@ -4332,10 +4887,14 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
     const double dvfs_gpu_ms = (presenter_.gpu_decode_busy_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
         ? (presenter_.gpu_decode_busy_ms() * 0.75 + presenter_.gpu_draw_ms())
         : wait_period_ms * 0.30;
-    // Post-wake grace budget only needs to reserve remaining post-arrival tail decode latency + draw
-    // (pre-decoded focus views already ran during Wi-Fi RX; using busy_ms here starves grace_wait_ms).
-    const double post_gpu_ms = (presenter_.gpu_decode_latency_ms() > 0.0 || presenter_.gpu_draw_ms() > 0.0)
-        ? (presenter_.gpu_decode_latency_ms() * 0.75 + presenter_.gpu_draw_ms())
+    // Post-wake grace budget only needs to reserve remaining post-arrival tail GPU decode + draw.
+    // Direct 1-pass AHB->Eye decodes off-GPU on the video DSP (0 Vulkan decode cost).
+    const double post_dec_ms = (!active_codec_is_hybrid_.load(std::memory_order_relaxed) &&
+                                (presenter_.direct_ahb_active() || active_codec_is_inter_frame_.load(std::memory_order_relaxed)))
+        ? presenter_.gpu_decode_busy_ms()
+        : presenter_.gpu_decode_latency_ms();
+    const double post_gpu_ms = (post_dec_ms > 0.0 || presenter_.gpu_draw_ms() > 0.0)
+        ? (post_dec_ms * 0.75 + presenter_.gpu_draw_ms())
         : wait_period_ms * 0.30;
     const bool client_gpu_overload_repeat =
         (current_repeat_run_ > 0 &&
@@ -4465,6 +5024,9 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             std::lock_guard<std::mutex> lk(stats_mutex_);
             stats_.frames_decoded = rt_frames_decoded_;
             stats_.decode_ms = rt_decode_ms_;
+        }
+        if (df.single_warped) {
+            presenter_.SetActiveWarpParams(slot_warp_params_[df.plane_slot % Presenter::kPlaneSlots]);
         }
         presenter_.SetActiveFrame(df.plane_slot, df.has_focus_rects ? df.focus_rects : nullptr, df.focus_only);
         const double begin_start = NowMs();
@@ -4654,6 +5216,11 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         }
         current_repeat_run_++;
         if (current_repeat_run_ > max_repeat_run_) max_repeat_run_ = current_repeat_run_;
+        if (presenter_.single_warped_stereo()) {
+            // Re-lock active warp & Layer-1 focus region to the repeated plane slot so
+            // Layer 0 and Layer 1 stay aligned and never flicker on repeat frames.
+            presenter_.SetActiveWarpParams(slot_warp_params_[presenter_.active_decode_slot() % Presenter::kPlaneSlots]);
+        }
         const double prep_start = NowMs();
         out_cmd = presenter_.Begin(/*preserve_decode_timing=*/false);
         out_prep_ms = NowMs() - prep_start;
@@ -4718,14 +5285,18 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
         // signed_lead_ms already measures DecodeWorker GPU-submit completion relative to the
         // crystal-locked wakeup anchor; add only any GPU duration exceeding safe compositor slack.
         (void)picked_decode_wall_ms;
-        const double gpu_total_ms = presenter_.gpu_decode_latency_ms() + presenter_.gpu_draw_ms();
+        const double gpu_dec_for_spill = active_codec_is_hybrid_.load(std::memory_order_relaxed)
+            ? presenter_.gpu_decode_busy_ms()
+            : presenter_.gpu_decode_latency_ms();
+        const double gpu_total_ms = gpu_dec_for_spill + presenter_.gpu_draw_ms();
         const double wake_slack_ref_ms = (natural_wake_slack_ms_ > 0.0) ? natural_wake_slack_ms_ : xr_.wake_slack_ms();
         const double compositor_pad_ms = std::max(2.0, period_ms * 0.25);
         const double gpu_spill_ms = (wake_slack_ref_ms > 0.0 && gpu_total_ms > 0.0)
             ? std::max(0.0, gpu_total_ms + compositor_pad_ms - wake_slack_ref_ms)
             : 0.0;
         last_decode_lead_ms_ = has_lead ? signed_lead_ms : 0.0;
-        jitter_ctrl_.OnNewFrame(picked_pkt_gap_max_ms, period_ms, last_decode_lead_ms_);
+        jitter_ctrl_.OnNewFrame(picked_pkt_gap_max_ms, period_ms, last_decode_lead_ms_,
+                                active_codec_is_inter_frame_.load(std::memory_order_relaxed));
         audio_.NotifyPacketGapMs(picked_pkt_gap_max_ms);
         const bool j_en = jitter_ctrl_.ConsumeJustEnabled();
         const bool j_dis = jitter_ctrl_.ConsumeJustDisabled();
@@ -4849,9 +5420,10 @@ void ClientEngine::ApplyEyeOpticsAndTransition() {
         }
     }
 
-    if (vortex_.is_ready()) {
-        // Defer vortex GPU wait + teardown until after xrEndFrame so present 1 never stalls
-        // past the display period and pushes the OpenXR compositor into a deeper swapchain depth.
+    if (vortex_.is_ready() && transition_phase_ == TransitionPhase::Streaming) {
+        // Defer vortex GPU wait + teardown until after FlashOut completes (~640 ms after the
+        // last vortex submission) so all vortex GPU fences are already long idle and teardown
+        // never hitches the stream reveal.
         defer_vortex_shutdown_ = true;
     }
 }
@@ -4864,12 +5436,19 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
     out_rec_eye_ms = 0.0;
     out_submit_ms = 0.0;
     out_endframe_ms = 0.0;
-    const bool use_two_layer = (layout_ == kLayoutFoveated && xr_.supports_focus_layer() &&
-                                presenter_.focus_w() >= 2 && presenter_.focus_h() >= 2 &&
-                                presenter_.focus_region(0)[2] > 0.01f && presenter_.focus_region(0)[3] > 0.01f);
+    uint32_t sw_focus_w = 0, sw_focus_h = 0;
+    const bool use_sw_two_layer = (layout_ == kLayoutFoveated && presenter_.single_warped_stereo() &&
+                                   xr_.supports_focus_layer() && presenter_.SingleWarpedFocusExtent(sw_focus_w, sw_focus_h) &&
+                                   presenter_.focus_region(0)[2] > 0.01f && presenter_.focus_region(0)[3] > 0.01f);
+    const bool use_pw_two_layer = (layout_ == kLayoutFoveated && !presenter_.single_warped_stereo() && xr_.supports_focus_layer() &&
+                                   presenter_.focus_w() >= 2 && presenter_.focus_h() >= 2 &&
+                                   presenter_.focus_region(0)[2] > 0.01f && presenter_.focus_region(0)[3] > 0.01f);
+    const bool use_two_layer = use_pw_two_layer || use_sw_two_layer;
+    const uint32_t desired_focus_w = use_sw_two_layer ? sw_focus_w : presenter_.focus_w();
+    const uint32_t desired_focus_h = use_sw_two_layer ? sw_focus_h : presenter_.focus_h();
     if (use_two_layer) {
-        const uint32_t target_fw = std::min((presenter_.focus_w() + 1u) & ~1u, xr_.focus_max_width());
-        const uint32_t target_fh = std::min((presenter_.focus_h() + 1u) & ~1u, xr_.focus_max_height());
+        const uint32_t target_fw = std::min((desired_focus_w + 1u) & ~1u, xr_.focus_max_width());
+        const uint32_t target_fh = std::min((desired_focus_h + 1u) & ~1u, xr_.focus_max_height());
         if (target_fw > xr_.focus_eye_width(0) || target_fh > xr_.focus_eye_height(0)) {
             presenter_.WaitForPending();
             presenter_.ClearFocusFramebuffers();
@@ -4888,16 +5467,25 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
         out_acquire_ms += NowMs() - acq_start;
         if (eye == 0) eye0_index = image_index;
         // Dynamic Layer 0 viewport sizing when 2-layer foveation is active and FDM is unavailable:
-        // size Layer 0's active imageRect to ~1.15x the peripheral stream resolution (clamped to
-        // swapchain extent) to avoid oversampling peripheral pixels into a 3840x3552 render target.
+        // size Layer 0's active imageRect to 1.00x the peripheral stream resolution (clamped to
+        // swapchain extent) to eliminate wasted peripheral oversampling fill rate (~25% less draw).
         uint32_t l0_w = xr_.eye_width(eye);
         uint32_t l0_h = xr_.eye_height(eye);
-        if (active_two_layer && !xr_.has_foveation_fdm() && periph_w_ > 0 && periph_h_ > 0) {
-            constexpr float kPeriphOversample = 1.15f;
+        uint32_t ref_periph_w = 0, ref_periph_h = 0;
+        if (use_sw_two_layer) {
+            presenter_.SingleWarpedPeriphExtent(ref_periph_w, ref_periph_h);
+        } else {
+            const auto fov_geom = LoadFoveatedGeometry();
+            // Hybrid View 0 packs Left+Right periphery side-by-side; halve width for per-eye Layer 0.
+            ref_periph_w = presenter_.hybrid_periph_stereo() ? (fov_geom.periph_w / 2u) : fov_geom.periph_w;
+            ref_periph_h = fov_geom.periph_h;
+        }
+        if (active_two_layer && !xr_.has_foveation_fdm() && ref_periph_w > 0 && ref_periph_h > 0) {
+            constexpr float kPeriphOversample = 1.00f;
             l0_w = std::min(xr_.eye_width(eye),
-                std::max<uint32_t>(64u, (uint32_t(float(periph_w_) * kPeriphOversample) + 1u) & ~1u));
+                std::max<uint32_t>(64u, (uint32_t(float(ref_periph_w) * kPeriphOversample) + 1u) & ~1u));
             l0_h = std::min(xr_.eye_height(eye),
-                std::max<uint32_t>(64u, (uint32_t(float(periph_h_) * kPeriphOversample) + 1u) & ~1u));
+                std::max<uint32_t>(64u, (uint32_t(float(ref_periph_h) * kPeriphOversample) + 1u) & ~1u));
         }
         xr_.SetEyeLayerExtent(eye, l0_w, l0_h);
         const double rec_start = NowMs();
@@ -4916,8 +5504,8 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
             const double facq_start = NowMs();
             if (xr_.AcquireFocusEye(eye, focus_index)) {
                 out_acquire_ms += NowMs() - facq_start;
-                const uint32_t fw = std::min(presenter_.focus_w(), xr_.focus_eye_width(eye));
-                const uint32_t fh = std::min(presenter_.focus_h(), xr_.focus_eye_height(eye));
+                const uint32_t fw = std::min(desired_focus_w, xr_.focus_eye_width(eye));
+                const uint32_t fh = std::min(desired_focus_h, xr_.focus_eye_height(eye));
                 const double frec_start = NowMs();
                 if (presenter_.RecordFocusEye(cmd, xr_.focus_eye_image(eye, focus_index),
                                               xr_.focus_eye_width(eye), xr_.focus_eye_height(eye),
@@ -5226,7 +5814,10 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
             const double rep_age_mean = repeat_decoding_ > 0
                 ? repeat_in_flight_age_sum_ms_ / double(repeat_decoding_) : 0.0;
             const double gpu_dec_eff = gpu_dec_mean > 0.0 ? gpu_dec_mean : cur_gpu_dec;
-            const double decode_spill = (lead_count_ > 0) ? std::max(0.0, gpu_dec_eff - lead_mean) : 0.0;
+            const double spill_dec_eff = active_codec_is_hybrid_.load(std::memory_order_relaxed)
+                ? presenter_.gpu_decode_busy_ms()
+                : gpu_dec_eff;
+            const double decode_spill = (lead_count_ > 0) ? std::max(0.0, spill_dec_eff - lead_mean) : 0.0;
             const double hud_lat_est = rtt_mean > 0.0 ? (rtt_mean + decode_spill) : 0.0;
             CLOG("  debug xr/dec: wait_period %.2f/%.2f ms wait_max %.2f present_max %.2f | rx_foc %.2f/%.2f rx_span %.2f/%.2f pkt_gap_max %.2f dec_q %.2f/%.2f dec_wall %.2f/%.2f gpu_dec %.2f/%.2f gpu_draw %.2f/%.2f ms | rtt %.1f/%.1f/%.1f hud %.1f ping %.1f pred %.1f/%.1f | lead %.1f/%.1f/%.1f (tgt %.1f) phase_err %.2f/%.2f",
                  wp_min, wait_period_max_ms_, wait_ms_max_, present_ms_max_,
@@ -5372,10 +5963,11 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
     // focus filter down quality -> normal -> off, and restoring once GPU headroom recovers.
     if (compositor_filter_ && rt_frames_presented_ >= 360 && rt_frames_presented_ % 180 == 0) {
         const int min_tier = compositor_quality_ ? 0 : 1;
-        // Require elevated client GPU time so upstream game/Wi-Fi reprojection spikes
-        // (when gpu_dec is <1 ms) never falsely downgrade the Layer-1 focus filter.
-        const bool is_hot = (cur_gpu_dec > 6.0 || (cur_gpu_dec > 4.5 && rt_repeat_percent_ > 5.0));
-        const bool is_cool = (cur_gpu_dec < 2.5 && rt_repeat_percent_ <= 1.0);
+        // Gate on actual Adreno GPU decode busy time (not off-GPU MediaCodec Venus DSP latency)
+        // so hardware H.264/HEVC/AV1 streams never falsely disable Quest 3 sharpness.
+        const double comp_gpu_dec = presenter_.gpu_decode_busy_ms();
+        const bool is_hot = (comp_gpu_dec > 6.0 || (comp_gpu_dec > 4.5 && rt_repeat_percent_ > 5.0));
+        const bool is_cool = (comp_gpu_dec < 2.5 && rt_repeat_percent_ <= 1.0);
         if (is_hot) {
             comp_gov_hot_windows_++;
             comp_gov_cool_windows_ = 0;
@@ -5383,8 +5975,8 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
                 comp_gov_tier_++;
                 comp_gov_hot_windows_ = 0;
                 xr_.SetCompositionLayerFilter(comp_gov_tier_ < 2, comp_gov_tier_ == 0);
-                CLOG("compositor: auto-governor stepped down focus filter to %s (gpu_dec=%.2f ms, reproj=%.1f%%)",
-                     comp_gov_tier_ == 1 ? "normal" : "off", cur_gpu_dec, rt_repeat_percent_);
+                CLOG("compositor: auto-governor stepped down focus filter to %s (gpu_busy=%.2f ms, reproj=%.1f%%)",
+                     comp_gov_tier_ == 1 ? "normal" : "off", comp_gpu_dec, rt_repeat_percent_);
             }
         } else if (is_cool) {
             comp_gov_cool_windows_++;
@@ -5393,8 +5985,8 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
                 comp_gov_tier_--;
                 comp_gov_cool_windows_ = 0;
                 xr_.SetCompositionLayerFilter(comp_gov_tier_ < 2, comp_gov_tier_ == 0);
-                CLOG("compositor: auto-governor restored focus filter to %s (gpu_dec=%.2f ms, reproj=%.1f%%)",
-                     comp_gov_tier_ == 0 ? "quality" : "normal", cur_gpu_dec, rt_repeat_percent_);
+                CLOG("compositor: auto-governor restored focus filter to %s (gpu_busy=%.2f ms, reproj=%.1f%%)",
+                     comp_gov_tier_ == 0 ? "quality" : "normal", comp_gpu_dec, rt_repeat_percent_);
             }
         } else {
             comp_gov_hot_windows_ = 0;

@@ -9,12 +9,16 @@
 #include "hud/hud_controller.h"
 #include "xr_perf_policy.h"
 #include "decode/decode_timing.h"
+#include "decode/mediacodec_tuning.h"
 #include "speedtest/speed_test_scoring.h"
 #include "xr_refresh_policy.h"
 #include "platform_linux.h"
 #include "openvr_hand_skeleton_ref.h"
 #include "lighthouse_finger_overlay.h"
 #include "hmd_device.h"
+#include "../../codec/hwcodec/amf_policy.h"
+#include "../../codec/hwcodec/foveation_warp_math.h"
+#include "../../codec/hwcodec/hwcodec_policy.h"
 #include <sodium.h>
 #include "vr_config.h"
 #include "vr_math.h"
@@ -603,6 +607,19 @@ void test_circular_phase_and_slack_unwrap() {
         q3_gap_tight.OnNewFrame(5.5, kPeriod90Ms, -0.5);
     }
     CHECK(q3_gap_tight.target_extra_depth == 1);
+
+    //    (a5) Hardware inter-frame decoders (sync MediaCodec ~9 ms) routinely complete
+    //         at lead -2.5 ms on a clean 6 GHz link (gap < 1 ms) with 0 repeats;
+    //         must NOT false-latch buf=1 (+12.5 ms latency), while genuine RF gaps still latch.
+    AdaptiveJitterController hw_smooth;
+    for (int i = 0; i < 40; ++i) {
+        hw_smooth.OnNewFrame(0.7, kPeriodMs, -2.5, /*is_inter_frame=*/true);
+        CHECK(hw_smooth.target_extra_depth == 0);
+    }
+    for (int i = 0; i < 4; ++i) {
+        hw_smooth.OnNewFrame(6.0, kPeriodMs, -1.0, /*is_inter_frame=*/true);
+    }
+    CHECK(hw_smooth.target_extra_depth == 1);
 
     //    (b) Ultra-Low Latency mode (smooth_mode=false) ignores benign packet gaps and grace_wait
     //        catches, steps 0->1 only on sustained repeat bursts (>= 4), and releases after ~12 s
@@ -1301,10 +1318,36 @@ void test_version_normalization_and_ver1_handshake() {
     CHECK(fx == 35 && fy == 35 && pp == 30 && fm == 100 && c444);
     CHECK(streamer_ver == "0.107");
 
-    // Legacy HostReply without 'VER1' trailer still parses cleanly with empty version.
+    // Legacy HostReply without 'VER1' trailer still parses cleanly with empty version and codec=0.
+    uint8_t codec_id = 99;
     CHECK(ReadHandshake(reply.data(), base, role, out_pk, w, h, layout,
-                        &fx, &fy, &pp, &fm, &c444, &flags, &streamer_ver));
+                        &fx, &fy, &pp, &fm, &c444, &flags, &streamer_ver, &codec_id));
     CHECK(streamer_ver.empty());
+    CHECK(codec_id == 0);
+
+    // HostReply with both 'VER1' and 'COD1' (HEVC=2) trailers parses cleanly.
+    std::vector<uint8_t> reply_cod = reply;
+    const size_t cod_off = reply_cod.size();
+    reply_cod.resize(cod_off + kHostCodecTrailerSize);
+    reply_cod[cod_off + 0] = 'C';
+    reply_cod[cod_off + 1] = 'O';
+    reply_cod[cod_off + 2] = 'D';
+    reply_cod[cod_off + 3] = '1';
+    reply_cod[cod_off + 4] = 2;
+    codec_id = 0;
+    CHECK(ReadHandshake(reply_cod.data(), reply_cod.size(), role, out_pk, w, h, layout,
+                        &fx, &fy, &pp, &fm, &c444, &flags, &streamer_ver, &codec_id));
+    CHECK(streamer_ver == "0.107");
+    CHECK(codec_id == 2);
+
+    // HostReply with 'COD1' only (no 'VER1') also parses cleanly.
+    std::vector<uint8_t> reply_cod_only(reply.begin(), reply.begin() + (ptrdiff_t)base);
+    reply_cod_only.insert(reply_cod_only.end(), {'C', 'O', 'D', '1', 1});
+    codec_id = 0;
+    CHECK(ReadHandshake(reply_cod_only.data(), reply_cod_only.size(), role, out_pk, w, h, layout,
+                        &fx, &fy, &pp, &fm, &c444, &flags, &streamer_ver, &codec_id));
+    CHECK(streamer_ver.empty());
+    CHECK(codec_id == 1);
 
     // ClientHello with DEV1 advertises kClientCapHostVersion.
     HandshakeDeviceProfile dev{};
@@ -1385,9 +1428,11 @@ void test_aes_precomputed_state_and_huds_wire() {
     CHECK((reinterpret_cast<uintptr_t>(sk.recv_state_.data()) % 16) == 0);
     sk.send_state_[0] = 0xAA;
     sk.recv_state_[0] = 0xBB;
-    sk.states_ready_ = true;
+    sk.send_state_ready_ = true;
+    sk.recv_state_ready_ = true;
     sk.ClearCryptoStates();
-    CHECK(!sk.states_ready_);
+    CHECK(!sk.send_state_ready_);
+    CHECK(!sk.recv_state_ready_);
     CHECK(sk.send_state_[0] == 0);
     CHECK(sk.recv_state_[0] == 0);
 
@@ -2092,6 +2137,13 @@ static void test_split_decode_timing_union_and_critical_path() {
         CHECK(std::fabs(out.busy_ms - 3.3) < 1e-6);
         CHECK(std::fabs(out.latency_ms - 3.3) < 1e-6);
     }
+
+    // 6. Inter-frame ready-queue & newest-wins policy: never silently skip queued P-frames.
+    CHECK(pyrolinkvr::ResolveReadyQueueKeepDepth(/*is_inter_frame=*/true, 1) == pyrolinkvr::kInterFrameReadyQueueDepth);
+    CHECK(pyrolinkvr::ResolveReadyQueueKeepDepth(/*is_inter_frame=*/false, 1) == 1u);
+    CHECK(pyrolinkvr::ResolveReadyQueueKeepDepth(/*is_inter_frame=*/false, 2) == 2u);
+    CHECK(!pyrolinkvr::AllowNewestWinsFrameSkip(/*is_inter_frame=*/true));
+    CHECK(pyrolinkvr::AllowNewestWinsFrameSkip(/*is_inter_frame=*/false));
     ++g_passed;
 }
 
@@ -2186,6 +2238,317 @@ static void test_speed_test_settled_per_tier_scoring() {
         CHECK(scorer.peak_clean_mbps() <= 525.01f && scorer.peak_clean_mbps() >= 524.9f);
     }
 
+    // 5. Verify 32-bit sequence wraparound across UINT32_MAX -> 0 scores accurately and detects tail drops.
+    {
+        SpeedTestTierScorer scorer;
+        uint32_t seq = UINT32_MAX - 100u;
+        double t_ms = 0.0;
+        for (int i = 0; i < 400; ++i) {
+            scorer.OnPacket(seq++, 4000u, 100000u, t_ms); // ~400 Mbps clean across wrap
+            t_ms += 2.0;
+        }
+        scorer.Finalize(t_ms, seq, /*has_end_seq=*/true);
+        CHECK(scorer.peak_clean_mbps() >= 390.0f && scorer.peak_clean_mbps() <= 420.0f);
+    }
+
+    // 6. Verify Smooth-mode AdaptiveJitterController in buf=1 probes back down 1->0 after 15 s
+    //    even when occasional benign -0.25 ms micro-gaps occur (0 repeats).
+    {
+        AdaptiveJitterController jc;
+        jc.SetSmoothMode(true);
+        jc.OnBurstRepeat(12.5);
+        jc.OnBurstRepeat(12.5);
+        CHECK(jc.target_extra_depth == 1);
+        (void)jc.ConsumeJustEnabled();
+        for (int i = 0; i < 1250; ++i) {
+            // Every 200 frames (~2.5 s), inject a benign 8 ms Wi-Fi gap with -0.25 ms lead (0 repeats).
+            if (i > 0 && (i % 200) == 0) {
+                jc.OnNewFrame(8.0, 12.5, -0.25);
+            } else {
+                jc.OnNewFrame(2.0, 12.5, 4.5);
+            }
+        }
+        CHECK(jc.target_extra_depth == 0);
+        CHECK(jc.ConsumeJustDisabled());
+    }
+
+    ++g_passed;
+}
+
+static void test_amf_encoder_policy_and_fallback_ladder() {
+    using namespace pyrolinkvr::hwcodec;
+
+    // 1. Vendor ID and 10-bit codec eligibility
+    CHECK(IsAmdPciVendor(0x1002u));
+    CHECK(!IsAmdPciVendor(0x10DEu));
+    CHECK(!SupportsAmf10BitCodec(1)); // H.264 stays 8-bit
+    CHECK(SupportsAmf10BitCodec(2));  // HEVC 10-bit
+    CHECK(SupportsAmf10BitCodec(3));  // AV1 10-bit
+
+    // 1b. NVENC horizontal slicing & multi-engine P2 ULL policy
+    CHECK(RecommendedNvEncSliceCount(1, 3840u, 2064u) == 4u);
+    CHECK(RecommendedNvEncSliceCount(2, 3840u, 2064u) == 4u);
+    CHECK(RecommendedNvEncSliceCount(3, 3840u, 2064u) == 0u);
+    CHECK(RecommendedNvEncSliceCount(2, 1280u, 720u) == 0u);
+    CHECK(!ShouldPreferNvEncPresetP2(true, 1, false));
+    CHECK(ShouldPreferNvEncPresetP2(true, 2, false));
+    CHECK(ShouldPreferNvEncPresetP2(true, 1, true));
+    CHECK(!ShouldPreferNvEncPresetP2(false, 2, true));
+
+    // 1c. Automatic GPU + headset + refresh-rate stereo pixel budget & warmup calibration
+    CHECK(ComputeHardwareAutoStereoPixelBudget(2, true, true, false, 2, 90, 3) == 8'000'000u);  // Multi-NVENC + Quest 3
+    CHECK(ComputeHardwareAutoStereoPixelBudget(1, true, true, false, 2, 90, 3) == 6'200'000u);  // Ada single-NVENC + Quest 3
+    CHECK(ComputeHardwareAutoStereoPixelBudget(1, false, true, false, 2, 90, 3) == 5'200'000u); // Ampere single-NVENC (RTX 3080) + Quest 3
+    CHECK(ComputeHardwareAutoStereoPixelBudget(2, true, true, false, 2, 90, 2) == 3'800'000u);  // Quest 2 decoder cap overrides RTX 5090
+    CHECK(ComputeHardwareAutoStereoPixelBudget(2, true, true, false, 2, 120, 3) == 6'000'000u); // 120 Hz scales 8 Mpx -> 6 Mpx
+    CHECK(CalibratePixelBudgetFromWarmupMs(8'000'000u, 7'864'320u, 3.2, 90) == 8'000'000u);     // Fast GPU stays at ceiling
+    const uint32_t rtx3080_cal = CalibratePixelBudgetFromWarmupMs(8'000'000u, 7'864'320u, 7.8, 90);
+    CHECK(rtx3080_cal >= 6'000'000u && rtx3080_cal <= 6'300'000u);
+    CHECK(CalibratePixelBudgetFromWarmupMs(12'000'000u, 11'759'616u, 5.8, 90) == 12'000'000u);
+
+    // 1d. Mixed-GPU DXGI adapter ranking & CI software-adapter rejection
+    const uint64_t kGb = 1024ULL * 1024ULL * 1024ULL;
+    const int score_uhd770 = ScoreDxgiEncoderAdapter(0x8086u, 128ULL * 1024ULL * 1024ULL, false);
+    const int score_rtx3080 = ScoreDxgiEncoderAdapter(0x10DEu, 10ULL * kGb, false);
+    const int score_rx7900 = ScoreDxgiEncoderAdapter(0x1002u, 20ULL * kGb, false);
+    const int score_arc770 = ScoreDxgiEncoderAdapter(0x8086u, 16ULL * kGb, false);
+    CHECK(score_rtx3080 > score_rx7900 && score_rx7900 > score_arc770 && score_arc770 > score_uhd770);
+    CHECK(score_uhd770 > 0); // Intel-only machines still work via QSV MFT
+    CHECK(ScoreDxgiEncoderAdapter(0x1414u, 0ULL, false) < 0); // Microsoft Basic Render Driver
+    CHECK(ScoreDxgiEncoderAdapter(0x10DEu, 10ULL * kGb, true) < 0); // Software flag rejected
+
+    // 1e. Shared ID3D11Fence Win32 -> NT object-manager path translation for D3DKMT
+    const auto local_s1 = BuildSharedFenceNtPaths(L"Local\\PyrolinkVR.Fence", 1u);
+    CHECK(local_s1.size() == 2u);
+    CHECK(local_s1[0] == L"\\Sessions\\1\\BaseNamedObjects\\PyrolinkVR.Fence");
+    CHECK(local_s1[1] == L"\\BaseNamedObjects\\PyrolinkVR.Fence");
+    const auto local_s0 = BuildSharedFenceNtPaths(L"Local\\PyrolinkVR.Fence", 0u);
+    CHECK(local_s0.size() == 1u && local_s0[0] == L"\\BaseNamedObjects\\PyrolinkVR.Fence");
+    const auto global_s1 = BuildSharedFenceNtPaths(L"Global\\PyrolinkVR.Fence", 1u);
+    CHECK(global_s1.size() == 1u && global_s1[0] == L"\\BaseNamedObjects\\PyrolinkVR.Fence");
+    const auto rooted = BuildSharedFenceNtPaths(L"\\Sessions\\2\\BaseNamedObjects\\Custom", 1u);
+    CHECK(rooted.size() == 1u && rooted[0] == L"\\Sessions\\2\\BaseNamedObjects\\Custom");
+
+    // 2. Pre-RDNA fallback ladder always tries UltraLowLatency first, then LowLatency
+    const auto ladder = BuildAmfUsageFallbackOrder();
+    CHECK(ladder[0] == AmfLatencyTier::UltraLowLatency);
+    CHECK(ladder[1] == AmfLatencyTier::LowLatency);
+
+    // 3. Per-view preset selection keeps peripheral fast and focus balanced within budget
+    CHECK(SelectAmfPresetTier(false, 960, 1040, 90) == AmfPresetTier::Speed);
+    CHECK(SelectAmfPresetTier(true, 1280, 1280, 90) == AmfPresetTier::Balanced);
+    CHECK(SelectAmfPresetTier(true, 1600, 1730, 90) == AmfPresetTier::Speed);
+
+    // 4. 2x per-frame VBV calculation and safe bounds
+    CHECK(ComputeAmfVbvBits(40'000'000, 80) == 1'000'000LL);
+    CHECK(ComputeAmfVbvBits(2'000'000, 144) == 131072LL);
+    CHECK(FormatAmfBackendInfo(AmfLatencyTier::UltraLowLatency, AmfPresetTier::Balanced, true, true) ==
+          "AMF ULL Bal 10b AQ 2xVBV");
+    CHECK(FormatAmfBackendInfo(AmfLatencyTier::LowLatency, AmfPresetTier::Speed, false, false) ==
+          "AMF LL Spd 8b 2xVBV");
+
+    // 5. AMF slice/tile-row count & 2-frame max AU budget
+    CHECK(RecommendedAmfSliceCount(1, 1920u, 1080u) == 4u);
+    CHECK(RecommendedAmfSliceCount(2, 3840u, 2064u) == 4u);
+    CHECK(RecommendedAmfSliceCount(3, 3840u, 2064u) == 4u);
+    CHECK(RecommendedAmfSliceCount(2, 640u, 360u) == 1u);
+    CHECK(ComputeAmfMaxAuBits(180'000'000, 90) == 4'000'000LL);
+    CHECK(FormatAmfBackendInfo(AmfLatencyTier::UltraLowLatency, AmfPresetTier::Balanced, true, true, 4u, true) ==
+          "AMF ULL Bal 10b AQ slices=4 maxAU 2xVBV");
+    ++g_passed;
+}
+
+static void test_mediacodec_csd_extraction_and_qualcomm_tuning() {
+    using namespace pyrolinkvr;
+
+    // 1. Safe operating rate (2x fps clamped to [120, 288] so Qualcomm never over-reserves)
+    CHECK(ComputeMediaCodecOperatingRate(72.0f) == 144);
+    CHECK(ComputeMediaCodecOperatingRate(90.0f) == 180);
+    CHECK(ComputeMediaCodecOperatingRate(120.0f) == 240);
+    CHECK(ComputeMediaCodecOperatingRate(0.0f) == 180);
+    CHECK(ComputeMediaCodecOperatingRate(240.0f) == 288);
+    const auto turbo_ops = BuildMediaCodecOperatingRateCandidates(80.0f, /*single_view=*/true);
+    CHECK(turbo_ops.size() == 3u && turbo_ops[0] == 1000 && turbo_ops[1] == 480 && turbo_ops[2] == 160);
+    const auto multi_ops = BuildMediaCodecOperatingRateCandidates(80.0f, /*single_view=*/false);
+    CHECK(multi_ops.size() == 1u && multi_ops[0] == 160);
+    CHECK(ComputeMediaCodecBitrateHintBps(true) == 250'000'000);
+
+    // 2. 3-tier Qualcomm low-latency tuning ladder vs 2-tier non-QTI ladder
+    const auto qti_ladder = BuildMediaCodecTuningLadder(true);
+    CHECK(qti_ladder.size() == 3u);
+    CHECK(qti_ladder[0].set_qti_low_latency && !qti_ladder[0].set_qti_picture_order);
+    CHECK(!qti_ladder[1].set_qti_low_latency && qti_ladder[1].set_low_latency);
+    CHECK(!qti_ladder[2].set_low_latency);
+    CHECK(BuildMediaCodecTuningLadder(false).size() == 2u);
+
+    // 3. H.264 Annex-B SPS(7) -> csd-0 and PPS(8) -> csd-1 extraction (stops before IDR slice 5)
+    const uint8_t h264_idr[] = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x33, // SPS (type 7)
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80, // PPS (type 8)
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x01, // IDR (type 5)
+    };
+    std::vector<uint8_t> csd0, csd1;
+    CHECK(IsBitstreamKeyframe(VideoCodecId::H264, h264_idr, sizeof(h264_idr)));
+    CHECK(ExtractAnnexBCsd(VideoCodecId::H264, h264_idr, sizeof(h264_idr), csd0, csd1));
+    CHECK(csd0.size() == 8u && csd0[4] == 0x67);
+    CHECK(csd1.size() == 8u && csd1[4] == 0x68);
+
+    // 4. HEVC Annex-B VPS(32)+SPS(33)+PPS(34) -> csd-0 extraction
+    const uint8_t hevc_idr[] = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA,       // VPS (type 32: 0x40 >> 1 = 32)
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0xBB,       // SPS (type 33: 0x42 >> 1 = 33)
+        0x00, 0x00, 0x01,       0x44, 0x01, 0xCC,       // PPS (type 34: 0x44 >> 1 = 34)
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xDD,       // IDR_W_RADL (type 19)
+    };
+    CHECK(IsBitstreamKeyframe(VideoCodecId::Hevc, hevc_idr, sizeof(hevc_idr)));
+    CHECK(ExtractAnnexBCsd(VideoCodecId::Hevc, hevc_idr, sizeof(hevc_idr), csd0, csd1));
+    CHECK(csd0.size() == 20u && csd1.empty());
+
+    // 5. AV1 OBU_TEMPORAL_DELIMITER (type 2, size 0) followed by OBU_SEQUENCE_HEADER (type 1)
+    const uint8_t av1_key[] = {0x12, 0x00, 0x0A, 0x04, 0x00, 0x00, 0x00, 0x00};
+    const uint8_t av1_inter[] = {0x12, 0x00, 0x32, 0x02, 0x10, 0x20}; // OBU_FRAME (type 6) only
+    CHECK(IsBitstreamKeyframe(VideoCodecId::Av1, av1_key, sizeof(av1_key)));
+    CHECK(!IsBitstreamKeyframe(VideoCodecId::Av1, av1_inter, sizeof(av1_inter)));
+
+    // 6. MediaCodec AImage timestamp sync + passive PTS timing ring
+    CHECK(!IsAhbTimestampCurrent(11'111'000LL, 22'222LL)); // N-1 stale frame
+    CHECK(IsAhbTimestampCurrent(22'222'000LL, 22'222LL));  // exact current frame
+    CHECK(IsAhbTimestampCurrent(22'000'000LL, 22'222LL));  // within 0.5 ms rounding tolerance
+    CHECK(IsAhbTimestampCurrent(33'333'000LL, 22'222LL));  // newer frame
+    MediaCodecPtsTimingRing ring{};
+    ring.RecordPush(11'111LL, 100'000'000LL);
+    ring.RecordPush(22'222LL, 111'111'000LL);
+    ring.RecordPush(33'333LL, 122'222'000LL);
+    double dec_ms = 0.0;
+    CHECK(ring.LookupDecodeMs(22'222LL, 116'611'000LL, dec_ms));
+    CHECK(std::fabs(dec_ms - 5.5) < 0.01);
+    CHECK(!ring.LookupDecodeMs(99'999LL, 130'000'000LL, dec_ms));
+    CHECK(ComputeMediaCodecFrameWaitMs(80.0f, true) == 60);
+    CHECK(ComputeMediaCodecFrameWaitMs(80.0f, false) == 19);
+    CHECK(ComputeMediaCodecFrameWaitMs(90.0f, false) == 18);
+    CHECK(ComputeMediaCodecInputWaitMs(80.0f) == 25);
+    CHECK(ComputeMediaCodecInputWaitMs(90.0f) == 23);
+    MediaCodecPtsMetaRing<int> meta_ring{};
+    meta_ring.Record(11'111LL, 101);
+    meta_ring.Record(22'222LL, 202);
+    int matched_val = 0;
+    CHECK(meta_ring.Lookup(11'111LL, matched_val) && matched_val == 101);
+    CHECK(meta_ring.Lookup(22'300LL, matched_val) && matched_val == 202);
+    CHECK(!meta_ring.Lookup(99'999LL, matched_val));
+
+    // 6. Active AHB UV scale maps active height inside padded decoder buffers (e.g. 1080 in 1088)
+    float sx = 0.0f, sy = 0.0f;
+    ComputeActiveAhbUvScale(1920, 1080, 1920, 1088, sx, sy);
+    CHECK(std::fabs(sx - 1.0f) < 1e-5f);
+    CHECK(std::fabs(sy - (1080.0f / 1088.0f)) < 1e-5f);
+    ++g_passed;
+}
+
+static void test_single_stream_foveation_warp_roundtrip_and_qpmap() {
+    using namespace pyrolinkvr;
+
+    // 1. Exact analytical forward <-> inverse round-trip across [0, 1] for symmetric & off-center gaze
+    const float anchors[] = {0.0f, 0.15f, 0.275f, 0.42f, 0.55f};
+    for (float a : anchors) {
+        const float f = 0.45f;
+        const float s = 0.30f;
+        for (int i = 0; i <= 100; ++i) {
+            const float u = static_cast<float>(i) * 0.01f;
+            const float e = ForwardFoveationWarpAxis(u, a, f, s);
+            const float u_back = InverseFoveationWarpAxis(e, a, f, s);
+            CHECK(std::fabs(u_back - u) < 1e-5f);
+            const float e_back = ForwardFoveationWarpAxis(u_back, a, f, s);
+            CHECK(std::fabs(e_back - e) < 1e-5f);
+        }
+        const float f_lo = ForwardFoveationWarpAxis(a + 0.05f, a, f, s);
+        const float f_hi = ForwardFoveationWarpAxis(a + 0.15f, a, f, s);
+        CHECK((f_hi - f_lo) > 0.15f);
+    }
+
+    // 2. Hardware-safe 4K warped stereo extents for Quest 3 (3560x3848/eye) & Play For Dream MR (6312x5840/eye)
+    uint32_t sw = 0, sh = 0;
+    ComputeSingleStreamWarpedStereoExtent(3560, 3848, sw, sh);
+    CHECK((sw % 64u) == 0u && (sh % 64u) == 0u);
+    CHECK(sw == 3840u && sh == 2048u);
+    CHECK(static_cast<uint64_t>(sw) * sh <= 8'000'000ULL);
+    // Verify true ~1:1 linear pixel density inside Quest 3's 0.42 fovea (s=0.20)
+    const float q3_span = 0.42f + (1.0f - 0.42f) * 0.20f;
+    const float q3_fovea_px = (static_cast<float>(sw) * 0.5f) * (0.42f / q3_span);
+    const float q3_native_fovea_px = 3560.0f * 0.42f;
+    CHECK(q3_fovea_px >= q3_native_fovea_px * 0.98f);
+
+    ComputeSingleStreamWarpedStereoExtent(6312, 5840, sw, sh);
+    CHECK((sw % 64u) == 0u && (sh % 64u) == 0u);
+    CHECK(sw <= 3840u && sh <= 2160u);
+    CHECK(static_cast<uint64_t>(sw) * sh <= 8'000'000ULL);
+
+    // 3. 20-byte SingleStreamWarpHeader binary pack/unpack round-trip
+    SingleWarpParams wp{0.22f, 0.31f, 0.29f, 0.26f, 0.45f, 0.30f, 0.32f, /*pc_cas_applied=*/true};
+    uint8_t hdr[kSingleWarpHeaderSize]{};
+    WriteSingleStreamWarpHeader(hdr, 3216u, 1736u, /*ycocg=*/false, wp);
+    uint16_t rw = 0, rh = 0;
+    bool has_c = false, yc = true;
+    SingleWarpParams out_wp{};
+    CHECK(ParseSingleStreamWarpHeader(hdr, sizeof(hdr), rw, rh, has_c, yc, out_wp));
+    CHECK(rw == 3216u && rh == 1736u && has_c && !yc && out_wp.pc_cas_applied);
+    CHECK(pyrolinkvr::hwcodec::ComputePcPreEncodeCasStrength(true, 180.0, 2) > 0.1f);
+    CHECK(pyrolinkvr::hwcodec::ComputePcPreEncodeCasStrength(true, 120.0, 2) == 0.0f);
+    CHECK(pyrolinkvr::hwcodec::ComputePcPreEncodeCasStrength(true, 180.0, 1) == 0.0f);
+    CHECK(pyrolinkvr::hwcodec::ComputePcPreEncodeCasStrength(true, 220.0, 1) > 0.1f);
+    CHECK(pyrolinkvr::hwcodec::ComputePcPreEncodeCasStrength(false, 250.0, 2) == 0.0f);
+    CHECK(std::fabs(out_wp.left_ax - wp.left_ax) < 1e-4f);
+    CHECK(std::fabs(out_wp.right_ay - wp.right_ay) < 1e-4f);
+    CHECK(std::fabs(out_wp.fovea_frac - wp.fovea_frac) < 1e-4f);
+    CHECK(std::fabs(out_wp.effective_fovea_y() - wp.fovea_frac) < 1e-4f);
+
+    // 3b. Rectangular fovea (fovea_x != fovea_y) packs into 20B header via bit 14 flag
+    SingleWarpParams rect_wp{0.20f, 0.32f, 0.25f, 0.30f, 0.55f, 0.25f, 0.25f, true, 0.30f};
+    uint8_t rect_hdr[kSingleWarpHeaderSize]{};
+    WriteSingleStreamWarpHeader(rect_hdr, 3200u, 1728u, /*ycocg=*/false, rect_wp);
+    SingleWarpParams out_rect{};
+    CHECK(ParseSingleStreamWarpHeader(rect_hdr, sizeof(rect_hdr), rw, rh, has_c, yc, out_rect));
+    CHECK(rw == 3200u && rh == 1728u && out_rect.pc_cas_applied);
+    CHECK(std::fabs(out_rect.effective_fovea_x() - 0.55f) < 0.005f);
+    CHECK(std::fabs(out_rect.effective_fovea_y() - 0.30f) < 0.005f);
+
+    // 4. Dual-eye stereo warped QP delta map: 0 in both fovea centers, >= +4 in far corners
+    std::vector<int8_t> qmap;
+    BuildStereoWarpedQpDeltaMap(3200u, 1728u, 32u, wp, int8_t(6), qmap);
+    const size_t bw = 100u, bh = 54u;
+    CHECK(qmap.size() == bw * bh);
+    CHECK(qmap[(bh / 2u) * bw + 25u] == 0);
+    CHECK(qmap[(bh / 2u) * bw + 75u] == 0);
+    CHECK(qmap[0] >= 4);
+    CHECK(qmap[(bh - 1u) * bw + (bw - 1u)] >= 4);
+
+    // 5. Unwarped (density = 1.0) collapses forward & inverse warp to exact identity u -> u
+    for (int i = 0; i <= 20; ++i) {
+        const float u = static_cast<float>(i) * 0.05f;
+        CHECK(std::fabs(ForwardFoveationWarpAxis(u, 0.25f, 0.50f, 1.00f) - u) < 1e-5f);
+        CHECK(std::fabs(InverseFoveationWarpAxis(u, 0.25f, 0.50f, 1.00f) - u) < 1e-5f);
+    }
+    ++g_passed;
+}
+
+static void test_hmd_standby_flag_and_wake_policy() {
+    using namespace pyrolinkvr::bridge;
+    Config cfg{};
+    PoseState pose{};
+    std::atomic<bool> in_standby{false};
+    Hmd hmd(cfg, &pose, DeviceSpecs{});
+    hmd.set_standby_flag(&in_standby);
+
+    // Disconnected headset: standby is NOT blocked, EnterStandby records standby state.
+    pose.hmd_connected.store(false, std::memory_order_release);
+    CHECK(!hmd.is_standby_blocked());
+    hmd.EnterStandby();
+    CHECK(in_standby.load(std::memory_order_acquire));
+
+    // Connected headset: standby IS blocked, EnterStandby auto-clears standby flag.
+    pose.hmd_connected.store(true, std::memory_order_release);
+    CHECK(hmd.is_standby_blocked());
+    hmd.EnterStandby();
+    CHECK(!in_standby.load(std::memory_order_acquire));
     ++g_passed;
 }
 
@@ -2225,6 +2588,33 @@ int main() {
     test_compute_safe_eye_target_wide_fov_and_standard();
     test_split_decode_timing_union_and_critical_path();
     test_speed_test_settled_per_tier_scoring();
+    test_amf_encoder_policy_and_fallback_ladder();
+    test_mediacodec_csd_extraction_and_qualcomm_tuning();
+    test_single_stream_foveation_warp_roundtrip_and_qpmap();
+    test_hmd_standby_flag_and_wake_policy();
+    // Hybrid Foveated Codec (HEVC Periphery + PyroWave Focus) policy & view-mask checks
+    {
+        CHECK(pyrolinkvr::IsHybridCodec(pyrolinkvr::VideoCodecId::HybridHevcPyroWave));
+        CHECK(!pyrolinkvr::IsInterFrameCodec(pyrolinkvr::VideoCodecId::HybridHevcPyroWave));
+        CHECK(pyrolinkvr::IsViewInterFrame(pyrolinkvr::VideoCodecId::HybridHevcPyroWave, 0));
+        CHECK(!pyrolinkvr::IsViewInterFrame(pyrolinkvr::VideoCodecId::HybridHevcPyroWave, 2));
+        CHECK(!pyrolinkvr::IsViewInterFrame(pyrolinkvr::VideoCodecId::HybridHevcPyroWave, 3));
+        CHECK(pyrolinkvr::ExpectedViewMask(pyrolinkvr::VideoCodecId::HybridHevcPyroWave, true, false) == 0xDu);
+        CHECK(pyrolinkvr::ExpectedViewMask(pyrolinkvr::VideoCodecId::PyroWave, true, false) == 0xFu);
+        CHECK(pyrolinkvr::ExpectedViewMask(pyrolinkvr::VideoCodecId::Hevc, true, true) == 0x1u);
+
+        int32_t pbps = 0, fbps = 0;
+        pyrolinkvr::hwcodec::SplitHybridBitrateBps(180'000'000, pbps, fbps);
+        CHECK(pbps == 45'000'000 && fbps == 135'000'000);
+        pyrolinkvr::hwcodec::SplitHybridBitrateBps(400'000'000, pbps, fbps);
+        CHECK(pbps == 50'000'000 && fbps == 350'000'000);
+
+        uint32_t sw = 0, sh = 0;
+        pyrolinkvr::hwcodec::ComputeHybridPeriphStereoExtent(6528u, 5024u, sw, sh);
+        CHECK((sw % 64u) == 0u && (sh % 64u) == 0u);
+        CHECK(sw <= 3200u && sh <= 1280u && uint64_t(sw) * sh <= 4'200'000ULL);
+        ++g_passed;
+    }
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

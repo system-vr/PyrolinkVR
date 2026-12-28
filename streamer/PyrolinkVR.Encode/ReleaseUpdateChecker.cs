@@ -316,17 +316,42 @@ public sealed class ReleaseUpdateMonitor : IDisposable
 
     private async Task<ReleaseCheckResult> RunCheckCoreAsync(bool manual, CancellationToken ct)
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed))
             return new ReleaseCheckResult(ReleaseCheckStatus.Skipped, null, null, "Disposed.");
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, ct);
-        var token = linked.Token;
-
-        if (!await _checkGate.WaitAsync(0, token).ConfigureAwait(false))
-            return new ReleaseCheckResult(ReleaseCheckStatus.Skipped, AvailableRelease, null, "Check already in progress.");
-
+        CancellationTokenSource? linked = null;
+        bool gateAcquired = false;
         try
         {
+            try
+            {
+                linked = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, ct);
+            }
+            catch (ObjectDisposedException)
+            {
+                return new ReleaseCheckResult(ReleaseCheckStatus.Skipped, null, null, "Disposed.");
+            }
+
+            var token = linked.Token;
+            try
+            {
+                gateAcquired = await _checkGate.WaitAsync(0, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return new ReleaseCheckResult(ReleaseCheckStatus.Skipped, null, null, "Cancelled.");
+            }
+            catch (ObjectDisposedException)
+            {
+                return new ReleaseCheckResult(ReleaseCheckStatus.Skipped, null, null, "Disposed.");
+            }
+
+            if (!gateAcquired)
+                return new ReleaseCheckResult(ReleaseCheckStatus.Skipped, AvailableRelease, null, "Check already in progress.");
+
+            if (Volatile.Read(ref _disposed))
+                return new ReleaseCheckResult(ReleaseCheckStatus.Skipped, null, null, "Disposed.");
+
             var settings = _store.Load();
             var now = _utcNow();
             if (!manual && !ReleaseUpdateChecker.IsCheckDue(settings, now))
@@ -335,6 +360,9 @@ public sealed class ReleaseUpdateMonitor : IDisposable
             var requestEtag = manual ? null : settings.LastReleaseETag;
             var result = await ReleaseUpdateChecker.CheckLatestAsync(
                 _currentVersion, requestEtag, _handler, token).ConfigureAwait(false);
+
+            if (Volatile.Read(ref _disposed))
+                return new ReleaseCheckResult(ReleaseCheckStatus.Skipped, null, result.ETag, "Disposed.");
 
             if (result.Status == ReleaseCheckStatus.UpdateAvailable && result.Latest is { } latest)
             {
@@ -383,7 +411,11 @@ public sealed class ReleaseUpdateMonitor : IDisposable
         }
         finally
         {
-            _checkGate.Release();
+            if (gateAcquired)
+            {
+                try { _checkGate.Release(); } catch (ObjectDisposedException) { }
+            }
+            linked?.Dispose();
         }
     }
 
@@ -401,12 +433,19 @@ public sealed class ReleaseUpdateMonitor : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed))
             return;
-        _disposed = true;
+        Volatile.Write(ref _disposed, true);
         _timer?.Dispose();
         try { _disposeCts.Cancel(); } catch { }
-        _disposeCts.Dispose();
-        _checkGate.Dispose();
+        // Wait briefly for any in-flight check to unwind before disposing _disposeCts / _checkGate.
+        bool acquired = false;
+        try { acquired = _checkGate.Wait(200); } catch (ObjectDisposedException) { }
+        try { _disposeCts.Dispose(); } catch { }
+        if (acquired)
+        {
+            try { _checkGate.Release(); } catch (ObjectDisposedException) { }
+            try { _checkGate.Dispose(); } catch { }
+        }
     }
 }

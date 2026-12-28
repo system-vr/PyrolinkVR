@@ -155,6 +155,25 @@ There are two ways to run the streamer, and they are different products:
 Both need the client to connect the same way. The client adapts: it logs
 `layout side-by-side stereo` for `--vr` and `layout mono` for a desktop mirror.
 
+### Video Codec Modes
+
+You can switch codecs live in the Streamer UI (**Advanced → Video Codec**: `Hybrid (Default)`
+or `PyroWave`) or via CLI (`--codec <hybrid|pyrowave|h264|hevc|av1>`):
+
+- **Hybrid (`--codec hybrid`, default on Android & Steam Frame headsets):** Encodes the
+  full-FOV periphery as one packed stereo 10-bit HEVC stream (View 0, dynamically scaled
+  `12–90 Mbps` by pixel rate and headset tier) and the eye-tracked focus tiles as
+  intra-frame PyroWave (Views 2 & 3) in parallel on separate silicon (MediaCodec on
+  Android; V4L2 M2M `iris_driver` + DMA-BUF on Steam Frame). Best balance of Wi-Fi
+  efficiency, crisp focus, and low decode latency; automatically falls back to pure
+  PyroWave if the PC or headset lacks hardware HEVC.
+- **PyroWave (`--codec pyrowave`):** Pure intra-frame GPU wavelet across all 4 views
+  (zero inter-frame IDR stalls, lowest encode latency on high-bandwidth Wi-Fi 6E/7 or
+  wired USB 3 / Ethernet).
+- **CLI-only single-stream codecs (`--codec h264|hevc|av1`):** Single-stream
+  foveation-warped hardware encoding (NVIDIA NVENC, AMD AMF, or Intel HW MFT) retained
+  for CLI testing on constrained links.
+
 Expect the desktop mirror to be smooth: on a Quest 3 reference setup, 87 fps into a
 90 Hz display with ~3% reprojection and 0 dropped frames is the known-good shape.
 

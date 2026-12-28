@@ -15,7 +15,7 @@ public enum MotionReprojectionMode
 }
 
 /// <summary>
-/// Selects the headset-side motion reprojection backend when half-rate lock is active.
+/// Selects the motion reprojection synthesis method when half-rate lock is active.
 /// </summary>
 public enum ReprojectionBackend : byte
 {
@@ -23,6 +23,33 @@ public enum ReprojectionBackend : byte
     OpenXrSpaceWarp = 1,
     OpticalFlow = 2,
     HalfRateLock = 3
+}
+
+/// <summary>
+/// Resilient enum converter for <see cref="ReprojectionBackend"/> that gracefully maps removed
+/// or unknown values in existing user settings files back to <see cref="ReprojectionBackend.Auto"/>.
+/// </summary>
+internal sealed class ReprojectionBackendJsonConverter : JsonConverter<ReprojectionBackend>
+{
+    public override ReprojectionBackend Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var s = reader.GetString();
+            if (Enum.TryParse<ReprojectionBackend>(s, ignoreCase: true, out var parsed) && Enum.IsDefined(parsed))
+                return parsed;
+            return ReprojectionBackend.Auto;
+        }
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetByte(out var b))
+        {
+            var val = (ReprojectionBackend)b;
+            return Enum.IsDefined(val) ? val : ReprojectionBackend.Auto;
+        }
+        return ReprojectionBackend.Auto;
+    }
+
+    public override void Write(Utf8JsonWriter writer, ReprojectionBackend value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(Enum.IsDefined(value) ? value.ToString() : nameof(ReprojectionBackend.Auto));
 }
 
 /// <summary>
@@ -41,10 +68,20 @@ public sealed record GlobalStreamerSettings
     public MotionReprojectionMode MotionReprojectionMode { get; init; } = MotionReprojectionMode.Auto;
 
     /// <summary>
-    /// Headset-side motion reprojection backend (<c>Auto</c>, <c>OpenXrSpaceWarp</c>, <c>OpticalFlow</c>, or <c>HalfRateLock</c>).
+    /// Motion reprojection synthesis method (<c>Auto</c>, <c>OpenXrSpaceWarp</c>, <c>OpticalFlow</c>, or <c>HalfRateLock</c>).
     /// </summary>
-    [JsonConverter(typeof(JsonStringEnumConverter))]
+    [JsonConverter(typeof(ReprojectionBackendJsonConverter))]
     public ReprojectionBackend ReprojectionBackend { get; init; } = ReprojectionBackend.Auto;
+
+    /// <summary>
+    /// Video codec identifier (<c>hybrid</c> default, or <c>pyrowave</c>).
+    /// </summary>
+    public string VideoCodec { get; init; } = "hybrid";
+
+    /// <summary>
+    /// Hardware single-stream foveation warp profile (<c>full</c>, <c>gentle</c>, or <c>unwarped</c>).
+    /// </summary>
+    public string HardwareWarpMode { get; init; } = "full";
 
     /// <summary>
     /// Write a log bundle for every streaming session, without being asked.

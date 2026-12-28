@@ -91,6 +91,7 @@ public sealed class SessionLogCollector
     private const string SnapshotInfix = "-snap-";
 
     private readonly object _lock = new();
+    private readonly object _bundleWriteLock = new();
     private volatile SessionLogCollectorOptions _options;
     private readonly string _sessionsDirectory;
     private readonly string _streamerLogPath;
@@ -274,9 +275,47 @@ public sealed class SessionLogCollector
 
         ConsoleLog.MarkSessionEnd(id);
         var endedUtc = DateTime.UtcNow;
-        var bundle = WriteBundle(id, id, startedUtc, startedLocal, endedUtc, isSnapshot: false, clientLogText, clientLogNote, liveHealthFindings);
-        CapturePreviousStreamerLog(id);
-        return bundle;
+        lock (_bundleWriteLock)
+        {
+            var bundle = WriteBundle(id, id, startedUtc, startedLocal, endedUtc, isSnapshot: false, clientLogText, clientLogNote, liveHealthFindings);
+            CapturePreviousStreamerLog(id);
+            return bundle;
+        }
+    }
+
+    /// <summary>
+    /// Immediately closes out the active session marker on the calling thread and writes/zips
+    /// the bundle on a background thread so fast codec-switch reconnects can re-bind the
+    /// handshake socket immediately without blocking on large SteamVR log copies.
+    /// </summary>
+    public Task<SessionLogBundle?> EndSessionBackground(
+        string? clientLogText = null,
+        string? clientLogNote = null,
+        IReadOnlyList<SessionHealthFinding>? liveHealthFindings = null)
+    {
+        string id;
+        DateTime startedUtc, startedLocal;
+        lock (_lock)
+        {
+            if (_activeSessionId is null) return Task.FromResult<SessionLogBundle?>(null);
+            id = _activeSessionId;
+            startedUtc = _activeStartedUtc;
+            startedLocal = _activeStartedLocal;
+            _activeSessionId = null;
+        }
+
+        ConsoleLog.MarkSessionEnd(id);
+        var endedUtc = DateTime.UtcNow;
+        var findingsCopy = liveHealthFindings is null ? null : liveHealthFindings.ToArray();
+        return Task.Run<SessionLogBundle?>(() =>
+        {
+            lock (_bundleWriteLock)
+            {
+                var bundle = WriteBundle(id, id, startedUtc, startedLocal, endedUtc, isSnapshot: false, clientLogText, clientLogNote, findingsCopy);
+                CapturePreviousStreamerLog(id);
+                return bundle;
+            }
+        });
     }
 
     /// <summary>
@@ -322,7 +361,8 @@ public sealed class SessionLogCollector
 
         var stamp = DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture);
         var snapshotId = $"{id}{SnapshotInfix}{stamp}";
-        return WriteBundle(snapshotId, id, startedUtc, startedLocal, DateTime.UtcNow, isSnapshot: true, clientLogText, clientLogNote, liveHealthFindings);
+        lock (_bundleWriteLock)
+            return WriteBundle(snapshotId, id, startedUtc, startedLocal, DateTime.UtcNow, isSnapshot: true, clientLogText, clientLogNote, liveHealthFindings);
     }
 
     /// <summary>Every bundle on disk, newest first.</summary>

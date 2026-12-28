@@ -179,7 +179,6 @@ int main(int argc, char** argv) {
         settings.req_refresh_hz > 0 ? static_cast<float>(settings.req_refresh_hz) : 144.0f,
         /*force_update=*/false);
     pyrolinkvr::SteamOsScanGuard scan_guard;
-    scan_guard.Acquire();
 
     const bool auto_connect = !cli_host_ip.empty();
     const std::string initial_host = auto_connect ? cli_host_ip : settings.last_host_ip;
@@ -339,6 +338,9 @@ int main(int argc, char** argv) {
         }
         const auto input = engine.GetLobbyInput();
         if (input.in_lobby) {
+            if (scan_guard.IsActive()) {
+                scan_guard.Release();
+            }
             if (!discovery_running) {
                 discovery.Start(40210, active_host.empty() ? initial_host : active_host);
                 discovery_running = true;
@@ -368,6 +370,9 @@ int main(int argc, char** argv) {
                 engine.UpdateLobbyPixels(lobby_ui.pixels(), lobby_ui.byte_size());
             }
         } else {
+            if (!scan_guard.IsActive()) {
+                scan_guard.Acquire(active_host.empty() ? initial_host : active_host);
+            }
             if (discovery_running) {
                 discovery.Stop();
                 discovery_running = false;

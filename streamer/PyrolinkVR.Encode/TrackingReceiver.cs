@@ -100,6 +100,12 @@ public sealed class TrackingReceiver
     /// <summary>Guards <see cref="LatestHead"/> and the counters across threads.</summary>
     public object SyncRoot { get; } = new();
 
+    /// <summary>
+    /// Raised when the client requests an immediate IDR keyframe (for inter-frame codecs
+    /// H.264 / HEVC / AV1 after packet loss or live codec switch).
+    /// </summary>
+    public event Action<uint>? KeyframeRequested;
+
     public TrackingReceiver(DatagramCodec wire)
     {
         _wire = wire ?? throw new ArgumentNullException(nameof(wire));
@@ -331,6 +337,15 @@ public sealed class TrackingReceiver
                 _payload[2] == (byte)'O' && _payload[3] == (byte)'G')
             {
                 onClientLog?.Invoke(_payload.AsSpan(0, payloadLength));
+                return TrackingReceiveResult.Control;
+            }
+
+            if (payloadLength >= 8 &&
+                _payload[0] == (byte)'K' && _payload[1] == (byte)'E' &&
+                _payload[2] == (byte)'Y' && _payload[3] == (byte)'R')
+            {
+                var reqFrame = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(4, 4));
+                KeyframeRequested?.Invoke(reqFrame);
                 return TrackingReceiveResult.Control;
             }
 

@@ -529,7 +529,7 @@ void DirectMode::stop_publish_thread() {
 void DirectMode::GetFrameTiming(vr::DriverDirectMode_FrameTiming* timing) {
     if (timing != nullptr) {
         timing->m_nNumFramePresents = 1;
-        timing->m_nReprojectionFlags = 0;
+        timing->m_nReprojectionFlags = 0u;
     }
 }
 
@@ -566,10 +566,12 @@ void DirectMode::stop_target_socket() {
     socket_running_.store(false);
     if (listen_fd_ >= 0) {
         ::shutdown(listen_fd_, SHUT_RDWR);
+    }
+    if (socket_thread_.joinable()) socket_thread_.join();
+    if (listen_fd_ >= 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
-    if (socket_thread_.joinable()) socket_thread_.join();
     if (!socket_path_.empty()) {
         ::unlink(socket_path_.c_str());
         socket_path_.clear();

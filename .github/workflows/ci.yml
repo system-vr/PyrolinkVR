@@ -41,6 +41,12 @@ jobs:
         shell: pwsh
         run: ./scripts/build-codec.ps1
 
+      - name: Build Windows hardware video codec (pyrolinkvr_hwcodec.dll)
+        # Compiles pyrolinkvr_hwcodec.dll on every Windows CI run so MSVC/DXGI/NVENC/MFT
+        # build breaks are caught immediately and GPU-less runner fallback is exercised.
+        shell: pwsh
+        run: ./scripts/build-hwcodec.ps1
+
       - name: Restore
         run: dotnet restore PyrolinkVR.sln
 

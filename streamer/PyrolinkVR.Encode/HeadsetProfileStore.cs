@@ -79,6 +79,18 @@ public sealed record HeadsetProfileSettings
     /// </remarks>
     public bool AutoApprovePairing { get; init; } = false;
 
+    /// <summary>
+    /// Optional per-headset video codec (<c>hybrid</c> or <c>pyrowave</c>).
+    /// Null/empty inherits the saved global default codec.
+    /// </summary>
+    public string? VideoCodec { get; init; }
+
+    /// <summary>
+    /// Optional per-headset hardware single-stream foveation warp mode (<c>full</c>, <c>gentle</c>, <c>unwarped</c>).
+    /// Null/empty inherits the saved global default warp mode.
+    /// </summary>
+    public string? HardwareWarpMode { get; init; }
+
     public static HeadsetProfileSettings Default { get; } = new();
 
     public StreamerOptions ToStreamerOptions()
@@ -123,7 +135,9 @@ public sealed record HeadsetProfileSettings
             SmoothJitterBuffer: SmoothJitterBuffer,
             HapticsStrengthPercent: Math.Clamp(HapticsStrengthPercent, 0, 200),
             HandTrackingMode: SanitizeHandTrackingMode(HandTrackingMode),
-            VoidHandColor: SanitizeVoidHandColor(VoidHandColor));
+            VoidHandColor: SanitizeVoidHandColor(VoidHandColor),
+            VideoCodec: VideoCodecCatalog.ParseOrDefault(VideoCodec),
+            HardwareWarpMode: FoveatedGeometry.ParseHardwareWarpMode(HardwareWarpMode));
     }
 
     public bool ValueEquals(HeadsetProfileSettings other) =>
@@ -154,7 +168,9 @@ public sealed record HeadsetProfileSettings
         Math.Clamp(HapticsStrengthPercent, 0, 200) == Math.Clamp(other.HapticsStrengthPercent, 0, 200) &&
         SanitizeHandTrackingMode(HandTrackingMode) == SanitizeHandTrackingMode(other.HandTrackingMode) &&
         SanitizeVoidHandColor(VoidHandColor) == SanitizeVoidHandColor(other.VoidHandColor) &&
-        AutoApprovePairing == other.AutoApprovePairing;
+        AutoApprovePairing == other.AutoApprovePairing &&
+        VideoCodecCatalog.ParseOrDefault(VideoCodec) == VideoCodecCatalog.ParseOrDefault(other.VideoCodec) &&
+        FoveatedGeometry.ParseHardwareWarpMode(HardwareWarpMode) == FoveatedGeometry.ParseHardwareWarpMode(other.HardwareWarpMode);
 }
 
 public enum HeadsetProfileSource

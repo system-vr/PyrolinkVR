@@ -813,7 +813,7 @@ index 118035e..ac43254 100644
  	for (int i = 0; i < 3; i++)
  		sinfo.output_planes[i] = &encoder->scaler_planes[i]->get_view();
 @@ -1866,6 +2330,65 @@ pyrowave_encoder_warmup(pyrowave_encoder encoder)
- 	encoder->scaler.set_ycbcr_chroma_midpoint(0.5f);
+ 	encoder->scaler.set_ycbcr_chroma_midpoint(128.0f / 255.0f);
  	encoder->scaler.rescale(*cmd, sinfo);
  
 +	// Pre-compile the staged downscale pipeline variants (1-plane Stage 1 + 3-plane Stage 2,
@@ -870,7 +870,7 @@ index 118035e..ac43254 100644
 +			w2.crop_rect = nullptr;
 +			w2.input = &warm_mid->get_view();
 +			w2.force_linear_filtering = (lin != 0);
-+			encoder->scaler_stage2.set_ycbcr_chroma_midpoint(0.5f);
++			encoder->scaler_stage2.set_ycbcr_chroma_midpoint(128.0f / 255.0f);
 +			encoder->scaler_stage2.rescale(*cmd, w2);
 +		}
 +	}

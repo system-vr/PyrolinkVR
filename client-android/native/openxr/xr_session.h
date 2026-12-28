@@ -63,6 +63,9 @@ public:
         VkDevice vk_device() const { return device_; }
         uint32_t queue_family() const { return queue_family_; }
         VkQueue queue() const { return queue_; }
+    bool supports_ahb_ycbcr() const { return supports_ahb_ycbcr_; }
+    bool supports_dmabuf_ycbcr() const { return supports_dmabuf_ycbcr_; }
+    bool supports_foreign_queue() const { return supports_foreign_queue_; }
         XrInstance xr_instance() const { return instance_; }
         XrSystemId xr_system() const { return system_id_; }
         // The codec keeps pointers to these for the device lifetime, so they live as members.
@@ -438,6 +441,10 @@ private:
         VkPhysicalDeviceSynchronization2FeaturesKHR vk_sync2_features_{};
         VkPhysicalDeviceSubgroupSizeControlFeaturesEXT vk_subgroup_features_{};
         VkPhysicalDeviceFragmentDensityMapFeaturesEXT vk_fdm_features_{};
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures vk_ycbcr_features_{};
+        bool supports_ahb_ycbcr_ = false;
+        bool supports_dmabuf_ycbcr_ = false;
+        bool supports_foreign_queue_ = false;
         std::vector<const char*> vk_device_extensions_;
 
     bool running_ = false;

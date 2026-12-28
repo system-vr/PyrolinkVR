@@ -57,6 +57,9 @@ internal static unsafe class Vulkan
                     vkGetPhysicalDeviceQueueFamilyProperties = (delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void>)Export("vkGetPhysicalDeviceQueueFamilyProperties");
                     vkGetPhysicalDeviceMemoryProperties = (delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void>)Export("vkGetPhysicalDeviceMemoryProperties");
                     vkGetPhysicalDeviceProperties = (delegate* unmanaged<nint, byte*, void>)Export("vkGetPhysicalDeviceProperties");
+                    vkGetPhysicalDeviceProperties2 = NativeLibrary.TryGetExport(_library, "vkGetPhysicalDeviceProperties2", out var pProps2)
+                        ? (delegate* unmanaged<nint, void*, void>)pProps2
+                        : null;
                     vkGetDeviceQueue = (delegate* unmanaged<nint, uint, uint, nint*, void>)Export("vkGetDeviceQueue");
                     vkCreateCommandPool = (delegate* unmanaged<nint, VkCommandPoolCreateInfo*, nint, ulong*, int>)Export("vkCreateCommandPool");
                     vkDestroyCommandPool = (delegate* unmanaged<nint, ulong, nint, void>)Export("vkDestroyCommandPool");
@@ -107,6 +110,7 @@ internal static unsafe class Vulkan
     internal static delegate* unmanaged<nint, uint*, VkQueueFamilyProperties*, void> vkGetPhysicalDeviceQueueFamilyProperties;
     internal static delegate* unmanaged<nint, VkPhysicalDeviceMemoryProperties*, void> vkGetPhysicalDeviceMemoryProperties;
     internal static delegate* unmanaged<nint, byte*, void> vkGetPhysicalDeviceProperties;
+    internal static delegate* unmanaged<nint, void*, void> vkGetPhysicalDeviceProperties2;
     internal static delegate* unmanaged<nint, uint, uint, nint*, void> vkGetDeviceQueue;
     internal static delegate* unmanaged<nint, VkCommandPoolCreateInfo*, nint, ulong*, int> vkCreateCommandPool;
     internal static delegate* unmanaged<nint, ulong, nint, void> vkDestroyCommandPool;
@@ -154,6 +158,8 @@ internal static unsafe class Vulkan
     internal const uint VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42;
     internal const uint VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45;
     internal const uint VK_STRUCTURE_TYPE_SUBMIT_INFO = 4;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001;
+    internal const uint VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004;
     internal const uint VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO = 1000072001;
     internal const uint VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR = 1000073000;
     internal const uint VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR = 1000074000;
@@ -583,6 +589,18 @@ internal static unsafe class Vulkan
         public nint PWaitSemaphoreValues;
         public uint SignalSemaphoreValueCount;
         public nint PSignalSemaphoreValues;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct VkPhysicalDeviceIDProperties
+    {
+        public uint SType;
+        public nint PNext;
+        public fixed byte DeviceUuid[16];
+        public fixed byte DriverUuid[16];
+        public fixed byte DeviceLuid[8];
+        public uint DeviceNodeMask;
+        public uint DeviceLuidValid;
     }
 
     internal struct VkSemaphoreWaitInfo

@@ -5,7 +5,7 @@
 <h1 align="center">PyrolinkVR</h1>
 
 <p align="center">
-  Low-latency PC-VR over <strong>Wi-Fi, Ethernet, or Direct USB 3</strong> to standalone headsets, powered by a GPU wavelet codec (<strong>PyroWave</strong>) tuned for aggressive eye-tracked foveation.
+  Low-latency PC-VR over <strong>Wi-Fi, Ethernet, or Direct USB 3</strong> to standalone headsets, powered by a GPU wavelet codec (<strong>PyroWave</strong>) and <strong>Hybrid Foveated Mode</strong> (HEVC periphery + PyroWave focus) tuned for aggressive eye-tracked foveation.
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ https://github.com/user-attachments/assets/26e6de7f-81f3-4db0-9e44-75cf5ca568ea
 ## Key Features
 
 - **Flexible transports:** 5/6 GHz Wi-Fi UDP (paced XOR-FEC, DSCP QoS, delay-based ABR, and optional adaptive 1-frame jitter buffer), **Direct USB 3** (`adb reverse` 48 KB Framed TCP), and **Private-LAN Ethernet** (48 KB Framed TCP with automatic Wired UDP fallback and live unplug/replug recovery).
-- **Foveated GPU wavelet streaming (PyroWave):** Dual-layer eye-tracked or fixed foveation, **LogQuant + Compact1** parallel packing, full-range **YCoCg**, optional **4:4:4 Focus Color**, **CDF 5/3** (default) and **CDF 9/7** focus wavelets, and live **Focus Quality Ceiling** (`41–60 dB`).
+- **Hybrid Foveated Mode (HEVC Periphery + PyroWave Focus) & Hardware Codecs:** Encodes the full-FOV periphery as a single packed side-by-side stereo **HEVC** stream (View 0) in parallel with dual eye-tracked intra-frame **PyroWave** wavelet focus tiles (Views 2 & 3) on separate silicon (NVENC/AMF/MFT + Vulkan AsyncCompute on PC; Qualcomm Venus + Adreno compute on Android) — delivering crisp wavelet focus with zero saccade cost at ~160–350 Mbps. Also supports pure **PyroWave** (`LogQuant + Compact1`, full-range `YCoCg`, optional **4:4:4 Focus Color**, **CDF 5/3** / **CDF 9/7** focus wavelets, and live `41–60 dB` **Focus Quality Ceiling**) as well as standalone hardware **H.264**, **HEVC (H.265)**, and **AV1** with live codec switching.
 - **Eye, face & hand tracking:** OpenXR implicit eye/face/hand passthrough layer, automatic loopback-only **VRChat OSC** eye/blink forwarding (`127.0.0.1:9000`), and **Lighthouse + Camera Fingers** mode (`vrserver`-only, anti-cheat safe).
 - **Audio, reprojection & dashboard:** 3-way audio routing (`Headset Only` / `Headset + PC` / `PC Only`), headset mic uplink with live gain and soft-knee limiter, headset-side motion reprojection (`Auto` / `OpenXR SpaceWarp` / `Optical Flow` / `Half-Rate Lock`), and a desktop dashboard with live telemetry, per-headset profiles, and session log bundles.
 
@@ -178,7 +178,7 @@ OpenXR passthrough.
 | Transport | Paced XOR-FEC UDP with DSCP QoS and burst-adapted groups; 48 KB Framed TCP (Direct USB 3 & Ethernet) with dual-port control (`40222`); replay window and fragment reassembly with decode-while-streaming frontier |
 | Session security | X25519 → HKDF → AES-GCM with per-channel replay protection; LAN discovery + Ed25519 identity pairing |
 | Codec reference | CDF 9/7 wavelet + dead-zone quantiser reference model, golden-checksummed ([reference/](./codec/reference)) |
-| Codec native | PyroWave (`CDF 5/3` / LeGall 5/3 default + optional `CDF 9/7` focus wavelet, `LogQuant + Compact1` parallel packing, full-range `YCoCg`) builds reproducibly from the pin (`scripts\build-codec.ps1` / `scripts/build-codec.sh`) with CPU-staging, Windows D3D11 zero-copy, and Linux DMA-BUF / `OPAQUE_FD` zero-copy |
+| Codec native | **PyroWave** (`CDF 5/3` / LeGall 5/3 default + optional `CDF 9/7` focus wavelet, `LogQuant + Compact1` parallel packing, full-range `YCoCg`) + **Hybrid Foveated Mode** (packed stereo HEVC periphery + PyroWave focus in parallel) + hardware **H.264 / HEVC / AV1** (`pyrolinkvr_hwcodec.dll`: Direct NVENC, Direct AMD AMF, Intel HW MFT) with CPU-staging, Windows D3D11 zero-copy, and Linux DMA-BUF / `OPAQUE_FD` zero-copy |
 | Streamer | Frame pipeline (capture → convert → budget → encode), paced UDP & Framed TCP senders, DSCP/QoS marking, delay-based ABR with motion scaling, WASAPI & PipeWire 3-way audio, D3D11 & Vulkan SteamVR driver bridges, OpenXR implicit eye/face/hand layer, Avalonia tray/window dashboard |
 | Clients | Android/OpenXR client (`client-android/`) and native Steam Frame `arm64` Linux client (`client-linux/`): foveated-streaming Vulkan decode, newest-frame present path, motion reprojection, telemetry HUD, lobby, network speed test |
 | Installers | Inno Setup (`PyrolinkVR-<version>-setup.exe`), Debian package (`pyrolinkvr_<version>_amd64.deb`), rootless `.run` (`pyrolinkvr-<version>-linux-x64.run`), Windows & Linux portable archives (`.zip` / `.tar.gz`), Android APK (`pyrolinkvr-<version>-android.apk`), Steam Frame archive (`pyrolinkvr-<version>-steamframe-arm64.zip`), and tag-triggered GitHub Releases (`.github/workflows/release.yml`) |

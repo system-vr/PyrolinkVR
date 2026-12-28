@@ -5,6 +5,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi.h>
+#include <algorithm>
+#include <vector>
 #include "blitter_d3d11.h"
 #include "direct_mode.h"
 #else
@@ -99,21 +102,95 @@ public:
 
 #ifdef _WIN32
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
-                                     D3D11_SDK_VERSION, &device_, nullptr, &context_))) {
+        HRESULT create_hr = E_FAIL;
+        {
+            // Prefer discrete GPU over iGPU (e.g. RTX 3080 over Intel UHD 770) so vrbridge,
+            // SteamVR compositor, hwcodec, and PyroWave all share one adapter for zero-copy.
+            char adapter_env[128]{};
+            const DWORD env_len = GetEnvironmentVariableA("PYROLINKVR_HWENC_ADAPTER", adapter_env, sizeof(adapter_env));
+            std::string filter_lower = (env_len > 0 && env_len < sizeof(adapter_env)) ? std::string(adapter_env) : std::string();
+            for (char& c : filter_lower) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a'); }
+            int forced_idx = -1;
+            if (!filter_lower.empty()) {
+                bool all_digits = true;
+                for (char c : filter_lower) { if (c < '0' || c > '9') { all_digits = false; break; } }
+                if (all_digits) forced_idx = std::atoi(filter_lower.c_str());
+            }
+            struct AdapterCand { IDXGIAdapter1* adapter; int score; UINT idx; };
+            std::vector<AdapterCand> cands;
+            IDXGIFactory1* factory = nullptr;
+            if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory != nullptr) {
+                for (UINT idx = 0;; ++idx) {
+                    IDXGIAdapter1* cand = nullptr;
+                    if (factory->EnumAdapters1(idx, &cand) == DXGI_ERROR_NOT_FOUND) break;
+                    if (!cand) continue;
+                    DXGI_ADAPTER_DESC1 desc1{};
+                    if (FAILED(cand->GetDesc1(&desc1))) { cand->Release(); continue; }
+                    const bool is_sw = (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u;
+                    int score = pyrolinkvr::ScoreDxgiVrAdapter(
+                        desc1.VendorId, static_cast<uint64_t>(desc1.DedicatedVideoMemory), is_sw);
+                    if (score < 0) { cand->Release(); continue; }
+                    if (!filter_lower.empty()) {
+                        if (forced_idx >= 0) {
+                            if (static_cast<int>(idx) == forced_idx) score += 10000;
+                        } else {
+                            char utf8[256]{};
+                            WideCharToMultiByte(CP_UTF8, 0, desc1.Description, -1, utf8, sizeof(utf8), nullptr, nullptr);
+                            std::string name_l(utf8);
+                            for (char& c : name_l) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a'); }
+                            if (name_l.find(filter_lower) != std::string::npos) score += 10000;
+                        }
+                    }
+                    cands.push_back({cand, score, idx});
+                }
+                factory->Release();
+            }
+            std::sort(cands.begin(), cands.end(), [](const AdapterCand& a, const AdapterCand& b) {
+                return (a.score != b.score) ? (a.score > b.score) : (a.idx < b.idx);
+            });
+            for (const auto& c : cands) {
+                create_hr = D3D11CreateDevice(c.adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2,
+                                              D3D11_SDK_VERSION, &device_, nullptr, &context_);
+                if (SUCCEEDED(create_hr) && device_ != nullptr && context_ != nullptr) break;
+            }
+            for (const auto& c : cands) c.adapter->Release();
+        }
+        if (FAILED(create_hr) || device_ == nullptr || context_ == nullptr) {
+            create_hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
+                                          D3D11_SDK_VERSION, &device_, nullptr, &context_);
+        }
+        if (FAILED(create_hr) || device_ == nullptr || context_ == nullptr) {
             log("D3D11CreateDevice failed");
             return VRInitError_Init_HmdNotFound;
         }
+        uint64_t adapter_luid_u64 = 0;
         {
             IDXGIDevice* dxgi_dev = nullptr;
             if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) &&
                 dxgi_dev != nullptr) {
                 const HRESULT prio_hr = dxgi_dev->SetGPUThreadPriority(7);
-                char buf[96];
+                char buf[384];
                 std::snprintf(buf, sizeof(buf),
                               "DirectMode: IDXGIDevice::SetGPUThreadPriority(7) -> hr=0x%08lx",
                               static_cast<unsigned long>(prio_hr));
                 log(buf);
+                IDXGIAdapter* adapter = nullptr;
+                if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) && adapter != nullptr) {
+                    DXGI_ADAPTER_DESC desc{};
+                    if (SUCCEEDED(adapter->GetDesc(&desc))) {
+                        std::memcpy(&adapter_luid_u64, &desc.AdapterLuid, sizeof(adapter_luid_u64));
+                        publisher_.set_adapter_luid(adapter_luid_u64, true);
+                        char utf8[256]{};
+                        WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, utf8, sizeof(utf8), nullptr, nullptr);
+                        std::snprintf(buf, sizeof(buf),
+                                      "DirectMode: D3D11 adapter '%s' (vendor=0x%04x, vram=%llu MB, LUID=0x%016llx)",
+                                      utf8, desc.VendorId,
+                                      static_cast<unsigned long long>(desc.DedicatedVideoMemory / (1024ull * 1024ull)),
+                                      static_cast<unsigned long long>(adapter_luid_u64));
+                        log(buf);
+                    }
+                    adapter->Release();
+                }
                 dxgi_dev->Release();
             }
         }
@@ -142,6 +219,9 @@ public:
 
         hmd_ = new Hmd(config_, &pose_, specs);
 #ifdef _WIN32
+        if (adapter_luid_u64 != 0) {
+            hmd_->set_graphics_adapter_luid(adapter_luid_u64);
+        }
         direct_mode_ = new DirectMode(device_, context_, config_, &pose_, &publisher_, &blitter_,
                                       targets_, views_, staging_);
 #else
@@ -180,6 +260,7 @@ public:
                 log("FOV over-render padding enabled: +" + std::to_string(fov_pad_pct) + "%");
             }
         }
+        hmd_->set_standby_flag(&in_standby_);
         if (!VRServerDriverHost()->TrackedDeviceAdded("PLVR-0001", TrackedDeviceClass_HMD, hmd_)) {
             log("HMD device PLVR-0001 was rejected by SteamVR (e.g. another HMD/forcedDriver is active); "
                 "aborting controller and hand-tracker registration");
@@ -409,8 +490,6 @@ private:
         std::memcpy(fov2, pose_base_ + pyrolinkvr::kPoseOffsetFov2, sizeof(fov2));
         const uint32_t flags = *reinterpret_cast<const volatile uint32_t*>(
             pose_base_ + pyrolinkvr::kPoseOffsetFlags);
-        latest_head_flags_ = flags;
-        last_seq_read_ = before;
 
         ControllerState hands[2];
         for (int i = 0; i < 2; i++) {
@@ -483,6 +562,8 @@ private:
             pose_base_ + pyrolinkvr::kPoseOffsetSequence);
         if (after != before) return false;
 
+        latest_head_flags_ = flags;
+        last_seq_read_ = before;
         latest_status_flags_ = status_flags;
         latest_status_hmd_pct_ = status_hmd_pct;
         latest_status_left_pct_ = status_left_pct;
@@ -643,6 +724,7 @@ private:
     }
 
     void push_poses_to_steamvr() {
+        std::lock_guard<std::mutex> push_lock(push_poses_mutex_);
         poll_lighthouse_optical_hands();
         if (hmd_ != nullptr && hmd_->object_id() != k_unTrackedDeviceIndexInvalid) {
             VRServerDriverHost()->TrackedDevicePoseUpdated(hmd_->object_id(), hmd_->GetPose(),
@@ -667,6 +749,7 @@ private:
             controllers_[i]->UpdateInput();
         }
     }
+
 
     void init_pacer_timer() {
 #ifdef _WIN32
@@ -789,7 +872,7 @@ private:
         if (now - pacer_last_report_ < std::chrono::seconds(5)) return;
 
         const double secs = std::chrono::duration<double>(now - pacer_last_report_).count();
-        const uint64_t frames = direct_mode_ ? direct_mode_->frames() : 0;
+        const uint64_t comp_presents = direct_mode_ ? direct_mode_->compositor_presents() : 0;
         const uint64_t published = direct_mode_ ? direct_mode_->published() : 0;
         const uint64_t overwritten = direct_mode_ ? direct_mode_->overwritten() : 0;
         const uint64_t matched = direct_mode_ ? direct_mode_->pose_matched() : 0;
@@ -803,10 +886,10 @@ private:
                  << pacer_vsync_stats_.stddev() << " min " << pacer_vsync_stats_.min << " max "
                  << pacer_vsync_stats_.max << " ms | woken by pose " << pacer_woken_by_pose_
                  << " deadline " << pacer_woken_by_deadline_ << " | presents "
-                 << double(frames - pacer_last_frames_) / secs << "/s published "
+                 << double(comp_presents - pacer_last_frames_) / secs << "/s published "
                  << double(published - pacer_last_published_) / secs << "/s overwritten "
-                 << (overwritten - pacer_last_overwritten_)
-                 << " | pose matched " << matched << " missed " << missed;
+                 << (overwritten - pacer_last_overwritten_);
+            text << " | pose matched " << matched << " missed " << missed;
             if (pacer_debug_log_) {
                 text << " | debug slew err=" << pacer_dbg_phase_err_ms_ << "ms step=" << phase_step_us
                      << "us rem=" << pacer_phase_slew_.remaining_us << "us acc=" << pacer_phase_slew_.accum_slew_us
@@ -853,7 +936,7 @@ private:
         pacer_wake_late_us_stats_.reset();
         pacer_vsync_call_max_ms_ = 0.0;
         pacer_woken_by_pose_ = pacer_woken_by_deadline_ = 0;
-        pacer_last_frames_ = frames;
+        pacer_last_frames_ = comp_presents;
         pacer_last_published_ = published;
         pacer_last_overwritten_ = overwritten;
         pacer_last_report_ = now;
@@ -1028,6 +1111,7 @@ private:
         bool projection_published = false;
         bool sent_initial_pose = false;
         auto last_pose_rx = std::chrono::steady_clock::now();
+        auto last_proximity_keepalive = last_pose_rx;
         while (running_) {
             const bool got = read_pose(&id);
             const auto now = std::chrono::steady_clock::now();
@@ -1050,13 +1134,14 @@ private:
                 const bool restarted = (prev_session_pose_id != 0 && id < prev_session_pose_id) ||
                                        (id == 1 && prev_session_pose_id != 1);
                 prev_session_pose_id = id;
-                if (restarted || in_standby_.load()) {
+                if (restarted || in_standby_.load(std::memory_order_acquire)) {
                     projection_published = false;
-                    in_standby_.store(false);
+                    in_standby_.store(false, std::memory_order_release);
                     if (hmd_ != nullptr) {
                         hmd_->wake_from_standby();
                         hmd_->clear_battery();
                     }
+                    last_proximity_keepalive = now;
                     for (int i = 0; i < 2; ++i) {
                         if (controllers_[i] != nullptr) controllers_[i]->clear_battery();
                     }
@@ -1092,6 +1177,10 @@ private:
                     if (controllers_[i] != nullptr && !latest_ctrl_active_[i]) {
                         controllers_[i]->clear_battery();
                     }
+                }
+                if (hmd_ != nullptr && (now - last_proximity_keepalive) >= std::chrono::seconds(5)) {
+                    last_proximity_keepalive = now;
+                    hmd_->set_worn(true);
                 }
             }
             if (last_battery_id_ != 0) {
@@ -1182,6 +1271,7 @@ private:
     std::mutex ft_mutex_;
     vr::Compositor_FrameTiming last_ft_{};
     bool have_ft_ = false;
+    std::mutex push_poses_mutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> in_standby_{false};
     std::mutex pacer_mutex_;

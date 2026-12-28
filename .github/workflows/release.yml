@@ -114,6 +114,10 @@ jobs:
         shell: pwsh
         run: ./scripts/build-codec.ps1
 
+      - name: Build Windows hardware video codec (NVENC + Direct AMD AMF + MFT)
+        shell: pwsh
+        run: ./scripts/build-hwcodec.ps1 -FetchAmf
+
       - name: Install Inno Setup
         shell: pwsh
         run: choco install -y innosetup --no-progress

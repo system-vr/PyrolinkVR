@@ -30,6 +30,7 @@ layout(constant_id = 3) const bool kIsFoveated = false;
 // 0 = full / blend border, 1 = Foveated Streaming peripheral-only, 2 = Foveated Streaming focus-only
 layout(constant_id = 4) const int kPassMode = 0;
 layout(constant_id = 5) const bool kIsYCoCg = false;
+layout(constant_id = 6) const bool kIsSingleWarped = false;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D u_plane_y;
 layout(set = 0, binding = 1) uniform mediump sampler2D u_plane_cb;
@@ -121,6 +122,19 @@ mediump vec3 sample_yuv_focus(vec2 uv) {
     return decode_color(y, texture(u_focus_cb, uv).r, texture(u_focus_cr, uv).r);
 }
 
+float forward_foveation_warp_axis(float u, float a, float f, float s) {
+    float span = f + (1.0 - f) * s;
+    float p;
+    if (u < a) {
+        p = u * s;
+    } else if (u <= a + f) {
+        p = a * s + (u - a);
+    } else {
+        p = a * s + f + (u - a - f) * s;
+    }
+    return clamp(p / max(span, 1e-4), 0.0, 1.0);
+}
+
 mediump vec4 apply_white_fade(mediump vec3 linear_rgb) {
     mediump float wf = region.mono_inv_half.z;
     if (wf > 0.001) {
@@ -174,8 +188,62 @@ void main() {
         mv_delta = mv_sample.xy * mv_sample.a * warp_factor;
     }
 
+    if (kIsSingleWarped) {
+        if (kPassMode == 3) {
+            // OpenXR Layer-1 Focus pass over Vulkan YUV planes (single-stream warped stereo):
+            // sample the exact linear foveal sub-rect at 1:1 texel density with smooth edge alpha.
+            vec2 half_texel = 0.5 / max(vec2(textureSize(u_plane_y, 0)), vec2(1.0));
+            vec2 lo_uv = region.periph_offset + half_texel;
+            vec2 hi_uv = region.periph_offset + region.periph_scale - half_texel;
+            vec2 stereo_uv = clamp(region.periph_offset + v_eye_uv * region.periph_scale, lo_uv, hi_uv);
+            mediump float y = sample_sharpened_y(u_plane_y, stereo_uv, region.mono_inv_half.w);
+            mediump vec3 rgb;
+            if (kDualPeriph) {
+                mediump vec2 cbcr = texture(u_plane_cb, stereo_uv).rg;
+                rgb = decode_color(y, cbcr.x, cbcr.y);
+            } else {
+                rgb = decode_color(y, texture(u_plane_cb, stereo_uv).r, texture(u_plane_cr, stereo_uv).r);
+            }
+            mediump vec4 out_col = apply_white_fade(srgb_to_linear(rgb));
+            vec2 edge_dist = min(v_eye_uv, vec2(1.0) - v_eye_uv);
+            vec2 fade_xy = smoothstep(vec2(0.0), vec2(0.04), edge_dist);
+            frag_color = vec4(out_col.rgb, fade_xy.x * fade_xy.y);
+            return;
+        }
+        vec2 pad_scale = (region.basis_c.x > 0.5 && region.basis_c.y > 0.5) ? region.basis_c.xy : vec2(1.0);
+        vec2 eye_uv = clamp(v_eye_uv * pad_scale - mv_delta, vec2(0.001), vec2(0.999));
+        float fx = clamp(region.basis_ry.w, 0.15, 0.90);
+        float fy = (region.mono_inv_half.y > 0.05) ? clamp(region.mono_inv_half.y, 0.15, 0.90) : fx;
+        vec2 a = region.focus_offset;
+        vec2 s = clamp(region.focus_scale, vec2(0.10), vec2(1.0));
+        float ex = forward_foveation_warp_axis(eye_uv.x, a.x, fx, s.x);
+        float ey = forward_foveation_warp_axis(eye_uv.y, a.y, fy, s.y);
+        vec2 stereo_uv = vec2(
+            region.periph_offset.x + clamp(ex, 0.001, 0.999) * region.periph_scale.x,
+            clamp(ey, 0.001, 0.999));
+        // Apply full CAS sharpening inside the high-density fovea; taper off in compressed periphery.
+        vec2 f_xy = vec2(fx, fy);
+        vec2 fovea_center = a + 0.5 * f_xy;
+        vec2 dist_out = max(abs(eye_uv - fovea_center) - 0.5 * f_xy, vec2(0.0));
+        float sharpen_w = 1.0 - smoothstep(0.0, 0.14, length(dist_out));
+        mediump float y = sample_sharpened_y(u_plane_y, stereo_uv, region.mono_inv_half.w * sharpen_w);
+        mediump vec3 rgb;
+        if (kDualPeriph) {
+            mediump vec2 cbcr = texture(u_plane_cb, stereo_uv).rg;
+            rgb = decode_color(y, cbcr.x, cbcr.y);
+        } else {
+            rgb = decode_color(y, texture(u_plane_cb, stereo_uv).r, texture(u_plane_cr, stereo_uv).r);
+        }
+        frag_color = apply_white_fade(srgb_to_linear(rgb));
+        return;
+    }
+
     if (kIsFoveated) {
-        vec2 w_periph_uv = clamp(v_periph_uv - mv_delta, vec2(0.001), vec2(0.999));
+        // Prevent packed side-by-side stereo periphery (Hybrid View 0) guard bands or
+        // optical-flow warps from bleeding across the u = 0.5 mid-line into the other eye.
+        vec2 periph_lo = vec2(region.periph_offset.x + 0.001, 0.001);
+        vec2 periph_hi = vec2((region.periph_offset.x < 0.25 && region.periph_scale.x < 0.75) ? 0.499 : 0.999, 0.999);
+        vec2 w_periph_uv = clamp(v_periph_uv - mv_delta, periph_lo, periph_hi);
         vec2 focus_scale_safe = max(region.focus_scale, vec2(0.05));
         vec2 focus_mv_delta = mv_delta / focus_scale_safe;
         vec2 w_focus_uv = v_focus_uv - focus_mv_delta;

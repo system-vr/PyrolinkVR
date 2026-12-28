@@ -72,6 +72,19 @@ that fits, degrading the **peripheral scale** first:
 2. **Peripheral scale degrades before focus acuity.** Lowering peripheral scale
    is far less noticeable than starving the focus views.
 
+### Hybrid Foveated Mode (`HybridHevcPyroWave`)
+
+In **Hybrid Foveated Mode** (3-view layout: View 0 = packed side-by-side stereo HEVC
+periphery, Views 2 & 3 = eye-tracked PyroWave focus tiles; View 1 unused),
+`FoveatedGeometry.SplitHybridBitrateBps` splits the active link budget cleanly across
+both encoders:
+
+- **View 0 (HEVC periphery):** `25%` of total bitrate, clamped to **`25–50 Mbps`** (at
+  up to `3200×1280` / `4.2 MP`, 64-px CTU aligned, unwarped static full-FOV).
+- **Views 2 & 3 (PyroWave focus):** Remaining **`75%+`** (minimum `15 Mbps`), split
+  evenly between Left and Right focus tiles and encoded on Vulkan AsyncCompute in
+  parallel with NVENC/AMF/MFT.
+
 ## 4. Per-frame variance, and the sliding budget window
 
 In an intra-only wavelet codec, natural scene size varies by texture complexity.

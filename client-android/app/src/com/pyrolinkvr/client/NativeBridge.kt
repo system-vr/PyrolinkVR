@@ -274,22 +274,10 @@ object NativeBridge {
 
     private const val MAX_CLIPBOARD_CHARS = 180_000 // Safely under Android's 1 MB Binder parcel limit
 
-    /** Copies the log to Downloads and the clipboard; returns true if Downloads export succeeded. */
-    fun exportLog(context: Context): Boolean {
+    /** Reads the log and writes it to MediaStore.Downloads (safe to call off the UI thread). */
+    fun saveLogToDownloads(context: Context): Pair<String, Boolean> {
         val text = readLog(context) ?: "(log file empty or unreadable)"
-        try {
-            val clipText = if (text.length > MAX_CLIPBOARD_CHARS) {
-                "[...truncated to last $MAX_CLIPBOARD_CHARS chars...]\n" +
-                    text.takeLast(MAX_CLIPBOARD_CHARS)
-            } else {
-                text
-            }
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("PyrolinkVR client log", clipText))
-        } catch (t: Throwable) {
-            log(context, "clipboard failed: $t")
-        }
-        return try {
+        val saved = try {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "pyrolinkvr-client.log")
                 put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
@@ -304,6 +292,30 @@ object NativeBridge {
             log(context, "Downloads export failed: $t")
             false
         }
+        return text to saved
+    }
+
+    /** Copies the log text (truncated safely under Android's Binder limit) to the clipboard. */
+    fun copyLogToClipboard(context: Context, text: String) {
+        try {
+            val clipText = if (text.length > MAX_CLIPBOARD_CHARS) {
+                "[...truncated to last $MAX_CLIPBOARD_CHARS chars...]\n" +
+                    text.takeLast(MAX_CLIPBOARD_CHARS)
+            } else {
+                text
+            }
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("PyrolinkVR client log", clipText))
+        } catch (t: Throwable) {
+            log(context, "clipboard failed: $t")
+        }
+    }
+
+    /** Copies the log to Downloads and the clipboard; returns true if Downloads export succeeded. */
+    fun exportLog(context: Context): Boolean {
+        val (text, saved) = saveLogToDownloads(context)
+        copyLogToClipboard(context, text)
+        return saved
     }
 
     fun readLog(context: Context): String? = try {

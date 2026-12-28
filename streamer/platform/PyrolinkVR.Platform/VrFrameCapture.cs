@@ -82,6 +82,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
         _headerSize = headerSize;
         _pixels = new byte[width * height * 4];
         _readyEvent = VrSharedMemory.VrWakeSignal.TryOpen(ReadyEventName);
+        ReadAdapterLuidFromHeader();
     }
 
     public int Width { get; }
@@ -136,6 +137,22 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
 
     /// <summary>Active Layer-0 game eye height submitted to the driver (0 = unknown / compositor-only).</summary>
     public int LastActiveGameEyeHeight { get; private set; }
+
+    /// <summary>8-byte Win32 DXGI AdapterLuid reported by the SteamVR driver, or null when unavailable.</summary>
+    public byte[]? AdapterLuid { get; private set; }
+
+    private void ReadAdapterLuidFromHeader()
+    {
+        if (_version < Version2 || _headerSize < HeaderSizeV2) return;
+        var valid = _view.ReadUInt32(80);
+        if (valid == 0u) return;
+        var luid = new byte[8];
+        _view.ReadArray(72, luid, 0, 8);
+        bool nonZero = false;
+        for (var i = 0; i < 8; i++) { if (luid[i] != 0) { nonZero = true; break; } }
+        if (nonZero)
+            AdapterLuid = luid;
+    }
 
     /// <inheritdoc/>
     public int LinuxSemaphoreFd => _linuxTargets?.SemaphoreFd ?? -1;
@@ -374,6 +391,8 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
             LastIsFullRatePresents = (reserved0 & FullRatePresentsFlag) != 0;
             LastActiveGameEyeWidth = gameEyeW;
             LastActiveGameEyeHeight = gameEyeH;
+            if (AdapterLuid is null)
+                ReadAdapterLuidFromHeader();
         return true;
     }
 

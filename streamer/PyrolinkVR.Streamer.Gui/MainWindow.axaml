@@ -310,8 +310,10 @@
                   <ComboBoxItem Content="Auto" Tag="Auto"
                                 ToolTip.Tip="Automatically engages half-rate reprojection when the PC game consistently misses full refresh rate." />
                   <ComboBoxItem Content="Always On" Tag="On"
-                                ToolTip.Tip="Forces steady 2:1 half-rate lock for demanding sims (gives 1.4x bits per encoded frame)." />
+                                ToolTip.Tip="Forces steady 2:1 half-rate lock for demanding sims (or full-rate 2:1 synthesis with PC Depth Forward Warp)." />
                 </ComboBox>
+                <TextBlock x:Name="MotionReprojectionMethodHint" Classes="FieldHint" FontSize="10" Foreground="#7EA2C0"
+                           Text="Method: Auto (configure in Advanced &gt; Reprojection Backend)" Margin="0,1,0,0" />
               </StackPanel>
 
               <Grid x:Name="HudOverlayRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
@@ -345,10 +347,10 @@
 
               <Grid x:Name="FoveatedStreamingRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
                     ToolTip.ShowOnDisabled="True"
-                    ToolTip.Tip="Splits each eye into a high-resolution Focus view (eye-tracked when supported, or center-fixed) over a lower-resolution full-FOV Peripheral view for much sharper clarity at the same bitrate. Change before streaming.">
+                    ToolTip.Tip="Concentrates pixel density in the Focus region (eye-tracked when supported, or center-fixed) while compressing the outer periphery. Uses 4-view streaming on PyroWave and single-stream geometric warp on H.264 / HEVC / AV1 (Off = Unwarped 1:1). Change before streaming.">
                 <StackPanel Spacing="1" VerticalAlignment="Center" Margin="0,0,10,0">
                   <TextBlock Text="Foveated Streaming" FontSize="12" Foreground="#DCE2EC" />
-                  <TextBlock Classes="FieldHint" FontSize="10.5" Text="Streams a sharp focus box over a lower-res periphery for higher clarity per Mbps." />
+                  <TextBlock Classes="FieldHint" FontSize="10.5" Text="Concentrates clarity in the focus area (4-view on PyroWave; warped on H.264 / HEVC / AV1)." />
                 </StackPanel>
                 <ToggleSwitch x:Name="FoveatedStreamingToggle" Grid.Column="1" IsChecked="True" OnContent="On" OffContent="Off"
                               VerticalAlignment="Center" />
@@ -357,7 +359,7 @@
               <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto">
                 <StackPanel x:Name="PeriphRow" Grid.Row="0" Grid.Column="0" Classes="SettingRow" Spacing="2" Margin="0,0,10,6"
                             ToolTip.ShowOnDisabled="True"
-                            ToolTip.Tip="Linear resolution scale of the full-FOV peripheral stream relative to the eye render target (e.g. 0.35 = 35% per axis). Higher values sharpen outer vision but use more bitrate and headset GPU decode time. Applies live.">
+                            ToolTip.Tip="Outer FOV resolution density (e.g. 0.20 = 5:1 compression, 0.50 = 2:1, 1.00 = unwarped 1:1). Controls the peripheral stream on PyroWave and the peripheral warp ratio on H.264 / HEVC / AV1 (min 0.10×). Applies live.">
                   <Grid ColumnDefinitions="*,Auto">
                     <TextBlock Text="Peripheral Scale" FontSize="12" Foreground="#DCE2EC" />
                     <TextBlock x:Name="PeriphLabel" Grid.Column="1" Text="0.30" FontSize="12" FontWeight="SemiBold" Foreground="#E879F9" />
@@ -373,7 +375,7 @@
 
                 <StackPanel x:Name="FocusMultRow" Grid.Row="0" Grid.Column="1" Classes="SettingRow" Spacing="2" Margin="0,0,0,6"
                             ToolTip.ShowOnDisabled="True"
-                            ToolTip.Tip="Pixel density multiplier inside the Focus region relative to SteamVR's render resolution (1.00 = native 1:1). Values above 1.00 supersample the center; automatically capped if the headset GPU overloads. Applies live.">
+                            ToolTip.Tip="Target center pixel density relative to SteamVR's eye resolution (1.00 = native 1:1). On H.264 / HEVC / AV1, automatically capped by the calibrated hardware encoder pixel budget if Peripheral Scale or Focus size is wide. Applies live.">
                   <Grid ColumnDefinitions="*,Auto">
                     <TextBlock Text="Focus Multiplier" FontSize="12" Foreground="#DCE2EC" />
                     <TextBlock x:Name="FocusMultLabel" Grid.Column="1" Text="1.00" FontSize="12" FontWeight="SemiBold" Foreground="#E879F9" />
@@ -609,6 +611,21 @@
             <Border Grid.Column="0" Classes="Card" Padding="12,10" VerticalAlignment="Top">
               <StackPanel Spacing="8">
                 <TextBlock Classes="SectionTitle" Text="// CODEC &amp; LATENCY" Margin="0,0,0,2" />
+
+                <Grid x:Name="VideoCodecRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
+                      ToolTip.ShowOnDisabled="True"
+                      ToolTip.Tip="Selects the video codec used for streaming. Hybrid (Default) combines 10-bit HEVC periphery with intra-frame PyroWave focus for lower bitrate and high clarity. PyroWave uses pure intra-frame GPU wavelets across all views with progressive loss resilience. Switches live mid-session.">
+                  <StackPanel Spacing="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock Text="Video Codec" FontSize="12" Foreground="#DCE2EC" />
+                    <TextBlock x:Name="VideoCodecHintText" Classes="FieldHint" FontSize="10.5"
+                               Text="Hybrid (default) or pure PyroWave; switches live." />
+                  </StackPanel>
+                  <ComboBox x:Name="VideoCodecCombo" Grid.Column="1" Width="210"
+                            VerticalAlignment="Center" SelectionChanged="OnVideoCodecChanged">
+                    <ComboBoxItem x:Name="VideoCodecPyroWaveItem" Content="PyroWave" />
+                    <ComboBoxItem x:Name="VideoCodecHybridItem" Content="Hybrid (Default)" />
+                  </ComboBox>
+                </Grid>
 
                 <Grid x:Name="Chroma444Row" Classes="SettingRow" ColumnDefinitions="*,Auto"
                       ToolTip.ShowOnDisabled="True"

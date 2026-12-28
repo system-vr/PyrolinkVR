@@ -27,12 +27,14 @@ public:
         uint32_t frame_kb = 0;
         bool focus_only = false;
         bool skip_all = false;
+        bool single_warped = false;
     };
 
     struct DecodedFrame {
         bool valid = false;
         bool focus_only = false;
         bool skip_all = false;
+        bool single_warped = false;
         uint32_t frame_index = UINT32_MAX;
         int plane_slot = 0;
         double ready_ms = 0.0;
@@ -63,6 +65,7 @@ public:
                            bool& out_had_skipped)> pick_ready_frame;
         std::function<bool(uint32_t& out_frame_index, double& out_focus_ready_ms)> pick_pending_focus;
         std::function<bool(uint32_t expected_frame_index)> pick_pending_periph0;
+        std::function<bool(uint32_t& out_frame_index)> push_pending_hybrid_periph;
         std::function<bool(uint16_t& out_pw, uint16_t& out_ph,
                            uint16_t& out_fw, uint16_t& out_fh,
                            bool& out_focus_444, bool& out_focus_cdf97,
@@ -76,6 +79,8 @@ public:
                            bool& out_has_focus, float out_focus[2][4])> push_and_record_decode;
         std::function<void(uint32_t frame_index, uint64_t& out_pose_id)> record_frame_arrival;
         std::function<void(uint32_t frame_index)> on_decode_failed;
+        std::function<bool()> is_inter_frame;
+        std::function<uint64_t()> codec_generation;
     };
 
     DecodeWorker() = default;
@@ -89,6 +94,13 @@ public:
     // readiness checks are not starved. If ops.on_start is provided, Start waits for it to
     // finish on the worker thread and returns its result (joining on failure).
     bool Start(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled);
+
+    // Non-blocking variant of Start(): launches the worker thread immediately and returns a
+    // future for ops.on_start so the OpenXR render thread can continue pumping vortex frames
+    // while Presenter::Init + InitCodec + WarmupDecoders execute in the background.
+    // Call FinishStart() once the future is ready to clean up on failure.
+    std::future<bool> StartAsync(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled);
+    bool FinishStart(std::future<bool>& start_future);
 
     // Signals stop, unblocks any pending mailbox/resize/draw waits, and joins the worker thread.
     void Stop();
@@ -150,6 +162,8 @@ private:
     std::condition_variable consume_cv_;
     bool stop_ = false;
     bool decode_enabled_ = false;
+    bool presenter_active_ = false;
+    bool bg_resize_active_ = false;
     bool ready_notify_pending_ = false;
     bool decode_in_flight_ = false;
     std::chrono::steady_clock::time_point decode_start_tp_{};

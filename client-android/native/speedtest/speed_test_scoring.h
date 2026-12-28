@@ -56,8 +56,8 @@ public:
             settled_last_seq_ = seq;
         } else {
             if (rx_now_ms > settled_last_ms_) settled_last_ms_ = rx_now_ms;
-            if (seq < settled_first_seq_) settled_first_seq_ = seq;
-            if (seq > settled_last_seq_) settled_last_seq_ = seq;
+            if (static_cast<int32_t>(seq - settled_first_seq_) < 0) settled_first_seq_ = seq;
+            if (static_cast<int32_t>(seq - settled_last_seq_) > 0) settled_last_seq_ = seq;
         }
 
         settled_bytes_ += packet_bytes;
@@ -101,11 +101,14 @@ private:
             return;
         }
 
-        uint64_t expected_pkts = (settled_last_seq_ >= settled_first_seq_)
-            ? uint64_t(settled_last_seq_ - settled_first_seq_ + 1u)
+        const int32_t span = static_cast<int32_t>(settled_last_seq_ - settled_first_seq_);
+        uint64_t expected_pkts = (span >= 0)
+            ? (static_cast<uint64_t>(span) + 1u)
             : settled_pkts_;
-        if (has_next_seq && next_seq > settled_last_seq_ && next_seq > settled_first_seq_) {
-            expected_pkts = uint64_t(next_seq - settled_first_seq_);
+        if (has_next_seq &&
+            static_cast<int32_t>(next_seq - settled_last_seq_) > 0 &&
+            static_cast<int32_t>(next_seq - settled_first_seq_) > 0) {
+            expected_pkts = static_cast<uint64_t>(static_cast<uint32_t>(next_seq - settled_first_seq_));
         }
 
         const double loss_pct = expected_pkts > settled_pkts_

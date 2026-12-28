@@ -245,9 +245,13 @@ void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, 
             ? std::max(1.0, (inputs.pose_rtt_mean_ms - hs.game_ms - hs.encoding_ms) * 0.5 + wire_span_adj * 0.5)
             : wire_span_adj);
     // pose_rtt_mean_ms measures full motion-to-present up to DrawEnd (covering pre-wakeup lead and
-    // overlapped GPU decode). Add only decode duration exceeding lead_mean so it is not double-counted.
+    // overlapped GPU decode). Add only post-submit decode duration exceeding lead_mean so pre-submit
+    // waits (e.g. Hybrid View 0 HEVC already included in pose_rtt_mean_ms) are never double-counted.
+    const double spill_dec_ms = (inputs.post_submit_decode_ms >= 0.0)
+        ? inputs.post_submit_decode_ms
+        : hs.decoding_ms;
     const double decode_spill_ms = (inputs.lead_mean_ms >= 0.0)
-        ? std::max(0.0, hs.decoding_ms - inputs.lead_mean_ms)
+        ? std::max(0.0, spill_dec_ms - inputs.lead_mean_ms)
         : 0.0;
     const double sum_stages = hs.game_ms + hs.encoding_ms + hs.networking_ms + hs.decoding_ms;
     hs.latency_ms = inputs.pose_rtt_mean_ms > 0.0

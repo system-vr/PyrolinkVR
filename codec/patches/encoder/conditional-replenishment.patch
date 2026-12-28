@@ -8,13 +8,15 @@ diff --git a/shaders/block_sad_mask.comp b/shaders/block_sad_mask.comp
 new file mode 100644
 --- /dev/null
 +++ b/shaders/block_sad_mask.comp
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,80 @@
 +#version 450
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
 +
 +layout(local_size_x = 8, local_size_y = 8) in;
 +
 +layout(set = 0, binding = 0) uniform sampler2D uCurrY;
-+layout(set = 0, binding = 1) uniform sampler2D uPrevY;
++layout(set = 0, binding = 1, r8) uniform image2D uPrevY;
 +layout(set = 0, binding = 2) writeonly buffer ActiveBlockMask {
 +    uint words[];
 +} active_mask;
@@ -23,12 +25,13 @@ new file mode 100644
 +    uvec2 resolution;        // luma plane width, height
 +    uvec2 blocks_32x32;      // (w + 31) / 32, (h + 31) / 32
 +    uint frame_index;        // monotonically increasing
-+    uint refresh_modulus;    // e.g. 24 (force intra-refresh 1/24th of blocks per frame)
++    uint refresh_modulus;    // e.g. 12 (force intra-refresh 1/12th of blocks per frame)
 +    float sad_threshold;     // normalized mean abs diff threshold, e.g. 0.008 (~2.0 LSB in 8-bit)
 +    uint force_full_refresh; // 1 on resize, head-turn velocity spike, or packet loss feedback
 +} reg;
 +
-+shared float s_sad[64];
++shared float s_sub_sad[16];
++shared uint s_active;
 +
 +void main() {
 +    uvec2 blk = gl_WorkGroupID.xy;
@@ -40,28 +43,49 @@ new file mode 100644
 +
 +    float local_sad = 0.0;
 +    uvec2 base = blk * 32u + gl_LocalInvocationID.xy * 4u;
++    vec2 inv_res = 1.0 / vec2(reg.resolution);
 +    for (uint dy = 0u; dy < 4u; dy += 2u) {
 +        for (uint dx = 0u; dx < 4u; dx += 2u) {
 +            uvec2 p = min(base + uvec2(dx, dy), reg.resolution - 1u);
-+            vec2 uv = (vec2(p) + 0.5) / vec2(reg.resolution);
-+            local_sad += abs(textureLod(uCurrY, uv, 0.0).r - textureLod(uPrevY, uv, 0.0).r);
++            vec2 uv = (vec2(p) + 0.5) * inv_res;
++            float curr = textureLod(uCurrY, uv, 0.0).r;
++            float prev = imageLoad(uPrevY, ivec2(p)).r;
++            local_sad += abs(curr - prev);
 +        }
 +    }
-+    s_sad[lane] = local_sad * 0.25;
++    float sg_sum = subgroupAdd(local_sad * 0.25);
++    if (subgroupElect()) {
++        s_sub_sad[gl_SubgroupID] = sg_sum;
++    }
 +    barrier();
 +
-+    for (uint s = 32u; s > 0u; s >>= 1u) {
-+        if (lane < s) s_sad[lane] += s_sad[lane + s];
-+        barrier();
-+    }
-+
 +    if (lane == 0u) {
-+        float mean_sad = s_sad[0] / 64.0;
++        float total_sad = 0.0;
++        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
++            total_sad += s_sub_sad[s];
++        }
++        float mean_sad = total_sad / 64.0;
 +        bool rolling_refresh = (reg.refresh_modulus > 0u) &&
 +                               (((block_idx + reg.frame_index) % reg.refresh_modulus) == 0u);
 +        bool is_active = (reg.force_full_refresh != 0u) || rolling_refresh || (mean_sad >= reg.sad_threshold);
++        s_active = is_active ? 1u : 0u;
 +        if (is_active) {
 +            atomicOr(active_mask.words[block_idx >> 5u], 1u << (block_idx & 31u));
++        }
++    }
++    barrier();
++
++    // Update uPrevY in-place ONLY for active blocks so slow sub-threshold drifts accumulate
++    // naturally until they cross sad_threshold, eliminating full-frame vkCmdCopyImage + pulsing.
++    if (s_active != 0u) {
++        for (uint dy = 0u; dy < 4u; ++dy) {
++            for (uint dx = 0u; dx < 4u; ++dx) {
++                uvec2 p = base + uvec2(dx, dy);
++                if (p.x < reg.resolution.x && p.y < reg.resolution.y) {
++                    vec2 uv = (vec2(p) + 0.5) * inv_res;
++                    imageStore(uPrevY, ivec2(p), vec4(textureLod(uCurrY, uv, 0.0).r, 0.0, 0.0, 1.0));
++                }
++            }
 +        }
 +    }
 +}
@@ -256,8 +280,8 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  					: 0;
  				if (adaptive_dz_enabled && component == 0 && level == 0 && band >= 1 && push.deadzone_bias > 0.0f)
  					push.mask_flags |= 4;
-+				// Bit 3: Conditional Replenishment RDO attenuation for static 32x32 blocks (non-LL only).
-+				if (cr_ready && !(level == DecompositionLevels - 1 && band == 0))
++				// Bit 3: Conditional Replenishment RDO attenuation for static 32x32 luma blocks (non-LL, luma-only so isoluminant chroma changes stay crisp).
++				if (component == 0 && cr_ready && !(level == DecompositionLevels - 1 && band == 0))
 +				{
 +					push.mask_flags |= 8;
 +					push.roi_pad2 = int((cr_blocks_x & 0xFFFFu) | ((cr_blocks_y & 0xFFFFu) << 16u));
@@ -278,7 +302,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
  
  				cmd.dispatch(blocks_x, blocks_y, 1);
  			}
-@@ -1491,9 +1525,219 @@
+@@ -1491,9 +1525,206 @@
  	return encode_quant_and_coding(cmd, buffers, quant_scale);
  }
  
@@ -347,11 +371,12 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +	if (!block_sad_mask_prog)
 +	{
 +		// Serialized Granite ResourceLayout (v7, 348 B) matching slangmosh.hpp:
-+		// sets[0]: sampled_image={0,1}, storage_buffer={2}, fp_mask={0,1}, array_size[0..2]=1, push=32 B.
++		// sets[0]: sampled_image={0}, storage_image={1}, storage_buffer={2}, fp_mask={0,1}, array_size[0..2]=1, push=32 B.
 +		uint32_t cr_refl[87] = {};
 +		cr_refl[0] = 0x00520047u;
 +		cr_refl[1] = 0x00070041u;
-+		cr_refl[2] = (1u << 0) | (1u << 1);
++		cr_refl[2] = (1u << 0);
++		cr_refl[3] = (1u << 1);
 +		cr_refl[5] = (1u << 2);
 +		cr_refl[12] = (1u << 0) | (1u << 1);
 +		cr_refl[14] = 0x00010101u;
@@ -397,7 +422,7 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +	if (!cr_prev_y || cr_width != w || cr_height != h)
 +	{
 +		ImageCreateInfo info = ImageCreateInfo::immutable_2d_image(w, h, curr_y_img.get_format());
-+		info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++		info.usage = VK_IMAGE_USAGE_STORAGE_BIT;
 +		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
 +		cr_prev_y = device->create_image(info);
 +		if (!cr_prev_y)
@@ -447,10 +472,11 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +
 +	if (!cr_has_prev)
 +	{
-+		// Transition prev_y to SHADER_READ_ONLY_OPTIMAL before first shader read (force_full_refresh=1 ignores contents).
-+		cmd.image_barrier(*cr_prev_y, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++		// Transition prev_y to GENERAL once; block_sad_mask updates active blocks in-place.
++		cmd.image_barrier(*cr_prev_y, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
 +		                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
-+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++		                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 +	}
 +
 +	cmd.fill_buffer(*cr_active_mask, 0);
@@ -463,28 +489,13 @@ diff --git a/pyrowave_encoder.cpp b/pyrowave_encoder.cpp
 +	cmd.set_program(block_sad_mask_prog);
 +	cmd.push_constants(&push, 0, sizeof(push));
 +	cmd.set_texture(0, 0, curr_y_view, *border_sampler);
-+	cmd.set_texture(0, 1, cr_prev_y->get_view(), *border_sampler);
++	cmd.set_storage_texture(0, 1, cr_prev_y->get_view());
 +	cmd.set_storage_buffer(0, 2, *cr_active_mask);
 +	cmd.dispatch(bx, by, 1);
 +	cmd.barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-+	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
++	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 +	stage_cr.end("CR");
-+
-+	// Update prev_y reference for the next frame.
-+	cmd.image_barrier(*cr_prev_y, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-+	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-+	                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-+	cmd.image_barrier(curr_y_img, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-+	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-+	                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-+	cmd.copy_image(*cr_prev_y, curr_y_img, { 0, 0, 0 }, { 0, 0, 0 }, { w, h, 1 },
-+	               { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 });
-+	cmd.image_barrier(curr_y_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
-+	                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-+	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-+	cmd.image_barrier(*cr_prev_y, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-+	                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-+	                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 +
 +	cr_has_prev = true;
 +	cr_ready = true;

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 
 namespace PyrolinkVR.Codec;
@@ -92,17 +93,36 @@ public sealed class CodecDevice : IDisposable
         // devices so wavelet dispatches preempt/interleave ahead of heavy VR game graphics
         // queues, falling back to MEDIUM if the WDDM driver declines elevated priority.
         // Linux stays at MEDIUM to avoid requiring CAP_SYS_NICE.
+        // On dual-GPU Windows machines (e.g. Intel UHD 770 + NVIDIA RTX 3080), Vulkan's
+        // vkEnumeratePhysicalDevices()[0] is frequently the iGPU, which causes cross-GPU
+        // D3D11->Vulkan zero-copy import crashes (0xc0000005). When the caller did not pin
+        // a specific adapter LUID, resolve the highest-scoring discrete DXGI GPU first and
+        // fall back cleanly to any Vulkan adapter if that LUID has no Vulkan ICD.
+        byte[]? effectiveLuid = deviceLuid;
+        if (effectiveLuid is null && OperatingSystem.IsWindows())
+            effectiveLuid = TryResolvePreferredDiscreteDxgiLuid();
+
         nint handle = 0;
         var rc = -1;
-        fixed (byte* luidPtr = deviceLuid)
+        if (effectiveLuid is not null)
         {
-            var luidArg = deviceLuid is not null ? (nint)luidPtr : 0;
+            fixed (byte* luidPtr = effectiveLuid)
+            {
+                var luidArg = (nint)luidPtr;
+                if (preferAsyncCompute && OperatingSystem.IsWindows())
+                    rc = NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, luidArg, Vulkan.VK_QUEUE_GLOBAL_PRIORITY_HIGH, out handle);
+                if (rc != 0 || handle == 0)
+                    rc = NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, luidArg, Vulkan.VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, out handle);
+            }
+        }
+        if (rc != 0 || handle == 0)
+        {
             if (preferAsyncCompute && OperatingSystem.IsWindows())
-                rc = NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, luidArg, Vulkan.VK_QUEUE_GLOBAL_PRIORITY_HIGH, out handle);
+                rc = NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, 0, Vulkan.VK_QUEUE_GLOBAL_PRIORITY_HIGH, out handle);
             if (rc != 0 || handle == 0)
             {
                 NativeCheck.ThrowIfFailed(
-                    NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, luidArg, Vulkan.VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, out handle),
+                    NativeMethods.CreateDeviceByCompat2(0, 0, 0, 0, 0, Vulkan.VK_QUEUE_GLOBAL_PRIORITY_MEDIUM, out handle),
                     "pyrowave_create_device_by_compat2");
             }
         }
@@ -127,8 +147,54 @@ public sealed class CodecDevice : IDisposable
     /// <summary>Whether this device can encode from device-resident images.</summary>
     public bool SupportsGpuEncoding => _gpu is not null;
 
+    /// <summary>
+    /// Whether this Vulkan device supports the FP16 compute features required by PyroWave
+    /// LogQuant + Compact1 shaders (false on older GPUs such as NVIDIA Pascal GTX 10-series).
+    /// </summary>
+    public bool SupportsLogQuantCompact1
+    {
+        get
+        {
+            try
+            {
+                return NativeMethods.DeviceSupportsLogQuantCompact1(Handle);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return true;
+            }
+        }
+    }
+
+    private static int _cachedDefaultLogQuantCompact1 = -1;
+
+    /// <summary>
+    /// Probes once whether the default Vulkan device supports LogQuant + Compact1 encoding so
+    /// handshake negotiation can fall back cleanly to standard v1 on non-FP16 GPUs.
+    /// </summary>
+    public static bool DefaultDeviceSupportsLogQuantCompact1()
+    {
+        var cached = Volatile.Read(ref _cachedDefaultLogQuantCompact1);
+        if (cached >= 0) return cached != 0;
+        bool supported = true;
+        try
+        {
+            using var dev = CreateDefault();
+            supported = dev.SupportsLogQuantCompact1;
+        }
+        catch
+        {
+            supported = false;
+        }
+        Volatile.Write(ref _cachedDefaultLogQuantCompact1, supported ? 1 : 0);
+        return supported;
+    }
+
     /// <summary>Vulkan physical device name, when GPU encoding is active.</summary>
     public string? GpuDeviceName => _gpu?.DeviceName;
+
+    /// <summary>8-byte Win32 DXGI adapter LUID of the active Vulkan GPU, or null when unavailable.</summary>
+    public byte[]? DeviceLuid => _gpu?.DeviceLuid;
 
     /// <summary>Granted Vulkan compute-queue global priority (<c>VkQueueGlobalPriority</c>).</summary>
     public int GlobalComputePriority => NativeMethods.DeviceGetGlobalPriority(Handle);
@@ -360,6 +426,123 @@ public sealed class CodecDevice : IDisposable
             return null;
         var sem = _gpu.TryImportOpaqueFdSemaphore(fd);
         return sem != 0 ? new GpuExternalFence(_gpu, sem) : null;
+    }
+
+    /// <summary>
+    /// Scores a DXGI adapter identically to <c>ScoreDxgiEncoderAdapter</c> / <c>ScoreDxgiVrAdapter</c>
+    /// so PyroWave, hwcodec, and vrbridge deterministically choose the same discrete GPU.
+    /// </summary>
+    internal static int ScoreDxgiAdapter(uint vendorId, ulong dedicatedVideoMemoryBytes, bool isSoftware)
+    {
+        if (isSoftware || vendorId == 0x1414u || vendorId == 0u)
+            return -1;
+        var vramMb = dedicatedVideoMemoryBytes / (1024UL * 1024UL);
+        var tiebreak = (int)Math.Min(vramMb / 64UL, 500UL);
+        if (vendorId == 0x10DEu && vramMb >= 256UL) return 4000 + tiebreak;
+        if ((vendorId == 0x1002u || vendorId == 0x1022u) && vramMb >= 512UL) return 3000 + tiebreak;
+        if (vendorId == 0x8086u && vramMb >= 1024UL) return 2500 + tiebreak;
+        if (vramMb >= 512UL) return 2000 + tiebreak;
+        return 1000 + tiebreak;
+    }
+
+    private static unsafe byte[]? TryResolvePreferredDiscreteDxgiLuid()
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+        void* factory = null;
+        try
+        {
+            var iidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+            if (CreateDXGIFactory1(&iidFactory1, &factory) < 0 || factory == null)
+                return null;
+
+            var filter = Environment.GetEnvironmentVariable("PYROLINKVR_HWENC_ADAPTER")?.Trim();
+            int forcedIndex = -1;
+            if (!string.IsNullOrEmpty(filter) && int.TryParse(filter, out var parsedIdx) && parsedIdx >= 0)
+                forcedIndex = parsedIdx;
+
+            var factoryVtbl = *(void***)factory;
+            var enumAdapters1 = (delegate* unmanaged[Stdcall]<void*, uint, void**, int>)factoryVtbl[12];
+
+            int bestScore = -1;
+            byte[]? bestLuid = null;
+            for (uint idx = 0; idx < 32; idx++)
+            {
+                void* adapter = null;
+                var hr = enumAdapters1(factory, idx, &adapter);
+                if (hr < 0 || adapter == null)
+                    break;
+                try
+                {
+                    var adapterVtbl = *(void***)adapter;
+                    var getDesc1 = (delegate* unmanaged[Stdcall]<void*, DxgiAdapterDesc1*, int>)adapterVtbl[10];
+                    DxgiAdapterDesc1 desc = default;
+                    if (getDesc1(adapter, &desc) < 0)
+                        continue;
+                    var isSw = (desc.Flags & 2u) != 0u;
+                    var score = ScoreDxgiAdapter(desc.VendorId, desc.DedicatedVideoMemory, isSw);
+                    if (score < 0)
+                        continue;
+                    if (!string.IsNullOrEmpty(filter))
+                    {
+                        if (forcedIndex >= 0)
+                        {
+                            if ((int)idx == forcedIndex) score += 10000;
+                        }
+                        else
+                        {
+                            var name = Marshal.PtrToStringUni((nint)desc.Description) ?? string.Empty;
+                            if (name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                                score += 10000;
+                        }
+                    }
+                    if (score > bestScore && (desc.AdapterLuidLow != 0 || desc.AdapterLuidHigh != 0))
+                    {
+                        bestScore = score;
+                        bestLuid = new byte[8];
+                        BinaryPrimitives.WriteUInt32LittleEndian(bestLuid.AsSpan(0, 4), desc.AdapterLuidLow);
+                        BinaryPrimitives.WriteInt32LittleEndian(bestLuid.AsSpan(4, 4), desc.AdapterLuidHigh);
+                    }
+                }
+                finally
+                {
+                    var release = (delegate* unmanaged[Stdcall]<void*, uint>)(*(void***)adapter)[2];
+                    release(adapter);
+                }
+            }
+            return bestLuid;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (factory != null)
+            {
+                var release = (delegate* unmanaged[Stdcall]<void*, uint>)(*(void***)factory)[2];
+                release(factory);
+            }
+        }
+    }
+
+    [DllImport("dxgi.dll")]
+    private static extern unsafe int CreateDXGIFactory1(Guid* riid, void** ppFactory);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct DxgiAdapterDesc1
+    {
+        public fixed ushort Description[128];
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public nuint DedicatedVideoMemory;
+        public nuint DedicatedSystemMemory;
+        public nuint SharedSystemMemory;
+        public uint AdapterLuidLow;
+        public int AdapterLuidHigh;
+        public uint Flags;
     }
 }
 

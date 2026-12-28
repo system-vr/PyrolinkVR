@@ -31,6 +31,7 @@ private:
     bool EnsureStarted(int sample_rate, int channels);
     int OnData(void* audio_data, int32_t num_frames);
     static int Callback(AAudioStreamStruct* stream, void* user_data, void* audio_data, int32_t num_frames);
+    static void ErrorCallback(AAudioStreamStruct* stream, void* user_data, int32_t error);
 
     // Power-of-two stereo frame ring (~341 ms @ 48 kHz) with atomic SPSC read/write cursors.
     static constexpr size_t kRingFrames = 16384;
@@ -47,6 +48,7 @@ private:
     float last_sample_[2]{};
     int32_t fade_in_rem_ = 0;
     size_t clean_frames_ = 0;
+    size_t startup_grace_frames_ = 0;
     std::atomic<int> adaptive_target_ms_{kMinTargetMs};
 
     AAudioStreamStruct* stream_ = nullptr;

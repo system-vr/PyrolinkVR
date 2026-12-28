@@ -1,0 +1,125 @@
+#version 450
+// 1-pass direct AHardwareBuffer -> Eye swapchain defoveation fragment shader.
+// Samples the MediaCodec AHardwareBuffer directly through an immutable VkSamplerYcbcrConversion
+// (full-range BT.709), eliminating the intermediate ahb_to_yuv.comp RGB->YUV->RGB double
+// conversion and preserving full 10-bit P010 precision straight into the OpenXR swapchain.
+
+precision mediump int;
+precision highp float;
+
+layout(location = 0) in vec2 v_eye_uv;
+layout(location = 1) in vec2 v_periph_uv;
+layout(location = 2) in vec2 v_focus_uv;
+layout(location = 3) in vec3 v_mono_ray;
+layout(location = 0) out mediump vec4 frag_color;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D u_ahb_rgb;
+layout(set = 0, binding = 1) uniform mediump sampler2D u_motion_vectors;
+
+layout(push_constant) uniform Region {
+    vec2 periph_offset; // (eye == 0 ? 0.0 : 0.5 * uv_scale.x, 0.0)
+    vec2 periph_scale;  // (0.5 * uv_scale.x, uv_scale.y)
+    vec2 focus_offset;  // (eye_ax, eye_ay)
+    vec2 focus_scale;   // (density_x, density_y)
+    vec4 basis_c;       // xy = guard-band UV scale (pad/render) on Layer 0; w > 0.5 => Layer-1 Focus pass
+    vec4 basis_rx;      // w = motion reprojection warp_factor
+    vec4 basis_ry;      // w = fovea_x
+    vec4 mono_eye_dist; // xy = (1.0 / ahb_w, 1.0 / ahb_h), zw = (clamp_max_u, clamp_max_v)
+    vec4 mono_inv_half; // x = fovea_x, y = fovea_y, z = white_fade, w = cas_k
+    float dim_factor;
+} region;
+
+const mediump vec3 kLumaW = vec3(0.2126, 0.7152, 0.0722);
+
+mediump vec3 srgb_to_linear(mediump vec3 c) {
+    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+float forward_foveation_warp_axis(float u, float a, float f, float s) {
+    float span = f + (1.0 - f) * s;
+    float p;
+    if (u < a) {
+        p = u * s;
+    } else if (u <= a + f) {
+        p = a * s + (u - a);
+    } else {
+        p = a * s + f + (u - a - f) * s;
+    }
+    return clamp(p / max(span, 1e-4), 0.0, 1.0);
+}
+
+mediump vec3 sample_sharpened_rgb(vec2 uv, vec2 lo_uv, vec2 hi_uv, mediump float k) {
+    mediump vec3 c = clamp(texture(u_ahb_rgb, uv).rgb, 0.0, 1.0);
+    if (k <= 0.001) return c;
+    vec2 step_uv = region.mono_eye_dist.xy;
+    mediump float cy = dot(c, kLumaW);
+    mediump float ny = dot(clamp(texture(u_ahb_rgb, clamp(uv + vec2(0.0, -step_uv.y), lo_uv, hi_uv)).rgb, 0.0, 1.0), kLumaW);
+    mediump float sy = dot(clamp(texture(u_ahb_rgb, clamp(uv + vec2(0.0,  step_uv.y), lo_uv, hi_uv)).rgb, 0.0, 1.0), kLumaW);
+    mediump float ey = dot(clamp(texture(u_ahb_rgb, clamp(uv + vec2( step_uv.x, 0.0), lo_uv, hi_uv)).rgb, 0.0, 1.0), kLumaW);
+    mediump float wy = dot(clamp(texture(u_ahb_rgb, clamp(uv + vec2(-step_uv.x, 0.0), lo_uv, hi_uv)).rgb, 0.0, 1.0), kLumaW);
+    mediump float lo = min(cy, min(min(ny, sy), min(ey, wy)));
+    mediump float hi = max(cy, max(max(ny, sy), max(ey, wy)));
+    // Low-contrast noise deadzone prevents sharpening codec quantization grit on flat walls/menus.
+    mediump float edge_gate = smoothstep(0.010, 0.030, hi - lo);
+    mediump float ring_amp = clamp(min(lo, 1.0 - hi) / max(hi, 1e-4), 0.0, 1.0);
+    mediump float k_eff = k * edge_gate * (ring_amp * (1.5 - 0.5 * ring_amp));
+    mediump float detail = 4.0 * cy - (ny + sy + ey + wy);
+    mediump float y_out = clamp(cy + k_eff * detail, lo, hi);
+    return clamp(c + vec3(y_out - cy), 0.0, 1.0);
+}
+
+void main() {
+    vec2 half_texel = 0.5 * region.mono_eye_dist.xy;
+    vec2 lo_uv = region.periph_offset + half_texel;
+    vec2 hi_uv = min(region.periph_offset + region.periph_scale - half_texel, region.mono_eye_dist.zw);
+
+    if (region.basis_c.w > 0.5) {
+        // OpenXR Layer-1 Focus pass: sample the exact linear foveal sub-rect from the packed AHB
+        // at 1:1 texel density without motion-warping UI/gauges, with smooth edge alpha feather.
+        vec2 stereo_uv = clamp(region.periph_offset + v_eye_uv * region.periph_scale, lo_uv, hi_uv);
+        mediump vec3 rgb = sample_sharpened_rgb(stereo_uv, lo_uv, hi_uv, region.mono_inv_half.w);
+        mediump vec3 linear_rgb = srgb_to_linear(rgb);
+        mediump float wf = region.mono_inv_half.z;
+        if (wf > 0.001) {
+            linear_rgb = mix(linear_rgb, vec3(1.0), clamp(wf, 0.0, 1.0));
+        }
+        linear_rgb *= region.dim_factor;
+        vec2 edge_dist = min(v_eye_uv, vec2(1.0) - v_eye_uv);
+        vec2 fade_xy = smoothstep(vec2(0.0), vec2(0.04), edge_dist);
+        mediump float alpha = fade_xy.x * fade_xy.y;
+        frag_color = vec4(max(linear_rgb, vec3(0.0)), alpha);
+        return;
+    }
+
+    vec2 mv_delta = vec2(0.0);
+    mediump float warp_factor = region.basis_rx.w;
+    if (warp_factor > 0.001) {
+        vec4 mv_sample = texture(u_motion_vectors, clamp(v_eye_uv, vec2(0.001), vec2(0.999)));
+        mv_delta = mv_sample.xy * mv_sample.a * warp_factor;
+    }
+
+    vec2 pad_scale = (region.basis_c.x > 0.5 && region.basis_c.y > 0.5) ? region.basis_c.xy : vec2(1.0);
+    vec2 eye_uv = clamp(v_eye_uv * pad_scale - mv_delta, vec2(0.001), vec2(0.999));
+    float fx = clamp(region.basis_ry.w, 0.15, 0.90);
+    float fy = (region.mono_inv_half.y > 0.05) ? clamp(region.mono_inv_half.y, 0.15, 0.90) : fx;
+    vec2 a = region.focus_offset;
+    vec2 s = clamp(region.focus_scale, vec2(0.10), vec2(1.0));
+    float ex = forward_foveation_warp_axis(eye_uv.x, a.x, fx, s.x);
+    float ey = forward_foveation_warp_axis(eye_uv.y, a.y, fy, s.y);
+
+    vec2 stereo_uv = clamp(region.periph_offset + vec2(ex, ey) * region.periph_scale, lo_uv, hi_uv);
+
+    vec2 f_xy = vec2(fx, fy);
+    vec2 fovea_center = a + 0.5 * f_xy;
+    vec2 dist_out = max(abs(eye_uv - fovea_center) - 0.5 * f_xy, vec2(0.0));
+    float sharpen_w = 1.0 - smoothstep(0.0, 0.14, length(dist_out));
+    mediump vec3 rgb = sample_sharpened_rgb(stereo_uv, lo_uv, hi_uv, region.mono_inv_half.w * sharpen_w);
+
+    mediump vec3 linear_rgb = srgb_to_linear(rgb);
+    mediump float wf = region.mono_inv_half.z;
+    if (wf > 0.001) {
+        linear_rgb = mix(linear_rgb, vec3(1.0), clamp(wf, 0.0, 1.0));
+    }
+    linear_rgb *= region.dim_factor;
+    frag_color = vec4(max(linear_rgb, vec3(0.0)), 1.0);
+}

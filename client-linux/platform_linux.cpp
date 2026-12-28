@@ -8,10 +8,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <filesystem>
 #include <fstream>
+#include <ifaddrs.h>
 #include <linux/wireless.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <sstream>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -245,27 +249,74 @@ namespace {
 
 constexpr const char* kSoftApSocketPath = "/run/softapmanager.streaming.socket";
 
-std::string GetWirelessPhyPath(const std::string& ifname) {
+std::string GetWirelessPhyPath(const std::string& sysfs_net_root, const std::string& ifname) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::path phy = fs::path("/sys/class/net") / ifname / "phy80211";
+    fs::path phy = fs::path(sysfs_net_root) / ifname / "phy80211";
     if (!fs::exists(phy, ec)) return {};
     fs::path canon = fs::canonical(phy, ec);
     return ec ? std::string{} : canon.string();
 }
 
-std::vector<std::string> EnumerateWirelessInterfaces(const std::string& target_phy) {
+std::string ResolveEgressInterfaceForPeer(const std::string& peer_ip) {
+    if (peer_ip.empty()) return {};
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    addrinfo* res = nullptr;
+    if (::getaddrinfo(peer_ip.c_str(), "40221", &hints, &res) != 0 || !res) {
+        return {};
+    }
+    std::string iface;
+    const int probe = ::socket(res->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (probe >= 0) {
+        sockaddr_storage local{};
+        socklen_t local_len = sizeof(local);
+        if (::connect(probe, res->ai_addr, res->ai_addrlen) == 0 &&
+            ::getsockname(probe, reinterpret_cast<sockaddr*>(&local), &local_len) == 0) {
+            ifaddrs* addrs = nullptr;
+            if (::getifaddrs(&addrs) == 0) {
+                for (ifaddrs* it = addrs; it != nullptr; it = it->ifa_next) {
+                    if (!it->ifa_addr || !it->ifa_name || it->ifa_addr->sa_family != local.ss_family) continue;
+                    bool match = false;
+                    if (local.ss_family == AF_INET) {
+                        const auto* a = reinterpret_cast<const sockaddr_in*>(it->ifa_addr);
+                        const auto* b = reinterpret_cast<const sockaddr_in*>(&local);
+                        match = (a->sin_addr.s_addr == b->sin_addr.s_addr);
+                    } else if (local.ss_family == AF_INET6) {
+                        const auto* a = reinterpret_cast<const sockaddr_in6*>(it->ifa_addr);
+                        const auto* b = reinterpret_cast<const sockaddr_in6*>(&local);
+                        match = (std::memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(in6_addr)) == 0);
+                    }
+                    if (match) {
+                        iface = it->ifa_name;
+                        break;
+                    }
+                }
+                ::freeifaddrs(addrs);
+            }
+        }
+        ::close(probe);
+    }
+    ::freeaddrinfo(res);
+    return iface;
+}
+
+std::vector<std::string> EnumerateWirelessInterfaces(const std::string& sysfs_net_root,
+                                                     const std::string& target_phy) {
     namespace fs = std::filesystem;
     std::vector<std::string> result;
     std::error_code ec;
-    for (const auto& entry : fs::directory_iterator("/sys/class/net", ec)) {
+    for (const auto& entry : fs::directory_iterator(sysfs_net_root, ec)) {
         const std::string name = entry.path().filename().string();
-        const std::string phy = GetWirelessPhyPath(name);
+        const std::string phy = GetWirelessPhyPath(sysfs_net_root, name);
         if (phy.empty()) continue;
         if (target_phy.empty() || phy == target_phy) {
             result.push_back(name);
         }
     }
+    std::sort(result.begin(), result.end());
     return result;
 }
 
@@ -279,19 +330,6 @@ std::string RunCommandCapture(const std::string& cmd) {
     }
     ::pclose(pipe);
     return out;
-}
-
-std::string ExtractJsonStringValue(const std::string& json, const std::string& key) {
-    const std::string needle = "\"" + key + "\"";
-    auto pos = json.find(needle);
-    if (pos == std::string::npos) return {};
-    pos = json.find(':', pos + needle.size());
-    if (pos == std::string::npos) return {};
-    auto q1 = json.find('"', pos + 1);
-    if (q1 == std::string::npos) return {};
-    auto q2 = json.find('"', q1 + 1);
-    if (q2 == std::string::npos) return {};
-    return json.substr(q1 + 1, q2 - q1 - 1);
 }
 
 std::string ReadTextFile(const std::string& path) {
@@ -336,16 +374,33 @@ SteamOsScanGuard::~SteamOsScanGuard() {
     Release();
 }
 
-void SteamOsScanGuard::Acquire(const std::string& /*peer_ip*/) {
+void SteamOsScanGuard::Acquire(const std::string& peer_ip) {
+    AcquireWithOverrides(kSoftApSocketPath, "/sys/class/net", peer_ip);
+}
+
+void SteamOsScanGuard::AcquireWithOverrides(const std::string& socket_path,
+                                            const std::string& sysfs_net_root,
+                                            const std::string& peer_ip) {
     Release();
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::exists(kSoftApSocketPath, ec)) {
+    if (socket_path.empty() || !fs::exists(socket_path, ec)) {
         return;
     }
 
-    std::vector<std::string> ifaces = EnumerateWirelessInterfaces(std::string{});
+    std::string target_phy;
+    const std::string egress = ResolveEgressInterfaceForPeer(peer_ip);
+    if (!egress.empty()) {
+        target_phy = GetWirelessPhyPath(sysfs_net_root, egress);
+        if (target_phy.empty()) {
+            CLOG("scan-guard: route to %s uses non-wireless interface '%s'; skipping Wi-Fi scan lock",
+                 peer_ip.c_str(), egress.c_str());
+            return;
+        }
+    }
+
+    std::vector<std::string> ifaces = EnumerateWirelessInterfaces(sysfs_net_root, target_phy);
     if (ifaces.empty()) {
         return;
     }
@@ -355,32 +410,40 @@ void SteamOsScanGuard::Acquire(const std::string& /*peer_ip*/) {
 
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
-    std::strncpy(addr.sun_path, kSoftApSocketPath, sizeof(addr.sun_path) - 1);
+    std::strncpy(addr.sun_path, socket_path.c_str(), sizeof(addr.sun_path) - 1);
 
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        CLOG("scan-guard: connect(%s) failed: %s", socket_path.c_str(), std::strerror(errno));
         ::close(fd);
         return;
     }
 
+    std::string joined;
     for (size_t i = 0; i < ifaces.size(); ++i) {
         if (i > 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            joined += ",";
         }
+        joined += ifaces[i];
         std::string msg = "streamon\t" + ifaces[i] + "\n";
         ssize_t n = ::send(fd, msg.data(), msg.size(), MSG_NOSIGNAL);
         if (n <= 0) {
+            CLOG("scan-guard: send(streamon %s) failed: %s", ifaces[i].c_str(), std::strerror(errno));
             ::close(fd);
             return;
         }
     }
 
     sock_fd_ = fd;
+    CLOG("scan-guard: suppressed SteamOS background Wi-Fi scans on [%s] (peer=%s)",
+         joined.c_str(), peer_ip.empty() ? "<any>" : peer_ip.c_str());
 }
 
 void SteamOsScanGuard::Release() {
     if (sock_fd_ >= 0) {
         ::close(sock_fd_);
         sock_fd_ = -1;
+        CLOG("scan-guard: released SteamOS Wi-Fi scan lock");
     }
 }
 

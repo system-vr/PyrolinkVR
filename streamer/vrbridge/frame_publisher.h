@@ -15,6 +15,17 @@ namespace pyrolinkvr::bridge {
 /// zero-copy GPU target slot indices into the PyrolinkVR frame shared memory channel.
 class FramePublisher {
 public:
+    void set_adapter_luid(uint64_t luid, bool valid = true) {
+        adapter_luid_ = luid;
+        adapter_luid_valid_ = valid;
+        uint8_t* base = mapping_.data();
+        if (base != nullptr) {
+            auto* header = reinterpret_cast<pyrolinkvr::FrameChannelHeader*>(base);
+            header->adapter_luid = adapter_luid_;
+            header->adapter_luid_valid = adapter_luid_valid_ ? 1u : 0u;
+        }
+    }
+
     bool open(uint32_t width, uint32_t height) {
         width_ = width;
         height_ = height;
@@ -34,6 +45,8 @@ public:
         header->stride = stride_;
         header->frame_index = 0;
         header->sequence = 0;
+        header->adapter_luid = adapter_luid_;
+        header->adapter_luid_valid = adapter_luid_valid_ ? 1u : 0u;
         if (!ready_event_.is_open()) {
             ready_event_.open(pyrolinkvr::kFrameChannelEventName, /*owner=*/true);
         }
@@ -62,6 +75,8 @@ public:
         header->render_time_us = now_us();
         header->active_game_eye_width = active_game_eye_w;
         header->active_game_eye_height = active_game_eye_h;
+        header->adapter_luid = adapter_luid_;
+        header->adapter_luid_valid = adapter_luid_valid_ ? 1u : 0u;
 
         const uint32_t row_bytes = width_ * 4;
         if (src_row_pitch == stride_) {
@@ -136,6 +151,8 @@ public:
         header->render_time_us = now_us();
         header->active_game_eye_width = active_game_eye_w;
         header->active_game_eye_height = active_game_eye_h;
+        header->adapter_luid = adapter_luid_;
+        header->adapter_luid_valid = adapter_luid_valid_ ? 1u : 0u;
 
         memory_barrier();
         header->sequence = write_seq + 1ull;
@@ -168,6 +185,8 @@ private:
     SharedMemoryRegion mapping_;
     NamedWakeEvent ready_event_;
     uint32_t width_ = 0, height_ = 0, stride_ = 0;
+    uint64_t adapter_luid_ = 0;
+    bool adapter_luid_valid_ = false;
 };
 
 } // namespace pyrolinkvr::bridge

@@ -208,6 +208,9 @@ public:
         vr::VRProperties()->SetFloatProperty(container, vr::Prop_SecondsFromVsyncToPhotons_Float, 0.0f);
         vr::VRProperties()->SetFloatProperty(container, vr::Prop_UserHeadToEyeDepthMeters_Float, 0.0f);
         vr::VRProperties()->SetUint64Property(container, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+        if (graphics_adapter_luid_ != 0) {
+            vr::VRProperties()->SetUint64Property(container, vr::Prop_GraphicsAdapterLuid_Uint64, graphics_adapter_luid_);
+        }
         vr::VRProperties()->SetStringProperty(container, vr::Prop_DriverProvidedChaperoneJson_String,
                                           default_chaperone_json().c_str());
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_DriverProvidedChaperoneVisibility_Bool, false);
@@ -221,6 +224,9 @@ public:
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_DriverDirectModeSendsVsyncEvents_Bool, true);
 #endif
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_ContainsProximitySensor_Bool, true);
+        // Prevent SteamVR from putting device 0 into standby when the user holds their head
+        // still (e.g. inspecting image quality); rely strictly on headset connection/proximity.
+        vr::VRProperties()->SetBoolProperty(container, vr::Prop_IgnoreMotionForStandby_Bool, true);
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_DeviceProvidesBatteryStatus_Bool, false);
         if (!specs_.hmd_icons.empty()) {
             apply_icon_set_properties(container, specs_.hmd_icons, /*is_controller=*/false, /*is_right=*/false);
@@ -252,7 +258,21 @@ public:
     }
 
     void Deactivate() override { object_id_ = vr::k_unTrackedDeviceIndexInvalid; }
-    void EnterStandby() override {}
+    void EnterStandby() override {
+        if (in_standby_ != nullptr) {
+            in_standby_->store(true, std::memory_order_release);
+        }
+        log("HMD EnterStandby called by SteamVR");
+        if (is_standby_blocked()) {
+            // Headset is actively connected and streaming poses: immediately re-assert
+            // proximity worn so vrcompositor does not pause frame publishing.
+            wake_from_standby();
+            if (in_standby_ != nullptr) {
+                in_standby_->store(false, std::memory_order_release);
+            }
+            log("HMD auto-woke from standby while headset connected");
+        }
+    }
     void DebugRequest(const char*, char* response, uint32_t size) override {
         if (size > 0) response[0] = 0;
     }
@@ -427,7 +447,13 @@ public:
         set_worn(true);
     }
 
+    void set_standby_flag(std::atomic<bool>* flag) { in_standby_ = flag; }
+    bool is_standby_blocked() const {
+        return pose_ != nullptr && pose_->hmd_connected.load(std::memory_order_acquire);
+    }
+
     void set_direct_mode(DirectMode* direct_mode) { direct_mode_ = direct_mode; }
+    void set_graphics_adapter_luid(uint64_t luid) { graphics_adapter_luid_ = luid; }
     uint32_t object_id() const { return object_id_; }
 
     double effective_ipd() const {
@@ -537,8 +563,10 @@ private:
     PoseState* pose_;
     DeviceSpecs specs_;
     DirectMode* direct_mode_ = nullptr;
+    uint64_t graphics_adapter_luid_ = 0;
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::VRInputComponentHandle_t proximity_ = vr::k_ulInvalidInputComponentHandle;
+    std::atomic<bool>* in_standby_ = nullptr;
     bool logged_target_size_ = false;
     double applied_ipd_ = 0.0;
 

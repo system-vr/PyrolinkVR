@@ -208,4 +208,34 @@ public class SessionBundleHealthAnalyzerTests
             try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void AnalyzeDirectory_ParsesHybridVisualsAndResizes()
+    {
+        var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "pyrolinkvr-hybrid-vis-test-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(dir);
+        try
+        {
+            System.IO.File.WriteAllLines(System.IO.Path.Combine(dir, SessionLogCollector.StreamerLogFileName), new[]
+            {
+                "[11:10:47.342]   eyes        6528x5024 each (stereo)",
+                "[11:10:47.784]   gpu codec   NVIDIA GeForce RTX 5090 (Hybrid, AsyncCompute, priority Direct NVENC (HLSL YUV) + MEDIUM)",
+                "[11:10:47.877]   hybrid      periph 3904x1536 HEVC (View 0) + focus 1306x1004 (x2) PyroWave (Views 2,3) [NVENC P1 ULL 1pass async 10b ref=1 split]",
+                "[11:11:10.000]   hybrid      periph resized -> 4288x1728 HEVC (View 0, 0.35x) [NVENC P1 ULL 1pass async 10b ref=1 split]",
+                "[11:12:34.486]   foveated    hybrid focus resized -> 978x1004 (x2, 4:2:0, CDF9/7)",
+            });
+
+            var report = SessionBundleHealthAnalyzer.AnalyzeDirectory(dir);
+
+            Assert.NotNull(report.Summary);
+            Assert.Equal("NVIDIA GeForce RTX 5090", report.Summary!.HostGpu);
+            Assert.Equal("6528x5024", report.Summary.EyeResolution);
+            Assert.Equal("4288x1728", report.Summary.PeriphResolution);
+            Assert.Equal("978x1004", report.Summary.FocusResolution);
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

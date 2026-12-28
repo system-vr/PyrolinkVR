@@ -313,19 +313,64 @@ std::string GetPathStr(LayerInstance* inst, XrPath path) {
 
 // --- Hook implementations ---
 
+// Caller must hold g_lock. Removes all child spaces/trackers belonging to a LayerSession.
+void CleanupSessionChildrenLocked(XrSession session, const LayerSession* ls) {
+    for (auto sit = g_action_spaces.begin(); sit != g_action_spaces.end();) {
+        if (sit->second.session == session) sit = g_action_spaces.erase(sit);
+        else ++sit;
+    }
+    for (auto rit = g_ref_spaces.begin(); rit != g_ref_spaces.end();) {
+        if (rit->second.session == session) rit = g_ref_spaces.erase(rit);
+        else ++rit;
+    }
+    for (auto et = g_eye_trackers.begin(); et != g_eye_trackers.end();) {
+        if (et->second == ls) et = g_eye_trackers.erase(et);
+        else ++et;
+    }
+    for (auto ht = g_hand_trackers.begin(); ht != g_hand_trackers.end();) {
+        if (ht->second.session == ls) ht = g_hand_trackers.erase(ht);
+        else ++ht;
+    }
+    for (auto ft = g_face2_trackers.begin(); ft != g_face2_trackers.end();) {
+        if (ft->second == ls) ft = g_face2_trackers.erase(ft);
+        else ++ft;
+    }
+    for (auto ft = g_face1_trackers.begin(); ft != g_face1_trackers.end();) {
+        if (ft->second == ls) ft = g_face1_trackers.erase(ft);
+        else ++ft;
+    }
+    for (auto ht = g_htc_trackers.begin(); ht != g_htc_trackers.end();) {
+        if (ht->second.first == ls) ht = g_htc_trackers.erase(ht);
+        else ++ht;
+    }
+}
+
 XrResult XRAPI_CALL Hook_xrDestroyInstance(XrInstance instance) {
     PFN_xrDestroyInstance next_fn = nullptr;
+    PFN_xrDestroySpace destroy_space_fn = nullptr;
+    std::vector<XrSpace> orphan_view_spaces;
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_instances.find(instance);
         if (it != g_instances.end()) {
             next_fn = it->second->next_destroy_instance;
+            destroy_space_fn = it->second->next_destroy_space;
             for (auto sit = g_sessions.begin(); sit != g_sessions.end();) {
-                if (sit->second->inst == it->second.get()) sit = g_sessions.erase(sit);
-                else ++sit;
+                if (sit->second->inst == it->second.get()) {
+                    if (sit->second->view_space != XR_NULL_HANDLE) {
+                        orphan_view_spaces.push_back(sit->second->view_space);
+                    }
+                    CleanupSessionChildrenLocked(sit->first, sit->second.get());
+                    sit = g_sessions.erase(sit);
+                } else {
+                    ++sit;
+                }
             }
             g_instances.erase(it);
         }
+    }
+    if (destroy_space_fn) {
+        for (XrSpace sp : orphan_view_spaces) destroy_space_fn(sp);
     }
     return next_fn ? next_fn(instance) : XR_ERROR_HANDLE_INVALID;
 }
@@ -361,7 +406,12 @@ XrResult XRAPI_CALL Hook_xrGetSystemProperties(XrInstance instance, XrSystemId s
             p->supportLipFacialTracking = XR_TRUE;
         } else if (hdr->type == XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT && inst->app_ext_hand_tracking) {
             auto* p = reinterpret_cast<XrSystemHandTrackingPropertiesEXT*>(hdr);
-            if (g_hand_shm.IsEnabled()) {
+            bool hand_enabled = false;
+            {
+                std::lock_guard<std::mutex> lk(g_lock);
+                hand_enabled = g_hand_shm.IsEnabled();
+            }
+            if (hand_enabled) {
                 p->supportsHandTracking = XR_TRUE;
             } else if (!inst->rt_ext_hand_tracking) {
                 p->supportsHandTracking = XR_FALSE;
@@ -412,34 +462,7 @@ XrResult XRAPI_CALL Hook_xrDestroySession(XrSession session) {
             inst = it->second->inst;
             next_fn = inst->next_destroy_session;
             view_sp = it->second->view_space;
-            for (auto sit = g_action_spaces.begin(); sit != g_action_spaces.end();) {
-                if (sit->second.session == session) sit = g_action_spaces.erase(sit);
-                else ++sit;
-            }
-            for (auto rit = g_ref_spaces.begin(); rit != g_ref_spaces.end();) {
-                if (rit->second.session == session) rit = g_ref_spaces.erase(rit);
-                else ++rit;
-            }
-            for (auto et = g_eye_trackers.begin(); et != g_eye_trackers.end();) {
-                if (et->second == it->second.get()) et = g_eye_trackers.erase(et);
-                else ++et;
-            }
-            for (auto ht = g_hand_trackers.begin(); ht != g_hand_trackers.end();) {
-                if (ht->second.session == it->second.get()) ht = g_hand_trackers.erase(ht);
-                else ++ht;
-            }
-            for (auto ft = g_face2_trackers.begin(); ft != g_face2_trackers.end();) {
-                if (ft->second == it->second.get()) ft = g_face2_trackers.erase(ft);
-                else ++ft;
-            }
-            for (auto ft = g_face1_trackers.begin(); ft != g_face1_trackers.end();) {
-                if (ft->second == it->second.get()) ft = g_face1_trackers.erase(ft);
-                else ++ft;
-            }
-            for (auto ht = g_htc_trackers.begin(); ht != g_htc_trackers.end();) {
-                if (ht->second.first == it->second.get()) ht = g_htc_trackers.erase(ht);
-                else ++ht;
-            }
+            CleanupSessionChildrenLocked(session, it->second.get());
             g_sessions.erase(it);
         }
     }
@@ -1102,13 +1125,15 @@ XrResult XRAPI_CALL Hook_xrCreateHandTrackerEXT(
     XrHandTrackerEXT* handTracker) {
     if (!createInfo || !handTracker) return XR_ERROR_VALIDATION_FAILURE;
     LayerSession* ls = nullptr;
+    bool hand_enabled = false;
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_sessions.find(session);
         if (it == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
         ls = it->second.get();
+        hand_enabled = g_hand_shm.IsEnabled();
     }
-    if (!g_hand_shm.IsEnabled() && ls->inst && ls->inst->rt_ext_hand_tracking && ls->inst->next_create_hand_tracker) {
+    if (!hand_enabled && ls->inst && ls->inst->rt_ext_hand_tracking && ls->inst->next_create_hand_tracker) {
         return ls->inst->next_create_hand_tracker(session, createInfo, handTracker);
     }
     if (createInfo->hand != XR_HAND_LEFT_EXT && createInfo->hand != XR_HAND_RIGHT_EXT) {
@@ -1172,8 +1197,11 @@ XrResult XRAPI_CALL Hook_xrLocateHandJointsEXT(
     locations->isActive = XR_FALSE;
     HandTrackingPacket pkt{};
     uint32_t enabled = 0;
-    if (!g_hand_shm.ReadFresh(pkt, enabled) || enabled == 0) {
-        return XR_SUCCESS;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (!g_hand_shm.ReadFresh(pkt, enabled) || enabled == 0) {
+            return XR_SUCCESS;
+        }
     }
 
     const PackedHandState& src_hand = (info.hand == XR_HAND_RIGHT_EXT) ? pkt.right : pkt.left;
@@ -1210,7 +1238,8 @@ XrResult XRAPI_CALL Hook_xrLocateHandJointsEXT(
         }
     }
     if (need_stage_locate && next_locate_space_fn) {
-        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        XrSpaceLocation loc{};
+        loc.type = XR_TYPE_SPACE_LOCATION;
         const XrResult lres = next_locate_space_fn(stage_space, locateInfo->baseSpace, locateInfo->time, &loc);
         if (XR_SUCCEEDED(lres) &&
             (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
