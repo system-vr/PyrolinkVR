@@ -252,8 +252,21 @@ jobs:
             cp "$found" "$dest/libopenxr_loader.so"
           else
             echo "::warning::OPENXR_LOADER_SO_B64 / YVR_OPENXR_SDK_URL secret not set; falling back to Khronos OpenXR loader 1.1.63 (Quest works; Play For Dream MR requires the YVR loader)."
-            curl -fsSL --retry 3 https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.63/openxr_loader_for_android-1.1.63.aar -o /tmp/openxr.aar
-            echo "622419d2f6741c3443a3beb4779af0764318edd01830de967f24c741ebcded73  /tmp/openxr.aar" | sha256sum -c -
+            fetched=0
+            for url in \
+              https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/release-1.1.63/openxr_loader_for_android-1.1.63.aar \
+              https://maven-central.storage-download.googleapis.com/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.63/openxr_loader_for_android-1.1.63.aar \
+              https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.63/openxr_loader_for_android-1.1.63.aar; do
+              if curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors "$url" -o /tmp/openxr.aar &&
+                 echo "622419d2f6741c3443a3beb4779af0764318edd01830de967f24c741ebcded73  /tmp/openxr.aar" | sha256sum -c -; then
+                fetched=1
+                break
+              fi
+            done
+            if [ "$fetched" -ne 1 ]; then
+              echo "::error::Failed to download OpenXR Android loader 1.1.63 from all mirrors" >&2
+              exit 1
+            fi
             unzip -p /tmp/openxr.aar jni/arm64-v8a/libopenxr_loader.so > "$dest/libopenxr_loader.so"
           fi
 
