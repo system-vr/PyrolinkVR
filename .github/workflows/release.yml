@@ -162,7 +162,21 @@ jobs:
 
       - name: Build SteamVR Linux driver (glibc 2.31 compatible)
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work public.ecr.aws/ubuntu/ubuntu:20.04 bash -lc '
+          IMAGE=""
+          for candidate in \
+            mcr.microsoft.com/mirror/docker/library/ubuntu:20.04 \
+            ubuntu:20.04 \
+            public.ecr.aws/ubuntu/ubuntu:20.04; do
+            if docker pull "$candidate"; then
+              IMAGE="$candidate"
+              break
+            fi
+          done
+          if [ -z "$IMAGE" ]; then
+            echo "::error::Failed to pull Ubuntu 20.04 image from all mirrors"
+            exit 1
+          fi
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work "$IMAGE" bash -lc '
             export DEBIAN_FRONTEND=noninteractive &&
             apt-get update -qq &&
             apt-get install -y -qq g++ libvulkan-dev >/dev/null &&
