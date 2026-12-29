@@ -6,11 +6,15 @@ carry the full auto-generated change lists; the entries below are the curated hi
 
 ## 0.122
 
-USB headset APK installer & Steam Frame install helper.
+USB headset APK installer & Steam Frame install helper, plus Hybrid/Direct-AHB rendering, MediaCodec, OpenXR session, and D3D11 YUV converter refinements.
 
 - **Headset Installer & USB Tooling (`AdbHeadsetInstaller.cs`, `UsbHeadsetCliRunner.cs`, `AdbReverseManager.cs`, `AppPaths.cs`, `scripts/install-headset-apk.ps1`, `client-linux/install-steamframe.sh`, `installer/PyrolinkVR.iss`, `MainWindow.axaml/.cs`, `TrayController.cs`, `Program.cs`):**
   - Added bundled ADB headset APK installer (`AdbHeadsetInstaller`, `scripts/install-headset-apk.ps1`) and Steam Frame installer script (`client-linux/install-steamframe.sh`), wired into the Streamer GUI / tray and installer payload.
   - Added `UsbHeadsetCliRunner` with unit test coverage (`UsbHeadsetCliRunnerTests.cs`, `AdbHeadsetInstallerTests.cs`) and improved `AdbReverseManager` / `AppPaths` resolution.
+- **Hybrid / Direct-AHB Client, OpenXR & D3D11 YUV Converter Refinements (`client_engine.cpp`, `mediacodec_video_decoder.h/.cpp`, `device_traits.cpp`, `xr_session.h/.cpp`, `presenter.h/.cpp`, `ahb_direct.frag`, `yuv2rgb.frag`, `spv_data.inc`, `d3d11_yuv_converter.h`):**
+  - Updated Android OpenXR session handling (`xr_session.h/.cpp`), device traits (`device_traits.cpp`), and presenter pipeline (`presenter.h/.cpp`).
+  - Refined MediaCodec decoder handling (`mediacodec_video_decoder.h/.cpp`) and client engine integration (`client_engine.cpp`).
+  - Updated `ahb_direct.frag` / `yuv2rgb.frag` (with regenerated `spv_data.inc`) and the PC D3D11 YUV shader converter (`d3d11_yuv_converter.h`).
 
 ## 0.121
 

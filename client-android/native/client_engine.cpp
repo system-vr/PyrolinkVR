@@ -5456,6 +5456,11 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
         }
     }
     const bool active_two_layer = use_two_layer && xr_.supports_focus_layer();
+    const uint32_t proj_layers = active_two_layer ? 2u : 1u;
+    const bool use_hud_quad = presenter_.hud_visible() &&
+                              xr_.supports_hud_layer() &&
+                              (proj_layers < xr_.max_layer_count());
+    presenter_.SetHudQuadMode(use_hud_quad);
     for (uint32_t eye = 0; eye < xr_.eye_count(); eye++) {
         uint32_t image_index = 0;
         const double acq_start = NowMs();
@@ -5515,6 +5520,20 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
                 out_rec_eye_ms += NowMs() - frec_start;
             }
         }
+    }
+    if (use_hud_quad) {
+        bool hud_ready = xr_.hud_quad_has_image();
+        if (presenter_.hud_quad_dirty() || !hud_ready) {
+            uint32_t hud_idx = 0;
+            if (xr_.AcquireHudQuad(hud_idx)) {
+                hud_ready = presenter_.RecordHudQuad(
+                    cmd, xr_.hud_quad_image(hud_idx),
+                    xr_.hud_quad_width(), xr_.hud_quad_height());
+            }
+        }
+        xr_.SetHudLayerActive(hud_ready);
+    } else {
+        xr_.SetHudLayerActive(false);
     }
     presenter_.WriteDrawEnd(cmd);
     if (rt_frames_decoded_ == 1) CLOG("first frame: submitting cmd");

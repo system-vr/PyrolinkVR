@@ -214,13 +214,17 @@ void MediaCodecDecoderBackend::OnAsyncOutputAvailable(AMediaCodec* codec, void* 
 void MediaCodecDecoderBackend::OnAsyncFormatChanged(AMediaCodec*, void* userdata, AMediaFormat* format) {
     auto* vd = static_cast<ViewDecoder*>(userdata);
     if (!vd || !format || vd->tearing_down.load(std::memory_order_acquire)) return;
-    int32_t s = 0, sh = 0, cf = 0;
+    int32_t s = 0, sh = 0, cf = 0, cr = 0;
     if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_STRIDE, &s) && s > 0) vd->stride = s;
     if (AMediaFormat_getInt32(format, "slice-height", &sh) && sh > 0) vd->slice_height = sh;
     if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, &cf)) vd->color_format = cf;
+    if (AMediaFormat_getInt32(format, "color-range", &cr) && (cr == 1 || cr == 2)) {
+        vd->reported_color_range.store(cr, std::memory_order_release);
+    }
     const char* fmt_str = AMediaFormat_toString(format);
-    CLOG("mediacodec: view %d async format stride=%d slice_h=%d fmt=0x%x (%s)",
-         vd->view_idx, vd->stride, vd->slice_height, vd->color_format, fmt_str ? fmt_str : "");
+    CLOG("mediacodec: view %d async format stride=%d slice_h=%d fmt=0x%x range=%d (%s)",
+         vd->view_idx, vd->stride, vd->slice_height, vd->color_format,
+         vd->reported_color_range.load(std::memory_order_relaxed), fmt_str ? fmt_str : "");
 }
 
 void MediaCodecDecoderBackend::OnAsyncError(AMediaCodec*, void* userdata, media_status_t err,
@@ -380,6 +384,10 @@ bool MediaCodecDecoderBackend::ConfigureAndStartCodec(ViewDecoder& vd,
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_HEIGHT, aligned_h);
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,
                                   static_cast<int32_t>(std::min<uint64_t>(uint64_t(vd.width) * vd.height * 2ULL, 8ULL << 20)));
+            // Hint full-range BT.709 (Android COLOR_RANGE_FULL=1, COLOR_STANDARD_BT709=1)
+            // matching NVENC/AMF/MFT VUI so MediaCodec does not default to narrow-range.
+            AMediaFormat_setInt32(fmt, "color-range", 1);
+            AMediaFormat_setInt32(fmt, "color-standard", 1);
             if (!vd.surface_mode) {
                 AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT,
                                       tier.set_low_latency ? kColorFormatYuv420Flexible : kColorFormatYuv420SemiPlanar);
@@ -481,7 +489,14 @@ bool MediaCodecDecoderBackend::ConfigureAndStartCodec(ViewDecoder& vd,
 bool MediaCodecDecoderBackend::EnsureAhbPipeline(
     ViewDecoder& vd,
     const VkAndroidHardwareBufferFormatPropertiesANDROID& fmt_props) {
-    if (vd.pipeline != VK_NULL_HANDLE && vd.ycbcr_ext_format == fmt_props.externalFormat) {
+    // Default to full-range BT.709 (matching NVENC/AMF/MFT VUI), but honor explicit
+    // MediaCodec COLOR_RANGE_LIMITED (2) output so black levels never lift to grey.
+    const int32_t rep_range = vd.reported_color_range.load(std::memory_order_acquire);
+    const VkSamplerYcbcrRange desired_range = (rep_range == 2)
+        ? VK_SAMPLER_YCBCR_RANGE_ITU_NARROW
+        : VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+    if (vd.pipeline != VK_NULL_HANDLE && vd.ycbcr_ext_format == fmt_props.externalFormat &&
+        vd.ycbcr_range == desired_range) {
         return true;
     }
     if (device_ == VK_NULL_HANDLE || ahb_comp_module_ == VK_NULL_HANDLE || !fn_create_ycbcr_) {
@@ -500,10 +515,8 @@ bool MediaCodecDecoderBackend::EnsureAhbPipeline(
     ycci.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
     ycci.pNext = &ext_fmt;
     ycci.format = VK_FORMAT_UNDEFINED;
-    // Always decode as full-range BT.709 to match PyrolinkVR's full-range NVENC/AMF/MFT output
-    // (suggestedYcbcrRange defaults to ITU_NARROW on Adreno, which crushes blacks and clips whites).
     ycci.ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
-    ycci.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+    ycci.ycbcrRange = desired_range;
     ycci.components = fmt_props.samplerYcbcrConversionComponents;
     ycci.xChromaOffset = fmt_props.suggestedXChromaOffset;
     ycci.yChromaOffset = fmt_props.suggestedYChromaOffset;
@@ -617,9 +630,10 @@ bool MediaCodecDecoderBackend::EnsureAhbPipeline(
     }
 
     vd.ycbcr_ext_format = fmt_props.externalFormat;
-    CLOG("mediacodec: view %d zero-copy AHB Ycbcr pipeline ready (extFmt=0x%llx linear=%d model=%d range=%d)",
+    vd.ycbcr_range = desired_range;
+    CLOG("mediacodec: view %d zero-copy AHB Ycbcr pipeline ready (extFmt=0x%llx linear=%d model=%d range=%d repRange=%d)",
          vd.view_idx, static_cast<unsigned long long>(fmt_props.externalFormat),
-         linear_ok ? 1 : 0, static_cast<int>(ycci.ycbcrModel), static_cast<int>(ycci.ycbcrRange));
+         linear_ok ? 1 : 0, static_cast<int>(ycci.ycbcrModel), static_cast<int>(ycci.ycbcrRange), rep_range);
     return true;
 }
 
@@ -784,6 +798,7 @@ void MediaCodecDecoderBackend::DestroyAhbResources(ViewDecoder& vd) {
         vd.ycbcr_conv = VK_NULL_HANDLE;
     }
     vd.ycbcr_ext_format = 0;
+    vd.ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
 }
 
 void MediaCodecDecoderBackend::DrainAImageReader(ViewDecoder& vd) {
@@ -1636,10 +1651,13 @@ bool MediaCodecDecoderBackend::RecordDecodeViews(VkCommandBuffer cmd, Presenter&
                 if (out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
                     AMediaFormat* out_fmt = AMediaCodec_getOutputFormat(vd.codec);
                     if (out_fmt) {
-                        int32_t s = 0, sh = 0, cf = 0;
+                        int32_t s = 0, sh = 0, cf = 0, cr = 0;
                         if (AMediaFormat_getInt32(out_fmt, AMEDIAFORMAT_KEY_STRIDE, &s) && s > 0) vd.stride = s;
                         if (AMediaFormat_getInt32(out_fmt, "slice-height", &sh) && sh > 0) vd.slice_height = sh;
                         if (AMediaFormat_getInt32(out_fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, &cf)) vd.color_format = cf;
+                        if (AMediaFormat_getInt32(out_fmt, "color-range", &cr) && (cr == 1 || cr == 2)) {
+                            vd.reported_color_range.store(cr, std::memory_order_release);
+                        }
                         AMediaFormat_delete(out_fmt);
                     }
                     continue;

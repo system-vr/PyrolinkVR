@@ -48,17 +48,33 @@ VsOut VS_Quad(uint id : SV_VertexID) {
     return o;
 }
 
+// Branchless IEC sRGB <-> linear helpers so multi-tap peripheral downscaling matches
+// PyroWave/Granite's hardware _SRGB linear-light resampling on dark & mid-tone gradients.
+float3 SrgbToLinear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92;
+    float3 hi = pow((c + 0.055) / 1.055, 2.4);
+    return lerp(hi, lo, step(c, 0.04045));
+}
+
+float3 LinearToSrgb(float3 l) {
+    l = saturate(l);
+    float3 lo = l * 12.92;
+    float3 hi = 1.055 * pow(max(l, 1e-7), 1.0 / 2.4) - 0.055;
+    return lerp(hi, lo, step(l, 0.0031308));
+}
+
 float3 SampleFilteredRgb(float2 out_uv) {
     float2 base_uv = uv_rect.xy + out_uv * uv_rect.zw;
     float2 lo = float2(tap_offset.z, clamp_v.x);
     float2 hi = float2(tap_offset.w, clamp_v.y);
     if (clamp_v.z > 0.5) {
         float2 d = tap_offset.xy;
-        float3 c0 = src_tex.SampleLevel(lin_clamp, clamp(base_uv + float2(-d.x, -d.y), lo, hi), 0.0).rgb;
-        float3 c1 = src_tex.SampleLevel(lin_clamp, clamp(base_uv + float2( d.x, -d.y), lo, hi), 0.0).rgb;
-        float3 c2 = src_tex.SampleLevel(lin_clamp, clamp(base_uv + float2(-d.x,  d.y), lo, hi), 0.0).rgb;
-        float3 c3 = src_tex.SampleLevel(lin_clamp, clamp(base_uv + float2( d.x,  d.y), lo, hi), 0.0).rgb;
-        return saturate(0.25 * (c0 + c1 + c2 + c3));
+        float3 c0 = SrgbToLinear(src_tex.SampleLevel(lin_clamp, clamp(base_uv + float2(-d.x, -d.y), lo, hi), 0.0).rgb);
+        float3 c1 = SrgbToLinear(src_tex.SampleLevel(lin_clamp, clamp(base_uv + float2( d.x, -d.y), lo, hi), 0.0).rgb);
+        float3 c2 = SrgbToLinear(src_tex.SampleLevel(lin_clamp, clamp(base_uv + float2(-d.x,  d.y), lo, hi), 0.0).rgb);
+        float3 c3 = SrgbToLinear(src_tex.SampleLevel(lin_clamp, clamp(base_uv + float2( d.x,  d.y), lo, hi), 0.0).rgb);
+        return LinearToSrgb(0.25 * (c0 + c1 + c2 + c3));
     }
     return saturate(src_tex.SampleLevel(lin_clamp, clamp(base_uv, lo, hi), 0.0).rgb);
 }
@@ -182,10 +198,10 @@ float3 SampleWarpedStereoRgb(float2 out_uv, bool is_chroma) {
             [unroll] for (int iy = -1; iy <= 1; ++iy) {
                 [unroll] for (int ix = -1; ix <= 1; ++ix) {
                     float2 p = clamp(src_uv + float2(float(ix) * dx, float(iy) * dy), lo9, hi9);
-                    acc += src_tex.SampleLevel(lin_clamp, p, 0.0).rgb;
+                    acc += SrgbToLinear(src_tex.SampleLevel(lin_clamp, p, 0.0).rgb);
                 }
             }
-            return saturate(acc * (1.0 / 9.0));
+            return LinearToSrgb(acc * (1.0 / 9.0));
         }
         bool need_box = (max_ratio > 1.35);
         if (!need_box) {
@@ -215,11 +231,11 @@ float3 SampleWarpedStereoRgb(float2 out_uv, bool is_chroma) {
     }
     float2 lo = float2(lo_x, lo_y);
     float2 hi = float2(hi_x, hi_y);
-    float3 c0 = src_tex.SampleLevel(lin_clamp, clamp(src_uv + float2(-ox, -oy), lo, hi), 0.0).rgb;
-    float3 c1 = src_tex.SampleLevel(lin_clamp, clamp(src_uv + float2( ox, -oy), lo, hi), 0.0).rgb;
-    float3 c2 = src_tex.SampleLevel(lin_clamp, clamp(src_uv + float2(-ox,  oy), lo, hi), 0.0).rgb;
-    float3 c3 = src_tex.SampleLevel(lin_clamp, clamp(src_uv + float2( ox,  oy), lo, hi), 0.0).rgb;
-    return saturate(0.25 * (c0 + c1 + c2 + c3));
+    float3 c0 = SrgbToLinear(src_tex.SampleLevel(lin_clamp, clamp(src_uv + float2(-ox, -oy), lo, hi), 0.0).rgb);
+    float3 c1 = SrgbToLinear(src_tex.SampleLevel(lin_clamp, clamp(src_uv + float2( ox, -oy), lo, hi), 0.0).rgb);
+    float3 c2 = SrgbToLinear(src_tex.SampleLevel(lin_clamp, clamp(src_uv + float2(-ox,  oy), lo, hi), 0.0).rgb);
+    float3 c3 = SrgbToLinear(src_tex.SampleLevel(lin_clamp, clamp(src_uv + float2( ox,  oy), lo, hi), 0.0).rgb);
+    return LinearToSrgb(0.25 * (c0 + c1 + c2 + c3));
 }
 
 float PS_LumaWarp(VsOut i) : SV_TARGET {

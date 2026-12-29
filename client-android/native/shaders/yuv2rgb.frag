@@ -60,7 +60,15 @@ mediump vec3 decode_color(mediump float y, mediump float u, mediump float v) {
 // Fast branchless sRGB->linear cubic (~gamma 2.2 power law without the IEC 1/12.92 toe):
 // 3 FMAs vs pow(2.4) SFU ops across 27M px/frame, and avoids lifting near-black 8-bit
 // quantization steps into visible dark-blue banding on infinite-contrast micro-OLED panels.
+// Snap 0..1 LSB codec black-level noise cleanly to exact OLED 0.0 (matching ahb_direct.frag)
+// so Hybrid Layer 0 (HEVC) and Layer 1 (PyroWave) match identically on black loading voids.
+mediump vec3 crush_black_floor(mediump vec3 c) {
+    mediump float peak = max(c.r, max(c.g, c.b));
+    return c * smoothstep(0.004, 0.012, peak);
+}
+
 mediump vec3 srgb_to_linear(mediump vec3 c) {
+    c = crush_black_floor(c);
     return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
 }
 
@@ -142,12 +150,13 @@ mediump vec4 apply_white_fade(mediump vec3 linear_rgb) {
     }
     linear_rgb *= region.dim_factor;
     // True triangular-PDF interleaved-gradient dither (~0.5 LSB in darks, zero SFU sqrt) breaks up 8-bit OLED banding.
-    // Gated at pure black (linear_rgb < 1e-5) so OLED true-black pixels stay at exact 0 instead of sparking to code 1.
+    // Clamp dither amplitude <= linear_rgb so pure black stays exact 0 and max(..., 0.0) never
+    // rectifies symmetric dither into a positive DC lift, while preserving full dark-gradient blending.
     float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 9.0), vec2(0.06711056, 0.00583715))));
-    mediump float dither = (ign1 + ign2 - 1.0) * (1.0 / 255.0);
-    mediump vec3 non_black = step(vec3(1e-5), linear_rgb);
-    linear_rgb = max(linear_rgb + dither * (0.08 + 0.50 * linear_rgb) * non_black, vec3(0.0));
+    mediump float dither_tri = ign1 + ign2 - 1.0;
+    mediump vec3 dither_amp = min((0.08 + 0.50 * linear_rgb) * (1.0 / 255.0), linear_rgb);
+    linear_rgb = max(linear_rgb + dither_tri * dither_amp, vec3(0.0));
     return vec4(linear_rgb, 1.0);
 }
 
@@ -207,7 +216,8 @@ void main() {
             mediump vec4 out_col = apply_white_fade(srgb_to_linear(rgb));
             vec2 edge_dist = min(v_eye_uv, vec2(1.0) - v_eye_uv);
             vec2 fade_xy = smoothstep(vec2(0.0), vec2(0.04), edge_dist);
-            frag_color = vec4(out_col.rgb, fade_xy.x * fade_xy.y);
+            mediump float alpha = fade_xy.x * fade_xy.y;
+            frag_color = vec4(out_col.rgb * alpha, alpha);
             return;
         }
         vec2 pad_scale = (region.basis_c.x > 0.5 && region.basis_c.y > 0.5) ? region.basis_c.xy : vec2(1.0);
@@ -266,7 +276,7 @@ void main() {
             vec2 fade_xy = smoothstep(vec2(0.0), blend_uv, edge_dist);
             mediump float alpha = fade_xy.x * fade_xy.y;
             mediump vec4 out_col = apply_white_fade(srgb_to_linear(focus_rgb));
-            frag_color = vec4(out_col.rgb, alpha);
+            frag_color = vec4(out_col.rgb * alpha, alpha);
             return;
         }
         vec2 edge_dist = min(v_focus_uv, 1.0 - v_focus_uv);

@@ -1450,6 +1450,55 @@ bool XrSessionManager::CreateSwapchains(std::string& error) {
         }
     }
 
+    // Create dedicated 768x320 OpenXR quad swapchain for the head-locked Performance HUD
+    // (Layer 2) so enabling the HUD never double-blends across Layer 1's feathered focus
+    // border or exposes Layer 0's scissored interior.
+    hud_layer_supported_ = false;
+    hud_quad_frame_acquired_ = false;
+    hud_quad_has_image_ = false;
+    hud_layer_active_ = false;
+    logged_hud_layer_ok_ = false;
+    if (max_layer_count_ >= 2 && view_space_ != XR_NULL_HANDLE) {
+        hud_quad_.width = 768u;
+        hud_quad_.height = 320u;
+        hud_quad_.format = swapchain_format_;
+        XrSwapchainCreateInfo hsci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        hsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        hsci.format = swapchain_format_;
+        hsci.width = hud_quad_.width;
+        hsci.height = hud_quad_.height;
+        hsci.faceCount = 1;
+        hsci.arraySize = 1;
+        hsci.mipCount = 1;
+        hsci.sampleCount = 1;
+        XrResult hr = xrCreateSwapchain(session_, &hsci, &hud_quad_.swapchain);
+        if (hr != XR_SUCCESS) {
+            hsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+            hr = xrCreateSwapchain(session_, &hsci, &hud_quad_.swapchain);
+        }
+        if (hr == XR_SUCCESS && hud_quad_.swapchain != XR_NULL_HANDLE) {
+            uint32_t hcount = 0;
+            xrEnumerateSwapchainImages(hud_quad_.swapchain, 0, &hcount, nullptr);
+            hud_quad_.images.assign(hcount, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+            hr = xrEnumerateSwapchainImages(hud_quad_.swapchain, hcount, &hcount,
+                                            reinterpret_cast<XrSwapchainImageBaseHeader*>(hud_quad_.images.data()));
+            if (hr == XR_SUCCESS && hcount > 0) {
+                hud_layer_supported_ = true;
+                CLOG("hud quad swapchain ready: %ux%u (maxLayerCount=%u)",
+                     hud_quad_.width, hud_quad_.height, max_layer_count_);
+            } else {
+                xrDestroySwapchain(hud_quad_.swapchain);
+                hud_quad_.swapchain = XR_NULL_HANDLE;
+                hud_quad_.images.clear();
+                hud_quad_.width = hud_quad_.height = 0;
+            }
+        } else {
+            hud_quad_.swapchain = XR_NULL_HANDLE;
+            hud_quad_.width = hud_quad_.height = 0;
+            CLOG("hud quad swapchain creation failed (%s); falling back to in-eye HUD", XrResultString(hr));
+        }
+    }
+
     if (try_fdm) {
         XrFoveationLevelProfileCreateInfoFB level_ci{XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB};
         level_ci.level = XR_FOVEATION_LEVEL_MEDIUM_FB;
@@ -2093,6 +2142,31 @@ bool XrSessionManager::AcquireFocusEye(uint32_t eye, uint32_t& image_index) {
     return true;
 }
 
+bool XrSessionManager::AcquireHudQuad(uint32_t& image_index) {
+    if (!supports_hud_layer() || hud_quad_frame_acquired_) return false;
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrResult r = XR_ERROR_RUNTIME_FAILURE;
+    {
+        auto qlk = LockQueue();
+        r = xrAcquireSwapchainImage(hud_quad_.swapchain, &acq, &index);
+    }
+    if (r != XR_SUCCESS) { LOGE("xrAcquireSwapchainImage(hud): %s", XrResultString(r)); return false; }
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = 1000000000LL;
+    r = xrWaitSwapchainImage(hud_quad_.swapchain, &wait);
+    if (r != XR_SUCCESS) {
+        LOGE("xrWaitSwapchainImage(hud): %s", XrResultString(r));
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        auto qlk = LockQueue();
+        xrReleaseSwapchainImage(hud_quad_.swapchain, &rel);
+        return false;
+    }
+    image_index = index;
+    hud_quad_frame_acquired_ = true;
+    return true;
+}
+
 bool XrSessionManager::AcquireSpaceWarpImages(uint32_t eye, VkImage& out_mv_img, VkImageView& out_mv_view, VkImage& out_depth_img) {
     out_mv_img = VK_NULL_HANDLE;
     out_mv_view = VK_NULL_HANDLE;
@@ -2181,6 +2255,12 @@ bool XrSessionManager::EndFrame(bool rendered) {
                 }
             }
         }
+        if (hud_quad_frame_acquired_) {
+            XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            xrReleaseSwapchainImage(hud_quad_.swapchain, &rel);
+            hud_quad_frame_acquired_ = false;
+            if (rendered) hud_quad_has_image_ = true;
+        }
     }
     acquired_count_ = 0;
 
@@ -2259,8 +2339,9 @@ bool XrSessionManager::EndFrame(bool rendered) {
             }
             if (valid_sub_fov) {
                 layer_focus_.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
-                layer_focus_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
-                                          XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+                // Use OpenXR's native premultiplied alpha path (RGB premultiplied by alpha in
+                // yuv2rgb.frag / ahb_direct.frag) to avoid runtime unpremultiplied-alpha color/black lift.
+                layer_focus_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                 layer_focus_.space = reference_space_;
                 layer_focus_.viewCount = layer_views;
                 layer_focus_.views = focus_proj_views_;
@@ -2319,19 +2400,56 @@ bool XrSessionManager::EndFrame(bool rendered) {
         }
     }
 
-    const XrCompositionLayerBaseHeader* layers[2] = {
-        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_),
-        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_focus_),
-    };
+    bool submit_hud_layer = false;
+    if (rendered && hud_layer_active_ && hud_quad_has_image_ && supports_hud_layer()) {
+        layer_hud_.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+        layer_hud_.next = nullptr;
+        layer_hud_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+                                XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+        layer_hud_.space = view_space_;
+        layer_hud_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        layer_hud_.subImage.swapchain = hud_quad_.swapchain;
+        layer_hud_.subImage.imageRect = {{0, 0}, {(int32_t)hud_quad_.width, (int32_t)hud_quad_.height}};
+        layer_hud_.subImage.imageArrayIndex = 0;
+        layer_hud_.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+        layer_hud_.pose.position = {0.0f, -0.685f, -2.5f};
+        layer_hud_.size = {1.56f, 0.65f};
+        submit_hud_layer = true;
+    }
+    hud_layer_active_ = false;
+
+    const XrCompositionLayerBaseHeader* layers[3]{};
+    uint32_t layer_count = 0;
+    if (rendered) {
+        layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_);
+        if (submit_focus_layer && layer_count < max_layer_count_) {
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_focus_);
+        } else {
+            submit_focus_layer = false;
+        }
+        if (submit_hud_layer && layer_count < max_layer_count_) {
+            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_hud_);
+        } else {
+            submit_hud_layer = false;
+        }
+    }
     XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
     end_info.displayTime = frame_state_.predictedDisplayTime;
     end_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    end_info.layerCount = rendered ? (submit_focus_layer ? 2u : 1u) : 0u;
-    end_info.layers = rendered ? layers : nullptr;
+    end_info.layerCount = layer_count;
+    end_info.layers = (layer_count > 0) ? layers : nullptr;
     XrResult r = XR_ERROR_RUNTIME_FAILURE;
     {
         auto qlk = LockQueue();
         r = xrEndFrame(session_, &end_info);
+        if (r != XR_SUCCESS && submit_hud_layer) {
+            CLOG("xrEndFrame with HUD quad layer failed (%s); falling back to in-eye HUD", XrResultString(r));
+            hud_layer_supported_ = false;
+            submit_hud_layer = false;
+            layer_count = submit_focus_layer ? 2u : 1u;
+            end_info.layerCount = layer_count;
+            r = xrEndFrame(session_, &end_info);
+        }
         if (r != XR_SUCCESS && submit_focus_layer) {
             CLOG("xrEndFrame with 2 projection layers failed (%s); falling back to single-layer", XrResultString(r));
             focus_layer_supported_ = false;
@@ -2374,6 +2492,11 @@ bool XrSessionManager::EndFrame(bool rendered) {
                 }
             }
             return false;
+        }
+        if (rendered && submit_hud_layer && !logged_hud_layer_ok_) {
+            logged_hud_layer_ok_ = true;
+            CLOG("xrEndFrame ok with dedicated HUD quad layer (%ux%u, total layers=%u)",
+                 hud_quad_.width, hud_quad_.height, end_info.layerCount);
         }
         if (rendered && submit_focus_layer && !logged_focus_layer_ok_) {
             logged_focus_layer_ok_ = true;
@@ -2536,6 +2659,19 @@ void XrSessionManager::Shutdown() {
         focus_eyes_[i].format = 0;
         focus_frame_acquired_[i] = false;
     }
+    if (hud_quad_.swapchain != XR_NULL_HANDLE) {
+        xrDestroySwapchain(hud_quad_.swapchain);
+        hud_quad_.swapchain = XR_NULL_HANDLE;
+    }
+    hud_quad_.images.clear();
+    hud_quad_.foveation_images.clear();
+    hud_quad_.width = hud_quad_.height = 0;
+    hud_quad_.format = 0;
+    hud_layer_supported_ = false;
+    hud_quad_frame_acquired_ = false;
+    hud_quad_has_image_ = false;
+    hud_layer_active_ = false;
+    logged_hud_layer_ok_ = false;
     for (int i = 0; i < 2; ++i) {
         for (VkImageView v : sw_mv_views_[i]) {
             if (v != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) vkDestroyImageView(device_, v, nullptr);

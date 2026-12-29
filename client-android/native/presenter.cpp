@@ -1283,6 +1283,19 @@ bool Presenter::CreateRenderPass(std::string& error) {
     if (vkCreateRenderPass(device_, &frci, nullptr, &focus_render_pass_) != VK_SUCCESS) {
         focus_render_pass_ = VK_NULL_HANDLE;
     }
+    // Dedicated clear-to-transparent render pass for the OpenXR Layer-2 HUD quad swapchain.
+    VkAttachmentDescription hud_att = attachments[0];
+    hud_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VkRenderPassCreateInfo hrci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    hrci.attachmentCount = 1u;
+    hrci.pAttachments = &hud_att;
+    hrci.subpassCount = 1;
+    hrci.pSubpasses = &subpass;
+    hrci.dependencyCount = 1;
+    hrci.pDependencies = &dep;
+    if (vkCreateRenderPass(device_, &hrci, nullptr, &hud_quad_render_pass_) != VK_SUCCESS) {
+        hud_quad_render_pass_ = VK_NULL_HANDLE;
+    }
     return true;
 }
 
@@ -1355,6 +1368,7 @@ bool Presenter::CreatePipeline(std::string& error) {
 bool Presenter::RebuildGraphicsPipelines(std::string& error) {
     if (pipeline_single_warped_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_single_warped_focus_, nullptr); pipeline_single_warped_focus_ = VK_NULL_HANDLE; }
     if (pipeline_single_warped_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_single_warped_, nullptr); pipeline_single_warped_ = VK_NULL_HANDLE; }
+    if (pipeline_focus_overlay_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_overlay_, nullptr); pipeline_focus_overlay_ = VK_NULL_HANDLE; }
     if (pipeline_focus_layer_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_layer_, nullptr); pipeline_focus_layer_ = VK_NULL_HANDLE; }
     if (pipeline_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_, nullptr); pipeline_focus_ = VK_NULL_HANDLE; }
     if (pipeline_periph_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_periph_, nullptr); pipeline_periph_ = VK_NULL_HANDLE; }
@@ -1476,6 +1490,33 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
             }
             gpci.renderPass = render_pass_;
         }
+        {
+            // Premultiplied-alpha PyroWave focus overlay onto Layer 0 (render_pass_) for
+            // single-layer Hybrid compositing (direct AHB HEVC periphery + PyroWave focus).
+            LogSetStage("PresenterInit:GraphicsPipeline:focus_overlay");
+            LogFlush();
+            spec_vals[4] = 3;
+            VkPipelineColorBlendAttachmentState overlay_blend{};
+            overlay_blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                                           VK_COLOR_COMPONENT_G_BIT |
+                                           VK_COLOR_COMPONENT_B_BIT;
+            overlay_blend.blendEnable = VK_TRUE;
+            overlay_blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            overlay_blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            overlay_blend.colorBlendOp = VK_BLEND_OP_ADD;
+            overlay_blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+            overlay_blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            overlay_blend.alphaBlendOp = VK_BLEND_OP_ADD;
+            VkPipelineColorBlendStateCreateInfo overlay_cbci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            overlay_cbci.attachmentCount = 1;
+            overlay_cbci.pAttachments = &overlay_blend;
+            gpci.pColorBlendState = &overlay_cbci;
+            gpci.renderPass = render_pass_;
+            if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_focus_overlay_) != VK_SUCCESS) {
+                pipeline_focus_overlay_ = VK_NULL_HANDLE;
+            }
+            gpci.pColorBlendState = &cbci;
+        }
         spec_vals[4] = 0;
         spec_vals[6] = VK_TRUE;
         if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_single_warped_) != VK_SUCCESS) {
@@ -1499,8 +1540,9 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
         return false;
     }
     pipeline_focus_dual_chroma_ = focus_dual;
-    CLOG("presenter: pipeline ready (split=%d focus_dual=%d)",
-         (pipeline_periph_ && pipeline_focus_) ? 1 : 0, focus_dual ? 1 : 0);
+    CLOG("presenter: pipeline ready (split=%d focus_dual=%d focus_overlay=%d)",
+         (pipeline_periph_ && pipeline_focus_) ? 1 : 0, focus_dual ? 1 : 0,
+         pipeline_focus_overlay_ != VK_NULL_HANDLE ? 1 : 0);
     return true;
 }
 
@@ -1862,7 +1904,7 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
 
     // Acquire foreign DMA-BUF ownership once per draw command buffer (before Eye 0's
     // render pass); SubmitAndWait() emits the paired release back to FOREIGN_EXT after Eye 1.
-    const int pre_eye_slot = periph_only ? recording_periph_slot_ : recording_plane_slot_;
+    const int pre_eye_slot = (periph_only || hybrid_periph_stereo_) ? recording_periph_slot_ : recording_plane_slot_;
     const DirectAhbSlotInfo& pre_ahb = direct_ahb_slots_[pre_eye_slot % kPlaneSlots];
     if ((single_warped_stereo_ || hybrid_periph_stereo_) &&
         direct_ahb_pipeline_ != VK_NULL_HANDLE && pre_ahb.bound &&
@@ -1888,7 +1930,7 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
 
     vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    const int eye_slot = periph_only ? recording_periph_slot_ : recording_plane_slot_;
+    const int eye_slot = (periph_only || hybrid_periph_stereo_) ? recording_periph_slot_ : recording_plane_slot_;
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
                             &eye_descriptor_sets_[eye_slot][eye & 1], 0, nullptr);
 
@@ -2068,6 +2110,45 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         vkCmdDraw(cmd, 3, 1, 0, 0);
+
+        // Single-layer Hybrid compositing: blend PyroWave focus views (2, 3) directly onto
+        // Layer 0 in the same render pass with premultiplied linear alpha (no Layer 1 needed).
+        if (use_hybrid_direct_ahb && !periph_only && layout_ == Layout::Foveated &&
+            pipeline_focus_overlay_ != VK_NULL_HANDLE &&
+            focus[2] > 0.01f && focus[3] > 0.01f && render_w >= 2 && render_h >= 2) {
+            const float fx_px = focus[0] * float(render_w);
+            const float fy_px = focus[1] * float(render_h);
+            const float fw_px = focus[2] * float(render_w);
+            const float fh_px = focus[3] * float(render_h);
+            const int32_t sx0 = std::clamp(static_cast<int32_t>(std::floor(fx_px)), 0, static_cast<int32_t>(render_w));
+            const int32_t sy0 = std::clamp(static_cast<int32_t>(std::floor(fy_px)), 0, static_cast<int32_t>(render_h));
+            const int32_t sx1 = std::clamp(static_cast<int32_t>(std::ceil(fx_px + fw_px)), sx0, static_cast<int32_t>(render_w));
+            const int32_t sy1 = std::clamp(static_cast<int32_t>(std::ceil(fy_px + fh_px)), sy0, static_cast<int32_t>(render_h));
+            if (sx1 > sx0 && sy1 > sy0) {
+                RegionPush focus_reg{};
+                focus_reg.periph_scale[0] = 1.0f;
+                focus_reg.periph_scale[1] = 1.0f;
+                focus_reg.focus_offset[0] = focus[0];
+                focus_reg.focus_offset[1] = focus[1];
+                focus_reg.focus_scale[0]  = focus[2];
+                focus_reg.focus_scale[1]  = focus[3];
+                focus_reg.basis_rx[3]     = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
+                focus_reg.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
+                focus_reg.mono_inv_half[3] = k_base;
+                focus_reg.dim_factor       = dim_factor_;
+                VkViewport focus_vp{fx_px, fy_px, fw_px, fh_px, 0.0f, 1.0f};
+                VkRect2D focus_sc{{sx0, sy0}, {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)}};
+                vkCmdSetViewport(cmd, 0, 1, &focus_vp);
+                vkCmdSetScissor(cmd, 0, 1, &focus_sc);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_overlay_);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
+                                        &eye_descriptor_sets_[recording_plane_slot_][eye & 1], 0, nullptr);
+                vkCmdPushConstants(cmd, pipeline_layout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof(focus_reg), &focus_reg);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+            }
+        }
     } else if (use_single_warped) {
         if (periph_only) {
             // Layer 1 renders the sharp fovea; keep Layer 0 1-tap.
@@ -2090,7 +2171,10 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         const int32_t H = (int32_t)render_h;
         const int32_t PW = (int32_t)pad_w;
         const int32_t PH = (int32_t)pad_h;
-        if (focus[2] > 0.12f && focus[3] > 0.12f && periph_w_ > 0 && periph_h_ > 0) {
+        // Never leave a LOAD_OP_DONT_CARE scissor hole inside Layer 0 when falling back to
+        // in-eye HUD blending (without Layer 2), or the HUD blends over stale swapchain tiles.
+        const bool in_eye_hud = hud_visible_.load(std::memory_order_relaxed) && !hud_quad_mode_;
+        if (!in_eye_hud && focus[2] > 0.12f && focus[3] > 0.12f && periph_w_ > 0 && periph_h_ > 0) {
             // Scissor out the opaque interior strictly inside Layer 1's alpha-blend border
             // (inset by max(0.05, 3.0 * periph_texel_in_tile) > Layer 1's 0.04 / 2.5 texel feather).
             const float eye_pw = hybrid_periph_stereo_ ? (float(periph_w_) * 0.5f) : float(periph_w_);
@@ -2196,7 +2280,7 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
             vkCmdClearAttachments(cmd, 1, &clear_att, clear_count, clear_rects);
         }
     }
-    if (hud_visible_.load(std::memory_order_relaxed) && hud_pipeline_ != VK_NULL_HANDLE) {
+    if (!hud_quad_mode_ && hud_visible_.load(std::memory_order_relaxed) && hud_pipeline_ != VK_NULL_HANDLE) {
         VkViewport hud_vp{0.0f, 0.0f, (float)render_w, (float)render_h, 0.0f, 1.0f};
         vkCmdSetViewport(cmd, 0, 1, &hud_vp);
         VkRect2D full_scissor{{0, 0}, {render_w, render_h}};
@@ -2435,7 +2519,7 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
 
     // Also project HUD onto the focus layer using its exact sub-FOV so the HUD stays sharp
     // and is never occluded when the user looks directly at it.
-    if (hud_visible_.load(std::memory_order_relaxed) && focus_hud_pipeline_ != VK_NULL_HANDLE) {
+    if (!hud_quad_mode_ && hud_visible_.load(std::memory_order_relaxed) && focus_hud_pipeline_ != VK_NULL_HANDLE) {
         VkRect2D hud_scissor{{0, 0}, {rw, rh}};
         vkCmdSetScissor(cmd, 0, 1, &hud_scissor);
         const float* focus = focus_regions_[eye & 1];
@@ -2484,6 +2568,73 @@ bool Presenter::RecordFocusEye(VkCommandBuffer cmd, VkImage focus_image,
     }
 
     vkCmdEndRenderPass(cmd);
+    return true;
+}
+
+bool Presenter::RecordHudQuad(VkCommandBuffer cmd, VkImage hud_swapchain_image,
+                              uint32_t width, uint32_t height) {
+    if (hud_quad_render_pass_ == VK_NULL_HANDLE || hud_quad_pipeline_ == VK_NULL_HANDLE ||
+        !hud_image_inited_ || hud_swapchain_image == VK_NULL_HANDLE || width < 2 || height < 2) {
+        return false;
+    }
+    auto it = hud_quad_framebuffers_.find(hud_swapchain_image);
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (it == hud_quad_framebuffers_.end()) {
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = hud_swapchain_image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = format_;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        if (vkCreateImageView(device_, &vci, nullptr, &view) != VK_SUCCESS) {
+            CLOG("presenter: hud quad image view failed");
+            return false;
+        }
+        VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fci.renderPass = hud_quad_render_pass_;
+        fci.attachmentCount = 1u;
+        fci.pAttachments = &view;
+        fci.width = width;
+        fci.height = height;
+        fci.layers = 1;
+        if (vkCreateFramebuffer(device_, &fci, nullptr, &fb) != VK_SUCCESS) {
+            CLOG("presenter: hud quad framebuffer failed");
+            vkDestroyImageView(device_, view, nullptr);
+            return false;
+        }
+        hud_quad_framebuffers_[hud_swapchain_image] = {view, VK_NULL_HANDLE, fb};
+    } else {
+        fb = it->second.framebuffer;
+    }
+
+    VkClearValue clear_val{};
+    clear_val.color.float32[0] = 0.0f;
+    clear_val.color.float32[1] = 0.0f;
+    clear_val.color.float32[2] = 0.0f;
+    clear_val.color.float32[3] = 0.0f;
+    VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rbi.renderPass = hud_quad_render_pass_;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {width, height}};
+    rbi.clearValueCount = 1u;
+    rbi.pClearValues = &clear_val;
+    vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {width, height}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hud_quad_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hud_pipeline_layout_, 0, 1,
+                            &hud_descriptor_set_, 0, nullptr);
+    const float hud_push[12] = {
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         2.0f,  0.0f, 0.0f, 0.0f,
+         0.0f,  2.0f, 0.0f, 0.0f,
+    };
+    vkCmdPushConstants(cmd, hud_pipeline_layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(hud_push), hud_push);
+    vkCmdDraw(cmd, 6, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    hud_quad_dirty_ = false;
     return true;
 }
 
@@ -3397,6 +3548,11 @@ void Presenter::Shutdown() {
     }
     eye_framebuffers_.clear();
     ClearFocusFramebuffers();
+    for (auto& entry : hud_quad_framebuffers_) {
+        if (entry.second.framebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(device_, entry.second.framebuffer, nullptr);
+        if (entry.second.view != VK_NULL_HANDLE) vkDestroyImageView(device_, entry.second.view, nullptr);
+    }
+    hud_quad_framebuffers_.clear();
     for (auto f : fences_) {
         if (f != VK_NULL_HANDLE) vkDestroyFence(device_, f, nullptr);
     }
@@ -3449,6 +3605,7 @@ void Presenter::Shutdown() {
     DestroyOpticalFlowResources();
     if (pipeline_single_warped_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_single_warped_focus_, nullptr); pipeline_single_warped_focus_ = VK_NULL_HANDLE; }
     if (pipeline_single_warped_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_single_warped_, nullptr); pipeline_single_warped_ = VK_NULL_HANDLE; }
+    if (pipeline_focus_overlay_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_overlay_, nullptr); pipeline_focus_overlay_ = VK_NULL_HANDLE; }
     if (pipeline_focus_layer_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_layer_, nullptr); pipeline_focus_layer_ = VK_NULL_HANDLE; }
     if (pipeline_focus_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_focus_, nullptr); pipeline_focus_ = VK_NULL_HANDLE; }
     if (pipeline_periph_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_periph_, nullptr); pipeline_periph_ = VK_NULL_HANDLE; }
@@ -3467,6 +3624,7 @@ void Presenter::Shutdown() {
     if (descriptor_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr); descriptor_pool_ = VK_NULL_HANDLE; }
     if (descriptor_layout_ != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(device_, descriptor_layout_, nullptr); descriptor_layout_ = VK_NULL_HANDLE; }
     if (sampler_ != VK_NULL_HANDLE) { vkDestroySampler(device_, sampler_, nullptr); sampler_ = VK_NULL_HANDLE; }
+    if (hud_quad_render_pass_ != VK_NULL_HANDLE) { vkDestroyRenderPass(device_, hud_quad_render_pass_, nullptr); hud_quad_render_pass_ = VK_NULL_HANDLE; }
     if (focus_render_pass_ != VK_NULL_HANDLE) { vkDestroyRenderPass(device_, focus_render_pass_, nullptr); focus_render_pass_ = VK_NULL_HANDLE; }
     if (render_pass_ != VK_NULL_HANDLE) { vkDestroyRenderPass(device_, render_pass_, nullptr); render_pass_ = VK_NULL_HANDLE; }
     for (int s = 0; s < kPlaneSlots; s++) {
@@ -3484,6 +3642,7 @@ void Presenter::Shutdown() {
     active_periph_slot_ = 0;
     recording_plane_slot_ = 0;
     recording_periph_slot_ = 0;
+    if (hud_quad_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, hud_quad_pipeline_, nullptr); hud_quad_pipeline_ = VK_NULL_HANDLE; }
     if (focus_hud_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, focus_hud_pipeline_, nullptr); focus_hud_pipeline_ = VK_NULL_HANDLE; }
     if (hud_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, hud_pipeline_, nullptr); hud_pipeline_ = VK_NULL_HANDLE; }
     if (pipeline_cache_ != VK_NULL_HANDLE) { vkDestroyPipelineCache(device_, pipeline_cache_, nullptr); pipeline_cache_ = VK_NULL_HANDLE; }
@@ -3499,6 +3658,9 @@ void Presenter::Shutdown() {
     if (hud_staging_memory_ != VK_NULL_HANDLE) { vkFreeMemory(device_, hud_staging_memory_, nullptr); hud_staging_memory_ = VK_NULL_HANDLE; }
     hud_visible_.store(false, std::memory_order_relaxed);
     hud_upload_pending_ = false;
+    hud_image_inited_ = false;
+    hud_quad_mode_ = false;
+    hud_quad_dirty_ = false;
     hud_upload_slot_ = -1;
     dual_chroma_supported_ = false;
     foveation_fdm_ = false;
@@ -3730,6 +3892,21 @@ bool Presenter::CreateHud(std::string& error) {
         gpci.renderPass = focus_render_pass_;
         if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &focus_hud_pipeline_) != VK_SUCCESS) {
             focus_hud_pipeline_ = VK_NULL_HANDLE;
+        }
+    }
+    if (pr == VK_SUCCESS && hud_quad_render_pass_ != VK_NULL_HANDLE) {
+        // Direct RGBA overwrite onto cleared transparent Layer-2 quad swapchain.
+        VkPipelineColorBlendAttachmentState quad_blend{};
+        quad_blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                    VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        quad_blend.blendEnable = VK_FALSE;
+        VkPipelineColorBlendStateCreateInfo quad_cbci{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        quad_cbci.attachmentCount = 1;
+        quad_cbci.pAttachments = &quad_blend;
+        gpci.pColorBlendState = &quad_cbci;
+        gpci.renderPass = hud_quad_render_pass_;
+        if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &hud_quad_pipeline_) != VK_SUCCESS) {
+            hud_quad_pipeline_ = VK_NULL_HANDLE;
         }
     }
     vkDestroyShaderModule(device_, vert, nullptr);
@@ -4221,6 +4398,8 @@ void Presenter::UpdateHud(const HudStats& s) {
 void Presenter::RecordHudUpload(VkCommandBuffer cmd) {
     if (!hud_visible_.load(std::memory_order_relaxed) || !hud_upload_pending_ || hud_image_ == VK_NULL_HANDLE) return;
     hud_upload_pending_ = false;
+    hud_image_inited_ = true;
+    hud_quad_dirty_ = true;
     hud_upload_slot_ = current_;
     VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;

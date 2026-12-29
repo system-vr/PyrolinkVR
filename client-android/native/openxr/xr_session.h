@@ -161,6 +161,18 @@ public:
             eye_layer_rect_w_[eye] = rect_w;
             eye_layer_rect_h_[eye] = rect_h;
         }
+        uint32_t max_layer_count() const { return max_layer_count_; }
+        // Dedicated head-locked OpenXR Quad Layer (Layer 2) for the Performance HUD so
+        // it never double-blends across Layer 1's feathered fovea border or Layer 0's scissor.
+        bool supports_hud_layer() const {
+            return hud_layer_supported_ && hud_quad_.swapchain != XR_NULL_HANDLE && view_space_ != XR_NULL_HANDLE;
+        }
+        bool hud_quad_has_image() const { return hud_quad_has_image_; }
+        uint32_t hud_quad_width() const { return hud_quad_.width; }
+        uint32_t hud_quad_height() const { return hud_quad_.height; }
+        bool AcquireHudQuad(uint32_t& image_index);
+        VkImage hud_quad_image(uint32_t image_index) const { return hud_quad_.images[image_index].image; }
+        void SetHudLayerActive(bool active) { hud_layer_active_ = active; }
     // Diagnostics for the frame loop: how long xrWaitFrame blocked, and the view state flags
     // it reported (position/orientation validity). A wait near the display period with valid
     // views means the runtime is scheduling us; a long wait means it is not.
@@ -405,8 +417,10 @@ private:
     std::vector<XrViewConfigurationView> config_views_;
     XrEye eyes_[2];
     XrEye focus_eyes_[2];
+    XrEye hud_quad_{};
     uint32_t max_layer_count_ = 1;
     bool focus_layer_supported_ = false;
+    bool hud_layer_supported_ = false;
     uint32_t eye_count_ = 0;
         int64_t swapchain_format_ = 0;
 
@@ -479,6 +493,11 @@ private:
         bool focus_frame_acquired_[2]{};
         bool focus_layer_active_ = false;
         bool logged_focus_layer_ok_ = false;
+        XrCompositionLayerQuad layer_hud_{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        bool hud_quad_frame_acquired_ = false;
+        bool hud_quad_has_image_ = false;
+        bool hud_layer_active_ = false;
+        bool logged_hud_layer_ok_ = false;
         std::atomic<uint64_t> layer_flags_{0};
         uint32_t frame_image_index_[2]{};
         bool frame_acquired_[2]{};

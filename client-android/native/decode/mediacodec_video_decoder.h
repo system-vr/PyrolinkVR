@@ -113,6 +113,8 @@ private:
 
         // Vulkan zero-copy AHB conversion pipeline & import cache (owned by DecodeWorker thread).
         uint64_t ycbcr_ext_format = 0;
+        VkSamplerYcbcrRange ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+        std::atomic<int32_t> reported_color_range{0}; // 0=unknown, 1=full, 2=limited
         VkSamplerYcbcrConversion ycbcr_conv = VK_NULL_HANDLE;
         VkSampler ycbcr_sampler = VK_NULL_HANDLE;
         VkDescriptorSetLayout ds_layout = VK_NULL_HANDLE;

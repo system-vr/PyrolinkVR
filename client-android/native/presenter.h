@@ -325,9 +325,17 @@ public:
             last_hud_upload_ms_ = 0.0;
         } else if (visible && !prev) {
             last_hud_upload_ms_ = 0.0;
+            hud_quad_dirty_ = true;
         }
     }
     bool hud_visible() const { return hud_visible_.load(std::memory_order_relaxed); }
+    void SetHudQuadMode(bool enabled) {
+        if (enabled && !hud_quad_mode_) hud_quad_dirty_ = true;
+        hud_quad_mode_ = enabled;
+    }
+    bool hud_quad_mode() const { return hud_quad_mode_; }
+    bool hud_quad_dirty() const { return hud_quad_dirty_; }
+    bool RecordHudQuad(VkCommandBuffer cmd, VkImage hud_swapchain_image, uint32_t width, uint32_t height);
     void SetWhiteFade(float fade) { white_fade_ = fade; }
     void SetDimFactor(float factor) { dim_factor_ = std::clamp(factor, 0.0f, 1.0f); }
     void UpdateHudText(const char* text);
@@ -426,6 +434,7 @@ private:
     VkPipeline pipeline_periph_ = VK_NULL_HANDLE;
     VkPipeline pipeline_focus_ = VK_NULL_HANDLE;
     VkPipeline pipeline_focus_layer_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_focus_overlay_ = VK_NULL_HANDLE;
     VkPipeline pipeline_single_warped_ = VK_NULL_HANDLE;
     VkPipeline pipeline_single_warped_focus_ = VK_NULL_HANDLE;
     bool pipeline_focus_dual_chroma_ = false;
@@ -507,6 +516,9 @@ private:
     std::atomic<bool> hud_visible_{false};
     std::atomic<bool> luma_sharpen_{true};
     bool hud_upload_pending_ = false;
+    bool hud_image_inited_ = false;
+    bool hud_quad_mode_ = false;
+    bool hud_quad_dirty_ = false;
     int hud_upload_slot_ = -1;
     void WaitForHudStagingIdle();
     float white_fade_ = 0.0f;
@@ -526,8 +538,10 @@ private:
     VkDescriptorPool hud_descriptor_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet hud_descriptor_set_ = VK_NULL_HANDLE;
     VkPipelineLayout hud_pipeline_layout_ = VK_NULL_HANDLE;
+    VkRenderPass hud_quad_render_pass_ = VK_NULL_HANDLE;
     VkPipeline hud_pipeline_ = VK_NULL_HANDLE;
     VkPipeline focus_hud_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline hud_quad_pipeline_ = VK_NULL_HANDLE;
 
         // A framebuffer is per (render pass, image view) pair, so the swapchain image views and
         // framebuffers are cached by VkImage — the runtime owns the images and they are stable
@@ -539,6 +553,7 @@ private:
         };
         std::map<VkImage, EyeFramebuffer> eye_framebuffers_;
         std::map<VkImage, EyeFramebuffer> focus_framebuffers_;
+        std::map<VkImage, EyeFramebuffer> hud_quad_framebuffers_;
 
     static constexpr int kFlightSlots = 4;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;

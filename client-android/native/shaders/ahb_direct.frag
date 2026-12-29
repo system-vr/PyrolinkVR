@@ -31,8 +31,26 @@ layout(push_constant) uniform Region {
 
 const mediump vec3 kLumaW = vec3(0.2126, 0.7152, 0.0722);
 
+// Snap 0..1 LSB codec black-level noise cleanly to exact OLED 0.0 so Hybrid Layer 0 (HEVC)
+// and Layer 1 (PyroWave) match identically on dark loading screens and SteamVR black voids.
+mediump vec3 crush_black_floor(mediump vec3 c) {
+    mediump float peak = max(c.r, max(c.g, c.b));
+    return c * smoothstep(0.004, 0.012, peak);
+}
+
 mediump vec3 srgb_to_linear(mediump vec3 c) {
+    c = crush_black_floor(c);
     return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+}
+
+// Match yuv2rgb.frag's zero-DC-bias triangular-PDF IGN OLED dither (amplitude <= linear_rgb)
+// so Layer 0 (HEVC) and Layer 1 (PyroWave) share identical smooth dark-gradient blending.
+mediump vec3 apply_oled_dither(mediump vec3 linear_rgb) {
+    float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ign2 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 9.0), vec2(0.06711056, 0.00583715))));
+    mediump float dither_tri = ign1 + ign2 - 1.0;
+    mediump vec3 dither_amp = min((0.08 + 0.50 * linear_rgb) * (1.0 / 255.0), linear_rgb);
+    return max(linear_rgb + dither_tri * dither_amp, vec3(0.0));
 }
 
 float forward_foveation_warp_axis(float u, float a, float f, float s) {
@@ -83,11 +101,11 @@ void main() {
         if (wf > 0.001) {
             linear_rgb = mix(linear_rgb, vec3(1.0), clamp(wf, 0.0, 1.0));
         }
-        linear_rgb *= region.dim_factor;
+        linear_rgb = apply_oled_dither(linear_rgb * region.dim_factor);
         vec2 edge_dist = min(v_eye_uv, vec2(1.0) - v_eye_uv);
         vec2 fade_xy = smoothstep(vec2(0.0), vec2(0.04), edge_dist);
         mediump float alpha = fade_xy.x * fade_xy.y;
-        frag_color = vec4(max(linear_rgb, vec3(0.0)), alpha);
+        frag_color = vec4(linear_rgb * alpha, alpha);
         return;
     }
 
@@ -120,6 +138,6 @@ void main() {
     if (wf > 0.001) {
         linear_rgb = mix(linear_rgb, vec3(1.0), clamp(wf, 0.0, 1.0));
     }
-    linear_rgb *= region.dim_factor;
-    frag_color = vec4(max(linear_rgb, vec3(0.0)), 1.0);
+    linear_rgb = apply_oled_dither(linear_rgb * region.dim_factor);
+    frag_color = vec4(linear_rgb, 1.0);
 }
