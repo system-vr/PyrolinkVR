@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace PyrolinkVR.Encode;
@@ -17,7 +19,24 @@ public sealed record ReleaseInfo(
     string TagName,
     Version ParsedVersion,
     string ReleaseUrl,
-    string? Title = null);
+    string? Title = null,
+    string? WindowsSetupUrl = null,
+    string? WindowsSetupName = null,
+    string? AndroidApkUrl = null,
+    string? AndroidApkName = null,
+    string? ChecksumsUrl = null,
+    string? ReleaseNotes = null)
+{
+    public bool CanSelfUpdateWindows =>
+        !string.IsNullOrWhiteSpace(WindowsSetupUrl) &&
+        !string.IsNullOrWhiteSpace(WindowsSetupName) &&
+        !string.IsNullOrWhiteSpace(ChecksumsUrl);
+
+    public bool HasVerifiedAndroidApk =>
+        !string.IsNullOrWhiteSpace(AndroidApkUrl) &&
+        !string.IsNullOrWhiteSpace(AndroidApkName) &&
+        !string.IsNullOrWhiteSpace(ChecksumsUrl);
+}
 
 public sealed record ReleaseCheckResult(
     ReleaseCheckStatus Status,
@@ -33,6 +52,7 @@ public static class ReleaseUpdateChecker
 {
     public const string ReleasesPageUrl = "https://github.com/system-vr/PyrolinkVR/releases";
     public const string LatestReleaseApiUrl = "https://api.github.com/repos/system-vr/PyrolinkVR/releases/latest";
+    public const string ReleaseByTagApiUrlPrefix = "https://api.github.com/repos/system-vr/PyrolinkVR/releases/tags/";
     public static readonly TimeSpan DefaultCheckInterval = TimeSpan.FromDays(7);
     public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
 
@@ -93,6 +113,70 @@ public static class ReleaseUpdateChecker
         var path = uri.AbsolutePath;
         return path.Equals("/system-vr/PyrolinkVR/releases", StringComparison.OrdinalIgnoreCase) ||
                path.StartsWith("/system-vr/PyrolinkVR/releases/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Validates that a downloadable release asset URL points strictly to an official
+    /// GitHub Releases download path over HTTPS.
+    /// </summary>
+    public static bool IsAllowedAssetDownloadUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return false;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+            return false;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            return false;
+
+        return uri.AbsolutePath.StartsWith("/system-vr/PyrolinkVR/releases/download/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Parses a <c>SHA256SUMS.txt</c> manifest produced by <c>sha256sum</c> and extracts the
+    /// expected 64-character hex digest for <paramref name="fileName"/>.
+    /// </summary>
+    public static bool TryParseSha256Sums(string? content, string fileName, out string sha256Hex)
+    {
+        sha256Hex = string.Empty;
+        if (string.IsNullOrWhiteSpace(content) || string.IsNullOrWhiteSpace(fileName))
+            return false;
+
+        var target = Path.GetFileName(fileName.Trim());
+        foreach (var rawLine in content.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length < 66)
+                continue;
+
+            var hash = line[..64];
+            bool validHex = true;
+            for (var i = 0; i < 64; i++)
+            {
+                var c = hash[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                {
+                    validHex = false;
+                    break;
+                }
+            }
+            if (!validHex)
+                continue;
+
+            var rest = line[64..].TrimStart();
+            if (rest.StartsWith('*'))
+                rest = rest[1..].TrimStart();
+            var entryName = Path.GetFileName(rest.Trim());
+            if (string.Equals(entryName, target, StringComparison.OrdinalIgnoreCase))
+            {
+                sha256Hex = hash.ToLowerInvariant();
+                return true;
+            }
+        }
+        return false;
     }
 
     public static bool IsCheckDue(GlobalStreamerSettings settings, DateTimeOffset nowUtc, TimeSpan? interval = null)
@@ -161,7 +245,65 @@ public static class ReleaseUpdateChecker
                 ? nameProp.GetString()?.Trim()
                 : null;
 
-            var info = new ReleaseInfo(tagName, latestVersion, safeUrl, title);
+            string? winSetupUrl = null;
+            string? winSetupName = null;
+            string? androidApkUrl = null;
+            string? androidApkName = null;
+            string? checksumsUrl = null;
+
+            if (root.TryGetProperty("assets", out var assetsProp) && assetsProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var asset in assetsProp.EnumerateArray())
+                {
+                    if (asset.ValueKind != JsonValueKind.Object)
+                        continue;
+                    var aName = asset.TryGetProperty("name", out var anp) && anp.ValueKind == JsonValueKind.String
+                        ? anp.GetString()?.Trim()
+                        : null;
+                    var aUrl = asset.TryGetProperty("browser_download_url", out var aup) && aup.ValueKind == JsonValueKind.String
+                        ? aup.GetString()?.Trim()
+                        : null;
+                    if (string.IsNullOrEmpty(aName) || !IsAllowedAssetDownloadUrl(aUrl))
+                        continue;
+
+                    if (aName.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        checksumsUrl = aUrl;
+                    }
+                    else if (aName.StartsWith("PyrolinkVR-", StringComparison.OrdinalIgnoreCase) &&
+                             aName.EndsWith("-setup.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        winSetupName = aName;
+                        winSetupUrl = aUrl;
+                    }
+                    else if (aName.StartsWith("pyrolinkvr-", StringComparison.OrdinalIgnoreCase) &&
+                             aName.EndsWith("-android.apk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        androidApkName = aName;
+                        androidApkUrl = aUrl;
+                    }
+                }
+            }
+
+            string? notes = null;
+            if (root.TryGetProperty("body", out var bodyProp) && bodyProp.ValueKind == JsonValueKind.String)
+            {
+                var rawBody = bodyProp.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(rawBody))
+                    notes = rawBody.Length > 800 ? rawBody[..800].TrimEnd() + "..." : rawBody;
+            }
+
+            var info = new ReleaseInfo(
+                tagName,
+                latestVersion,
+                safeUrl,
+                title,
+                WindowsSetupUrl: winSetupUrl,
+                WindowsSetupName: winSetupName,
+                AndroidApkUrl: androidApkUrl,
+                AndroidApkName: androidApkName,
+                ChecksumsUrl: checksumsUrl,
+                ReleaseNotes: notes);
             var status = IsNewerVersion(currentVersion, latestVersion)
                 ? ReleaseCheckStatus.UpdateAvailable
                 : ReleaseCheckStatus.UpToDate;
@@ -173,11 +315,38 @@ public static class ReleaseUpdateChecker
         }
     }
 
-    public static async Task<ReleaseCheckResult> CheckLatestAsync(
+    public static Task<ReleaseCheckResult> CheckLatestAsync(
         Version currentVersion,
         string? etag = null,
         HttpMessageHandler? handler = null,
+        CancellationToken ct = default) =>
+        FetchReleaseApiAsync(LatestReleaseApiUrl, currentVersion, etag, handler, ct);
+
+    /// <summary>
+    /// Fetches metadata and verified asset download URLs for a specific release tag (e.g. <c>v0.121</c>).
+    /// </summary>
+    public static Task<ReleaseCheckResult> FetchReleaseByTagAsync(
+        string tagName,
+        Version currentVersion,
+        HttpMessageHandler? handler = null,
         CancellationToken ct = default)
+    {
+        if (!TryParseReleaseTag(tagName, out _))
+        {
+            return Task.FromResult(new ReleaseCheckResult(
+                ReleaseCheckStatus.Failed, null, null, $"Invalid release tag '{tagName}'."));
+        }
+        var trimmed = tagName.Trim();
+        var apiUrl = ReleaseByTagApiUrlPrefix + Uri.EscapeDataString(trimmed);
+        return FetchReleaseApiAsync(apiUrl, currentVersion, etag: null, handler, ct);
+    }
+
+    private static async Task<ReleaseCheckResult> FetchReleaseApiAsync(
+        string apiUrl,
+        Version currentVersion,
+        string? etag,
+        HttpMessageHandler? handler,
+        CancellationToken ct)
     {
         var normCurrent = NormalizeVersion(currentVersion);
         using var client = handler is not null
@@ -185,7 +354,7 @@ public static class ReleaseUpdateChecker
             : new HttpClient();
         client.Timeout = RequestTimeout;
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseApiUrl);
+        using var request = new HttpRequestMessage(HttpMethod.Get, apiUrl);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
         request.Headers.TryAddWithoutValidation("User-Agent", $"PyrolinkVR/{normCurrent.Major}.{normCurrent.Minor}");
@@ -221,6 +390,142 @@ public static class ReleaseUpdateChecker
         {
             return new ReleaseCheckResult(ReleaseCheckStatus.Failed, null, etag, ex.Message);
         }
+    }
+}
+
+/// <summary>
+/// Downloads official PyrolinkVR release assets (Windows setup installer or Android headset APK)
+/// over HTTPS and verifies their SHA-256 digest against the release's <c>SHA256SUMS.txt</c>
+/// before writing the final file.
+/// </summary>
+public static class ReleaseAssetDownloader
+{
+    public static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(5);
+
+    public static async Task<string> DownloadAndVerifyAssetAsync(
+        string assetUrl,
+        string assetFileName,
+        string? checksumsUrl,
+        string destinationPath,
+        IProgress<double>? progress = null,
+        HttpMessageHandler? handler = null,
+        CancellationToken ct = default)
+    {
+        if (!ReleaseUpdateChecker.IsAllowedAssetDownloadUrl(assetUrl))
+            throw new InvalidOperationException("Refusing to download release asset from an untrusted URL.");
+        if (!ReleaseUpdateChecker.IsAllowedAssetDownloadUrl(checksumsUrl))
+            throw new InvalidOperationException("Release does not publish a trusted SHA256SUMS.txt manifest.");
+        if (string.IsNullOrWhiteSpace(assetFileName))
+            throw new ArgumentException("Asset filename is required.", nameof(assetFileName));
+        if (string.IsNullOrWhiteSpace(destinationPath))
+            throw new ArgumentException("Destination path is required.", nameof(destinationPath));
+
+        using var client = handler is not null
+            ? new HttpClient(handler, disposeHandler: false)
+            : new HttpClient();
+        client.Timeout = DownloadTimeout;
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "PyrolinkVR-Updater");
+
+        // 1. Fetch and parse SHA256SUMS.txt first (fail closed if asset hash is absent).
+        string sumsText;
+        using (var sumsResp = await client.GetAsync(checksumsUrl, ct).ConfigureAwait(false))
+        {
+            if (!sumsResp.IsSuccessStatusCode)
+                throw new InvalidOperationException($"Failed to download SHA256SUMS.txt (HTTP {(int)sumsResp.StatusCode}).");
+            sumsText = await sumsResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        }
+
+        if (!ReleaseUpdateChecker.TryParseSha256Sums(sumsText, assetFileName, out var expectedHash))
+            throw new InvalidOperationException($"SHA256SUMS.txt does not contain a checksum entry for '{assetFileName}'.");
+
+        // 2. Reuse already-cached verified file if its hash already matches.
+        var destDir = Path.GetDirectoryName(destinationPath);
+        if (!string.IsNullOrEmpty(destDir))
+            Directory.CreateDirectory(destDir);
+
+        if (File.Exists(destinationPath))
+        {
+            var existingHash = await ComputeFileSha256HexAsync(destinationPath, ct).ConfigureAwait(false);
+            if (string.Equals(existingHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                progress?.Report(1.0);
+                return destinationPath;
+            }
+        }
+
+        // 3. Stream download into a .part file while computing SHA-256 incrementally.
+        var partPath = destinationPath + ".part";
+        try
+        {
+            using var resp = await client.GetAsync(assetUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                throw new InvalidOperationException($"Failed to download '{assetFileName}' (HTTP {(int)resp.StatusCode}).");
+
+            var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using (var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+            await using (var fileStream = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                var buffer = new byte[81920];
+                long readTotal = 0;
+                int read;
+                while ((read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+                {
+                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    hasher.AppendData(buffer, 0, read);
+                    readTotal += read;
+                    if (totalBytes > 0)
+                        progress?.Report(Math.Clamp((double)readTotal / totalBytes, 0.0, 0.99));
+                }
+            }
+
+            var actualHash = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"SHA-256 verification failed for '{assetFileName}' (expected {expectedHash[..12]}..., got {actualHash[..12]}...).");
+            }
+
+            File.Move(partPath, destinationPath, overwrite: true);
+            progress?.Report(1.0);
+            return destinationPath;
+        }
+        catch
+        {
+            try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Launches a verified Inno Setup installer in silent upgrade mode with <c>/RELAUNCH=1</c>
+    /// so PyrolinkVR restarts automatically once installation completes.
+    /// </summary>
+    public static void LaunchWindowsInstallerUpdate(string verifiedSetupExePath, Action<string>? log = null)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("In-app setup execution is Windows-only.");
+        if (!File.Exists(verifiedSetupExePath))
+            throw new FileNotFoundException("Verified setup installer not found.", verifiedSetupExePath);
+
+        log?.Invoke($"  update      launching verified installer: {Path.GetFileName(verifiedSetupExePath)}");
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = verifiedSetupExePath,
+            Arguments = "/SILENT /SP- /NORESTART /RELAUNCH=1",
+            UseShellExecute = true,
+        });
+    }
+
+    private static async Task<string> ComputeFileSha256HexAsync(string path, CancellationToken ct)
+    {
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        var buffer = new byte[81920];
+        int read;
+        while ((read = await fs.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+            hasher.AppendData(buffer, 0, read);
+        return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
     }
 }
 

@@ -1,3 +1,4 @@
+using System.Reflection;
 using Avalonia;
 using PyrolinkVR.Codec;
 using PyrolinkVR.Encode;
@@ -28,6 +29,21 @@ internal static class Program
         // it is trying to release.
         if (args.Any(a => a is "--quit" or "--stop"))
             return RequestQuit();
+
+        // Installer Finish-page hook: persists the user's update-notification opt-in
+        // atomically via GlobalStreamerSettingsStore before the streamer launches.
+        if (args.Any(a => a is "--enable-update-notifications" or "--disable-update-notifications"))
+        {
+            bool enable = args.Any(a => a == "--enable-update-notifications");
+            return SetUpdateNotifications(enable);
+        }
+
+        // Installer native USB Headset wizard page hooks: run headless with zero console window.
+        if (args.Any(a => a is "--usb-probe" or "--usb-install"))
+        {
+            bool install = args.Any(a => a == "--usb-install");
+            return RunUsbHeadsetCommand(args, install);
+        }
 
         var mode = ParseMode(args, out var modeError);
         if (modeError is not null)
@@ -157,6 +173,57 @@ internal static class Program
         // then decides whether to force the process down.
         Console.WriteLine("PyrolinkVR is not running");
         return 4;
+    }
+
+    private static int SetUpdateNotifications(bool enabled)
+    {
+        try
+        {
+            new GlobalStreamerSettingsStore().Update(s => s with { CheckForUpdates = enabled });
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"error: failed to update notification setting: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int RunUsbHeadsetCommand(string[] args, bool install)
+    {
+        var statusFile = GetArgValue(args, "--status-file");
+        var verArg = GetArgValue(args, "--version");
+        var targetVersion = ReleaseUpdateChecker.TryParseReleaseTag(verArg, out var parsedVer)
+            ? parsedVer
+            : (Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0));
+
+        try
+        {
+            var result = install
+                ? UsbHeadsetCliRunner.RunInstallAsync(targetVersion, statusFile).GetAwaiter().GetResult()
+                : UsbHeadsetCliRunner.RunProbeAsync(targetVersion, statusFile).GetAwaiter().GetResult();
+            return result.State == UsbHeadsetCliRunner.StateDoneErr ? 1 : 0;
+        }
+        catch (Exception ex)
+        {
+            UsbHeadsetCliRunner.WriteStatusFile(
+                statusFile,
+                new UsbWizardStatus(UsbHeadsetCliRunner.StateDoneErr, 0, "USB headset operation failed", ex.Message));
+            return 1;
+        }
+    }
+
+    private static string? GetArgValue(string[] args, string flag)
+    {
+        var prefix = flag + "=";
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                return args[i + 1];
+            if (args[i].StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return args[i][prefix.Length..];
+        }
+        return null;
     }
 
     /// <summary>

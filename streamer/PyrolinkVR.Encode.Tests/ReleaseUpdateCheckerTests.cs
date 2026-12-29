@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using PyrolinkVR.Encode;
 using Xunit;
@@ -282,6 +283,107 @@ public class ReleaseUpdateCheckerTests
             monitor.Dispose();
             var result = await checkTask.WaitAsync(TimeSpan.FromSeconds(2));
             Assert.Equal(ReleaseCheckStatus.Skipped, result.Status);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ParseLatestReleaseResponse_ExtractsTrustedAssetDownloadUrls_AndRejectsUntrustedHosts()
+    {
+        var json = """
+            {
+              "tag_name": "v0.122",
+              "name": "PyrolinkVR 0.122",
+              "html_url": "https://github.com/system-vr/PyrolinkVR/releases/tag/v0.122",
+              "body": "- Fixed dual-GPU zero-copy\n- Added USB sideloader",
+              "draft": false,
+              "prerelease": false,
+              "assets": [
+                {
+                  "name": "PyrolinkVR-0.122-setup.exe",
+                  "browser_download_url": "https://github.com/system-vr/PyrolinkVR/releases/download/v0.122/PyrolinkVR-0.122-setup.exe"
+                },
+                {
+                  "name": "pyrolinkvr-0.122-android.apk",
+                  "browser_download_url": "https://github.com/system-vr/PyrolinkVR/releases/download/v0.122/pyrolinkvr-0.122-android.apk"
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://github.com/system-vr/PyrolinkVR/releases/download/v0.122/SHA256SUMS.txt"
+                }
+              ]
+            }
+            """;
+
+        var res = ReleaseUpdateChecker.ParseLatestReleaseResponse(json, new Version(0, 121));
+        Assert.Equal(ReleaseCheckStatus.UpdateAvailable, res.Status);
+        Assert.NotNull(res.Latest);
+        Assert.True(res.Latest!.CanSelfUpdateWindows);
+        Assert.True(res.Latest.HasVerifiedAndroidApk);
+        Assert.Equal("PyrolinkVR-0.122-setup.exe", res.Latest.WindowsSetupName);
+        Assert.Equal("pyrolinkvr-0.122-android.apk", res.Latest.AndroidApkName);
+        Assert.Contains("USB sideloader", res.Latest.ReleaseNotes);
+
+        Assert.False(ReleaseUpdateChecker.IsAllowedAssetDownloadUrl("https://evil.example/system-vr/PyrolinkVR/releases/download/v0.122/a.exe"));
+        Assert.False(ReleaseUpdateChecker.IsAllowedAssetDownloadUrl("http://github.com/system-vr/PyrolinkVR/releases/download/v0.122/a.exe"));
+    }
+
+    [Fact]
+    public void TryParseSha256Sums_HandlesStandardAndBinaryPrefixLines()
+    {
+        var hash1 = new string('a', 64);
+        var hash2 = new string('B', 64);
+        var manifest = $"{hash1}  PyrolinkVR-0.122-setup.exe\r\n{hash2} *pyrolinkvr-0.122-android.apk\n";
+
+        Assert.True(ReleaseUpdateChecker.TryParseSha256Sums(manifest, "PyrolinkVR-0.122-setup.exe", out var parsed1));
+        Assert.Equal(hash1, parsed1);
+
+        Assert.True(ReleaseUpdateChecker.TryParseSha256Sums(manifest, "pyrolinkvr-0.122-android.apk", out var parsed2));
+        Assert.Equal(hash2.ToLowerInvariant(), parsed2);
+
+        Assert.False(ReleaseUpdateChecker.TryParseSha256Sums(manifest, "missing.exe", out _));
+    }
+
+    [Fact]
+    public async Task ReleaseAssetDownloader_VerifiesSha256_AndDeletesTamperedPayload()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var payload = Encoding.UTF8.GetBytes("pyrolinkvr-verified-payload-bytes");
+            var goodHash = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+            var assetUrl = "https://github.com/system-vr/PyrolinkVR/releases/download/v0.122/PyrolinkVR-0.122-setup.exe";
+            var sumsUrl = "https://github.com/system-vr/PyrolinkVR/releases/download/v0.122/SHA256SUMS.txt";
+
+            var goodHandler = new StubHttpHandler(req =>
+            {
+                if (req.RequestUri?.AbsoluteUri == sumsUrl)
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"{goodHash}  PyrolinkVR-0.122-setup.exe\n") };
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) };
+            });
+
+            var dest = Path.Combine(tempDir, "PyrolinkVR-0.122-setup.exe");
+            var resultPath = await ReleaseAssetDownloader.DownloadAndVerifyAssetAsync(
+                assetUrl, "PyrolinkVR-0.122-setup.exe", sumsUrl, dest, handler: goodHandler);
+            Assert.Equal(dest, resultPath);
+            Assert.Equal(payload, await File.ReadAllBytesAsync(dest));
+
+            var badHandler = new StubHttpHandler(req =>
+            {
+                if (req.RequestUri?.AbsoluteUri == sumsUrl)
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"{goodHash}  PyrolinkVR-0.122-setup.exe\n") };
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("tampered")) };
+            });
+
+            var badDest = Path.Combine(tempDir, "tampered-setup.exe");
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ReleaseAssetDownloader.DownloadAndVerifyAssetAsync(
+                    assetUrl, "PyrolinkVR-0.122-setup.exe", sumsUrl, badDest, handler: badHandler));
+            Assert.False(File.Exists(badDest));
+            Assert.False(File.Exists(badDest + ".part"));
         }
         finally
         {

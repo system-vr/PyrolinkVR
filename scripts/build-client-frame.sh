@@ -116,13 +116,14 @@ mkdir -p "${STAGE_DIR}/bin"
 cp "${BUILD_DIR}/cmake/pyrolinkvr-frame" "${STAGE_DIR}/bin/pyrolinkvr-frame"
 cp -L "${PYROWAVE_SO}" "${STAGE_DIR}/bin/${PYROWAVE_SONAME}"
 cp "${ROOT_DIR}/client-linux/pyrolinkvr-frame.sh" "${STAGE_DIR}/pyrolinkvr-frame.sh"
+cp "${ROOT_DIR}/client-linux/install-steamframe.sh" "${STAGE_DIR}/install-steamframe.sh"
 cp "${ROOT_DIR}/client-linux/pyrolinkvr-frame.desktop" "${STAGE_DIR}/pyrolinkvr-frame.desktop"
 cp "${ROOT_DIR}/logo/pyrolinkvr_logo_256.png" "${STAGE_DIR}/pyrolinkvr.png"
 if [[ -f "${ROOT_DIR}/client-linux/vrpreferences.json" ]]; then
     cp "${ROOT_DIR}/client-linux/vrpreferences.json" "${STAGE_DIR}/vrpreferences.json"
     cp "${ROOT_DIR}/client-linux/vrpreferences.json" "${STAGE_DIR}/bin/vrpreferences.json"
 fi
-chmod +x "${STAGE_DIR}/bin/pyrolinkvr-frame" "${STAGE_DIR}/pyrolinkvr-frame.sh"
+chmod +x "${STAGE_DIR}/bin/pyrolinkvr-frame" "${STAGE_DIR}/pyrolinkvr-frame.sh" "${STAGE_DIR}/install-steamframe.sh"
 
 # 5. Verify dynamic dependencies against the staged bundle ($ORIGIN resolves libpyrowave-shared-0.so.0)
 echo "=== ldd stage/bin/pyrolinkvr-frame ==="

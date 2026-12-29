@@ -4,6 +4,14 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.122
+
+USB headset APK installer & Steam Frame install helper.
+
+- **Headset Installer & USB Tooling (`AdbHeadsetInstaller.cs`, `UsbHeadsetCliRunner.cs`, `AdbReverseManager.cs`, `AppPaths.cs`, `scripts/install-headset-apk.ps1`, `client-linux/install-steamframe.sh`, `installer/PyrolinkVR.iss`, `MainWindow.axaml/.cs`, `TrayController.cs`, `Program.cs`):**
+  - Added bundled ADB headset APK installer (`AdbHeadsetInstaller`, `scripts/install-headset-apk.ps1`) and Steam Frame installer script (`client-linux/install-steamframe.sh`), wired into the Streamer GUI / tray and installer payload.
+  - Added `UsbHeadsetCliRunner` with unit test coverage (`UsbHeadsetCliRunnerTests.cs`, `AdbHeadsetInstallerTests.cs`) and improved `AdbReverseManager` / `AppPaths` resolution.
+
 ## 0.121
 
 **Hybrid Foveated Mode (10-bit HEVC Periphery + PyroWave Focus)** — the new default codec across Android and Steam Frame headsets, combining a single packed side-by-side stereo 10-bit HEVC periphery stream with dual intra-frame PyroWave wavelet focus streams running in parallel on separate silicon — plus zero-copy Direct 1-pass AHB/DMA-BUF → Eye presentation, View-0-first early hardware decode overlap, dynamic headset/FPS peripheral ceilings & pixel-rate bitrate splitting, a streamlined 2-codec Streamer UI with recalibrated headset profiles, Steam Frame Linux V4L2 M2M (`iris_driver`) + DMA-BUF Hybrid decoding, and a route-aware SteamOS Wi-Fi scan guard.

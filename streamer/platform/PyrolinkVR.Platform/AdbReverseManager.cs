@@ -38,6 +38,11 @@ public sealed class AdbReverseManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Resolves the best available <c>adb</c> executable (bundled <c>tools/adb</c>, PATH, or Android SDK).
+    /// </summary>
+    public static string? FindAdbPath() => ResolveAdbPath();
+
     private static string? ResolveAdbPath()
     {
         string exe = OperatingSystem.IsWindows() ? "adb.exe" : "adb";

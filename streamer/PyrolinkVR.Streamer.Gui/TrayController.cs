@@ -337,7 +337,9 @@ internal sealed class TrayController : IDisposable
         var hasItem = _menu.Items.Contains(_updateItem);
         if (release is not null)
         {
-            _updateItem.Header = $"Update available: {release.TagName} (GitHub)";
+            _updateItem.Header = OperatingSystem.IsWindows()
+                ? $"Update available: {release.TagName} (Install...)"
+                : $"Update available: {release.TagName} (GitHub)";
             if (!hasItem)
                 _menu.Items.Insert(1, _updateItem);
         }
@@ -351,6 +353,12 @@ internal sealed class TrayController : IDisposable
 
     private void OpenAvailableRelease()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            ShowWindow();
+            return;
+        }
+
         var url = _availableRelease?.ReleaseUrl;
         if (!ReleaseUpdateChecker.IsAllowedReleaseUrl(url))
             url = ReleaseUpdateChecker.ReleasesPageUrl;

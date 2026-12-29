@@ -44,6 +44,9 @@ public static class AppPaths
     /// <summary>Where <see cref="ConsoleLog"/> writes.</summary>
     public static string LogDirectory => Path.Combine(StateDirectory, "logs");
 
+    /// <summary>Where verified update installers and downloaded headset APKs are cached.</summary>
+    public static string UpdatesDirectory => Path.Combine(StateDirectory, "updates");
+
     /// <summary>
     /// Where <see cref="SessionLogCollector"/> writes one folder per streaming session.
     /// </summary>

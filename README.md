@@ -151,11 +151,11 @@ Launch **PyrolinkVR** on the headset while the PC streamer is running on the sam
 
 ### Steam Frame Client (`pyrolinkvr-<version>-steamframe-arm64.zip`)
 
-For **Steam Frame** (`arm64` Linux), download and extract `pyrolinkvr-<version>-steamframe-arm64.zip` on the headset and launch the wrapper script (from Desktop Mode or added as a non-Steam shortcut):
+For **Steam Frame** (`arm64` Linux), download and extract `pyrolinkvr-<version>-steamframe-arm64.zip` on the headset and run the bundled installer (installs to `~/.local/share/pyrolinkvr-client` and registers a Desktop shortcut you can add as a Non-Steam Game), or launch `./pyrolinkvr-frame.sh` directly (or deploy the `.zip` from PC via **SteamOS Devkit Client** / **Frameloader**):
 
 ```bash
-chmod +x pyrolinkvr-frame.sh
-./pyrolinkvr-frame.sh
+chmod +x install-steamframe.sh pyrolinkvr-frame.sh
+./install-steamframe.sh
 ```
 
 ### Eye & Face Tracking (Local OSC)

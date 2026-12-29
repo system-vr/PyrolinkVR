@@ -84,6 +84,11 @@ public sealed partial class MainWindow : Window
     private ReleaseUpdateMonitor? _updateMonitor;
     private ReleaseInfo? _availableRelease;
     private bool _checkingUpdatesNow;
+    private bool _installingUpdate;
+    private CancellationTokenSource? _usbWatchCts;
+    private UsbHeadsetDevice? _usbHeadsetDevice;
+    private string? _dismissedUsbSerial;
+    private bool _installingUsbApk;
 
     public MainWindow()
         : this(new HostSessionService(), ownsSession: true, startSession: true)
@@ -169,6 +174,8 @@ public sealed partial class MainWindow : Window
 
         Closing += OnWindowClosing;
         Closed += OnWindowClosed;
+
+        StartUsbHeadsetWatcher();
 
         // Start LAN auto-broadcasting and handshake standby immediately when opened on the PC.
         if (startSession)
@@ -271,6 +278,9 @@ public sealed partial class MainWindow : Window
             _session.ConfirmSteamVrRestart = null;
         if (_updateMonitor is not null)
             _updateMonitor.AvailableReleaseChanged -= OnAvailableReleaseChanged;
+        try { _usbWatchCts?.Cancel(); } catch { }
+        try { _usbWatchCts?.Dispose(); } catch { }
+        _usbWatchCts = null;
         if (_ownsSession)
             _session.Dispose();
     }
@@ -1018,11 +1028,22 @@ public sealed partial class MainWindow : Window
         if (release is null)
         {
             UpdateBanner.IsVisible = false;
+            if (UpdateInstallButton is not null)
+                UpdateInstallButton.IsVisible = false;
         }
         else
         {
             UpdateTitleText.Text = $"PyrolinkVR {release.TagName} Available";
-            UpdateSubText.Text = "A newer stable release is published on GitHub Releases (opens in your browser).";
+            bool canSelfUpdate = OperatingSystem.IsWindows();
+            if (UpdateInstallButton is not null)
+            {
+                UpdateInstallButton.IsVisible = canSelfUpdate;
+                UpdateInstallButton.IsEnabled = !_installingUpdate;
+                UpdateInstallButton.Content = _installingUpdate ? "Downloading..." : "Download & Install";
+            }
+            UpdateSubText.Text = canSelfUpdate
+                ? "Downloads the official Windows installer from GitHub, verifies SHA-256, and restarts automatically."
+                : "A newer stable release is published on GitHub Releases (opens in your browser).";
             UpdateBanner.IsVisible = true;
         }
         UpdateCheckHintText(_globalSettings.Load());
@@ -1106,6 +1127,98 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void OnInstallUpdateClick(object? sender, RoutedEventArgs e)
+    {
+        if (_installingUpdate || !OperatingSystem.IsWindows())
+            return;
+
+        var release = _availableRelease;
+        if (release is null)
+            return;
+
+        _installingUpdate = true;
+        if (UpdateInstallButton is not null)
+        {
+            UpdateInstallButton.IsEnabled = false;
+            UpdateInstallButton.Content = "Preparing...";
+        }
+        if (UpdateDismissButton is not null)
+            UpdateDismissButton.IsEnabled = false;
+
+        try
+        {
+            var currentVer = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0);
+            // Cached releases restored from global-settings.json don't persist asset URLs; resolve them on demand.
+            if (!release.CanSelfUpdateWindows)
+            {
+                if (UpdateSubText is not null)
+                    UpdateSubText.Text = $"Resolving verified download for {release.TagName}...";
+                var fetched = await ReleaseUpdateChecker.FetchReleaseByTagAsync(release.TagName, currentVer);
+                if (fetched.Latest is { CanSelfUpdateWindows: true } resolved)
+                    release = resolved;
+            }
+
+            if (!release.CanSelfUpdateWindows)
+            {
+                if (UpdateSubText is not null)
+                    UpdateSubText.Text = "This release does not publish a verified Windows setup asset; use Release Page instead.";
+                LogLine($"  update      {release.TagName} has no verified Windows setup + SHA256SUMS.txt asset");
+                return;
+            }
+
+            var destPath = Path.Combine(AppPaths.UpdatesDirectory, release.WindowsSetupName!);
+            var progress = new Progress<double>(pct =>
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    var whole = (int)Math.Round(pct * 100.0);
+                    if (UpdateInstallButton is not null)
+                        UpdateInstallButton.Content = whole >= 99 ? "Verifying..." : $"Downloading {whole}%";
+                    if (UpdateSubText is not null)
+                        UpdateSubText.Text = whole >= 99
+                            ? $"Verifying SHA-256 checksum for {release.WindowsSetupName}..."
+                            : $"Downloading {release.WindowsSetupName} ({whole}%)...";
+                });
+            });
+
+            LogLine($"  update      downloading {release.WindowsSetupName} ({release.TagName})...");
+            var verifiedPath = await ReleaseAssetDownloader.DownloadAndVerifyAssetAsync(
+                release.WindowsSetupUrl!,
+                release.WindowsSetupName!,
+                release.ChecksumsUrl!,
+                destPath,
+                progress);
+
+            if (UpdateSubText is not null)
+                UpdateSubText.Text = "Verified SHA-256. Stopping streamer and launching installer...";
+            if (UpdateInstallButton is not null)
+                UpdateInstallButton.Content = "Installing...";
+
+            _session.Stop();
+            ReleaseAssetDownloader.LaunchWindowsInstallerUpdate(verifiedPath, LogLine);
+
+            if (Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
+                desktop.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  update      download/install failed: {ex.Message}");
+            if (UpdateSubText is not null)
+                UpdateSubText.Text = $"Update failed: {ex.Message}";
+        }
+        finally
+        {
+            _installingUpdate = false;
+            if (UpdateInstallButton is not null)
+            {
+                UpdateInstallButton.IsEnabled = true;
+                UpdateInstallButton.Content = "Download & Install";
+            }
+            if (UpdateDismissButton is not null)
+                UpdateDismissButton.IsEnabled = true;
+        }
+    }
+
     private void OnDismissUpdateClick(object? sender, RoutedEventArgs e)
     {
         if (_updateMonitor is not null)
@@ -1117,6 +1230,252 @@ public sealed partial class MainWindow : Window
             var tag = _availableRelease.TagName;
             UpdateGlobalSettings(s => s with { DismissedUpdateTag = tag });
             ApplyAvailableRelease(null);
+        }
+    }
+
+    private void StartUsbHeadsetWatcher()
+    {
+        if (!AdbHeadsetInstaller.IsAdbAvailable)
+            return;
+
+        _usbWatchCts = new CancellationTokenSource();
+        var ct = _usbWatchCts.Token;
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    var devices = await AdbHeadsetInstaller.ListDevicesAsync(ct).ConfigureAwait(false);
+                    var preferred = devices.FirstOrDefault(d => d.AuthState == UsbDeviceAuthState.Ready && d.IsAndroid)
+                        ?? devices.FirstOrDefault(d => d.AuthState == UsbDeviceAuthState.Ready && d.IsSteamFrameLinux)
+                        ?? devices.FirstOrDefault(d => d.AuthState == UsbDeviceAuthState.Unauthorized);
+                    Dispatcher.UIThread.Post(() => ApplyUsbHeadsetState(preferred));
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch
+                {
+                }
+
+                try { await Task.Delay(5000, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }, ct);
+    }
+
+    private void ApplyUsbHeadsetState(UsbHeadsetDevice? device)
+    {
+        _usbHeadsetDevice = device;
+        if (_installingUsbApk)
+            return;
+
+        var hostVer = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0);
+        var hostVerText = $"{hostVer.Major}.{hostVer.Minor}";
+
+        if (device is null)
+        {
+            _dismissedUsbSerial = null;
+            if (UsbHeadsetBanner is not null) UsbHeadsetBanner.IsVisible = false;
+            if (UsbHeadsetStatusText is not null)
+                UsbHeadsetStatusText.Text = "Android headsets only (not Linux / SteamOS). Connect via USB to install or update the APK.";
+            if (UsbHeadsetSettingsButton is not null)
+                UsbHeadsetSettingsButton.Content = "Install / Update via USB";
+            return;
+        }
+
+        if (device.AuthState == UsbDeviceAuthState.Unauthorized)
+        {
+            if (UsbHeadsetStatusText is not null)
+                UsbHeadsetStatusText.Text = $"{device.DisplayName} detected — put on headset and accept 'Allow USB debugging'.";
+            if (UsbHeadsetBanner is not null && !string.Equals(_dismissedUsbSerial, device.Serial, StringComparison.Ordinal))
+            {
+                if (UsbHeadsetTitleText is not null)
+                    UsbHeadsetTitleText.Text = "USB Headset Needs Authorization";
+                if (UsbHeadsetSubText is not null)
+                    UsbHeadsetSubText.Text = "Put on your headset and click 'Always allow USB debugging' to install or stream over USB.";
+                if (UsbHeadsetInstallButton is not null)
+                    UsbHeadsetInstallButton.IsVisible = false;
+                UsbHeadsetBanner.IsVisible = true;
+            }
+            return;
+        }
+
+        if (device.IsSteamFrameLinux)
+        {
+            if (UsbHeadsetBanner is not null) UsbHeadsetBanner.IsVisible = false;
+            if (UsbHeadsetStatusText is not null)
+                UsbHeadsetStatusText.Text = $"{device.DisplayName} detected (SteamOS) — extract pyrolinkvr-{hostVerText}-steamframe-arm64.zip on the headset and run install-steamframe.sh.";
+            if (UsbHeadsetSettingsButton is not null)
+                UsbHeadsetSettingsButton.Content = "Android APK Only";
+            return;
+        }
+
+        if (!device.IsAndroid)
+        {
+            if (UsbHeadsetBanner is not null) UsbHeadsetBanner.IsVisible = false;
+            if (UsbHeadsetStatusText is not null)
+                UsbHeadsetStatusText.Text = $"{device.DisplayName} is not an Android headset — connect an Android VR headset to sideload the APK.";
+            if (UsbHeadsetSettingsButton is not null)
+                UsbHeadsetSettingsButton.Content = "Install / Update via USB";
+            return;
+        }
+
+        bool needsAction = AdbHeadsetInstaller.NeedsInstallOrUpdate(device, hostVer);
+        if (UsbHeadsetStatusText is not null)
+        {
+            UsbHeadsetStatusText.Text = !device.IsClientInstalled
+                ? $"{device.DisplayName} connected via USB — headset app not installed."
+                : (needsAction
+                    ? $"{device.DisplayName} connected — headset app v{device.InstalledVersionName ?? "?"} → v{hostVerText} available."
+                    : $"{device.DisplayName} connected — headset app v{device.InstalledVersionName ?? hostVerText} is up to date.");
+        }
+        if (UsbHeadsetSettingsButton is not null)
+            UsbHeadsetSettingsButton.Content = !device.IsClientInstalled ? "Install on Headset" : (needsAction ? $"Update to v{hostVerText}" : "Reinstall via USB");
+
+        if (UsbHeadsetBanner is not null)
+        {
+            if (needsAction && !string.Equals(_dismissedUsbSerial, device.Serial, StringComparison.Ordinal))
+            {
+                if (UsbHeadsetTitleText is not null)
+                    UsbHeadsetTitleText.Text = !device.IsClientInstalled
+                        ? $"{device.DisplayName} Connected via USB"
+                        : $"Headset App Update Ready ({device.DisplayName})";
+                if (UsbHeadsetSubText is not null)
+                    UsbHeadsetSubText.Text = !device.IsClientInstalled
+                        ? $"PyrolinkVR is not installed on this headset yet. Install v{hostVerText} over USB in one click."
+                        : $"Headset has v{device.InstalledVersionName ?? "?"}, PC streamer is v{hostVerText}. Update over USB in one click.";
+                if (UsbHeadsetInstallButton is not null)
+                {
+                    UsbHeadsetInstallButton.Content = !device.IsClientInstalled ? "Install on Headset" : "Update Headset";
+                    UsbHeadsetInstallButton.IsVisible = true;
+                    UsbHeadsetInstallButton.IsEnabled = true;
+                }
+                UsbHeadsetBanner.IsVisible = true;
+            }
+            else
+            {
+                UsbHeadsetBanner.IsVisible = false;
+            }
+        }
+    }
+
+    private void OnDismissUsbHeadsetClick(object? sender, RoutedEventArgs e)
+    {
+        _dismissedUsbSerial = _usbHeadsetDevice?.Serial;
+        if (UsbHeadsetBanner is not null)
+            UsbHeadsetBanner.IsVisible = false;
+    }
+
+    private async void OnInstallUsbHeadsetClick(object? sender, RoutedEventArgs e)
+    {
+        if (_installingUsbApk)
+            return;
+
+        _installingUsbApk = true;
+        if (UsbHeadsetInstallButton is not null)
+        {
+            UsbHeadsetInstallButton.IsEnabled = false;
+            UsbHeadsetInstallButton.Content = "Preparing...";
+        }
+        if (UsbHeadsetSettingsButton is not null)
+        {
+            UsbHeadsetSettingsButton.IsEnabled = false;
+            UsbHeadsetSettingsButton.Content = "Installing...";
+        }
+
+        void SetUsbStatus(string msg)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (UsbHeadsetSubText is not null) UsbHeadsetSubText.Text = msg;
+                if (UsbHeadsetStatusText is not null) UsbHeadsetStatusText.Text = msg;
+            });
+        }
+
+        try
+        {
+            var devices = await AdbHeadsetInstaller.ListDevicesAsync();
+            var device = devices.FirstOrDefault(d => d.AuthState == UsbDeviceAuthState.Ready && d.IsAndroid);
+            if (device is null)
+            {
+                var hostVerHint = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0);
+                var steamFrame = devices.FirstOrDefault(d => d.AuthState == UsbDeviceAuthState.Ready && d.IsSteamFrameLinux);
+                if (steamFrame is not null)
+                {
+                    SetUsbStatus($"{steamFrame.DisplayName} runs SteamOS Linux — extract pyrolinkvr-{hostVerHint.Major}.{hostVerHint.Minor}-steamframe-arm64.zip on the headset and run install-steamframe.sh.");
+                    return;
+                }
+                var unauth = devices.FirstOrDefault(d => d.AuthState == UsbDeviceAuthState.Unauthorized);
+                SetUsbStatus(unauth is not null
+                    ? "Put on your headset and click 'Always allow USB debugging', then try again."
+                    : "No Android headset detected over USB (not for Linux / SteamOS). Connect an Android VR headset with Developer Mode enabled and try again.");
+                return;
+            }
+
+            var hostVer = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0);
+            var verStr = $"{hostVer.Major}.{hostVer.Minor}";
+            var apkPath = AdbHeadsetInstaller.TryFindLocalApk(preferredVersion: verStr);
+
+            if (apkPath is null)
+            {
+                SetUsbStatus($"Locating verified v{verStr} headset APK on GitHub Releases...");
+                var tagResult = await ReleaseUpdateChecker.FetchReleaseByTagAsync($"v{verStr}", hostVer);
+                var release = tagResult.Latest;
+                if (release is not { HasVerifiedAndroidApk: true })
+                {
+                    var latestRes = await ReleaseUpdateChecker.CheckLatestAsync(hostVer);
+                    release = latestRes.Latest;
+                }
+                if (release is not { HasVerifiedAndroidApk: true })
+                {
+                    SetUsbStatus("No local or GitHub Release APK found for this version.");
+                    return;
+                }
+
+                var destApk = Path.Combine(AppPaths.UpdatesDirectory, release.AndroidApkName!);
+                var progress = new Progress<double>(pct =>
+                {
+                    var whole = (int)Math.Round(pct * 100.0);
+                    SetUsbStatus(whole >= 99
+                        ? $"Verifying SHA-256 for {release.AndroidApkName}..."
+                        : $"Downloading {release.AndroidApkName} ({whole}%)...");
+                });
+                apkPath = await ReleaseAssetDownloader.DownloadAndVerifyAssetAsync(
+                    release.AndroidApkUrl!,
+                    release.AndroidApkName!,
+                    release.ChecksumsUrl!,
+                    destApk,
+                    progress);
+            }
+
+            SetUsbStatus($"Installing {Path.GetFileName(apkPath)} onto {device.DisplayName}...");
+            var res = await AdbHeadsetInstaller.InstallApkAsync(device.Serial, apkPath, launchAfterInstall: true, log: LogLine);
+            SetUsbStatus(res.Message);
+
+            if (res.Success)
+            {
+                var refreshed = (await AdbHeadsetInstaller.ListDevicesAsync())
+                    .FirstOrDefault(d => string.Equals(d.Serial, device.Serial, StringComparison.Ordinal));
+                _installingUsbApk = false;
+                ApplyUsbHeadsetState(refreshed);
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogLine($"  usb         headset APK install failed: {ex.Message}");
+            SetUsbStatus($"Headset install failed: {ex.Message}");
+        }
+        finally
+        {
+            _installingUsbApk = false;
+            if (UsbHeadsetInstallButton is not null)
+                UsbHeadsetInstallButton.IsEnabled = true;
+            if (UsbHeadsetSettingsButton is not null)
+                UsbHeadsetSettingsButton.IsEnabled = true;
         }
     }
 

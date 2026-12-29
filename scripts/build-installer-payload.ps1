@@ -179,12 +179,35 @@ if (Test-Path $overlayDll) {
 # ---------------------------------------------------------------------------------------
 Step 'staging bundled Android platform-tools (adb) for Direct USB'
 # ---------------------------------------------------------------------------------------
+$toolsDir = Join-Path $payload 'tools'
+New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
 if (-not $SkipAdb) {
     $stageAdbScript = Join-Path $PSScriptRoot 'stage-adb.ps1'
-    & $stageAdbScript -DestinationToolsDir (Join-Path $payload 'tools') -RequireAdb:$RequireAdb
+    & $stageAdbScript -DestinationToolsDir $toolsDir -RequireAdb:$RequireAdb
     if ($LASTEXITCODE -ne 0) { Fail 'stage-adb.ps1 failed' }
 } else {
     Write-Host '  skipped (-SkipAdb)'
+}
+$headsetApkScript = Join-Path $PSScriptRoot 'install-headset-apk.ps1'
+if (Test-Path $headsetApkScript) {
+    Copy-Item $headsetApkScript (Join-Path $toolsDir 'install-headset-apk.ps1') -Force
+    Write-Host '  tools\install-headset-apk.ps1'
+}
+# Optional local APK bundling: when a matching Android APK is already built locally,
+# stage it into client\ so USB sideloading works offline with zero extra download.
+$localApkCandidates = @(
+    (Join-Path $repo "dist\pyrolinkvr-$version-android.apk"),
+    (Join-Path $repo 'client-android\build\pyrolinkvr-client.apk')
+)
+foreach ($apkCand in $localApkCandidates) {
+    if (Test-Path $apkCand) {
+        $clientOut = Join-Path $payload 'client'
+        New-Item -ItemType Directory -Force -Path $clientOut | Out-Null
+        $targetName = "pyrolinkvr-$version-android.apk"
+        Copy-Item $apkCand (Join-Path $clientOut $targetName) -Force
+        Write-Host ("  client\{0} ({1:N0} bytes)" -f $targetName, (Get-Item $apkCand).Length)
+        break
+    }
 }
 
 # ---------------------------------------------------------------------------------------

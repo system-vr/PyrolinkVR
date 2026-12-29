@@ -90,7 +90,9 @@ Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 
 [Run]
+Filename: "{app}\{#AppExe}"; Parameters: "--enable-update-notifications"; Description: "Enable weekly release update notifications"; Flags: runhidden waituntilterminated postinstall skipifsilent
 Filename: "{app}\{#AppExe}"; Parameters: "{code:GetModeArgument}"; Description: "Start {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Parameters: "{code:GetModeArgument}"; Flags: nowait postinstall; Check: ShouldRelaunchAfterSilentUpdate
 
 [UninstallRun]
 ; Unregister the driver before the files it points at are deleted. runhidden because the
@@ -106,8 +108,233 @@ const
   RunKey          = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunValue        = 'PyrolinkVR';
 
+type
+  TWinMsg = record
+    hwnd: HWND;
+    message: UINT;
+    wParam: LongInt;
+    lParam: LongInt;
+    time: DWORD;
+    ptX: LongInt;
+    ptY: LongInt;
+  end;
+
+function PeekMessage(var lpMsg: TWinMsg; hWnd: HWND; wMsgFilterMin, wMsgFilterMax, wRemoveMsg: UINT): BOOL;
+  external 'PeekMessageW@user32.dll stdcall';
+function TranslateMessage(const lpMsg: TWinMsg): BOOL;
+  external 'TranslateMessage@user32.dll stdcall';
+function DispatchMessage(const lpMsg: TWinMsg): LongInt;
+  external 'DispatchMessageW@user32.dll stdcall';
+
 var
   ModePage: TInputOptionWizardPage;
+  HeadsetPage: TWizardPage;
+  HeadsetIntroLabel: TNewStaticText;
+  HeadsetDivider: TBevel;
+  HeadsetStatusTitle: TNewStaticText;
+  HeadsetStatusDetail: TNewStaticText;
+  HeadsetProgressBar: TNewProgressBar;
+  HeadsetInstallButton: TNewButton;
+  HeadsetRefreshButton: TNewButton;
+  HeadsetProbedOnce: Boolean;
+  HeadsetBusy: Boolean;
+
+{ ---------------------------------------------------------------------------------------
+  Native USB Headset page helpers
+  --------------------------------------------------------------------------------------- }
+
+procedure PumpMessages;
+var
+  Msg: TWinMsg;
+begin
+  while PeekMessage(Msg, 0, 0, 0, 1) do
+  begin
+    TranslateMessage(Msg);
+    DispatchMessage(Msg);
+  end;
+end;
+
+procedure ApplyHeadsetUiState(const State: String; Percent: Integer; const Headline, Detail: String);
+begin
+  HeadsetStatusTitle.Caption := Headline;
+  HeadsetStatusDetail.Caption := Detail;
+
+  if State = 'WORKING' then
+  begin
+    HeadsetProgressBar.Visible := True;
+    if Percent < 0 then
+      HeadsetProgressBar.Style := npbstMarquee
+    else
+    begin
+      HeadsetProgressBar.Style := npbstNormal;
+      HeadsetProgressBar.Position := Percent;
+    end;
+  end
+  else if (State = 'DONE_OK') or (State = 'UP_TO_DATE') then
+  begin
+    HeadsetProgressBar.Style := npbstNormal;
+    HeadsetProgressBar.Position := 100;
+    HeadsetProgressBar.Visible := (State = 'DONE_OK');
+  end
+  else
+  begin
+    HeadsetProgressBar.Style := npbstNormal;
+    HeadsetProgressBar.Position := 0;
+    HeadsetProgressBar.Visible := False;
+  end;
+
+  if State = 'READY_UPDATE' then
+  begin
+    HeadsetInstallButton.Caption := 'Update Headset';
+    HeadsetInstallButton.Enabled := True;
+  end
+  else if State = 'READY_INSTALL' then
+  begin
+    HeadsetInstallButton.Caption := 'Install on Headset';
+    HeadsetInstallButton.Enabled := True;
+  end
+  else if (State = 'UP_TO_DATE') or (State = 'DONE_OK') then
+  begin
+    HeadsetInstallButton.Caption := 'Reinstall on Headset';
+    HeadsetInstallButton.Enabled := True;
+  end
+  else if State = 'UNAUTHORIZED' then
+  begin
+    HeadsetInstallButton.Caption := 'Wait && Install';
+    HeadsetInstallButton.Enabled := True;
+  end
+  else if State = 'DONE_ERR' then
+  begin
+    HeadsetInstallButton.Caption := 'Retry Install';
+    HeadsetInstallButton.Enabled := True;
+  end
+  else
+  begin
+    HeadsetInstallButton.Caption := 'Install on Headset';
+    HeadsetInstallButton.Enabled := False;
+  end;
+
+  WizardForm.Update;
+end;
+
+procedure RunHeadsetWorker(const CommandFlag: String; TimeoutMs: Integer);
+var
+  StatusFile: String;
+  ExePath: String;
+  Params: String;
+  ResultCode: Integer;
+  ElapsedMs: Integer;
+  Lines: TArrayOfString;
+  State: String;
+  Percent: Integer;
+  Headline: String;
+  Detail: String;
+  FinalState: String;
+  FinalPercent: Integer;
+  FinalHeadline: String;
+  FinalDetail: String;
+  SawStatusFile: Boolean;
+  Finished: Boolean;
+begin
+  if HeadsetBusy then
+    Exit;
+
+  HeadsetBusy := True;
+  WizardForm.NextButton.Enabled := False;
+  WizardForm.BackButton.Enabled := False;
+  WizardForm.CancelButton.Enabled := False;
+  HeadsetInstallButton.Enabled := False;
+  HeadsetRefreshButton.Enabled := False;
+
+  FinalState := 'DONE_ERR';
+  FinalPercent := 0;
+  FinalHeadline := 'USB operation did not complete';
+  FinalDetail := 'Click Check USB Again to retry, or click Next to continue.';
+
+  try
+    StatusFile := ExpandConstant('{tmp}\pyrolinkvr-usb-status.txt');
+    DeleteFile(StatusFile);
+    ExePath := ExpandConstant('{app}\{#AppExe}');
+    Params := CommandFlag + ' --version "{#AppVersion}" --status-file "' + StatusFile + '"';
+
+    if CommandFlag = '--usb-install' then
+      ApplyHeadsetUiState('WORKING', 5, 'Preparing Android USB headset install...', 'Starting headless USB helper...')
+    else
+      ApplyHeadsetUiState('WORKING', -1, 'Checking for Android USB headsets...', 'Scanning connected USB devices via ADB.');
+
+    if not Exec(ExePath, Params, '', SW_HIDE, ewNoWait, ResultCode) then
+    begin
+      FinalHeadline := 'Could not start {#AppName} USB helper';
+      FinalDetail := 'You can install the headset app later from {#AppName} -> Advanced.';
+      Exit;
+    end;
+
+    ElapsedMs := 0;
+    SawStatusFile := False;
+    Finished := False;
+
+    while (ElapsedMs < TimeoutMs) and (not Finished) do
+    begin
+      Sleep(100);
+      ElapsedMs := ElapsedMs + 100;
+      PumpMessages;
+
+      if FileExists(StatusFile) and LoadStringsFromFile(StatusFile, Lines) then
+      begin
+        SawStatusFile := True;
+        if GetArrayLength(Lines) >= 4 then
+        begin
+          State := Trim(Lines[0]);
+          Percent := StrToIntDef(Trim(Lines[1]), 0);
+          Headline := Trim(Lines[2]);
+          Detail := Trim(Lines[3]);
+          if State = 'WORKING' then
+          begin
+            ApplyHeadsetUiState(State, Percent, Headline, Detail);
+          end
+          else
+          begin
+            FinalState := State;
+            FinalPercent := Percent;
+            FinalHeadline := Headline;
+            FinalDetail := Detail;
+            Finished := True;
+          end;
+        end;
+      end
+      else if (not SawStatusFile) and (ElapsedMs >= 10000) then
+      begin
+        FinalHeadline := 'USB helper did not respond';
+        FinalDetail := 'Click Check USB Again to retry, or click Next to install later from {#AppName}.';
+        Finished := True;
+      end;
+    end;
+
+    if not Finished then
+    begin
+      FinalHeadline := 'USB operation timed out';
+      FinalDetail := 'Make sure your headset is awake and USB debugging is allowed, then retry.';
+    end;
+
+    DeleteFile(StatusFile);
+  finally
+    HeadsetBusy := False;
+    ApplyHeadsetUiState(FinalState, FinalPercent, FinalHeadline, FinalDetail);
+    HeadsetRefreshButton.Enabled := True;
+    WizardForm.NextButton.Enabled := True;
+    WizardForm.CancelButton.Enabled := True;
+  end;
+end;
+
+procedure OnHeadsetInstallClick(Sender: TObject);
+begin
+  RunHeadsetWorker('--usb-install', 240000);
+end;
+
+procedure OnHeadsetRefreshClick(Sender: TObject);
+begin
+  RunHeadsetWorker('--usb-probe', 25000);
+end;
 
 { ---------------------------------------------------------------------------------------
   Mode selection
@@ -127,6 +354,150 @@ begin
   ModePage.Values[0] := True;
 
   WizardForm.TasksList.Offset := ScaleX(4);
+  WizardForm.RunList.Offset := ScaleX(4);
+
+  HeadsetPage := CreateCustomPage(wpInstalling,
+    'Android Headset App (Optional)',
+    'Android VR headsets only -- skip this step for Linux / SteamOS headsets.');
+
+  HeadsetIntroLabel := TNewStaticText.Create(HeadsetPage);
+  HeadsetIntroLabel.Parent := HeadsetPage.Surface;
+  HeadsetIntroLabel.Left := 0;
+  HeadsetIntroLabel.Top := 0;
+  HeadsetIntroLabel.Width := HeadsetPage.SurfaceWidth;
+  HeadsetIntroLabel.Height := ScaleY(54);
+  HeadsetIntroLabel.AutoSize := False;
+  HeadsetIntroLabel.WordWrap := True;
+  HeadsetIntroLabel.Caption :=
+    'Android headsets only: connect with a USB cable (Developer Mode enabled) to install or update ' +
+    'the APK here. Using a Linux / SteamOS headset (such as Steam Frame)? Click Next to skip and ' +
+    'use the Steam Frame .zip instead.';
+
+  HeadsetDivider := TBevel.Create(HeadsetPage);
+  HeadsetDivider.Parent := HeadsetPage.Surface;
+  HeadsetDivider.Left := 0;
+  HeadsetDivider.Top := ScaleY(60);
+  HeadsetDivider.Width := HeadsetPage.SurfaceWidth;
+  HeadsetDivider.Height := ScaleY(2);
+  HeadsetDivider.Shape := bsTopLine;
+
+  HeadsetStatusTitle := TNewStaticText.Create(HeadsetPage);
+  HeadsetStatusTitle.Parent := HeadsetPage.Surface;
+  HeadsetStatusTitle.Left := 0;
+  HeadsetStatusTitle.Top := ScaleY(72);
+  HeadsetStatusTitle.Width := HeadsetPage.SurfaceWidth;
+  HeadsetStatusTitle.Height := ScaleY(22);
+  HeadsetStatusTitle.AutoSize := False;
+  HeadsetStatusTitle.WordWrap := True;
+  HeadsetStatusTitle.Font.Style := [fsBold];
+  HeadsetStatusTitle.Caption := 'Checking for Android USB headsets...';
+
+  HeadsetStatusDetail := TNewStaticText.Create(HeadsetPage);
+  HeadsetStatusDetail.Parent := HeadsetPage.Surface;
+  HeadsetStatusDetail.Left := 0;
+  HeadsetStatusDetail.Top := ScaleY(96);
+  HeadsetStatusDetail.Width := HeadsetPage.SurfaceWidth;
+  HeadsetStatusDetail.Height := ScaleY(46);
+  HeadsetStatusDetail.AutoSize := False;
+  HeadsetStatusDetail.WordWrap := True;
+  HeadsetStatusDetail.Caption := '';
+
+  HeadsetProgressBar := TNewProgressBar.Create(HeadsetPage);
+  HeadsetProgressBar.Parent := HeadsetPage.Surface;
+  HeadsetProgressBar.Left := 0;
+  HeadsetProgressBar.Top := ScaleY(146);
+  HeadsetProgressBar.Width := HeadsetPage.SurfaceWidth;
+  HeadsetProgressBar.Height := ScaleY(20);
+  HeadsetProgressBar.Min := 0;
+  HeadsetProgressBar.Max := 100;
+  HeadsetProgressBar.Position := 0;
+  HeadsetProgressBar.Visible := False;
+
+  HeadsetInstallButton := TNewButton.Create(HeadsetPage);
+  HeadsetInstallButton.Parent := HeadsetPage.Surface;
+  HeadsetInstallButton.Left := 0;
+  HeadsetInstallButton.Top := ScaleY(178);
+  HeadsetInstallButton.Width := ScaleX(150);
+  HeadsetInstallButton.Height := ScaleY(26);
+  HeadsetInstallButton.Caption := 'Install on Headset';
+  HeadsetInstallButton.Enabled := False;
+  HeadsetInstallButton.OnClick := @OnHeadsetInstallClick;
+
+  HeadsetRefreshButton := TNewButton.Create(HeadsetPage);
+  HeadsetRefreshButton.Parent := HeadsetPage.Surface;
+  HeadsetRefreshButton.Left := ScaleX(160);
+  HeadsetRefreshButton.Top := ScaleY(178);
+  HeadsetRefreshButton.Width := ScaleX(125);
+  HeadsetRefreshButton.Height := ScaleY(26);
+  HeadsetRefreshButton.Caption := 'Check USB Again';
+  HeadsetRefreshButton.Enabled := True;
+  HeadsetRefreshButton.OnClick := @OnHeadsetRefreshClick;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if (HeadsetPage <> nil) and (PageID = HeadsetPage.ID) then
+    Result := WizardSilent or (not FileExists(ExpandConstant('{app}\{#AppExe}')));
+end;
+
+procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
+begin
+  if HeadsetBusy then
+  begin
+    Cancel := False;
+    Confirm := False;
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Delta: Integer;
+begin
+  if (HeadsetPage <> nil) and (CurPageID = HeadsetPage.ID) then
+  begin
+    WizardForm.BackButton.Enabled := False;
+    if not HeadsetProbedOnce then
+    begin
+      HeadsetProbedOnce := True;
+      RunHeadsetWorker('--usb-probe', 25000);
+    end;
+  end
+  else if CurPageID = wpFinished then
+  begin
+    { Prevent left-edge checkbox clipping on WizardStyle=modern / high-DPI displays:
+      Inno shifts RunList slightly left of FinishedLabel with Offset=0 by default. }
+    WizardForm.RunList.Offset := ScaleX(4);
+    if WizardForm.RunList.Left < WizardForm.FinishedLabel.Left then
+    begin
+      Delta := WizardForm.FinishedLabel.Left - WizardForm.RunList.Left;
+      WizardForm.RunList.Left := WizardForm.FinishedLabel.Left;
+      if WizardForm.RunList.Width > Delta then
+        WizardForm.RunList.Width := WizardForm.RunList.Width - Delta;
+    end;
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  I: Integer;
+  ResultCode: Integer;
+begin
+  Result := True;
+  { If the user explicitly unticked update notifications on the Finish page, persist
+    CheckForUpdates=false before Start PyrolinkVR runs (never touched in silent mode). }
+  if (CurPageID = wpFinished) and (not WizardSilent) then
+  begin
+    for I := 0 to WizardForm.RunList.Items.Count - 1 do
+    begin
+      if Pos('update notifications', Lowercase(WizardForm.RunList.ItemCaption[I])) > 0 then
+      begin
+        if not WizardForm.RunList.Checked[I] then
+          Exec(ExpandConstant('{app}\{#AppExe}'), '--disable-update-notifications', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        Break;
+      end;
+    end;
+  end;
 end;
 
 function SelectedMode: String;
@@ -139,6 +510,11 @@ end;
 
 { The command-line argument that reproduces the chosen mode. Kept in step with
   InstallSettings.ModeArgumentFor in PyrolinkVR.Platform. }
+function ShouldRelaunchAfterSilentUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
+
 function GetModeArgument(Param: String): String;
 begin
   if SelectedMode = 'window' then
