@@ -65,10 +65,15 @@ mkdir -p "$staging/lib/arm64-v8a" "$obj" "$work/res-flat" "$work/gen" "$work/cla
 
 app_version=""
 ver_defines=()
+aapt_ver_args=()
 if [ -f "$repo/VERSION" ]; then
     app_version="$(tr -d '[:space:]' < "$repo/VERSION")"
     if [[ "$app_version" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
-        ver_defines+=("-DPYROLINKVR_VER_MAJOR=${BASH_REMATCH[1]}" "-DPYROLINKVR_VER_MINOR=${BASH_REMATCH[2]}")
+        ver_major="${BASH_REMATCH[1]}"
+        ver_minor="${BASH_REMATCH[2]}"
+        ver_code=$((ver_major * 1000 + ver_minor))
+        ver_defines+=("-DPYROLINKVR_VER_MAJOR=$ver_major" "-DPYROLINKVR_VER_MINOR=$ver_minor")
+        aapt_ver_args+=("--version-name" "$app_version" "--version-code" "$ver_code")
     fi
 fi
 
@@ -192,6 +197,7 @@ mapfile -t flat_res < <(find "$work/res-flat" -maxdepth 1 -type f | sort)
     -o "$work/base.apk" \
     -I "$platform_jar" \
     --manifest "$client/app/AndroidManifest.xml" \
+    ${aapt_ver_args[@]+"${aapt_ver_args[@]}"} \
     --java "$work/gen" \
     --auto-add-overlay \
     "${flat_res[@]}"

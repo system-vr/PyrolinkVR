@@ -55,6 +55,9 @@ public static partial class AdbHeadsetInstaller
     [GeneratedRegex(@"versionName=([^\s]+)", RegexOptions.CultureInvariant)]
     private static partial Regex VersionNameRegex();
 
+    [GeneratedRegex(@"^pyrolinkvr-v?(\d+\.\d+(?:\.\d+)*)-android\.apk$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex ApkFilenameVersionRegex();
+
     public static bool IsAdbAvailable => AdbReverseManager.FindAdbPath() is not null;
 
     /// <summary>
@@ -208,9 +211,34 @@ public static partial class AdbHeadsetInstaller
         return expectedCode > 0 && device.InstalledVersionCode > 0 && device.InstalledVersionCode < expectedCode;
     }
 
+    private static Version NormalizeVersion(Version v) => new(
+        Math.Max(0, v.Major),
+        Math.Max(0, v.Minor),
+        Math.Max(0, v.Build),
+        Math.Max(0, v.Revision));
+
+    /// <summary>
+    /// Extracts the normalized version from a versioned release APK filename
+    /// (e.g. <c>pyrolinkvr-0.122-android.apk</c>).
+    /// </summary>
+    public static bool TryParseApkFilenameVersion(string? fileNameOrPath, out Version version)
+    {
+        version = new Version(0, 0, 0, 0);
+        if (string.IsNullOrWhiteSpace(fileNameOrPath))
+            return false;
+        var fileName = Path.GetFileName(fileNameOrPath.Trim());
+        var m = ApkFilenameVersionRegex().Match(fileName);
+        if (!m.Success || !Version.TryParse(m.Groups[1].Value, out var parsed))
+            return false;
+        version = NormalizeVersion(parsed);
+        return true;
+    }
+
     /// <summary>
     /// Searches standard local staging and cache locations for a ready-to-sideload client APK,
-    /// preferring an exact match for <paramref name="preferredVersion"/> (e.g. <c>0.121</c>).
+    /// preferring an exact match for <paramref name="preferredVersion"/> (e.g. <c>0.122</c>).
+    /// When <paramref name="preferredVersion"/> is specified, older versioned APKs and unversioned
+    /// fallback APKs are rejected so upgrades always download the matching release APK.
     /// </summary>
     public static string? TryFindLocalApk(
         string? appBaseDirectory = null,
@@ -220,6 +248,15 @@ public static partial class AdbHeadsetInstaller
         var baseDir = appBaseDirectory ?? AppContext.BaseDirectory;
         var updatesDir = updatesDirectory ?? AppPaths.UpdatesDirectory;
         var cleanVer = preferredVersion?.Trim().TrimStart('v', 'V');
+        Version? minPreferredVer = null;
+        if (!string.IsNullOrEmpty(cleanVer))
+        {
+            var verCore = cleanVer;
+            var dashIdx = verCore.IndexOfAny(['-', '+']);
+            if (dashIdx > 0) verCore = verCore[..dashIdx];
+            if (Version.TryParse(verCore, out var parsedPref))
+                minPreferredVer = NormalizeVersion(parsedPref);
+        }
 
         var searchDirs = new List<string>();
         if (!string.IsNullOrWhiteSpace(baseDir))
@@ -257,25 +294,40 @@ public static partial class AdbHeadsetInstaller
             }
         }
 
-        // Second pass: newest versioned or dev APK in bundled client/ or dev build directories.
+        // Second pass:
+        // - When preferredVersion is set, only accept versioned APKs >= preferredVersion (never stale
+        //   older APKs left behind in {app}\client\ or dist\, and never unversioned pyrolinkvr-client.apk).
+        // - When preferredVersion is unset, accept the newest versioned or dev APK.
         foreach (var dir in searchDirs)
         {
             if (!Directory.Exists(dir)) continue;
-            // Skip updates cache on fallback so we don't accidentally sideload a stale cached APK
-            // when a newer version is expected.
             if (string.Equals(dir, updatesDir, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(cleanVer))
                 continue;
 
             try
             {
-                var match = Directory.EnumerateFiles(dir, "pyrolinkvr*-android.apk")
-                    .Concat(Directory.EnumerateFiles(dir, "pyrolinkvr-client.apk"))
-                    .Select(p => new FileInfo(p))
-                    .Where(fi => fi.Length > 0)
-                    .OrderByDescending(fi => fi.LastWriteTimeUtc)
-                    .FirstOrDefault();
-                if (match is not null)
-                    return match.FullName;
+                if (minPreferredVer is not null)
+                {
+                    var versionedMatch = Directory.EnumerateFiles(dir, "pyrolinkvr*-android.apk")
+                        .Select(p => (Info: new FileInfo(p), HasVer: TryParseApkFilenameVersion(p, out var v), Ver: v))
+                        .Where(x => x.Info.Length > 0 && x.HasVer && x.Ver >= minPreferredVer)
+                        .OrderByDescending(x => x.Ver)
+                        .ThenByDescending(x => x.Info.LastWriteTimeUtc)
+                        .FirstOrDefault();
+                    if (versionedMatch.Info is not null)
+                        return versionedMatch.Info.FullName;
+                }
+                else if (string.IsNullOrEmpty(cleanVer))
+                {
+                    var match = Directory.EnumerateFiles(dir, "pyrolinkvr*-android.apk")
+                        .Concat(Directory.EnumerateFiles(dir, "pyrolinkvr-client.apk"))
+                        .Select(p => new FileInfo(p))
+                        .Where(fi => fi.Length > 0)
+                        .OrderByDescending(fi => fi.LastWriteTimeUtc)
+                        .FirstOrDefault();
+                    if (match is not null)
+                        return match.FullName;
+                }
             }
             catch
             {
@@ -356,6 +408,7 @@ public static partial class AdbHeadsetInstaller
         string apkPath,
         bool launchAfterInstall = true,
         Action<string>? log = null,
+        bool allowDowngrade = false,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(serial))
@@ -382,18 +435,20 @@ public static partial class AdbHeadsetInstaller
         }
 
         log?.Invoke($"  usb         installing {Path.GetFileName(apkPath)} to device {serial}...");
+        var installArgs = allowDowngrade
+            ? $"-s {serial} install -r -d \"{apkPath}\""
+            : $"-s {serial} install -r \"{apkPath}\"";
         var (ok, stdout, stderr) = await RunAdbAsync(
             adbPath,
-            $"-s {serial} install -r -d \"{apkPath}\"",
+            installArgs,
             timeoutMs: 60_000,
             ct).ConfigureAwait(false);
 
         var combined = (stdout + "\n" + stderr).Trim();
-        if (!ok || !combined.Contains("Success", StringComparison.OrdinalIgnoreCase))
+        if (allowDowngrade && (!ok || !combined.Contains("Success", StringComparison.OrdinalIgnoreCase)))
         {
-            // Retry without -d in case a device rejects the downgrade flag on a fresh install.
-            if (combined.Contains("Unknown option", StringComparison.OrdinalIgnoreCase) ||
-                combined.Contains("INSTALL_FAILED_VERSION_DOWNGRADE", StringComparison.OrdinalIgnoreCase) == false)
+            // Retry without -d only if the device rejects the -d flag itself.
+            if (combined.Contains("Unknown option", StringComparison.OrdinalIgnoreCase))
             {
                 var retry = await RunAdbAsync(
                     adbPath,
@@ -412,6 +467,12 @@ public static partial class AdbHeadsetInstaller
                 const string sigMsg = "Signature mismatch with an older headset build. Uninstall PyrolinkVR on the headset once, then click Install again.";
                 log?.Invoke($"  usb         install failed: {sigMsg}");
                 return new ApkInstallResult(false, sigMsg);
+            }
+            if (combined.Contains("INSTALL_FAILED_VERSION_DOWNGRADE", StringComparison.OrdinalIgnoreCase))
+            {
+                var downMsg = $"{Path.GetFileName(apkPath)} is older than the PyrolinkVR version already installed on the headset (INSTALL_FAILED_VERSION_DOWNGRADE).";
+                log?.Invoke($"  usb         install failed: {downMsg}");
+                return new ApkInstallResult(false, downMsg);
             }
 
             var detail = string.IsNullOrWhiteSpace(combined) ? "adb install failed" : combined.Split('\n')[0].Trim();

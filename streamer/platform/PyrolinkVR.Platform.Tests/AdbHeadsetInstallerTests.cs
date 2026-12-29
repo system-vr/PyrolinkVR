@@ -115,4 +115,38 @@ public sealed class AdbHeadsetInstallerTests
             if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
         }
     }
+
+    [Fact]
+    public void TryFindLocalApk_RejectsStaleOlderOrUnversionedApk_WhenPreferredVersionIsSpecified()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "PyrolinkVR_ApkStale_" + Guid.NewGuid().ToString("N"));
+        var baseDir = Path.Combine(temp, "app");
+        var clientDir = Path.Combine(baseDir, "client");
+        var updatesDir = Path.Combine(temp, "updates");
+        Directory.CreateDirectory(clientDir);
+        Directory.CreateDirectory(updatesDir);
+
+        try
+        {
+            var staleBundled = Path.Combine(clientDir, "pyrolinkvr-0.121-android.apk");
+            var unversionedBundled = Path.Combine(clientDir, "pyrolinkvr-client.apk");
+            File.WriteAllBytes(staleBundled, [1, 2, 3]);
+            File.WriteAllBytes(unversionedBundled, [4, 5, 6]);
+
+            // Must return null for 0.122 so caller downloads the verified 0.122 APK from GitHub.
+            Assert.Null(AdbHeadsetInstaller.TryFindLocalApk(baseDir, updatesDir, preferredVersion: "0.122"));
+
+            // Without a preferredVersion constraint, dev fallback still finds the local APK.
+            Assert.NotNull(AdbHeadsetInstaller.TryFindLocalApk(baseDir, updatesDir, preferredVersion: null));
+
+            // A newer versioned APK (>= preferredVersion) is accepted.
+            var newerBundled = Path.Combine(clientDir, "pyrolinkvr-0.123-android.apk");
+            File.WriteAllBytes(newerBundled, [7, 8, 9]);
+            Assert.Equal(newerBundled, AdbHeadsetInstaller.TryFindLocalApk(baseDir, updatesDir, preferredVersion: "0.122"));
+        }
+        finally
+        {
+            if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+        }
+    }
 }

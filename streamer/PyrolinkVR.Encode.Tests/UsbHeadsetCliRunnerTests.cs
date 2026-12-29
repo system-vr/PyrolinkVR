@@ -151,4 +151,53 @@ public sealed class UsbHeadsetCliRunnerTests
         Assert.Equal(UsbHeadsetCliRunner.StateDoneErr, install.State);
         Assert.Contains("steamframe-arm64.zip", install.Detail);
     }
+
+    [Fact]
+    public async Task RunInstallAsync_RejectsOlderLatestFallbackRelease_WhenTargetTagMissing()
+    {
+        var dev = new UsbHeadsetDevice("SER122", "Quest_3", UsbDeviceAuthState.Ready, true, "0.121", 121);
+        var olderLatest = new ReleaseInfo(
+            TagName: "v0.121",
+            ParsedVersion: new Version(0, 121, 0, 0),
+            ReleaseUrl: "https://github.com/system-vr/PyrolinkVR/releases/tag/v0.121",
+            AndroidApkUrl: "https://github.com/system-vr/PyrolinkVR/releases/download/v0.121/pyrolinkvr-0.121-android.apk",
+            AndroidApkName: "pyrolinkvr-0.121-android.apk",
+            ChecksumsUrl: "https://github.com/system-vr/PyrolinkVR/releases/download/v0.121/SHA256SUMS.txt");
+
+        bool downloadCalled = false;
+        var res = await UsbHeadsetCliRunner.RunInstallAsync(
+            new Version(0, 122),
+            isAdbAvailable: () => true,
+            listDevicesAsync: _ => Task.FromResult<IReadOnlyList<UsbHeadsetDevice>>([dev]),
+            findLocalApk: _ => null,
+            fetchReleaseByTagAsync: (_, _, _) => Task.FromResult(new ReleaseCheckResult(ReleaseCheckStatus.Failed, null, null, "HTTP 404")),
+            checkLatestReleaseAsync: (_, _) => Task.FromResult(new ReleaseCheckResult(ReleaseCheckStatus.UpToDate, olderLatest, null)),
+            downloadAssetAsync: (_, _, _, _, _, _) =>
+            {
+                downloadCalled = true;
+                return Task.FromResult("should-not-download.apk");
+            });
+
+        Assert.False(downloadCalled);
+        Assert.Equal(UsbHeadsetCliRunner.StateDoneErr, res.State);
+        Assert.Contains("v0.121", res.Detail);
+    }
+
+    [Fact]
+    public async Task RunInstallAsync_ReportsErrorWhenPostInstallVerificationShowsVersionDidNotUpdate()
+    {
+        var staleDev = new UsbHeadsetDevice("SER122", "PFD_MR", UsbDeviceAuthState.Ready, true, "0.121", 121);
+
+        var res = await UsbHeadsetCliRunner.RunInstallAsync(
+            new Version(0, 122),
+            isAdbAvailable: () => true,
+            listDevicesAsync: _ => Task.FromResult<IReadOnlyList<UsbHeadsetDevice>>([staleDev]),
+            findLocalApk: _ => "pyrolinkvr-0.122-android.apk",
+            installApkAsync: (_, _, _, _) => Task.FromResult(new ApkInstallResult(true, "Installed.", true)),
+            verifyInstalledVersion: true);
+
+        Assert.Equal(UsbHeadsetCliRunner.StateDoneErr, res.State);
+        Assert.Contains("0.121", res.Detail);
+        Assert.Contains("v0.122", res.Detail);
+    }
 }

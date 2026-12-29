@@ -1431,22 +1431,36 @@ public sealed partial class MainWindow : Window
             }
 
             var hostVer = Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0, 0);
-            var verStr = $"{hostVer.Major}.{hostVer.Minor}";
+            var normHostVer = ReleaseUpdateChecker.NormalizeVersion(hostVer);
+            var verStr = $"{normHostVer.Major}.{normHostVer.Minor}";
+            bool needsUpgrade = AdbHeadsetInstaller.NeedsInstallOrUpdate(device, normHostVer);
             var apkPath = AdbHeadsetInstaller.TryFindLocalApk(preferredVersion: verStr);
 
             if (apkPath is null)
             {
                 SetUsbStatus($"Locating verified v{verStr} headset APK on GitHub Releases...");
-                var tagResult = await ReleaseUpdateChecker.FetchReleaseByTagAsync($"v{verStr}", hostVer);
+                var tagResult = await ReleaseUpdateChecker.FetchReleaseByTagAsync($"v{verStr}", normHostVer);
                 var release = tagResult.Latest;
+                string? olderLatestTag = null;
                 if (release is not { HasVerifiedAndroidApk: true })
                 {
-                    var latestRes = await ReleaseUpdateChecker.CheckLatestAsync(hostVer);
-                    release = latestRes.Latest;
+                    var latestRes = await ReleaseUpdateChecker.CheckLatestAsync(normHostVer);
+                    var latest = latestRes.Latest;
+                    if (latest is { HasVerifiedAndroidApk: true })
+                    {
+                        if (ReleaseUpdateChecker.NormalizeVersion(latest.ParsedVersion) >= normHostVer)
+                            release = latest;
+                        else
+                            olderLatestTag = latest.TagName;
+                    }
                 }
                 if (release is not { HasVerifiedAndroidApk: true })
                 {
-                    SetUsbStatus("No local or GitHub Release APK found for this version.");
+                    var msg = olderLatestTag is not null
+                        ? $"No verified v{verStr} headset APK is published on GitHub Releases yet (latest published is {olderLatestTag})."
+                        : $"No local or GitHub Release APK found for v{verStr}.";
+                    LogLine($"  usb         {msg}");
+                    SetUsbStatus(msg);
                     return;
                 }
 
@@ -1467,13 +1481,22 @@ public sealed partial class MainWindow : Window
             }
 
             SetUsbStatus($"Installing {Path.GetFileName(apkPath)} onto {device.DisplayName}...");
-            var res = await AdbHeadsetInstaller.InstallApkAsync(device.Serial, apkPath, launchAfterInstall: true, log: LogLine);
+            var res = await AdbHeadsetInstaller.InstallApkAsync(
+                device.Serial, apkPath, launchAfterInstall: true, log: LogLine, allowDowngrade: !needsUpgrade);
             SetUsbStatus(res.Message);
 
             if (res.Success)
             {
                 var refreshed = (await AdbHeadsetInstaller.ListDevicesAsync())
                     .FirstOrDefault(d => string.Equals(d.Serial, device.Serial, StringComparison.Ordinal));
+                if (refreshed is not null && AdbHeadsetInstaller.NeedsInstallOrUpdate(refreshed, normHostVer))
+                {
+                    var mismatchMsg = $"Installed {Path.GetFileName(apkPath)}, but headset still reports v{refreshed.InstalledVersionName ?? "?"} (code {refreshed.InstalledVersionCode}) instead of v{verStr}.";
+                    LogLine($"  usb         WARN: {mismatchMsg}");
+                    _usbHeadsetDevice = refreshed;
+                    SetUsbStatus(mismatchMsg);
+                    return;
+                }
                 _installingUsbApk = false;
                 ApplyUsbHeadsetState(refreshed);
                 return;

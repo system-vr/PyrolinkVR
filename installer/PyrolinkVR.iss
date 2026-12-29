@@ -82,6 +82,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "autostart"; Description: "Start {#AppName} when I sign in"; GroupDescription: "Startup:"
 Name: "firewall"; Description: "Add Windows Firewall inbound rules (UDP + Ethernet TCP; prompts for administrator)"; GroupDescription: "Network:"; Flags: unchecked
 
+[InstallDelete]
+; Clear any stale bundled headset APKs from earlier releases so USB sideloading never
+; falls back to an outdated APK after an in-app or manual streamer upgrade.
+Type: files; Name: "{app}\client\pyrolinkvr-*.apk"
+
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

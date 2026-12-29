@@ -201,6 +201,7 @@ public static class UsbHeadsetCliRunner
         Func<string, string, bool, CancellationToken, Task<ApkInstallResult>>? installApkAsync = null,
         int unauthorizedWaitAttempts = 15,
         int unauthorizedPollDelayMs = 2000,
+        bool? verifyInstalledVersion = null,
         CancellationToken ct = default)
     {
         var normTarget = ReleaseUpdateChecker.NormalizeVersion(targetVersion ?? new Version(0, 0, 0, 0));
@@ -286,19 +287,30 @@ public static class UsbHeadsetCliRunner
 
                 var tagResult = await tagFn($"v{verStr}", normTarget, ct).ConfigureAwait(false);
                 var release = tagResult.Latest;
+                string? olderLatestTag = null;
                 if (release is not { HasVerifiedAndroidApk: true })
                 {
                     var latestRes = await latestFn(normTarget, ct).ConfigureAwait(false);
-                    release = latestRes.Latest;
+                    var latest = latestRes.Latest;
+                    if (latest is { HasVerifiedAndroidApk: true })
+                    {
+                        if (ReleaseUpdateChecker.NormalizeVersion(latest.ParsedVersion) >= normTarget)
+                            release = latest;
+                        else
+                            olderLatestTag = latest.TagName;
+                    }
                 }
 
                 if (release is not { HasVerifiedAndroidApk: true })
                 {
+                    var detail = olderLatestTag is not null
+                        ? $"No verified v{verStr} headset APK is published on GitHub Releases yet (latest published is {olderLatestTag}). You can install it later from PyrolinkVR."
+                        : $"No local or GitHub Release APK was found for v{verStr}. You can install it later from PyrolinkVR.";
                     var noApk = new UsbWizardStatus(
                         StateDoneErr,
                         0,
                         "Headset APK not found",
-                        $"No local or GitHub Release APK was found for v{verStr}. You can install it later from PyrolinkVR.");
+                        detail);
                     Report(noApk);
                     return noApk;
                 }
@@ -335,12 +347,31 @@ public static class UsbHeadsetCliRunner
                 $"Installing onto {ready.DisplayName}...",
                 $"Sideloading {Path.GetFileName(apkPath)} over USB. Keep the cable connected."));
 
+            bool needsUpgrade = AdbHeadsetInstaller.NeedsInstallOrUpdate(ready, normTarget);
             var installFn = installApkAsync ?? ((serial, path, launch, token) =>
-                AdbHeadsetInstaller.InstallApkAsync(serial, path, launchAfterInstall: launch, log: null, ct: token));
+                AdbHeadsetInstaller.InstallApkAsync(
+                    serial, path, launchAfterInstall: launch, log: null, allowDowngrade: !needsUpgrade, ct: token));
 
             var result = await installFn(ready.Serial, apkPath, true, ct).ConfigureAwait(false);
             if (result.Success)
             {
+                bool shouldVerify = verifyInstalledVersion ?? (installApkAsync is null);
+                if (shouldVerify)
+                {
+                    var refreshedList = await listFn(ct).ConfigureAwait(false);
+                    var refreshed = refreshedList.FirstOrDefault(d => string.Equals(d.Serial, ready.Serial, StringComparison.Ordinal));
+                    if (refreshed is not null && AdbHeadsetInstaller.NeedsInstallOrUpdate(refreshed, normTarget))
+                    {
+                        var mismatch = new UsbWizardStatus(
+                            StateDoneErr,
+                            0,
+                            $"Headset version did not update on {ready.DisplayName}",
+                            $"Installed {Path.GetFileName(apkPath)}, but headset still reports v{refreshed.InstalledVersionName ?? "?"} instead of v{verStr}.");
+                        Report(mismatch);
+                        return mismatch;
+                    }
+                }
+
                 var done = new UsbWizardStatus(
                     StateDoneOk,
                     100,

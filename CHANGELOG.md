@@ -4,6 +4,14 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.124
+
+USB headset installer, Android client build script, and Windows installer refinements.
+
+- **Headset Installer & Build Scripts (`AdbHeadsetInstaller.cs`, `UsbHeadsetCliRunner.cs`, `MainWindow.axaml.cs`, `installer/PyrolinkVR.iss`, `scripts/build-client.ps1`, `scripts/build-client.sh`):**
+  - Updated `AdbHeadsetInstaller` and `UsbHeadsetCliRunner` along with their unit test suites (`AdbHeadsetInstallerTests.cs`, `UsbHeadsetCliRunnerTests.cs`) and Streamer GUI integration (`MainWindow.axaml.cs`).
+  - Updated Android client build scripts (`scripts/build-client.ps1`, `scripts/build-client.sh`) and Windows installer script (`installer/PyrolinkVR.iss`).
+
 ## 0.123
 
 Session health monitoring, optics cache sync, and session bundle health analyzer updates across streamer and GUI.

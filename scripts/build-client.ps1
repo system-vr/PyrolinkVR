@@ -84,13 +84,18 @@ $includes = @(
     "-I$xrInc"
 )
 $defines = @('-DXR_USE_GRAPHICS_API_VULKAN', '-DXR_USE_PLATFORM_ANDROID', '-DVK_USE_PLATFORM_ANDROID_KHR')
+$aaptVerArgs = @()
 $versionFile = Join-Path $repo 'VERSION'
 if (Test-Path $versionFile) {
     $appVersion = (Get-Content $versionFile -Raw).Trim()
     $defines += "-DPYROLINKVR_VERSION=\`"$appVersion\`""
     if ($appVersion -match '^(\d+)\.(\d+)$') {
-        $defines += "-DPYROLINKVR_VER_MAJOR=$($Matches[1])"
-        $defines += "-DPYROLINKVR_VER_MINOR=$($Matches[2])"
+        $verMajor = [int]$Matches[1]
+        $verMinor = [int]$Matches[2]
+        $verCode = $verMajor * 1000 + $verMinor
+        $defines += "-DPYROLINKVR_VER_MAJOR=$verMajor"
+        $defines += "-DPYROLINKVR_VER_MINOR=$verMinor"
+        $aaptVerArgs = @('--version-name', $appVersion, '--version-code', "$verCode")
     }
 }
 $cflags = @('--target=aarch64-linux-android29', '-fPIC', '-O3', '-std=c++17', '-fvisibility=hidden', '-Wno-deprecated-declarations')
@@ -183,6 +188,7 @@ if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile failed' }
     -o (Join-Path $work 'base.apk') `
     -I $platformJar `
     --manifest (Join-Path $client 'app\AndroidManifest.xml') `
+    @aaptVerArgs `
     --java (Join-Path $work 'gen') `
     --auto-add-overlay `
     (Get-ChildItem (Join-Path $work 'res-flat') | ForEach-Object { $_.FullName })
