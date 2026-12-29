@@ -563,6 +563,31 @@ public sealed class HostSessionService : IDisposable
     }
     public void DismissHealthFinding(string code) => _health.DismissFinding(code);
 
+    /// <summary>
+    /// Requests a SteamVR restart so the active session recycles and relaunches SteamVR
+    /// with the latest cached optics, device profile, and render-resolution settings.
+    /// </summary>
+    public bool RequestSteamVrRestart()
+    {
+        if (_disposed) return false;
+        EmitLog("  vrserver    user requested SteamVR restart from Health diagnostics");
+        _health.DismissFinding("ENV_STEAMVR_STALE_OPTICS");
+        _health.DismissFinding("ENV_STEAMVR_RESOLUTION_CLAMPED");
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                SteamVrProcesses.Stop(cts.Token);
+            }
+            catch (Exception ex)
+            {
+                EmitLog($"  vrserver    SteamVR restart failed: {ex.Message}");
+            }
+        });
+        return true;
+    }
+
     public event Action<HostSessionStatus>? StatusChanged;
     public event Action<HostTelemetrySnapshot>? TelemetryUpdated;
     public event Action? LiveStateChanged;
@@ -978,15 +1003,17 @@ public sealed class HostSessionService : IDisposable
 
                     var syncResult = OpticsCacheSync.SyncFiles(stateDir, clientOptics, reqHeight, reqHz, clientDevice);
                     var handModeChanged = SyncHandTrackingConfig(stateDir, options.HandTrackingMode, EmitLog);
+                    double reqSvScale = 1.0;
+                    int reqDriverBase = 0;
                     if (reqHeight > 0 || reqHz > 0)
                     {
-                        var svScale = OpticsCacheSync.ReadSteamVrAreaSupersampleScale(null);
-                        var driverBase = reqHeight > 0
-                            ? Math.Clamp((int)Math.Round(reqHeight / Math.Sqrt(Math.Max(0.25, svScale))), 480, 6144)
+                        reqSvScale = OpticsCacheSync.ReadSteamVrAreaSupersampleScale(null);
+                        reqDriverBase = reqHeight > 0
+                            ? Math.Clamp((int)Math.Round(reqHeight / Math.Sqrt(Math.Max(0.25, reqSvScale))), 480, 6144)
                             : 0;
                         EmitLog(string.Create(
                             System.Globalization.CultureInfo.InvariantCulture,
-                            $"  client req  height={reqHeight} hz={reqHz} (SteamVR {svScale * 100.0:F0}% -> driver base {driverBase})"));
+                            $"  client req  height={reqHeight} hz={reqHz} (SteamVR {reqSvScale * 100.0:F0}% -> driver base {reqDriverBase})"));
                     }
                     if (clientOptics.HasValue)
                     {
@@ -1058,6 +1085,7 @@ public sealed class HostSessionService : IDisposable
                         else
                         {
                             EmitLog($"  {reason} Continuing with existing SteamVR session.");
+                            _health.ReportStaleSteamVrOptics(syncResult.Summary);
                         }
                     }
                     else if (vrProbe is null && SteamVrProcesses.IsRunning())
@@ -1145,6 +1173,20 @@ public sealed class HostSessionService : IDisposable
                     }
                     EmitLog($"  capture     {canvasWidth}x{canvasHeight} side-by-side from the SteamVR driver");
                     EmitLog($"  eyes        {canvasWidth / 2}x{canvasHeight} each (stereo)");
+                    if (reqHeight > 0)
+                    {
+                        var maxRecRes = OpticsCacheSync.ReadSteamVrMaxRecommendedResolution(null);
+                        var clampCheck = SessionBundleHealthAnalyzer.EvaluateSteamVrResolutionClamp(
+                            reqHeight, reqDriverBase, reqSvScale, canvasWidth / 2, canvasHeight, maxRecRes);
+                        if (clampCheck is not null)
+                        {
+                            EmitLog(maxRecRes is > 0
+                                ? $"  resolution  WARN: SteamVR eye canvas {canvasWidth / 2}x{canvasHeight} is below requested {reqHeight}p (maxRecommendedResolution={maxRecRes})."
+                                : $"  resolution  WARN: SteamVR eye canvas {canvasWidth / 2}x{canvasHeight} is below requested {reqHeight}p.");
+                        }
+                        _health.ReportSteamVrEyeResolution(
+                            reqHeight, reqDriverBase, reqSvScale, canvasWidth / 2, canvasHeight, maxRecRes);
+                    }
                 }
                 else
                 {

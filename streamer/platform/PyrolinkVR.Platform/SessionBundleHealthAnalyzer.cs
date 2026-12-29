@@ -71,6 +71,91 @@ public static partial class SessionBundleHealthAnalyzer
     [GeneratedRegex(@"compositor:\s*auto-governor\s+stepped\s+down", RegexOptions.IgnoreCase)]
     private static partial Regex ClientCompositorStepDownRegex();
 
+    [GeneratedRegex(@"client\s+req\s+height=(?<reqH>\d+)\s+hz=(?<reqHz>\d+)\s*\(SteamVR\s+(?<svPct>\d+(?:[.,]\d+)?)%\s*->\s*driver\s+base\s+(?<drvBase>\d+)\)", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerClientReqRegex();
+
+    [GeneratedRegex(@"SteamVR\s+is\s+running\s+with\s+a\s+stale\s+optics/display\s+cache\s*\((?<summary>[^)]+)\)\.\s*Continuing\s+with\s+existing\s+SteamVR\s+session", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerStaleOpticsContinueRegex();
+
+    [GeneratedRegex(@"maxRecommendedResolution=(?<maxRec>\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex StreamerMaxRecResRegex();
+
+    /// <summary>
+    /// Builds the standardized warning finding when SteamVR was left running with a stale
+    /// optics, device-profile, or resolution cache after a headset request changed.
+    /// </summary>
+    public static SessionHealthFinding BuildStaleSteamVrOpticsFinding(
+        string? changeSummary,
+        bool includeRestartAction = false)
+    {
+        string suffix = string.IsNullOrWhiteSpace(changeSummary) ? string.Empty : $" ({changeSummary.Trim()})";
+        return new SessionHealthFinding(
+            Code: "ENV_STEAMVR_STALE_OPTICS",
+            Severity: HealthSeverity.Warning,
+            Category: HealthCategory.Environment,
+            Title: "SteamVR Running with Stale Display Cache",
+            Detail: $"SteamVR kept its previous display/optics settings{suffix} because the SteamVR restart prompt was skipped or timed out. Resolution, refresh rate, or FoV may not match your headset preset.",
+            Recommendation: "Restart SteamVR so the PyrolinkVR driver loads the updated headset resolution and optics cache.",
+            ActionId: includeRestartAction ? "restart_steamvr" : null,
+            ActionLabel: includeRestartAction ? "Restart SteamVR" : null);
+    }
+
+    /// <summary>
+    /// Checks whether SteamVR delivered a per-eye canvas materially shorter (&gt;8% below)
+    /// than the requested preset height after accounting for SteamVR's supersample scale and
+    /// the driver's 5440 px base per-eye width guardrail (hmd_device.h::kMaxBaseEyeWidth).
+    /// </summary>
+    public static SessionHealthFinding? EvaluateSteamVrResolutionClamp(
+        int requestedHeight,
+        int driverBaseHeight,
+        double steamVrAreaScale,
+        int actualEyeWidth,
+        int actualEyeHeight,
+        int? steamVrMaxRecommendedResolution = null,
+        bool includeRestartAction = false)
+    {
+        if (requestedHeight <= 0 || actualEyeWidth <= 0 || actualEyeHeight <= 0)
+            return null;
+
+        const double maxBaseEyeWidth = 5440.0;
+        double safeAreaScale = double.IsFinite(steamVrAreaScale) && steamVrAreaScale >= 0.25 ? steamVrAreaScale : 1.0;
+        double linearScale = Math.Sqrt(safeAreaScale);
+        int baseH = driverBaseHeight > 0
+            ? driverBaseHeight
+            : Math.Clamp((int)Math.Round(requestedHeight / linearScale), 480, 6144);
+        double aspect = Math.Clamp((double)actualEyeWidth / actualEyeHeight, 0.5, 2.5);
+        double safeDriverH = baseH * aspect > maxBaseEyeWidth ? maxBaseEyeWidth / aspect : baseH;
+        int expectedEyeH = Math.Min(requestedHeight, Math.Max(256, (int)Math.Round(safeDriverH * linearScale)));
+
+        if (actualEyeHeight >= (int)Math.Round(expectedEyeH * 0.92))
+            return null;
+
+        int expectedEyeW = Math.Max(256, (int)Math.Round(expectedEyeH * aspect));
+        int pctShort = Math.Max(1, (int)Math.Round((1.0 - (double)actualEyeHeight / expectedEyeH) * 100.0));
+        bool lowMaxRec = steamVrMaxRecommendedResolution is > 0
+            && steamVrMaxRecommendedResolution.Value < Math.Max(expectedEyeW, expectedEyeH);
+
+        string maxRecNote = lowMaxRec
+            ? $" SteamVR's steamvr.vrsettings caps maxRecommendedResolution at {steamVrMaxRecommendedResolution!.Value} px."
+            : string.Empty;
+        string detail = string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"SteamVR is delivering {actualEyeWidth}x{actualEyeHeight} per eye — {pctShort}% shorter than the expected ~{expectedEyeH}p (from {requestedHeight}p preset at SteamVR {safeAreaScale * 100.0:F0}%), which softens both focus and peripheral clarity.{maxRecNote}");
+        string recommendation = lowMaxRec
+            ? $"Raise or remove \"maxRecommendedResolution\" (currently {steamVrMaxRecommendedResolution!.Value}) in SteamVR's steamvr.vrsettings (e.g. 8192), check SteamVR Video -> Render Resolution, and restart SteamVR."
+            : "Restart SteamVR to apply the requested resolution, and check SteamVR Video -> Render Resolution or maxRecommendedResolution in steamvr.vrsettings.";
+
+        return new SessionHealthFinding(
+            Code: "ENV_STEAMVR_RESOLUTION_CLAMPED",
+            Severity: HealthSeverity.Warning,
+            Category: HealthCategory.Environment,
+            Title: $"SteamVR Clamped Eye Canvas ({actualEyeWidth}x{actualEyeHeight})",
+            Detail: detail,
+            Recommendation: recommendation,
+            ActionId: includeRestartAction ? "restart_steamvr" : null,
+            ActionLabel: includeRestartAction ? "Restart SteamVR" : null);
+    }
+
     public static SessionHealthReport AnalyzeDirectory(
         string bundleDir,
         IReadOnlyList<SessionHealthFinding>? liveSessionHistory = null,
@@ -178,11 +263,54 @@ public static partial class SessionBundleHealthAnalyzer
         int abrCuts = 0;
         bool sawAbr = false;
         bool nonSteamVrOpenXr = false;
+        string? staleOpticsSummary = null;
+        int reqHeight = 0;
+        int driverBaseHeight = 0;
+        double svAreaScale = 1.0;
+        int actualEyeW = 0;
+        int actualEyeH = 0;
+        int? maxRecRes = null;
 
         foreach (var line in lines)
         {
             if (line.Contains("ActiveRuntime is NOT SteamVR:", StringComparison.OrdinalIgnoreCase))
                 nonSteamVrOpenXr = true;
+
+            var staleMatch = StreamerStaleOpticsContinueRegex().Match(line);
+            if (staleMatch.Success)
+                staleOpticsSummary = staleMatch.Groups["summary"].Value.Trim();
+
+            var reqMatch = StreamerClientReqRegex().Match(line);
+            if (reqMatch.Success
+                && int.TryParse(reqMatch.Groups["reqH"].Value, out var parsedReqH)
+                && int.TryParse(reqMatch.Groups["drvBase"].Value, out var parsedDrvBase)
+                && double.TryParse(reqMatch.Groups["svPct"].Value.Replace(',', '.'), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsedSvPct))
+            {
+                reqHeight = parsedReqH;
+                driverBaseHeight = parsedDrvBase;
+                if (parsedSvPct > 0.0)
+                    svAreaScale = parsedSvPct / 100.0;
+            }
+
+            if (actualEyeW == 0)
+            {
+                var eyeMatch = StreamerEyesRegex().Match(line);
+                if (eyeMatch.Success)
+                {
+                    var parts = eyeMatch.Groups["res"].Value.Split('x', 'X');
+                    if (parts.Length == 2
+                        && int.TryParse(parts[0], out var ew)
+                        && int.TryParse(parts[1], out var eh))
+                    {
+                        actualEyeW = ew;
+                        actualEyeH = eh;
+                    }
+                }
+            }
+
+            var maxRecMatch = StreamerMaxRecResRegex().Match(line);
+            if (maxRecMatch.Success && int.TryParse(maxRecMatch.Groups["maxRec"].Value, out var parsedMaxRec) && parsedMaxRec > 0)
+                maxRecRes = parsedMaxRec;
             if (headset is null)
             {
                 var hm = StreamerHeadsetRegex().Match(line);
@@ -220,15 +348,31 @@ public static partial class SessionBundleHealthAnalyzer
             }
         }
 
-        if (nonSteamVrOpenXr && findings is not null)
+        if (findings is not null)
         {
-            findings["ENV_OPENXR_RUNTIME_MISMATCH"] = new SessionHealthFinding(
-                Code: "ENV_OPENXR_RUNTIME_MISMATCH",
-                Severity: HealthSeverity.Warning,
-                Category: HealthCategory.Environment,
-                Title: "OpenXR runtime is not SteamVR",
-                Detail: "Windows ActiveRuntime is not set to SteamVR (e.g. Meta Link or VDXR is active). OpenXR titles such as MSFS 2024 will render a black screen or non-tracking mirror.",
-                Recommendation: "Set SteamVR as the active OpenXR runtime in SteamVR Settings -> OpenXR.");
+            if (nonSteamVrOpenXr)
+            {
+                findings["ENV_OPENXR_RUNTIME_MISMATCH"] = new SessionHealthFinding(
+                    Code: "ENV_OPENXR_RUNTIME_MISMATCH",
+                    Severity: HealthSeverity.Warning,
+                    Category: HealthCategory.Environment,
+                    Title: "OpenXR runtime is not SteamVR",
+                    Detail: "Windows ActiveRuntime is not set to SteamVR (e.g. Meta Link or VDXR is active). OpenXR titles such as MSFS 2024 will render a black screen or non-tracking mirror.",
+                    Recommendation: "Set SteamVR as the active OpenXR runtime in SteamVR Settings -> OpenXR.");
+            }
+
+            if (staleOpticsSummary is not null)
+            {
+                findings["ENV_STEAMVR_STALE_OPTICS"] = BuildStaleSteamVrOpticsFinding(staleOpticsSummary);
+            }
+
+            if (reqHeight > 0 && actualEyeW > 0 && actualEyeH > 0)
+            {
+                var clampFinding = EvaluateSteamVrResolutionClamp(
+                    reqHeight, driverBaseHeight, svAreaScale, actualEyeW, actualEyeH, maxRecRes);
+                if (clampFinding is not null)
+                    findings[clampFinding.Code] = clampFinding;
+            }
         }
 
         return (headset, hz, capMbps, sawAbr || capMbps is not null ? abrCuts : (int?)null);

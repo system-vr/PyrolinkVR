@@ -238,4 +238,85 @@ public class SessionBundleHealthAnalyzerTests
             try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void AnalyzeDirectory_FlagsStaleSteamVrOptics_OnlyWhenRestartSkipped()
+    {
+        var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "pyrolinkvr-stale-optics-test-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(dir);
+        try
+        {
+            System.IO.File.WriteAllLines(System.IO.Path.Combine(dir, SessionLogCollector.StreamerLogFileName), new[]
+            {
+                "[23:24:36.030]   SteamVR is running with a stale optics/display cache (req=5024p@80Hz). Continuing with existing SteamVR session.",
+            });
+
+            var report = SessionBundleHealthAnalyzer.AnalyzeDirectory(dir);
+            var finding = Assert.Single(report.Findings, f => f.Code == "ENV_STEAMVR_STALE_OPTICS");
+            Assert.Equal(HealthSeverity.Warning, finding.Severity);
+            Assert.Contains("req=5024p@80Hz", finding.Detail, StringComparison.OrdinalIgnoreCase);
+
+            // Accepting the restart must NOT trigger the stale-cache warning.
+            System.IO.File.WriteAllLines(System.IO.Path.Combine(dir, SessionLogCollector.StreamerLogFileName), new[]
+            {
+                "[23:24:36.030]   SteamVR is running with a stale optics/display cache (req=5024p@80Hz). Restarting SteamVR...",
+            });
+            var restarted = SessionBundleHealthAnalyzer.AnalyzeDirectory(dir);
+            Assert.DoesNotContain(restarted.Findings, f => f.Code == "ENV_STEAMVR_STALE_OPTICS");
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void AnalyzeDirectory_FlagsSteamVrResolutionClamp_AndIncludesMaxRecommendedResolution()
+    {
+        var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "pyrolinkvr-clamp-test-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(dir);
+        try
+        {
+            System.IO.File.WriteAllLines(System.IO.Path.Combine(dir, SessionLogCollector.StreamerLogFileName), new[]
+            {
+                "[23:32:31.783]   client req  height=5024 hz=80 (SteamVR 100% -> driver base 5024)",
+                "[23:32:31.784]   eyes        4640x3564 each (stereo)",
+                "[23:32:31.784]   resolution  WARN: SteamVR eye canvas 4640x3564 is below requested 5024p (maxRecommendedResolution=4640).",
+            });
+
+            var report = SessionBundleHealthAnalyzer.AnalyzeDirectory(dir);
+            var finding = Assert.Single(report.Findings, f => f.Code == "ENV_STEAMVR_RESOLUTION_CLAMPED");
+            Assert.Equal(HealthSeverity.Warning, finding.Severity);
+            Assert.Contains("4640x3564", finding.Title, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("maxRecommendedResolution", finding.Detail, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("4640", finding.Recommendation ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void EvaluateSteamVrResolutionClamp_DoesNotFalseAlarm_OnWideFovGuardrailOrFull150Percent()
+    {
+        // PFD MR 5024p at SteamVR 100%: kMaxBaseEyeWidth (5440) caps driver target to 5440x4180 -> OK.
+        Assert.Null(SessionBundleHealthAnalyzer.EvaluateSteamVrResolutionClamp(
+            requestedHeight: 5024, driverBaseHeight: 5024, steamVrAreaScale: 1.0,
+            actualEyeWidth: 5440, actualEyeHeight: 4180));
+
+        // PFD MR 5024p at SteamVR 150%: driver base 4102 -> full 6528x5024 -> OK.
+        Assert.Null(SessionBundleHealthAnalyzer.EvaluateSteamVrResolutionClamp(
+            requestedHeight: 5024, driverBaseHeight: 4102, steamVrAreaScale: 1.5,
+            actualEyeWidth: 6528, actualEyeHeight: 5024));
+
+        // PFD MR 5024p at SteamVR 100% clamped to 4640x3564 (-15% below 4180) -> Warning.
+        var clamped = SessionBundleHealthAnalyzer.EvaluateSteamVrResolutionClamp(
+            requestedHeight: 5024, driverBaseHeight: 5024, steamVrAreaScale: 1.0,
+            actualEyeWidth: 4640, actualEyeHeight: 3564, steamVrMaxRecommendedResolution: 4640,
+            includeRestartAction: true);
+        Assert.NotNull(clamped);
+        Assert.Equal("ENV_STEAMVR_RESOLUTION_CLAMPED", clamped!.Code);
+        Assert.Equal("restart_steamvr", clamped.ActionId);
+    }
 }

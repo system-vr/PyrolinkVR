@@ -162,6 +162,44 @@ public sealed class LiveSessionHealthMonitor
         }
     }
 
+    public void ReportStaleSteamVrOptics(string? changeSummary, DateTimeOffset? now = null)
+    {
+        lock (_gate)
+        {
+            SetEnvFindingLocked(SessionBundleHealthAnalyzer.BuildStaleSteamVrOpticsFinding(
+                changeSummary,
+                includeRestartAction: true));
+            RebuildAndNotifyLocked(now ?? DateTimeOffset.UtcNow);
+        }
+    }
+
+    public void ReportSteamVrEyeResolution(
+        int requestedHeight,
+        int driverBaseHeight,
+        double steamVrAreaScale,
+        int actualEyeWidth,
+        int actualEyeHeight,
+        int? steamVrMaxRecommendedResolution = null,
+        DateTimeOffset? now = null)
+    {
+        var finding = SessionBundleHealthAnalyzer.EvaluateSteamVrResolutionClamp(
+            requestedHeight,
+            driverBaseHeight,
+            steamVrAreaScale,
+            actualEyeWidth,
+            actualEyeHeight,
+            steamVrMaxRecommendedResolution,
+            includeRestartAction: true);
+        lock (_gate)
+        {
+            if (finding is null)
+                _envFindings.Remove("ENV_STEAMVR_RESOLUTION_CLAMPED");
+            else
+                SetEnvFindingLocked(finding);
+            RebuildAndNotifyLocked(now ?? DateTimeOffset.UtcNow);
+        }
+    }
+
     public void ReportLegacyHandPacket(int packetBytes, DateTimeOffset? now = null)
     {
         lock (_gate)

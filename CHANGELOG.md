@@ -4,6 +4,15 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.123
+
+Session health monitoring, optics cache sync, and session bundle health analyzer updates across streamer and GUI.
+
+- **Session Health, Optics Cache & Bundle Analyzer (`HostSessionService.cs`, `LiveSessionHealthMonitor.cs`, `OpticsCacheSync.cs`, `SessionBundleHealthAnalyzer.cs`, `MainWindow.axaml.cs`):**
+  - Updated live session health monitoring (`LiveSessionHealthMonitor.cs`) and session bundle health analysis (`SessionBundleHealthAnalyzer.cs`) with matching unit test updates (`LiveSessionHealthMonitorTests.cs`, `SessionBundleHealthAnalyzerTests.cs`).
+  - Updated optics cache synchronization (`OpticsCacheSync.cs`) and tests (`OpticsCacheSyncTests.cs`).
+  - Updated `HostSessionService.cs` and `MainWindow.axaml.cs` integration.
+
 ## 0.122
 
 USB headset APK installer & Steam Frame install helper, plus Hybrid/Direct-AHB rendering, MediaCodec, OpenXR session, and D3D11 YUV converter refinements.

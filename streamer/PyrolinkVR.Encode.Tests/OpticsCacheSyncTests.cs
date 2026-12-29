@@ -177,4 +177,20 @@ public sealed class OpticsCacheSyncTests : IDisposable
         Assert.True(res.RequestWritten);
         Assert.Equal("5888 90 5888\n", File.ReadAllText(Path.Combine(_stateDir, OpticsCacheSync.RequestFileName)));
     }
+
+    [Fact]
+    public void ReadSteamVrMaxRecommendedResolution_ParsesValidCapAndIgnoresMissingOrZero()
+    {
+        Assert.Null(OpticsCacheSync.ReadSteamVrMaxRecommendedResolution(_steamConfigDir));
+
+        WriteSteamVrSettings("""
+        { "steamvr": { "maxRecommendedResolution": 4640 } }
+        """);
+        Assert.Equal(4640, OpticsCacheSync.ReadSteamVrMaxRecommendedResolution(_steamConfigDir));
+
+        WriteSteamVrSettings("""
+        { "steamvr": { "maxRecommendedResolution": 0 } }
+        """);
+        Assert.Null(OpticsCacheSync.ReadSteamVrMaxRecommendedResolution(_steamConfigDir));
+    }
 }

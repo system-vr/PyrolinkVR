@@ -389,4 +389,58 @@ public static class OpticsCacheSync
 
         return 1.0;
     }
+
+    /// <summary>
+    /// Reads SteamVR's optional <c>steamvr.maxRecommendedResolution</c> cap from
+    /// <c>config/steamvr.vrsettings</c>, or returns <see langword="null"/> when unset/unreadable.
+    /// </summary>
+    public static int? ReadSteamVrMaxRecommendedResolution(string? steamConfigDir)
+    {
+        string? settingsPath = null;
+        if (!string.IsNullOrWhiteSpace(steamConfigDir))
+        {
+            var explicitPath = Path.Combine(steamConfigDir, "steamvr.vrsettings");
+            if (File.Exists(explicitPath))
+                settingsPath = explicitPath;
+        }
+        else
+        {
+            var found = SteamVrEnvironment.FindSteamVrSettingsPaths();
+            if (found.Count > 0)
+                settingsPath = found[0];
+        }
+
+        if (string.IsNullOrWhiteSpace(settingsPath))
+            return null;
+
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(
+                File.ReadAllText(settingsPath),
+                new System.Text.Json.JsonDocumentOptions
+                {
+                    CommentHandling = System.Text.Json.JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
+
+            if (!doc.RootElement.TryGetProperty("steamvr", out var steamvrSection) ||
+                steamvrSection.ValueKind != System.Text.Json.JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (steamvrSection.TryGetProperty("maxRecommendedResolution", out var maxRecProp))
+            {
+                if (maxRecProp.TryGetInt32(out int intVal) && intVal > 0)
+                    return intVal;
+                if (maxRecProp.TryGetDouble(out double dblVal) && double.IsFinite(dblVal) && dblVal >= 64.0 && dblVal <= 32768.0)
+                    return (int)Math.Round(dblVal);
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
 }

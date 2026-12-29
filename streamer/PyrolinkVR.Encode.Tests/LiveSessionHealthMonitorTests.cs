@@ -200,4 +200,48 @@ public class LiveSessionHealthMonitorTests
         Assert.Contains("USB 3.0+", finding.Recommendation ?? string.Empty, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Wi-Fi", finding.Recommendation ?? string.Empty, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void ReportStaleSteamVrOptics_EmitsRestartActionWarningAndPersistsHistory()
+    {
+        var mon = new LiveSessionHealthMonitor();
+        mon.ResetForNewSession();
+        mon.ReportStaleSteamVrOptics("req=5024p@80Hz");
+
+        Assert.Equal(HealthSeverity.Warning, mon.Current.Overall);
+        var finding = Assert.Single(mon.Current.Findings, f => f.Code == "ENV_STEAMVR_STALE_OPTICS");
+        Assert.Equal("restart_steamvr", finding.ActionId);
+        Assert.Equal("Restart SteamVR", finding.ActionLabel);
+        Assert.Contains("req=5024p@80Hz", finding.Detail, StringComparison.OrdinalIgnoreCase);
+
+        mon.DismissFinding("ENV_STEAMVR_STALE_OPTICS");
+        Assert.Empty(mon.Current.Findings);
+        Assert.Contains(mon.GetSessionHistoryFindings(), f => f.Code == "ENV_STEAMVR_STALE_OPTICS");
+    }
+
+    [Fact]
+    public void ReportSteamVrEyeResolution_FlagsClampedCanvasAndClearsWhenResolved()
+    {
+        var mon = new LiveSessionHealthMonitor();
+        mon.ResetForNewSession();
+
+        mon.ReportSteamVrEyeResolution(
+            requestedHeight: 5024, driverBaseHeight: 5024, steamVrAreaScale: 1.0,
+            actualEyeWidth: 4640, actualEyeHeight: 3564, steamVrMaxRecommendedResolution: 4640);
+
+        Assert.Equal(HealthSeverity.Warning, mon.Current.Overall);
+        var finding = Assert.Single(mon.Current.Findings, f => f.Code == "ENV_STEAMVR_RESOLUTION_CLAMPED");
+        Assert.Equal("restart_steamvr", finding.ActionId);
+        Assert.Contains("4640x3564", finding.Title, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("maxRecommendedResolution", finding.Detail, StringComparison.OrdinalIgnoreCase);
+
+        // Once SteamVR restarts and delivers full 6528x5024 at 150%, live finding clears while history retains it.
+        mon.ReportSteamVrEyeResolution(
+            requestedHeight: 5024, driverBaseHeight: 4102, steamVrAreaScale: 1.5,
+            actualEyeWidth: 6528, actualEyeHeight: 5024, steamVrMaxRecommendedResolution: 8192);
+
+        Assert.Equal(HealthSeverity.Ok, mon.Current.Overall);
+        Assert.DoesNotContain(mon.Current.Findings, f => f.Code == "ENV_STEAMVR_RESOLUTION_CLAMPED");
+        Assert.Contains(mon.GetSessionHistoryFindings(), f => f.Code == "ENV_STEAMVR_RESOLUTION_CLAMPED");
+    }
 }

@@ -602,10 +602,25 @@ public sealed partial class MainWindow : Window
             if (HealthDrawer is not null) HealthDrawer.IsVisible = false;
             SelectTab("logs");
         }
+        else if (actionId == "restart_steamvr")
+        {
+            if (HealthDrawer is not null) HealthDrawer.IsVisible = false;
+            _session.RequestSteamVrRestart();
+        }
     }
 
     private void ApplyHealthReport(SessionHealthReport report)
     {
+        if (HealthPillButton is not null)
+        {
+            HealthPillButton.BorderBrush = report.Overall switch
+            {
+                HealthSeverity.Critical => Avalonia.Media.SolidColorBrush.Parse("#EF4444"),
+                HealthSeverity.Warning => Avalonia.Media.SolidColorBrush.Parse("#F59E0B"),
+                HealthSeverity.Info => Avalonia.Media.SolidColorBrush.Parse("#38BDF8"),
+                _ => Avalonia.Media.SolidColorBrush.Parse("#1E293B"),
+            };
+        }
         if (HealthPillDot is not null)
         {
             HealthPillDot.Fill = report.Overall switch
