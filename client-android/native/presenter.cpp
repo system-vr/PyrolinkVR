@@ -4217,7 +4217,7 @@ void Presenter::UpdateHud(const HudStats& s) {
     char val[64];
     char sub[64];
 
-    // 3. Primary Metrics Row: 3 chamfered mini-cards (y = 62..162, h = 100, w = 236, gap = 14)
+    // 3. Primary Metrics Row: 4 chamfered mini-cards (y = 62..162, h = 100, w = 175, gap = 12)
     const int tgt_fps = s.target_fps > 0 ? s.target_fps : 90;
     const double target_hz = double(tgt_fps);
     const double fps_val = s.present_fps > 0.0 ? s.present_fps : s.stream_fps;
@@ -4226,36 +4226,68 @@ void Presenter::UpdateHud(const HudStats& s) {
         (fps_val < target_hz * 0.96) ? kAmberWarn :
                                        kCyanText;
 
-    // Card 1: FRAME RATE (x = 16, cyan border)
-    draw_chamfer_panel(16, 62, 236, 100, 10, kCardBg, kCardBg, kCyanBorderDim, 2);
-    draw_text_raw(30, 74, "FRAME RATE", kTextMuted, 1);
+    // Card 1: FRAME RATE (x = 16, w = 175, cyan border)
+    draw_chamfer_panel(16, 62, 175, 100, 10, kCardBg, kCardBg, kCyanBorderDim, 2);
+    draw_text_raw(28, 74, "FRAME RATE", kTextMuted, 1);
     snprintf(val, sizeof(val), "%5.1f FPS", fps_val);
-    draw_text_scaled(30, 94, val, fps_col, 3);
-    snprintf(sub, sizeof(sub), "TGT %3dHz  REP %3.0f%%", tgt_fps, s.repeat_percent);
-    draw_text_raw(30, 142, sub, s.repeat_percent > 5.0 ? kAmberWarn : kTextMuted, 1);
+    draw_text_scaled(28, 96, val, fps_col, 3);
+    snprintf(sub, sizeof(sub), "TGT %3dHz  REP %2.0f%%", tgt_fps, s.repeat_percent);
+    draw_text_raw(28, 142, sub, s.repeat_percent > 5.0 ? kAmberWarn : kTextMuted, 1);
 
-    // Card 2: BITRATE (x = 266, purple border)
-    draw_chamfer_panel(266, 62, 236, 100, 10, kCardBg, kCardBg, kPurpleBorder, 2);
-    draw_text_raw(280, 74, "BITRATE", kTextMuted, 1);
+    // Card 2: BITRATE (x = 203, w = 175, purple border)
+    draw_chamfer_panel(203, 62, 175, 100, 10, kCardBg, kCardBg, kPurpleBorder, 2);
+    draw_text_raw(215, 74, "BITRATE", kTextMuted, 1);
     if (s.has_pc_stats && s.bitrate_mbps > 0.0) snprintf(val, sizeof(val), "%4.0f Mbps", s.bitrate_mbps);
     else snprintf(val, sizeof(val), "  -- Mbps");
-    draw_text_scaled(280, 94, val, kMagentaText, 3);
+    draw_text_scaled(215, 96, val, kMagentaText, 3);
     if (s.has_pc_stats && s.motion_abr) {
         snprintf(sub, sizeof(sub), "M-ABR %3d%%  %s", s.motion_pct, s.chroma_444 ? "4:4:4" : "4:2:0");
     } else {
         snprintf(sub, sizeof(sub), "M-ABR OFF   %s", s.chroma_444 ? "4:4:4" : "4:2:0");
     }
-    draw_text_raw(280, 142, sub, kTextMuted, 1);
+    draw_text_raw(215, 142, sub, kTextMuted, 1);
 
-    // Card 3: LATENCY (x = 516, cyan border)
-    draw_chamfer_panel(516, 62, 236, 100, 10, kCardBg, kCardBg, kCyanBorderDim, 2);
-    draw_text_raw(530, 74, "LATENCY", kTextMuted, 1);
+    // Card 3: LATENCY (x = 390, w = 175, cyan border)
+    draw_chamfer_panel(390, 62, 175, 100, 10, kCardBg, kCardBg, kCyanBorderDim, 2);
+    draw_text_raw(402, 74, "LATENCY", kTextMuted, 1);
     const uint32_t lat_col = (s.latency_ms > 0.0) ? latency_color(static_cast<float>(s.latency_ms)) : kTextPrimary;
     if (s.latency_ms > 0.0) snprintf(val, sizeof(val), "%5.1f ms", s.latency_ms);
     else snprintf(val, sizeof(val), "   -- ms");
-    draw_text_scaled(530, 94, val, lat_col, 3);
-    snprintf(sub, sizeof(sub), "ENC %4.1f NET %4.1f DEC %4.1f", s.encoding_ms, s.networking_ms, s.decoding_ms);
-    draw_text_raw(530, 142, sub, kTextMuted, 1);
+    draw_text_scaled(402, 96, val, lat_col, 3);
+    snprintf(sub, sizeof(sub), "E%4.1f N%4.1f D%4.1f", s.encoding_ms, s.networking_ms, s.decoding_ms);
+    draw_text_raw(402, 142, sub, kTextMuted, 1);
+
+    // Card 4: QUALITY (x = 577, w = 175, severity-tinted border matching Streamer UI)
+    const bool has_focus_db = s.has_pc_stats && s.focus_psnr_db > 0.0;
+    const bool has_periph_db = s.has_pc_stats && s.periph_psnr_db > 0.0;
+    int qual_sev = -1;
+    uint32_t focus_db_col = kTextMuted;
+    if (has_focus_db) {
+        if (s.focus_psnr_db < 42.0)      { focus_db_col = kRoseAlert; qual_sev = std::max(qual_sev, 3); }
+        else if (s.focus_psnr_db < 47.0) { focus_db_col = kAmberWarn; qual_sev = std::max(qual_sev, 2); }
+        else if (s.focus_psnr_db >= 52.0){ focus_db_col = kGood;      qual_sev = std::max(qual_sev, 0); }
+        else                             { focus_db_col = kCyanText;  qual_sev = std::max(qual_sev, 1); }
+    }
+    uint32_t periph_db_col = kTextMuted;
+    if (has_periph_db) {
+        if (s.periph_psnr_db < 36.0)      { periph_db_col = kRoseAlert; qual_sev = std::max(qual_sev, 3); }
+        else if (s.periph_psnr_db < 40.0) { periph_db_col = kAmberWarn; qual_sev = std::max(qual_sev, 2); }
+        else if (s.periph_psnr_db >= 44.0){ periph_db_col = kGood;      qual_sev = std::max(qual_sev, 0); }
+        else                              { periph_db_col = kCyanText;  qual_sev = std::max(qual_sev, 1); }
+    }
+    const uint32_t qual_border = (qual_sev == 3) ? kRoseAlert
+        : (qual_sev == 2) ? kAmberWarn
+        : (qual_sev == 0) ? kGood
+        : kCyanBorderDim;
+    draw_chamfer_panel(577, 62, 175, 100, 10, kCardBg, kCardBg, qual_border, 2);
+    draw_text_raw(589, 74, "QUALITY", kTextMuted, 1);
+    if (has_focus_db) snprintf(val, sizeof(val), "F %4.1f dB", s.focus_psnr_db);
+    else snprintf(val, sizeof(val), "F   -- dB");
+    draw_text_scaled(589, 92, val, focus_db_col, 2);
+    if (has_periph_db) snprintf(val, sizeof(val), "P %4.1f dB", s.periph_psnr_db);
+    else snprintf(val, sizeof(val), "P   -- dB");
+    draw_text_scaled(589, 116, val, periph_db_col, 2);
+    draw_text_raw(589, 142, "FOCUS / PERIPH PSNR", kTextMuted, 1);
 
     // 4. Bottom Row (y = 174..304, h = 130): Left Breakdown Card + Right 60-Sample Sparkline
     draw_chamfer_panel(16, 174, 360, 130, 10, kCardBg, kCardBg, kPurpleBorder, 2);

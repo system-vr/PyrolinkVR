@@ -35,6 +35,8 @@ void HudController::ResetSession() {
     pc_target_fps_ = 90;
     pc_flags_ = 0;
     pc_motion_pct_ = 100;
+    pc_focus_psnr_db_ = 0.0f;
+    pc_periph_psnr_db_ = 0.0f;
     std::memset(pc_gpu_name_, 0, sizeof(pc_gpu_name_));
 }
 
@@ -78,6 +80,14 @@ void HudController::OnRemoteStatPacket(const uint8_t* plaintext, size_t plaintex
     const uint8_t mpct = plaintext[19];
     const uint8_t hud_seq = plaintext[22];
     ApplyRemoteToggle((fl & (1u << 3)) != 0, hud_seq, presenter);
+    float focus_psnr_db = 0.0f;
+    float periph_psnr_db = 0.0f;
+    if (plaintext_len >= 76) {
+        const uint16_t f_x10 = uint16_t(plaintext[72] | (plaintext[73] << 8));
+        const uint16_t p_x10 = uint16_t(plaintext[74] | (plaintext[75] << 8));
+        focus_psnr_db = (f_x10 > 0) ? (float(f_x10) * 0.1f) : 0.0f;
+        periph_psnr_db = (p_x10 > 0) ? (float(p_x10) * 0.1f) : 0.0f;
+    }
 
     std::lock_guard<std::mutex> lk(pc_stat_mutex_);
     has_pc_stat_ = true;
@@ -87,6 +97,8 @@ void HudController::OnRemoteStatPacket(const uint8_t* plaintext, size_t plaintex
     pc_target_fps_ = tfps;
     pc_flags_ = fl;
     pc_motion_pct_ = mpct;
+    pc_focus_psnr_db_ = focus_psnr_db;
+    pc_periph_psnr_db_ = periph_psnr_db;
     std::memcpy(pc_gpu_name_, plaintext + 24, sizeof(pc_gpu_name_) - 1);
     pc_gpu_name_[sizeof(pc_gpu_name_) - 1] = '\0';
 }
@@ -225,6 +237,8 @@ void HudController::RefreshIfDue(double now_ms, const HudRuntimeInputs& inputs, 
         hs.reproj_mode = has_pc_stat_ ? int((pc_flags_ >> 5) & 0x03u) : 0;
         hs.reproj_active = (has_pc_stat_ && ((pc_flags_ & 0x80u) != 0)) || inputs.reproj_active;
         hs.motion_pct = int(pc_motion_pct_);
+        hs.focus_psnr_db = pc_focus_psnr_db_;
+        hs.periph_psnr_db = pc_periph_psnr_db_;
         std::memcpy(hs.gpu_name, pc_gpu_name_, sizeof(hs.gpu_name));
     }
     hs.eye_tracking = inputs.have_gaze;

@@ -114,6 +114,8 @@ private:
     uint16_t pc_target_fps_ = 90;
     uint8_t pc_flags_ = 0;
     uint8_t pc_motion_pct_ = 100;
+    float pc_focus_psnr_db_ = 0.0f;
+    float pc_periph_psnr_db_ = 0.0f;
     char pc_gpu_name_[48]{};
 };
 

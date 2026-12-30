@@ -285,6 +285,8 @@ public:
         double networking_ms = 0.0;
         double decoding_ms = 0.0;
         double bitrate_mbps = 0.0;
+        double focus_psnr_db = 0.0;
+        double periph_psnr_db = 0.0;
         double repeat_percent = 0.0;
         double repeat_link_percent = 0.0;
         double repeat_pc_percent = 0.0;

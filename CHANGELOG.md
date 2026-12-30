@@ -6,8 +6,11 @@ carry the full auto-generated change lists; the entries below are the curated hi
 
 ## 0.125
 
-Lobby & vortex rendering refinements, MediaCodec/V4L2 & `pyrolinkvr_hwcodec` updates, USB headset installer improvements, and expanded native/Steam Frame tests.
+In-headset Performance Overlay HUD Quality dB card, eye-tracked headset profile defaults (`Chroma444 = true`, `FocusCdf97 = false`), lobby & vortex rendering refinements, MediaCodec/V4L2 & `pyrolinkvr_hwcodec` updates, USB headset installer improvements, and expanded native/Steam Frame tests.
 
+- **Performance Overlay HUD Quality dB & Eye-Tracked Profile Defaults (`BringUpStreamer.cs`, `hud_controller.h/.cpp`, `presenter.h/.cpp`, `headset-profiles.default.json`):**
+  - Extended the `STAT` telemetry packet backward-compatibly (`72 → 76` bytes) with live Focus and Peripheral PSNR dB readings (`uint16` ×10) and added a color-coded **QUALITY** (`F` / `P` dB) card to the in-headset Performance Overlay HUD matching the Streamer UI thresholds.
+  - Updated all eye-tracked headset profiles (`PlayForDreamMR`, `QuestPro`, `PicoSpacePro`, `SamsungGalaxyXR`, `SteamFrame`) to default to `Chroma444: true` and `FocusCdf97: false`.
 - **Lobby, Vortex & Client UI (`VrLobbyUi.kt`, `VrSpeedTestUi.kt`, `linux_lobby_ui.h/.cpp`, `lobby_presenter.h/.cpp`, `vortex_renderer.h/.cpp`, `lobby_quad.frag`, `vortex_copy.frag`, `spv_data.inc`, `xr_session.h/.cpp`, `client_engine.h/.cpp`):**
   - Updated Android (`VrLobbyUi.kt`, `VrSpeedTestUi.kt`) and Linux (`linux_lobby_ui.h/.cpp`) lobby and speed-test UIs.
   - Updated `lobby_presenter`, `vortex_renderer`, `lobby_quad.frag` / `vortex_copy.frag` (with regenerated `spv_data.inc`), `xr_session`, and `client_engine`.

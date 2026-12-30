@@ -412,8 +412,8 @@ public sealed class BringUpStreamer : IDisposable
     private double _statMbpsSum;
     private int _statSamples;
     private uint _statControlFrameIndex;
-    private readonly byte[] _statPayload = new byte[72];
-    private readonly byte[] _statDatagram = new byte[72 + DatagramHeader.Size + SessionCrypto.TagSize];
+    private readonly byte[] _statPayload = new byte[76];
+    private readonly byte[] _statDatagram = new byte[76 + DatagramHeader.Size + SessionCrypto.TagSize];
     private readonly byte[] _pongDatagram = new byte[64 + DatagramHeader.Size + SessionCrypto.TagSize];
     private readonly byte[] _hapticDatagram = new byte[128 + DatagramHeader.Size + SessionCrypto.TagSize];
     private readonly uint[] _hapticSeq = new uint[2];
@@ -5563,6 +5563,8 @@ public sealed class BringUpStreamer : IDisposable
         byte logSeq;
         int targetFps;
         int cfgMbps;
+        double focusPsnrDb;
+        double periphPsnrDb;
         lock (_settingsLock)
         {
             if (_foveatedEncoders is not null || _singleStreamHwWarpActive) flags |= 1 << 0;
@@ -5580,6 +5582,8 @@ public sealed class BringUpStreamer : IDisposable
             motionPct = (byte)Math.Clamp((int)Math.Round(_motionBitrateScale * 100.0), 0, 100);
             targetFps = _targetFps;
             cfgMbps = _configuredBitrateMbps;
+            focusPsnrDb = _focusEstPsnrEma;
+            periphPsnrDb = _periphEstPsnrEma;
         }
 
         _statPayload.AsSpan().Clear();
@@ -5599,6 +5603,10 @@ public sealed class BringUpStreamer : IDisposable
             var utf8Len = System.Text.Encoding.UTF8.GetBytes(gpu.AsSpan(), _statPayload.AsSpan(24, 47));
             _statPayload[24 + utf8Len] = 0;
         }
+        static ushort EncodePsnrX10(double db) =>
+            (double.IsFinite(db) && db > 0.0) ? (ushort)Math.Clamp((int)Math.Round(db * 10.0), 1, 999) : (ushort)0;
+        BinaryPrimitives.WriteUInt16LittleEndian(_statPayload.AsSpan(72, 2), EncodePsnrX10(focusPsnrDb));
+        BinaryPrimitives.WriteUInt16LittleEndian(_statPayload.AsSpan(74, 2), EncodePsnrX10(periphPsnrDb));
 
         int wireLen;
         lock (_wireSendLock)
