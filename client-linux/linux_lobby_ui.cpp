@@ -352,8 +352,8 @@ int LinuxLobbyUi::HitTestButton(int x, int y) const {
 }
 
 void LinuxLobbyUi::UpdateHover(float u, float v) {
-    const int nx = (u >= 0.0f && u <= 1.0f) ? static_cast<int>(u * kWidth) : -1;
-    const int ny = (v >= 0.0f && v <= 1.0f) ? static_cast<int>(v * kHeight) : -1;
+    const int nx = (u >= 0.0f && u <= 1.0f) ? static_cast<int>(u * kLogicalWidth) : -1;
+    const int ny = (v >= 0.0f && v <= 1.0f) ? static_cast<int>(v * kLogicalHeight) : -1;
     const int new_btn = HitTestButton(nx, ny);
 
     if (new_btn != hovered_btn_) {
@@ -376,8 +376,8 @@ void LinuxLobbyUi::UpdateHover(float u, float v) {
 
 void LinuxLobbyUi::HandleClick(float u, float v) {
     if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return;
-    const int cx = static_cast<int>(u * kWidth);
-    const int cy = static_cast<int>(v * kHeight);
+    const int cx = static_cast<int>(u * kLogicalWidth);
+    const int cy = static_cast<int>(v * kLogicalHeight);
     for (const auto& b : buttons_) {
         if (!b.enabled) continue;
         if (cx >= b.x && cx <= b.x + b.w && cy >= b.y && cy <= b.y + b.h) {
@@ -752,10 +752,10 @@ void LinuxLobbyUi::RebuildLayout() {
 }
 
 void LinuxLobbyUi::FillRect(int x, int y, int w, int h, uint32_t rgba) {
-    const int x0 = std::max(0, x);
-    const int y0 = std::max(0, y);
-    const int x1 = std::min<int>(kWidth, x + w);
-    const int y1 = std::min<int>(kHeight, y + h);
+    const int x0 = std::max(0, x * kUiScale);
+    const int y0 = std::max(0, y * kUiScale);
+    const int x1 = std::min<int>(kWidth, (x + w) * kUiScale);
+    const int y1 = std::min<int>(kHeight, (y + h) * kUiScale);
     const uint8_t r = static_cast<uint8_t>((rgba >> 24) & 0xFF);
     const uint8_t g = static_cast<uint8_t>((rgba >> 16) & 0xFF);
     const uint8_t b = static_cast<uint8_t>((rgba >> 8) & 0xFF);
@@ -791,16 +791,16 @@ void LinuxLobbyUi::DrawText(int x, int y, const std::string& text, int scale, ui
             }
         }
         cx += 6 * scale;
-        if (cx > static_cast<int>(kWidth) - 40) break;
+        if (cx > kLogicalWidth - 40) break;
     }
 }
 
 void LinuxLobbyUi::RestoreCursorFromBase() {
     if (drawn_cursor_x_ < 0 || drawn_cursor_y_ < 0) return;
-    const int x0 = std::max(0, drawn_cursor_x_ - 6);
-    const int y0 = std::max(0, drawn_cursor_y_ - 6);
-    const int x1 = std::min<int>(kWidth, drawn_cursor_x_ + 6);
-    const int y1 = std::min<int>(kHeight, drawn_cursor_y_ + 6);
+    const int x0 = std::max(0, (drawn_cursor_x_ - 6) * kUiScale);
+    const int y0 = std::max(0, (drawn_cursor_y_ - 6) * kUiScale);
+    const int x1 = std::min<int>(kWidth, (drawn_cursor_x_ + 6) * kUiScale);
+    const int y1 = std::min<int>(kHeight, (drawn_cursor_y_ + 6) * kUiScale);
     if (x1 <= x0 || y1 <= y0) return;
     const size_t span_bytes = static_cast<size_t>(x1 - x0) * 4;
     for (int py = y0; py < y1; ++py) {
@@ -834,13 +834,13 @@ bool LinuxLobbyUi::RenderIfDirty() {
         cursor_dirty_ = false;
 
         // Background + outer frame
-        FillRect(0, 0, kWidth, kHeight, kBgColor);
-        StrokeRect(16, 16, kWidth - 32, kHeight - 32, 3, kBorderColor);
+        FillRect(0, 0, kLogicalWidth, kLogicalHeight, kBgColor);
+        StrokeRect(16, 16, kLogicalWidth - 32, kLogicalHeight - 32, 3, kBorderColor);
 
         // Header
         DrawText(72, 54, "PYROLINKVR  //  STEAM FRAME NATIVE", 4, kAccentTextColor);
         DrawText(72, 102, "VERSION " + version_ + "   (LINUX ARM64)", 2, kMutedTextColor);
-        FillRect(72, 136, kWidth - 144, 2, kBorderColor);
+        FillRect(72, 136, kLogicalWidth - 144, 2, kBorderColor);
 
         if (view_mode_ == ViewMode::Main) {
             if (hosts_.empty() && last_host_ip_.empty()) {

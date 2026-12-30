@@ -36,11 +36,27 @@ public:
         int floor_cm = 0;
     };
 
+    struct QuadLayerInfo {
+        bool valid = false;
+        float position[3]{};
+        float orientation[4]{0.0f, 0.0f, 0.0f, 1.0f};
+        float width = 0.0f;
+        float height = 0.0f;
+        struct Reticle {
+            bool valid = false;
+            bool down = false;
+            float position[3]{};
+            float size = 0.044f;
+        };
+        Reticle reticles[2]{};
+    };
+
     using RenderVortexFn = std::function<bool(
         float white_fade, bool lobby_backdrop,
         const VortexRenderer::OverlayQuad* eye0_overlays, uint32_t eye0_count,
         const VortexRenderer::OverlayQuad* eye1_overlays, uint32_t eye1_count,
-        double custom_start_ms, float custom_intensity)>;
+        double custom_start_ms, float custom_intensity,
+        const QuadLayerInfo* quad_layer)>;
 
     void InitSession(const std::string& host_ip, int port, int req_height,
                      int req_refresh_hz, int floor_target_cm, bool in_lobby);
@@ -66,6 +82,7 @@ public:
     // Projects the lobby/status panel quad in front of the headset for non-interactive status
     // banners (e.g. awaiting PC pairing approval during handshake). Returns false if pose is unavailable.
     bool BuildStatusPanelQuads(const XrSessionManager& xr, VortexRenderer::OverlayQuad out_quads[2]);
+    bool BuildStatusPanelQuadLayer(const XrSessionManager& xr, QuadLayerInfo& out_quad);
 
 private:
     struct PointerRay {
@@ -96,6 +113,7 @@ private:
     float panel_right_[3]{1.0f, 0.0f, 0.0f};
     float panel_down_[3]{0.0f, -1.0f, 0.0f};
     float panel_normal_[3]{0.0f, 0.0f, 1.0f};
+    float panel_orientation_[4]{0.0f, 0.0f, 0.0f, 1.0f};
     bool prev_trigger_[2]{false, false};
     bool prev_recenter_[2]{false, false};
     int preferred_hand_ = 1;

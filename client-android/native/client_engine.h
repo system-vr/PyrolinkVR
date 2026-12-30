@@ -15,6 +15,7 @@
 #include "audio/audio_player.h"
 #include "audio/vortex_audio.h"
 #include "decode/decode_worker.h"
+#include "decode/mediacodec_tuning.h"
 #include "hud/hud_controller.h"
 #include "lobby/lobby_presenter.h"
 #include "net/feedback_sender.h"
@@ -304,6 +305,7 @@ private:
     }
     struct ReadyFrame {
         uint32_t frame_index = UINT32_MAX;
+        uint64_t seq_order = 0;
         double ready_ms = 0.0;
         double rx_span_ms = 0.0;
         double rx_focus_ms = 0.0;
@@ -373,6 +375,7 @@ private:
     struct PendingPeriph0Frame {
         bool valid = false;
         uint32_t frame_index = UINT32_MAX;
+        uint64_t seq_order = 0;
         SharedViewBuf view;
         size_t view_bytes = 0;
     };
@@ -430,6 +433,8 @@ private:
     uint32_t hybrid_periph_w_ = 0;
     uint32_t hybrid_periph_h_ = 0;
     std::atomic<uint32_t> hybrid_pre_pushed_frame_{UINT32_MAX};
+    uint64_t decode_frame_seq_order_ = 0;
+    HybridPeriphOrderGuard hybrid_periph_guard_{};
     int last_push_failed_view_ = -1;
     SingleWarpParams slot_warp_params_[Presenter::kPlaneSlots]{};
     std::unique_ptr<IVideoDecoderBackend> decoder_backend_;
@@ -486,7 +491,8 @@ private:
     bool RenderVortexFrame(float white_fade = 0.0f, bool lobby_backdrop = false,
                            const VortexRenderer::OverlayQuad* eye0_overlays = nullptr, uint32_t eye0_count = 0,
                            const VortexRenderer::OverlayQuad* eye1_overlays = nullptr, uint32_t eye1_count = 0,
-                           double custom_start_ms = -1.0, float custom_intensity = -1.0f);
+                           double custom_start_ms = -1.0, float custom_intensity = -1.0f,
+                           const LobbyPresenter::QuadLayerInfo* quad_layer = nullptr);
     void PumpVortexAudio(bool force_step = false);
 
     Presenter presenter_;

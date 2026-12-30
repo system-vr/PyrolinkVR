@@ -1081,10 +1081,13 @@ bool MediaCodecDecoderBackend::PushViewBitstream(int view_idx, const uint8_t* da
 
     if (vd.awaiting_idr || !vd.configured) {
         if (!IsBitstreamKeyframe(codec_id_, data, len)) {
-            if (!vd.configured || ++vd.awaiting_idr_drops < 15) {
-                out_err_code = -10; // waiting for clean IDR after startup/switch/loss
-                return false;
+            ++vd.awaiting_idr_drops;
+            if (vd.configured && (vd.awaiting_idr_drops == 15 || (vd.awaiting_idr_drops % 60) == 0)) {
+                CLOG("mediacodec: view %d still awaiting IDR (%d P-frames dropped)",
+                     vd.view_idx, vd.awaiting_idr_drops);
             }
+            out_err_code = -10; // never feed P-frames into an un-reset DPB; wait for clean IDR
+            return false;
         }
         if (!vd.configured) {
             std::string cfg_err;

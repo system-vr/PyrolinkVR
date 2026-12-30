@@ -1482,19 +1482,40 @@ public sealed partial class MainWindow : Window
 
             SetUsbStatus($"Installing {Path.GetFileName(apkPath)} onto {device.DisplayName}...");
             var res = await AdbHeadsetInstaller.InstallApkAsync(
-                device.Serial, apkPath, launchAfterInstall: true, log: LogLine, allowDowngrade: !needsUpgrade);
+                device.Serial, apkPath, launchAfterInstall: false, log: LogLine, allowDowngrade: !needsUpgrade);
             SetUsbStatus(res.Message);
 
             if (res.Success)
             {
-                var refreshed = (await AdbHeadsetInstaller.ListDevicesAsync())
-                    .FirstOrDefault(d => string.Equals(d.Serial, device.Serial, StringComparison.Ordinal));
-                if (refreshed is not null && AdbHeadsetInstaller.NeedsInstallOrUpdate(refreshed, normHostVer))
+                UsbHeadsetDevice? refreshed = null;
+                bool verified = false;
+                for (var attempt = 0; attempt < 3; attempt++)
                 {
-                    var mismatchMsg = $"Installed {Path.GetFileName(apkPath)}, but headset still reports v{refreshed.InstalledVersionName ?? "?"} (code {refreshed.InstalledVersionCode}) instead of v{verStr}.";
-                    LogLine($"  usb         WARN: {mismatchMsg}");
+                    refreshed = (await AdbHeadsetInstaller.ListDevicesAsync())
+                        .FirstOrDefault(d => string.Equals(d.Serial, device.Serial, StringComparison.Ordinal));
+                    if (refreshed is { AuthState: UsbDeviceAuthState.Ready, IsAndroid: true } &&
+                        !AdbHeadsetInstaller.NeedsInstallOrUpdate(refreshed, normHostVer))
+                    {
+                        verified = true;
+                        break;
+                    }
+                    if (attempt < 2)
+                        await Task.Delay(1000);
+                }
+                if (!verified)
+                {
+                    if (refreshed is { AuthState: UsbDeviceAuthState.Ready, IsAndroid: true })
+                    {
+                        var mismatchMsg = $"Installed {Path.GetFileName(apkPath)}, but headset still reports v{refreshed.InstalledVersionName ?? "?"} (code {refreshed.InstalledVersionCode}) instead of v{verStr}. Close PyrolinkVR on the headset and retry.";
+                        LogLine($"  usb         WARN: {mismatchMsg}");
+                        _usbHeadsetDevice = refreshed;
+                        SetUsbStatus(mismatchMsg);
+                        return;
+                    }
+                    var offlineMsg = $"Installed {Path.GetFileName(apkPath)}, but could not verify the updated headset version (USB connection blipped). Close PyrolinkVR on the headset and reconnect USB to verify.";
+                    LogLine($"  usb         WARN: {offlineMsg}");
                     _usbHeadsetDevice = refreshed;
-                    SetUsbStatus(mismatchMsg);
+                    SetUsbStatus(offlineMsg);
                     return;
                 }
                 _installingUsbApk = false;

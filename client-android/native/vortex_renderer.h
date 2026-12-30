@@ -16,8 +16,8 @@ namespace pyrolinkvr {
 
 class VortexRenderer {
 public:
-    static constexpr uint32_t kPanelWidth = 1280;
-    static constexpr uint32_t kPanelHeight = 800;
+    static constexpr uint32_t kPanelWidth = 2560;
+    static constexpr uint32_t kPanelHeight = 1600;
 
     struct PushConstants {
         float basis_c[4];     // xyz = center ray in tunnel space, w = time_sec
@@ -48,6 +48,8 @@ public:
     void SetQueueMutex(std::mutex* m) { queue_mutex_ = m; }
 
     bool is_ready() const { return ready_; }
+    bool has_panel_uploaded() const { return panel_uploaded_; }
+    bool panel_quad_dirty() const { return panel_quad_dirty_; }
 
     // Stages an updated RGBA8 (sRGB) bitmap for the floating VR setup panel; thread-safe.
     void UpdatePanelPixels(const uint8_t* rgba, size_t byte_len);
@@ -57,6 +59,11 @@ public:
                    VkImage fdm_image, const PushConstants& push,
                    const OverlayQuad* overlays = nullptr, uint32_t overlay_count = 0,
                    bool black_void = false);
+    // Populates an OpenXR XrCompositionLayerQuad swapchain image (COLOR_ATTACHMENT_OPTIMAL)
+    // with the latest 2560x1600 lobby panel texture (bit-exact transfer copy when formats match).
+    bool RecordQuadPanel(VkImage quad_image, uint32_t width, uint32_t height, bool use_transfer_dst);
+    // Populates a 64x64 OpenXR reticle quad swapchain image (cyan hover or magenta pressed).
+    bool RecordReticleQuad(VkImage quad_image, uint32_t width, uint32_t height, bool pressed);
     bool EndAndSubmit();
     void Cancel();
 
@@ -84,7 +91,7 @@ private:
     bool EnsureOffscreenTarget(int slot, uint32_t eye, uint32_t eye_w, uint32_t eye_h);
 
     static constexpr int kSlots = 2;
-    static constexpr uint32_t kMaxOffscreenDim = 960;
+    static constexpr uint32_t kMaxOffscreenDim = 1440;
 
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -96,6 +103,7 @@ private:
 
     VkRenderPass offscreen_render_pass_ = VK_NULL_HANDLE;
     VkRenderPass render_pass_ = VK_NULL_HANDLE;
+    VkRenderPass quad_render_pass_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
 
@@ -104,12 +112,16 @@ private:
     VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
     VkPipelineLayout copy_pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline copy_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline quad_copy_pipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout ui_pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline ui_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline quad_ui_pipeline_ = VK_NULL_HANDLE;
 
     VkImage panel_image_ = VK_NULL_HANDLE;
     VkDeviceMemory panel_memory_ = VK_NULL_HANDLE;
     VkImageView panel_view_ = VK_NULL_HANDLE;
+    VkSampler panel_sampler_ = VK_NULL_HANDLE;
+    uint32_t panel_mip_levels_ = 1;
     VkBuffer panel_staging_ = VK_NULL_HANDLE;
     VkDeviceMemory panel_staging_mem_ = VK_NULL_HANDLE;
     void* panel_staging_mapped_ = nullptr;
@@ -119,6 +131,7 @@ private:
     std::mutex panel_mutex_;
     std::vector<uint8_t> panel_cpu_;
     bool panel_dirty_ = false;
+    bool panel_quad_dirty_ = false;
 
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmd_buffers_[kSlots]{};
@@ -131,6 +144,7 @@ private:
     bool ready_ = false;
 
     std::unordered_map<VkImage, EyeTarget> targets_;
+    std::unordered_map<VkImage, EyeTarget> quad_targets_;
 };
 
 } // namespace pyrolinkvr

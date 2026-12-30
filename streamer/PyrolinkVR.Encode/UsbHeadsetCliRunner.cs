@@ -51,8 +51,9 @@ public static class UsbHeadsetCliRunner
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
+        const int maxAttempts = 40;
         var tmpPath = statusFilePath + ".tmp";
-        for (var attempt = 0; attempt < 5; attempt++)
+        for (var attempt = 0; attempt < maxAttempts; attempt++)
         {
             try
             {
@@ -60,13 +61,13 @@ public static class UsbHeadsetCliRunner
                 File.Move(tmpPath, statusFilePath, overwrite: true);
                 return;
             }
-            catch (IOException) when (attempt < 4)
+            catch (IOException) when (attempt < maxAttempts - 1)
             {
-                Thread.Sleep(25);
+                Thread.Sleep(50);
             }
-            catch (UnauthorizedAccessException) when (attempt < 4)
+            catch (UnauthorizedAccessException) when (attempt < maxAttempts - 1)
             {
-                Thread.Sleep(25);
+                Thread.Sleep(50);
             }
         }
     }
@@ -202,6 +203,8 @@ public static class UsbHeadsetCliRunner
         int unauthorizedWaitAttempts = 15,
         int unauthorizedPollDelayMs = 2000,
         bool? verifyInstalledVersion = null,
+        int verifyAttempts = 3,
+        int verifyPollDelayMs = 1000,
         CancellationToken ct = default)
     {
         var normTarget = ReleaseUpdateChecker.NormalizeVersion(targetVersion ?? new Version(0, 0, 0, 0));
@@ -352,23 +355,52 @@ public static class UsbHeadsetCliRunner
                 AdbHeadsetInstaller.InstallApkAsync(
                     serial, path, launchAfterInstall: launch, log: null, allowDowngrade: !needsUpgrade, ct: token));
 
-            var result = await installFn(ready.Serial, apkPath, true, ct).ConfigureAwait(false);
+            var result = await installFn(ready.Serial, apkPath, false, ct).ConfigureAwait(false);
             if (result.Success)
             {
                 bool shouldVerify = verifyInstalledVersion ?? (installApkAsync is null);
                 if (shouldVerify)
                 {
-                    var refreshedList = await listFn(ct).ConfigureAwait(false);
-                    var refreshed = refreshedList.FirstOrDefault(d => string.Equals(d.Serial, ready.Serial, StringComparison.Ordinal));
-                    if (refreshed is not null && AdbHeadsetInstaller.NeedsInstallOrUpdate(refreshed, normTarget))
+                    int maxVerify = Math.Max(1, verifyAttempts);
+                    UsbHeadsetDevice? refreshed = null;
+                    bool verified = false;
+                    for (var attempt = 0; attempt < maxVerify; attempt++)
                     {
-                        var mismatch = new UsbWizardStatus(
+                        var refreshedList = await listFn(ct).ConfigureAwait(false);
+                        refreshed = refreshedList.FirstOrDefault(d => string.Equals(d.Serial, ready.Serial, StringComparison.Ordinal));
+                        if (refreshed is { AuthState: UsbDeviceAuthState.Ready, IsAndroid: true } &&
+                            !AdbHeadsetInstaller.NeedsInstallOrUpdate(refreshed, normTarget))
+                        {
+                            verified = true;
+                            break;
+                        }
+                        if (attempt + 1 < maxVerify && verifyPollDelayMs > 0)
+                            await Task.Delay(verifyPollDelayMs, ct).ConfigureAwait(false);
+                    }
+
+                    if (!verified)
+                    {
+                        if (refreshed is { AuthState: UsbDeviceAuthState.Ready, IsAndroid: true })
+                        {
+                            var reportedVer = refreshed.IsClientInstalled
+                                ? $"v{refreshed.InstalledVersionName ?? "?"}"
+                                : "not installed";
+                            var mismatch = new UsbWizardStatus(
+                                StateDoneErr,
+                                0,
+                                $"Headset version did not update on {ready.DisplayName}",
+                                $"Installed {Path.GetFileName(apkPath)}, but headset still reports {reportedVer} instead of v{verStr}. Close PyrolinkVR on the headset and retry.");
+                            Report(mismatch);
+                            return mismatch;
+                        }
+
+                        var unverifiable = new UsbWizardStatus(
                             StateDoneErr,
                             0,
-                            $"Headset version did not update on {ready.DisplayName}",
-                            $"Installed {Path.GetFileName(apkPath)}, but headset still reports v{refreshed.InstalledVersionName ?? "?"} instead of v{verStr}.");
-                        Report(mismatch);
-                        return mismatch;
+                            $"Could not verify install on {ready.DisplayName}",
+                            $"USB connection blipped after installing {Path.GetFileName(apkPath)}. Close PyrolinkVR on the headset, keep the cable connected, and click Check USB Again or Retry Install.");
+                        Report(unverifiable);
+                        return unverifiable;
                     }
                 }
 

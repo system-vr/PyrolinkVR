@@ -303,14 +303,44 @@ bool TestVortexRenderer(VkPhysicalDevice phys, VkDevice device, uint32_t qfam, V
     pc.basis_rx[0] = 1.0f;
     pc.basis_rx[3] = 1.0f;
     pc.basis_ry[1] = -1.0f;
-    if (vortex.BeginFrame()) {
-        vortex.RecordEye(0, eye_img.image, 2160, 2160, VK_NULL_HANDLE, pc);
-        vortex.RecordEye(1, eye_img.image, 2160, 2160, VK_NULL_HANDLE, pc);
-        vortex.EndAndSubmit();
-        vortex.WaitIdle();
+    std::vector<uint8_t> panel_rgba(
+        static_cast<size_t>(pyrolinkvr::VortexRenderer::kPanelWidth) *
+        static_cast<size_t>(pyrolinkvr::VortexRenderer::kPanelHeight) * 4u, 0xFFu);
+    pyrolinkvr::VortexRenderer::OverlayQuad quad{};
+    quad.c00[0] = -0.5f; quad.c00[1] = -0.5f; quad.c00[3] = 1.0f;
+    quad.c10[0] =  0.5f; quad.c10[1] = -0.5f; quad.c10[3] = 1.0f;
+    quad.c01[0] = -0.5f; quad.c01[1] =  0.5f; quad.c01[3] = 1.0f;
+    quad.c11[0] =  0.5f; quad.c11[1] =  0.5f; quad.c11[3] = 1.0f;
+    quad.color[0] = quad.color[1] = quad.color[2] = quad.color[3] = 1.0f;
+    quad.style[0] = 0.0f;
+    TestImage panel_quad_img{};
+    TestImage reticle_quad_img{};
+    const bool have_quad_imgs =
+        CreateTestImage(phys, device, pyrolinkvr::VortexRenderer::kPanelWidth,
+                        pyrolinkvr::VortexRenderer::kPanelHeight, VK_FORMAT_B8G8R8A8_SRGB, panel_quad_img) &&
+        CreateTestImage(phys, device, 64, 64, VK_FORMAT_B8G8R8A8_SRGB, reticle_quad_img);
+    // Upload panel twice to exercise UNDEFINED -> mipmap blit -> SHADER_READ_ONLY, re-upload barriers,
+    // native OpenXR quad panel copy, and reticle quad rendering.
+    for (int pass = 0; pass < 2; ++pass) {
+        vortex.UpdatePanelPixels(panel_rgba.data(), panel_rgba.size());
+        if (vortex.BeginFrame()) {
+            vortex.RecordEye(0, eye_img.image, 2160, 2160, VK_NULL_HANDLE, pc, &quad, 1);
+            vortex.RecordEye(1, eye_img.image, 2160, 2160, VK_NULL_HANDLE, pc, &quad, 1);
+            if (have_quad_imgs) {
+                vortex.RecordQuadPanel(panel_quad_img.image,
+                                       pyrolinkvr::VortexRenderer::kPanelWidth,
+                                       pyrolinkvr::VortexRenderer::kPanelHeight,
+                                       /*use_transfer_dst=*/false);
+                vortex.RecordReticleQuad(reticle_quad_img.image, 64, 64, pass == 1);
+            }
+            vortex.EndAndSubmit();
+            vortex.WaitIdle();
+        }
     }
 
     vortex.Shutdown();
+    DestroyTestImage(device, reticle_quad_img);
+    DestroyTestImage(device, panel_quad_img);
     DestroyTestImage(device, eye_img);
     std::fprintf(stderr, "Case 3 PASSED.\n");
     return true;

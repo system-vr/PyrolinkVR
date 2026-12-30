@@ -173,6 +173,55 @@ public:
         bool AcquireHudQuad(uint32_t& image_index);
         VkImage hud_quad_image(uint32_t image_index) const { return hud_quad_.images[image_index].image; }
         void SetHudLayerActive(bool active) { hud_layer_active_ = active; }
+
+        // Native world-locked OpenXR Quad Layers for the 2560x1600 lobby setup panel
+        // and 64x64 controller reticle dots so the compositor samples the UI directly
+        // in its single distortion pass without eye-swapchain double-resampling.
+        static constexpr uint32_t kLobbyQuadWidth = 2560u;
+        static constexpr uint32_t kLobbyQuadHeight = 1600u;
+        static constexpr uint32_t kLobbyReticleSize = 64u;
+        bool supports_lobby_quad() const {
+            return lobby_layer_supported_ && lobby_quad_.swapchain != XR_NULL_HANDLE &&
+                   reference_space_ != XR_NULL_HANDLE;
+        }
+        bool supports_lobby_reticle() const {
+            return lobby_reticle_supported_ &&
+                   lobby_reticle_quad_[0].swapchain != XR_NULL_HANDLE &&
+                   lobby_reticle_quad_[1].swapchain != XR_NULL_HANDLE &&
+                   reference_space_ != XR_NULL_HANDLE;
+        }
+        bool lobby_quad_has_image() const { return lobby_quad_has_image_; }
+        bool lobby_quad_has_transfer_dst() const { return lobby_quad_has_transfer_dst_; }
+        uint32_t lobby_quad_width() const { return lobby_quad_.width; }
+        uint32_t lobby_quad_height() const { return lobby_quad_.height; }
+        bool AcquireLobbyQuad(uint32_t& image_index);
+        VkImage lobby_quad_image(uint32_t image_index) const { return lobby_quad_.images[image_index].image; }
+        void SetLobbyQuadLayer(const float position[3], const float orientation[4],
+                               float width_m, float height_m) {
+            if (!position || !orientation || width_m <= 0.0f || height_m <= 0.0f) return;
+            lobby_pose_.position = {position[0], position[1], position[2]};
+            lobby_pose_.orientation = {orientation[0], orientation[1], orientation[2], orientation[3]};
+            lobby_size_ = {width_m, height_m};
+            lobby_layer_active_ = true;
+        }
+        bool reticle_quad_has_image(uint32_t style_idx) const {
+            return style_idx < 2u && lobby_reticle_has_image_[style_idx];
+        }
+        uint32_t reticle_quad_width() const { return lobby_reticle_quad_[0].width; }
+        uint32_t reticle_quad_height() const { return lobby_reticle_quad_[0].height; }
+        bool AcquireLobbyReticleQuad(uint32_t style_idx, uint32_t& image_index);
+        VkImage reticle_quad_image(uint32_t style_idx, uint32_t image_index) const {
+            return lobby_reticle_quad_[style_idx & 1u].images[image_index].image;
+        }
+        void AddLobbyReticleQuadLayer(uint32_t style_idx, const float position[3],
+                                      const float orientation[4], float size_m) {
+            if (style_idx >= 2u || !position || !orientation || size_m <= 0.0f || lobby_reticle_count_ >= 2u) return;
+            const uint32_t slot = lobby_reticle_count_++;
+            lobby_reticle_style_[slot] = style_idx;
+            lobby_reticle_pose_[slot].position = {position[0], position[1], position[2]};
+            lobby_reticle_pose_[slot].orientation = {orientation[0], orientation[1], orientation[2], orientation[3]};
+            lobby_reticle_size_[slot] = {size_m, size_m};
+        }
     // Diagnostics for the frame loop: how long xrWaitFrame blocked, and the view state flags
     // it reported (position/orientation validity). A wait near the display period with valid
     // views means the runtime is scheduling us; a long wait means it is not.
@@ -418,9 +467,14 @@ private:
     XrEye eyes_[2];
     XrEye focus_eyes_[2];
     XrEye hud_quad_{};
+    XrEye lobby_quad_{};
+    XrEye lobby_reticle_quad_[2]{};
     uint32_t max_layer_count_ = 1;
     bool focus_layer_supported_ = false;
     bool hud_layer_supported_ = false;
+    bool lobby_layer_supported_ = false;
+    bool lobby_quad_has_transfer_dst_ = false;
+    bool lobby_reticle_supported_ = false;
     uint32_t eye_count_ = 0;
         int64_t swapchain_format_ = 0;
 
@@ -498,6 +552,20 @@ private:
         bool hud_quad_has_image_ = false;
         bool hud_layer_active_ = false;
         bool logged_hud_layer_ok_ = false;
+        XrCompositionLayerQuad layer_lobby_{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        XrPosef lobby_pose_{};
+        XrExtent2Df lobby_size_{};
+        bool lobby_quad_frame_acquired_ = false;
+        bool lobby_quad_has_image_ = false;
+        bool lobby_layer_active_ = false;
+        bool logged_lobby_layer_ok_ = false;
+        XrCompositionLayerQuad layer_lobby_reticle_[2]{};
+        XrPosef lobby_reticle_pose_[2]{};
+        XrExtent2Df lobby_reticle_size_[2]{};
+        uint32_t lobby_reticle_style_[2]{};
+        uint32_t lobby_reticle_count_ = 0;
+        bool lobby_reticle_frame_acquired_[2]{};
+        bool lobby_reticle_has_image_[2]{};
         std::atomic<uint64_t> layer_flags_{0};
         uint32_t frame_image_index_[2]{};
         bool frame_acquired_[2]{};

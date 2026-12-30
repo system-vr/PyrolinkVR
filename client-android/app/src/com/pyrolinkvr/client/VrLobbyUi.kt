@@ -14,8 +14,9 @@ import android.graphics.Typeface
 import android.os.Build
 
 /**
- * Renders the floating 1280x800 in-VR Cyberpunk Setup Panel onto an ARGB_8888 Bitmap and tracks
- * normalized [0..1] controller ray hover/click hitboxes. Redraws only when state/hover changes.
+ * Renders the floating 1280x800 logical (2560x1600 2x supersampled) in-VR Cyberpunk Setup Panel
+ * onto an ARGB_8888 Bitmap and tracks normalized [0..1] controller ray hover/click hitboxes.
+ * Redraws only when state/hover changes.
  */
 class VrLobbyUi(
     context: Context,
@@ -39,6 +40,9 @@ class VrLobbyUi(
     companion object {
         const val WIDTH = 1280
         const val HEIGHT = 800
+        const val RENDER_SCALE = 2
+        const val BITMAP_WIDTH = WIDTH * RENDER_SCALE
+        const val BITMAP_HEIGHT = HEIGHT * RENDER_SCALE
         const val RES_CUSTOM_TAG = -2
         const val CUSTOM_RES_MIN = 1440
         const val CUSTOM_RES_MAX = 5888   // Raised to support up to ~34 MP/eye (5440 base @ 150%)
@@ -53,8 +57,8 @@ class VrLobbyUi(
         }
     }
 
-    val bitmap: Bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
-    private val canvas = Canvas(bitmap)
+    val bitmap: Bitmap = Bitmap.createBitmap(BITMAP_WIDTH, BITMAP_HEIGHT, Bitmap.Config.ARGB_8888)
+    private val canvas = Canvas(bitmap).apply { scale(RENDER_SCALE.toFloat(), RENDER_SCALE.toFloat()) }
     private val logoBitmap: Bitmap? = runCatching {
         BitmapFactory.decodeResource(context.resources, R.drawable.logo_mark)
     }.getOrNull()
@@ -166,7 +170,8 @@ class VrLobbyUi(
         style = Paint.Style.STROKE
         strokeWidth = 2f
     }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+    private val logoPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val monoBold = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
     private val mono = Typeface.MONOSPACE
     private val sansBold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -417,7 +422,7 @@ class VrLobbyUi(
             val clipPath = Path().apply { addRoundRect(dst, corner, corner, Path.Direction.CW) }
             canvas.save()
             canvas.clipPath(clipPath)
-            canvas.drawBitmap(it, null, dst, null)
+            canvas.drawBitmap(it, null, dst, logoPaint)
             canvas.restore()
 
             borderPaint.shader = LinearGradient(

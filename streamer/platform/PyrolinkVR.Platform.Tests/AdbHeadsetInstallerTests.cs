@@ -149,4 +149,162 @@ public sealed class AdbHeadsetInstallerTests
             if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
         }
     }
+
+    [Fact]
+    public void ExtractAdbInstallErrorLine_SkipsStreamedPreambleAndReturnsRealFailure()
+    {
+        const string stdout = "Performing Streamed Install\n";
+        const string stderr = "adb: failed to install pyrolinkvr-0.124-android.apk: Failure [INSTALL_FAILED_INTERNAL_ERROR: Session closed]\n";
+
+        var detail = AdbHeadsetInstaller.ExtractAdbInstallErrorLine(stdout, stderr);
+        Assert.Contains("INSTALL_FAILED_INTERNAL_ERROR", detail);
+        Assert.DoesNotContain("Performing Streamed Install", detail);
+    }
+
+    [Fact]
+    public void IsActivityLaunchSuccessful_RejectsZeroExitCodeWithErrorOutput()
+    {
+        Assert.True(AdbHeadsetInstaller.IsActivityLaunchSuccessful(
+            true, "Stopping: com.pyrolinkvr.client\nStarting: Intent { cmp=com.pyrolinkvr.client/.VrActivity }", string.Empty));
+        Assert.False(AdbHeadsetInstaller.IsActivityLaunchSuccessful(
+            true, "Starting: Intent { cmp=com.pyrolinkvr.client/.VrActivity }", "Error: Activity not started, unable to resolve Intent"));
+        Assert.False(AdbHeadsetInstaller.IsActivityLaunchSuccessful(false, string.Empty, "timeout"));
+    }
+
+    [Fact]
+    public async Task InstallApkWithRunnerAsync_ForceStopsBeforeInstall_RetriesTransientFailure_AndChecksLaunch()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "PyrolinkVR_AdbFlow_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        var fakeApk = Path.Combine(temp, "pyrolinkvr-0.124-android.apk");
+        await File.WriteAllBytesAsync(fakeApk, [1, 2, 3, 4]);
+
+        try
+        {
+            var commands = new List<string>();
+            int installAttempt = 0;
+            var res = await AdbHeadsetInstaller.InstallApkWithRunnerAsync(
+                adbPath: "adb",
+                serial: "SER01",
+                apkPath: fakeApk,
+                launchAfterInstall: true,
+                log: null,
+                allowDowngrade: false,
+                runAdbAsync: (_, args, _, _) =>
+                {
+                    commands.Add(args);
+                    if (args.Contains("ro.build.version.sdk", StringComparison.Ordinal))
+                        return Task.FromResult((true, "32\n---PYROLINK-OS---\n", string.Empty));
+                    if (args.Contains("am force-stop", StringComparison.Ordinal))
+                        return Task.FromResult((true, string.Empty, string.Empty));
+                    if (args.Contains(" install -r ", StringComparison.Ordinal))
+                    {
+                        installAttempt++;
+                        if (installAttempt == 1)
+                            return Task.FromResult((false, "Performing Streamed Install\n", "adb: failed to install: Failure [INSTALL_FAILED_ABORTED]"));
+                        return Task.FromResult((true, "Performing Streamed Install\nSuccess\n", string.Empty));
+                    }
+                    if (args.Contains("am start -S -n", StringComparison.Ordinal))
+                        return Task.FromResult((true, "Starting: Intent", "Error: Activity not started"));
+                    return Task.FromResult((false, string.Empty, "unexpected"));
+                });
+
+            Assert.True(res.Success);
+            Assert.False(res.Launched);
+            Assert.Contains("headset library", res.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(2, installAttempt);
+            int firstForceStop = commands.FindIndex(c => c.Contains("am force-stop com.pyrolinkvr.client", StringComparison.Ordinal));
+            int firstInstall = commands.FindIndex(c => c.Contains(" install -r ", StringComparison.Ordinal));
+            Assert.True(firstForceStop >= 0 && firstInstall > firstForceStop);
+            Assert.Contains(commands, c => c.Contains("am start -S -n com.pyrolinkvr.client/.VrActivity", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task InstallApkWithRunnerAsync_DoesNotRetryPermanentFailure_AndSurfacesRealErrorLine()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "PyrolinkVR_AdbPerm_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        var fakeApk = Path.Combine(temp, "pyrolinkvr-0.124-android.apk");
+        await File.WriteAllBytesAsync(fakeApk, [1, 2, 3, 4]);
+
+        try
+        {
+            int installCalls = 0;
+            var res = await AdbHeadsetInstaller.InstallApkWithRunnerAsync(
+                adbPath: "adb",
+                serial: "SER02",
+                apkPath: fakeApk,
+                launchAfterInstall: true,
+                log: null,
+                allowDowngrade: false,
+                runAdbAsync: (_, args, _, _) =>
+                {
+                    if (args.Contains("ro.build.version.sdk", StringComparison.Ordinal))
+                        return Task.FromResult((true, "32\n---PYROLINK-OS---\n", string.Empty));
+                    if (args.Contains("am force-stop", StringComparison.Ordinal))
+                        return Task.FromResult((true, string.Empty, string.Empty));
+                    if (args.Contains(" install -r ", StringComparison.Ordinal))
+                    {
+                        installCalls++;
+                        return Task.FromResult((false, "Performing Streamed Install\n", "adb: failed to install: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"));
+                    }
+                    return Task.FromResult((false, string.Empty, "unexpected"));
+                });
+
+            Assert.False(res.Success);
+            Assert.Equal(1, installCalls);
+            Assert.Contains("INSTALL_FAILED_INSUFFICIENT_STORAGE", res.Message);
+        }
+        finally
+        {
+            if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task InstallApkWithRunnerAsync_DoesNotLaunchActivity_WhenLaunchAfterInstallIsFalse()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "PyrolinkVR_AdbNoLaunch_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        var fakeApk = Path.Combine(temp, "pyrolinkvr-0.124-android.apk");
+        await File.WriteAllBytesAsync(fakeApk, [1, 2, 3, 4]);
+
+        try
+        {
+            var commands = new List<string>();
+            var res = await AdbHeadsetInstaller.InstallApkWithRunnerAsync(
+                adbPath: "adb",
+                serial: "SER03",
+                apkPath: fakeApk,
+                launchAfterInstall: false,
+                log: null,
+                allowDowngrade: false,
+                runAdbAsync: (_, args, _, _) =>
+                {
+                    commands.Add(args);
+                    if (args.Contains("ro.build.version.sdk", StringComparison.Ordinal))
+                        return Task.FromResult((true, "32\n---PYROLINK-OS---\n", string.Empty));
+                    if (args.Contains("am force-stop", StringComparison.Ordinal))
+                        return Task.FromResult((true, string.Empty, string.Empty));
+                    if (args.Contains(" install -r ", StringComparison.Ordinal))
+                        return Task.FromResult((true, "Performing Streamed Install\nSuccess\n", string.Empty));
+                    return Task.FromResult((false, string.Empty, "unexpected"));
+                });
+
+            Assert.True(res.Success);
+            Assert.False(res.Launched);
+            Assert.Equal("Installed PyrolinkVR on headset.", res.Message);
+            Assert.Contains(commands, c => c.Contains("am force-stop com.pyrolinkvr.client", StringComparison.Ordinal));
+            Assert.DoesNotContain(commands, c => c.Contains("am start", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+        }
+    }
 }

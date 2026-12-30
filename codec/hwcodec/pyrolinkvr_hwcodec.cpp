@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -196,6 +197,7 @@ struct HwEncoderInstance {
     uint32_t qp_block_size = 32u;
     uint32_t dpb_frames = 1u;
     uint64_t last_idr_frame_idx = 0;
+    uint32_t periodic_idr_interval_frames = 0u;
     std::vector<int8_t> qp_delta_map;
     uint64_t last_reconfig_ms = 0;
     std::string backend_info;
@@ -398,7 +400,11 @@ static int32_t RunNvEncEncode(
         return -30;
     }
 
-    const bool want_idr = enc->force_keyframe.exchange(false, std::memory_order_acq_rel) || (enc->frame_index == 0);
+    const uint64_t next_idx = static_cast<uint64_t>(std::max<int64_t>(0, enc->frame_index));
+    const bool periodic_idr = pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(
+        next_idx, enc->last_idr_frame_idx, enc->periodic_idr_interval_frames);
+    const bool want_idr = enc->force_keyframe.exchange(false, std::memory_order_acq_rel) ||
+                          (enc->frame_index == 0) || periodic_idr;
     NV_ENC_PIC_PARAMS pic{};
     pic.version = NV_ENC_PIC_PARAMS_VER;
     pic.inputWidth = static_cast<uint32_t>(enc->width);
@@ -474,7 +480,14 @@ static int32_t RunAmfEncode(
         enc->last_reconfig_ms = now_ms;
         enc->amf_enc.UpdateBitrate(enc->bitrate_bps);
     }
-    const bool want_idr = enc->force_keyframe.exchange(false, std::memory_order_acq_rel) || (enc->frame_index == 0);
+    const uint64_t next_idx = static_cast<uint64_t>(std::max<int64_t>(0, enc->frame_index));
+    const bool periodic_idr = pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(
+        next_idx, enc->last_idr_frame_idx, enc->periodic_idr_interval_frames);
+    const bool want_idr = enc->force_keyframe.exchange(false, std::memory_order_acq_rel) ||
+                          (enc->frame_index == 0) || periodic_idr;
+    if (want_idr) {
+        enc->last_idr_frame_idx = next_idx;
+    }
     enc->frame_index++;
     return enc->amf_enc.EncodeTexture(enc->nv12_tex.Get(), want_idr, out_buf, out_cap, out_is_keyframe);
 }
@@ -506,9 +519,14 @@ static int32_t RunMftEncode(
                        static_cast<uint32_t>(std::min<int64_t>(scaled_bps * 115 / 100, 1'500'000'000LL)));
     }
 
-    const bool want_idr = enc->force_keyframe.exchange(false, std::memory_order_acq_rel);
+    const uint64_t next_idx = static_cast<uint64_t>(std::max<int64_t>(0, enc->frame_index));
+    const bool periodic_idr = pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(
+        next_idx, enc->last_idr_frame_idx, enc->periodic_idr_interval_frames);
+    const bool want_idr = enc->force_keyframe.exchange(false, std::memory_order_acq_rel) ||
+                          (enc->frame_index == 0) || periodic_idr;
     if (want_idr) {
         SetCodecApiUi4(enc->codec_api.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
+        enc->last_idr_frame_idx = next_idx;
     }
 
     ComPtr<IMFMediaBuffer> in_buf;
@@ -1113,6 +1131,7 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
     const bool opt_in_qpmap = env_flag_enabled("PYROLINKVR_HWENC_QPMAP");
     const bool opt_in_rpi = env_flag_enabled("PYROLINKVR_HWENC_RPI");
     const bool opt_in_p2 = env_flag_enabled("PYROLINKVR_HWENC_PRESET_P2");
+    const bool opt_in_ir = env_flag_enabled("PYROLINKVR_HWENC_IR");
     const bool allow_slices_default = !env_flag_disabled("PYROLINKVR_HWENC_SLICES");
     const bool allow_split_default = !env_flag_disabled("PYROLINKVR_HWENC_SPLIT");
     uint32_t default_refs = 1u;
@@ -1144,26 +1163,32 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
     // single-ref DPB, zero QPMap upload, zero NonRefP, Spatial AQ=2, and multi-engine
     // split-frame NVENC on 2/3-engine GPUs (disable via PYROLINKVR_HWENC_SPLIT=0).
     // Multi-ref/QPMap/RPI remain opt-in via PYROLINKVR_HWENC_REFS=2 / QPMAP=1 / RPI=1.
-    const PresetCandidate focus_candidates[] = {
-        {NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, allow_slices_default, true,  default_refs, default_aq, "P2 ULL 1pass"},
-        {NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, allow_slices_default, true,  default_refs, 0u,         "P2 ULL 1pass"},
-        {NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, allow_slices_default, false, default_refs, default_aq, "P1 ULL 1pass"},
-        {NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        allow_split_default, false,                false, default_refs, 0u,         "P1 ULL 1pass"},
-        {NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        false,               false,                false, default_refs, 0u,         "P1 ULL 1pass"},
-        {NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        false,               false,                false, 1u,           0u,         "P1 ULL 1pass"},
-    };
-    // Peripheral NVENC candidates (used by Hybrid View 0 packed stereo periphery):
-    // P1 ULL 1pass + multi-engine split-frame with no Spatial AQ compute pre-pass and
-    // no 4-slice overhead, keeping peripheral HEVC encode minimal alongside the VR game
-    // and Vulkan PyroWave Focus.
-    const PresetCandidate periph_candidates[] = {
-        {NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, false, false, 1u, 0u, "P1 ULL 1pass"},
-        {NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        false,               false, false, 1u, 0u, "P1 ULL 1pass"},
-    };
-    const PresetCandidate* cands = enc->is_focus ? focus_candidates : periph_candidates;
-    const size_t cand_count = enc->is_focus
-        ? (sizeof(focus_candidates) / sizeof(focus_candidates[0]))
-        : (sizeof(periph_candidates) / sizeof(periph_candidates[0]));
+    std::vector<PresetCandidate> active_candidates;
+    if (enc->is_focus) {
+        if (opt_in_ir) {
+            active_candidates.push_back({NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, true,  false, opt_in_qpmap, allow_split_default, allow_slices_default, true,  default_refs, default_aq, "P2 ULL 1pass"});
+            active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, true,  false, opt_in_qpmap, allow_split_default, allow_slices_default, false, default_refs, default_aq, "P1 ULL 1pass"});
+        }
+        active_candidates.push_back({NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, allow_slices_default, true,  default_refs, default_aq, "P2 ULL 1pass"});
+        active_candidates.push_back({NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, allow_slices_default, true,  default_refs, 0u,         "P2 ULL 1pass"});
+        active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, allow_slices_default, false, default_refs, default_aq, "P1 ULL 1pass"});
+        active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        allow_split_default, false,                false, default_refs, 0u,         "P1 ULL 1pass"});
+        active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        false,               false,                false, default_refs, 0u,         "P1 ULL 1pass"});
+        active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        false,               false,                false, 1u,           0u,         "P1 ULL 1pass"});
+    } else {
+        // Peripheral NVENC candidates (used by Hybrid View 0 packed stereo periphery):
+        // P1 ULL 1pass + multi-engine split-frame with no Spatial AQ compute pre-pass and
+        // no 4-slice overhead, keeping peripheral HEVC encode minimal alongside the VR game
+        // and Vulkan PyroWave Focus. When PYROLINKVR_HWENC_IR=1 is opted in, try IR+split
+        // first and fall back to IR=false+split before ever disabling multi-engine split.
+        if (opt_in_ir) {
+            active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, true,  false, opt_in_qpmap, allow_split_default, false, false, 1u, 0u, "P1 ULL 1pass"});
+        }
+        active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, false, false, 1u, 0u, "P1 ULL 1pass"});
+        active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        false,               false, false, 1u, 0u, "P1 ULL 1pass"});
+    }
+    const PresetCandidate* cands = active_candidates.data();
+    const size_t cand_count = active_candidates.size();
 
     char last_nv_err[192]{};
     bool inited = false;
@@ -1216,6 +1241,8 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
 
         const bool intra_refresh_ok = cand.allow_intra_refresh &&
             (QueryNvEncCap(fn, enc->nvenc_session, encode_guid, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) > 0);
+        const bool single_slice_ir_ok = intra_refresh_ok &&
+            (QueryNvEncCap(fn, enc->nvenc_session, encode_guid, NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH) > 0);
         const uint32_t ir_period = static_cast<uint32_t>(std::max(60, enc->fps * 2));
         const uint32_t ir_cnt = static_cast<uint32_t>(std::clamp(enc->fps / 3, 15, 30));
         const bool use_split = cand.allow_split && pyrolinkvr::hwcodec::ShouldUseSplitFrameNvEnc(
@@ -1263,6 +1290,7 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
                 c.enableIntraRefresh = 1;
                 c.intraRefreshPeriod = ir_period;
                 c.intraRefreshCnt = ir_cnt;
+                if (single_slice_ir_ok) c.singleSliceIntraRefresh = 1;
             }
             c.h264VUIParameters.videoSignalTypePresentFlag = 1;
             c.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
@@ -1292,6 +1320,7 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
                 c.enableIntraRefresh = 1;
                 c.intraRefreshPeriod = ir_period;
                 c.intraRefreshCnt = ir_cnt;
+                if (single_slice_ir_ok) c.singleSliceIntraRefresh = 1;
             }
             c.hevcVUIParameters.videoSignalTypePresentFlag = 1;
             c.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
@@ -1355,8 +1384,14 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
             if (slice_cnt > 1u) std::snprintf(slice_tag, sizeof(slice_tag), " slices=%u", slice_cnt);
             char aq_tag[16]{};
             if (use_spatial_aq) std::snprintf(aq_tag, sizeof(aq_tag), " AQ=%u", cand.aq_strength);
-            char info_buf[176];
-            std::snprintf(info_buf, sizeof(info_buf), "NVENC %s%s %s%s ref=%u%s%s%s%s%s",
+            char idr_tag[20]{};
+            if (enc->periodic_idr_interval_frames > 0u) {
+                const uint32_t idr_sec = (enc->periodic_idr_interval_frames + static_cast<uint32_t>(enc->fps) / 2u) /
+                                         static_cast<uint32_t>(std::max(1, enc->fps));
+                std::snprintf(idr_tag, sizeof(idr_tag), " idr=%us", idr_sec);
+            }
+            char info_buf[192];
+            std::snprintf(info_buf, sizeof(info_buf), "NVENC %s%s %s%s ref=%u%s%s%s%s%s%s",
                           cand.label,
                           enc->nvenc_async_mode ? " async" : "",
                           enc->ten_bit ? "10b" : "8b",
@@ -1366,7 +1401,8 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
                           intra_refresh_ok ? " IR" : "",
                           use_split ? " split" : "",
                           aq_tag,
-                          cand.allow_qp_map ? " QPMap" : "");
+                          cand.allow_qp_map ? " QPMap" : "",
+                          idr_tag);
             chosen_info = info_buf;
             inited = true;
             break;
@@ -1468,6 +1504,19 @@ HWCODEC_API HwEncoderInstance* hwenc_create_encoder(
     enc->bitrate_bps = std::clamp(initial_bitrate_bps, 2'000'000, 1'000'000'000);
     enc->is_focus = (is_focus != 0);
     enc->ten_bit = (ten_bit != 0) && (hwenc_supports_10bit(dev, codec_id) != 0);
+    {
+        int32_t periph_idr_override_sec = -1;
+        char idr_val[16]{};
+        if (GetEnvironmentVariableA("PYROLINKVR_HWENC_PERIPH_IDR_SEC", idr_val, sizeof(idr_val)) > 0) {
+            char* end_ptr = nullptr;
+            const long parsed = std::strtol(idr_val, &end_ptr, 10);
+            if (end_ptr != idr_val) {
+                periph_idr_override_sec = static_cast<int32_t>(std::clamp<long>(parsed, 0L, 120L));
+            }
+        }
+        enc->periodic_idr_interval_frames = pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(
+            enc->is_focus, enc->fps, periph_idr_override_sec);
+    }
 
     // Allocate GPU NV12 (8-bit) or P010 (10-bit) surfaces + HLSL RTVs for NVENC / AMF / MFT.
     auto alloc_yuv_surfaces = [&](bool use_ten_bit) -> bool {
@@ -1552,6 +1601,11 @@ HWCODEC_API HwEncoderInstance* hwenc_create_encoder(
             (enc->ten_bit && alloc_yuv_surfaces(false) && try_amf_init(amf_info, amf_err))) {
             enc->use_amf = true;
             enc->backend_info = std::move(amf_info);
+            if (enc->periodic_idr_interval_frames > 0u) {
+                const uint32_t idr_sec = (enc->periodic_idr_interval_frames + static_cast<uint32_t>(enc->fps) / 2u) /
+                                         static_cast<uint32_t>(std::max(1, enc->fps));
+                enc->backend_info += " idr=" + std::to_string(idr_sec) + "s";
+            }
             enc->last_reconfig_ms = GetTickCount64();
             return enc;
         }
@@ -1808,6 +1862,11 @@ HWCODEC_API HwEncoderInstance* hwenc_create_encoder(
 
     enc->last_reconfig_ms = GetTickCount64();
     enc->backend_info = enc->is_async ? "MFT HW (async fallback)" : "MFT HW (sync fallback)";
+    if (enc->periodic_idr_interval_frames > 0u) {
+        const uint32_t idr_sec = (enc->periodic_idr_interval_frames + static_cast<uint32_t>(enc->fps) / 2u) /
+                                 static_cast<uint32_t>(std::max(1, enc->fps));
+        enc->backend_info += " idr=" + std::to_string(idr_sec) + "s";
+    }
     return enc;
 }
 
@@ -2594,7 +2653,11 @@ HWCODEC_API int32_t hwenc_submit_prepared_async(
     }
     enc->nvenc_mapped_slots[s] = map_res.mappedResource;
 
-    const bool want_idr = enc->force_keyframe.exchange(false, std::memory_order_acq_rel) || (enc->frame_index == 0);
+    const uint64_t next_idx = static_cast<uint64_t>(std::max<int64_t>(0, enc->frame_index));
+    const bool periodic_idr = pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(
+        next_idx, enc->last_idr_frame_idx, enc->periodic_idr_interval_frames);
+    const bool want_idr = enc->force_keyframe.exchange(false, std::memory_order_acq_rel) ||
+                          (enc->frame_index == 0) || periodic_idr;
     ResetEvent(enc->nvenc_event_slots[s]);
     NV_ENC_PIC_PARAMS pic{};
     pic.version = NV_ENC_PIC_PARAMS_VER;

@@ -1499,6 +1499,122 @@ bool XrSessionManager::CreateSwapchains(std::string& error) {
         }
     }
 
+    // Create dedicated 2560x1600 OpenXR quad swapchain for the floating in-VR lobby panel
+    // plus two static 64x64 reticle swapchains (cyan hover / magenta pressed) so the
+    // runtime compositor samples the UI directly at full resolution without eye double-resampling.
+    lobby_layer_supported_ = false;
+    lobby_quad_has_transfer_dst_ = false;
+    lobby_quad_frame_acquired_ = false;
+    lobby_quad_has_image_ = false;
+    lobby_layer_active_ = false;
+    logged_lobby_layer_ok_ = false;
+    lobby_reticle_supported_ = false;
+    lobby_reticle_count_ = 0;
+    for (int ri = 0; ri < 2; ++ri) {
+        lobby_reticle_frame_acquired_[ri] = false;
+        lobby_reticle_has_image_[ri] = false;
+    }
+    if (max_layer_count_ >= 2 && reference_space_ != XR_NULL_HANDLE) {
+        lobby_quad_.width = kLobbyQuadWidth;
+        lobby_quad_.height = kLobbyQuadHeight;
+        lobby_quad_.format = swapchain_format_;
+        XrSwapchainCreateInfo lsci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        lsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                          XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
+                          XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        lsci.format = swapchain_format_;
+        lsci.width = lobby_quad_.width;
+        lsci.height = lobby_quad_.height;
+        lsci.faceCount = 1;
+        lsci.arraySize = 1;
+        lsci.mipCount = 1;
+        lsci.sampleCount = 1;
+        bool has_xfer = true;
+        XrResult lr = xrCreateSwapchain(session_, &lsci, &lobby_quad_.swapchain);
+        if (lr != XR_SUCCESS) {
+            has_xfer = false;
+            lsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+            lr = xrCreateSwapchain(session_, &lsci, &lobby_quad_.swapchain);
+        }
+        if (lr != XR_SUCCESS) {
+            lsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+            lr = xrCreateSwapchain(session_, &lsci, &lobby_quad_.swapchain);
+        }
+        if (lr == XR_SUCCESS && lobby_quad_.swapchain != XR_NULL_HANDLE) {
+            uint32_t lcount = 0;
+            xrEnumerateSwapchainImages(lobby_quad_.swapchain, 0, &lcount, nullptr);
+            lobby_quad_.images.assign(lcount, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+            lr = xrEnumerateSwapchainImages(lobby_quad_.swapchain, lcount, &lcount,
+                                            reinterpret_cast<XrSwapchainImageBaseHeader*>(lobby_quad_.images.data()));
+            if (lr == XR_SUCCESS && lcount > 0) {
+                lobby_layer_supported_ = true;
+                lobby_quad_has_transfer_dst_ = has_xfer;
+                CLOG("lobby quad swapchain ready: %ux%u (xfer=%d, images=%u, maxLayerCount=%u)",
+                     lobby_quad_.width, lobby_quad_.height, has_xfer ? 1 : 0, lcount, max_layer_count_);
+            } else {
+                xrDestroySwapchain(lobby_quad_.swapchain);
+                lobby_quad_.swapchain = XR_NULL_HANDLE;
+                lobby_quad_.images.clear();
+                lobby_quad_.width = lobby_quad_.height = 0;
+            }
+        } else {
+            lobby_quad_.swapchain = XR_NULL_HANDLE;
+            lobby_quad_.width = lobby_quad_.height = 0;
+            CLOG("lobby quad swapchain creation failed (%s); falling back to in-eye lobby panel", XrResultString(lr));
+        }
+    }
+    if (lobby_layer_supported_ && max_layer_count_ >= 3) {
+        bool ret_ok = true;
+        for (int ri = 0; ri < 2; ++ri) {
+            lobby_reticle_quad_[ri].width = kLobbyReticleSize;
+            lobby_reticle_quad_[ri].height = kLobbyReticleSize;
+            lobby_reticle_quad_[ri].format = swapchain_format_;
+            XrSwapchainCreateInfo rsci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            rsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+            rsci.format = swapchain_format_;
+            rsci.width = kLobbyReticleSize;
+            rsci.height = kLobbyReticleSize;
+            rsci.faceCount = 1;
+            rsci.arraySize = 1;
+            rsci.mipCount = 1;
+            rsci.sampleCount = 1;
+            XrResult rr = xrCreateSwapchain(session_, &rsci, &lobby_reticle_quad_[ri].swapchain);
+            if (rr != XR_SUCCESS) {
+                rsci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+                rr = xrCreateSwapchain(session_, &rsci, &lobby_reticle_quad_[ri].swapchain);
+            }
+            if (rr == XR_SUCCESS && lobby_reticle_quad_[ri].swapchain != XR_NULL_HANDLE) {
+                uint32_t rcount = 0;
+                xrEnumerateSwapchainImages(lobby_reticle_quad_[ri].swapchain, 0, &rcount, nullptr);
+                lobby_reticle_quad_[ri].images.assign(rcount, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+                rr = xrEnumerateSwapchainImages(
+                    lobby_reticle_quad_[ri].swapchain, rcount, &rcount,
+                    reinterpret_cast<XrSwapchainImageBaseHeader*>(lobby_reticle_quad_[ri].images.data()));
+                if (rr != XR_SUCCESS || rcount == 0) {
+                    ret_ok = false;
+                    break;
+                }
+            } else {
+                ret_ok = false;
+                break;
+            }
+        }
+        if (ret_ok) {
+            lobby_reticle_supported_ = true;
+            CLOG("lobby reticle quad swapchains ready: %ux%u x2", kLobbyReticleSize, kLobbyReticleSize);
+        } else {
+            for (int ri = 0; ri < 2; ++ri) {
+                if (lobby_reticle_quad_[ri].swapchain != XR_NULL_HANDLE) {
+                    xrDestroySwapchain(lobby_reticle_quad_[ri].swapchain);
+                    lobby_reticle_quad_[ri].swapchain = XR_NULL_HANDLE;
+                }
+                lobby_reticle_quad_[ri].images.clear();
+                lobby_reticle_quad_[ri].width = lobby_reticle_quad_[ri].height = 0;
+            }
+            CLOG("lobby reticle quad swapchain creation failed; falling back to in-eye lobby panel");
+        }
+    }
+
     if (try_fdm) {
         XrFoveationLevelProfileCreateInfoFB level_ci{XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB};
         level_ci.level = XR_FOVEATION_LEVEL_MEDIUM_FB;
@@ -2167,6 +2283,69 @@ bool XrSessionManager::AcquireHudQuad(uint32_t& image_index) {
     return true;
 }
 
+bool XrSessionManager::AcquireLobbyQuad(uint32_t& image_index) {
+    if (!supports_lobby_quad() || lobby_quad_frame_acquired_) return false;
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrResult r = XR_ERROR_RUNTIME_FAILURE;
+    {
+        auto qlk = LockQueue();
+        r = xrAcquireSwapchainImage(lobby_quad_.swapchain, &acq, &index);
+    }
+    if (r != XR_SUCCESS) { LOGE("xrAcquireSwapchainImage(lobby): %s", XrResultString(r)); return false; }
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = 1000000000LL;
+    r = xrWaitSwapchainImage(lobby_quad_.swapchain, &wait);
+    if (r != XR_SUCCESS) {
+        LOGE("xrWaitSwapchainImage(lobby): %s", XrResultString(r));
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        auto qlk = LockQueue();
+        xrReleaseSwapchainImage(lobby_quad_.swapchain, &rel);
+        return false;
+    }
+    if (index >= lobby_quad_.images.size()) {
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        auto qlk = LockQueue();
+        xrReleaseSwapchainImage(lobby_quad_.swapchain, &rel);
+        return false;
+    }
+    image_index = index;
+    lobby_quad_frame_acquired_ = true;
+    return true;
+}
+
+bool XrSessionManager::AcquireLobbyReticleQuad(uint32_t style_idx, uint32_t& image_index) {
+    if (style_idx >= 2u || !supports_lobby_reticle() || lobby_reticle_frame_acquired_[style_idx]) return false;
+    XrEye& rq = lobby_reticle_quad_[style_idx];
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    XrResult r = XR_ERROR_RUNTIME_FAILURE;
+    {
+        auto qlk = LockQueue();
+        r = xrAcquireSwapchainImage(rq.swapchain, &acq, &index);
+    }
+    if (r != XR_SUCCESS) { LOGE("xrAcquireSwapchainImage(reticle %u): %s", style_idx, XrResultString(r)); return false; }
+    XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wait.timeout = 1000000000LL;
+    r = xrWaitSwapchainImage(rq.swapchain, &wait);
+    if (r != XR_SUCCESS) {
+        LOGE("xrWaitSwapchainImage(reticle %u): %s", style_idx, XrResultString(r));
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        auto qlk = LockQueue();
+        xrReleaseSwapchainImage(rq.swapchain, &rel);
+        return false;
+    }
+    if (index >= rq.images.size()) {
+        XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        auto qlk = LockQueue();
+        xrReleaseSwapchainImage(rq.swapchain, &rel);
+        return false;
+    }
+    image_index = index;
+    lobby_reticle_frame_acquired_[style_idx] = true;
+    return true;
+}
+
 bool XrSessionManager::AcquireSpaceWarpImages(uint32_t eye, VkImage& out_mv_img, VkImageView& out_mv_view, VkImage& out_depth_img) {
     out_mv_img = VK_NULL_HANDLE;
     out_mv_view = VK_NULL_HANDLE;
@@ -2260,6 +2439,20 @@ bool XrSessionManager::EndFrame(bool rendered) {
             xrReleaseSwapchainImage(hud_quad_.swapchain, &rel);
             hud_quad_frame_acquired_ = false;
             if (rendered) hud_quad_has_image_ = true;
+        }
+        if (lobby_quad_frame_acquired_) {
+            XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            xrReleaseSwapchainImage(lobby_quad_.swapchain, &rel);
+            lobby_quad_frame_acquired_ = false;
+            if (rendered) lobby_quad_has_image_ = true;
+        }
+        for (uint32_t ri = 0; ri < 2u; ++ri) {
+            if (lobby_reticle_frame_acquired_[ri]) {
+                XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+                xrReleaseSwapchainImage(lobby_reticle_quad_[ri].swapchain, &rel);
+                lobby_reticle_frame_acquired_[ri] = false;
+                if (rendered) lobby_reticle_has_image_[ri] = true;
+            }
         }
     }
     acquired_count_ = 0;
@@ -2400,6 +2593,45 @@ bool XrSessionManager::EndFrame(bool rendered) {
         }
     }
 
+    bool submit_lobby_layer = false;
+    uint32_t submit_reticle_count = 0;
+    if (rendered && lobby_layer_active_ && lobby_quad_has_image_ && supports_lobby_quad()) {
+        layer_lobby_.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+        layer_lobby_.next = nullptr;
+        // Android ARGB_8888 Canvas and LinuxLobbyUi emit premultiplied alpha matching OpenXR's default.
+        layer_lobby_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        layer_lobby_.space = reference_space_;
+        layer_lobby_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        layer_lobby_.subImage.swapchain = lobby_quad_.swapchain;
+        layer_lobby_.subImage.imageRect = {{0, 0}, {(int32_t)lobby_quad_.width, (int32_t)lobby_quad_.height}};
+        layer_lobby_.subImage.imageArrayIndex = 0;
+        layer_lobby_.pose = lobby_pose_;
+        layer_lobby_.size = lobby_size_;
+        submit_lobby_layer = true;
+
+        if (supports_lobby_reticle()) {
+            for (uint32_t ri = 0; ri < lobby_reticle_count_ && ri < 2u; ++ri) {
+                const uint32_t sidx = lobby_reticle_style_[ri] & 1u;
+                if (!lobby_reticle_has_image_[sidx]) continue;
+                XrCompositionLayerQuad& rl = layer_lobby_reticle_[submit_reticle_count++];
+                rl.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+                rl.next = nullptr;
+                rl.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                rl.space = reference_space_;
+                rl.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                rl.subImage.swapchain = lobby_reticle_quad_[sidx].swapchain;
+                rl.subImage.imageRect = {{0, 0},
+                                         {(int32_t)lobby_reticle_quad_[sidx].width,
+                                          (int32_t)lobby_reticle_quad_[sidx].height}};
+                rl.subImage.imageArrayIndex = 0;
+                rl.pose = lobby_reticle_pose_[ri];
+                rl.size = lobby_reticle_size_[ri];
+            }
+        }
+    }
+    lobby_layer_active_ = false;
+    lobby_reticle_count_ = 0;
+
     bool submit_hud_layer = false;
     if (rendered && hud_layer_active_ && hud_quad_has_image_ && supports_hud_layer()) {
         layer_hud_.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
@@ -2418,21 +2650,36 @@ bool XrSessionManager::EndFrame(bool rendered) {
     }
     hud_layer_active_ = false;
 
-    const XrCompositionLayerBaseHeader* layers[3]{};
-    uint32_t layer_count = 0;
-    if (rendered) {
-        layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_);
-        if (submit_focus_layer && layer_count < max_layer_count_) {
-            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_focus_);
+    const XrCompositionLayerBaseHeader* layers[6]{};
+    auto build_layers = [&]() -> uint32_t {
+        uint32_t n = 0;
+        if (!rendered) return 0u;
+        layers[n++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_);
+        if (submit_focus_layer && n < max_layer_count_) {
+            layers[n++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_focus_);
         } else {
             submit_focus_layer = false;
         }
-        if (submit_hud_layer && layer_count < max_layer_count_) {
-            layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_hud_);
+        if (submit_lobby_layer && n < max_layer_count_) {
+            layers[n++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_lobby_);
+            uint32_t kept_reticles = 0;
+            for (uint32_t ri = 0; ri < submit_reticle_count && n < max_layer_count_; ++ri) {
+                layers[n++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_lobby_reticle_[ri]);
+                kept_reticles++;
+            }
+            submit_reticle_count = kept_reticles;
+        } else {
+            submit_lobby_layer = false;
+            submit_reticle_count = 0;
+        }
+        if (submit_hud_layer && n < max_layer_count_) {
+            layers[n++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer_hud_);
         } else {
             submit_hud_layer = false;
         }
-    }
+        return n;
+    };
+    uint32_t layer_count = build_layers();
     XrFrameEndInfo end_info{XR_TYPE_FRAME_END_INFO};
     end_info.displayTime = frame_state_.predictedDisplayTime;
     end_info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -2442,11 +2689,28 @@ bool XrSessionManager::EndFrame(bool rendered) {
     {
         auto qlk = LockQueue();
         r = xrEndFrame(session_, &end_info);
+        if (r != XR_SUCCESS && submit_reticle_count > 0u) {
+            CLOG("xrEndFrame with lobby reticle quad layers failed (%s); disabling reticle quad", XrResultString(r));
+            lobby_reticle_supported_ = false;
+            submit_reticle_count = 0;
+            layer_count = build_layers();
+            end_info.layerCount = layer_count;
+            r = xrEndFrame(session_, &end_info);
+        }
+        if (r != XR_SUCCESS && submit_lobby_layer) {
+            CLOG("xrEndFrame with lobby quad layer failed (%s); falling back to in-eye lobby panel", XrResultString(r));
+            lobby_layer_supported_ = false;
+            submit_lobby_layer = false;
+            submit_reticle_count = 0;
+            layer_count = build_layers();
+            end_info.layerCount = layer_count;
+            r = xrEndFrame(session_, &end_info);
+        }
         if (r != XR_SUCCESS && submit_hud_layer) {
             CLOG("xrEndFrame with HUD quad layer failed (%s); falling back to in-eye HUD", XrResultString(r));
             hud_layer_supported_ = false;
             submit_hud_layer = false;
-            layer_count = submit_focus_layer ? 2u : 1u;
+            layer_count = build_layers();
             end_info.layerCount = layer_count;
             r = xrEndFrame(session_, &end_info);
         }
@@ -2454,7 +2718,8 @@ bool XrSessionManager::EndFrame(bool rendered) {
             CLOG("xrEndFrame with 2 projection layers failed (%s); falling back to single-layer", XrResultString(r));
             focus_layer_supported_ = false;
             submit_focus_layer = false;
-            end_info.layerCount = 1u;
+            layer_count = build_layers();
+            end_info.layerCount = layer_count;
             r = xrEndFrame(session_, &end_info);
         }
     }
@@ -2492,6 +2757,11 @@ bool XrSessionManager::EndFrame(bool rendered) {
                 }
             }
             return false;
+        }
+        if (rendered && submit_lobby_layer && !logged_lobby_layer_ok_) {
+            logged_lobby_layer_ok_ = true;
+            CLOG("xrEndFrame ok with native lobby quad layer (%ux%u, reticles=%u, total layers=%u)",
+                 lobby_quad_.width, lobby_quad_.height, submit_reticle_count, end_info.layerCount);
         }
         if (rendered && submit_hud_layer && !logged_hud_layer_ok_) {
             logged_hud_layer_ok_ = true;
@@ -2672,6 +2942,34 @@ void XrSessionManager::Shutdown() {
     hud_quad_has_image_ = false;
     hud_layer_active_ = false;
     logged_hud_layer_ok_ = false;
+    if (lobby_quad_.swapchain != XR_NULL_HANDLE) {
+        xrDestroySwapchain(lobby_quad_.swapchain);
+        lobby_quad_.swapchain = XR_NULL_HANDLE;
+    }
+    lobby_quad_.images.clear();
+    lobby_quad_.foveation_images.clear();
+    lobby_quad_.width = lobby_quad_.height = 0;
+    lobby_quad_.format = 0;
+    lobby_layer_supported_ = false;
+    lobby_quad_has_transfer_dst_ = false;
+    lobby_quad_frame_acquired_ = false;
+    lobby_quad_has_image_ = false;
+    lobby_layer_active_ = false;
+    logged_lobby_layer_ok_ = false;
+    for (int ri = 0; ri < 2; ++ri) {
+        if (lobby_reticle_quad_[ri].swapchain != XR_NULL_HANDLE) {
+            xrDestroySwapchain(lobby_reticle_quad_[ri].swapchain);
+            lobby_reticle_quad_[ri].swapchain = XR_NULL_HANDLE;
+        }
+        lobby_reticle_quad_[ri].images.clear();
+        lobby_reticle_quad_[ri].foveation_images.clear();
+        lobby_reticle_quad_[ri].width = lobby_reticle_quad_[ri].height = 0;
+        lobby_reticle_quad_[ri].format = 0;
+        lobby_reticle_frame_acquired_[ri] = false;
+        lobby_reticle_has_image_[ri] = false;
+    }
+    lobby_reticle_supported_ = false;
+    lobby_reticle_count_ = 0;
     for (int i = 0; i < 2; ++i) {
         for (VkImageView v : sw_mv_views_[i]) {
             if (v != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) vkDestroyImageView(device_, v, nullptr);

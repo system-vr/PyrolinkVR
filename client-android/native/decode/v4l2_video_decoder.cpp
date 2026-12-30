@@ -1112,10 +1112,12 @@ bool V4l2HevcDecoderBackend::PushViewBitstream(int view_idx, const uint8_t* data
     }
     if (awaiting_idr_) {
         if (!IsBitstreamKeyframe(VideoCodecId::Hevc, data, len)) {
-            if (++awaiting_idr_drops_ < 15) {
-                out_err_code = -10;
-                return false;
+            ++awaiting_idr_drops_;
+            if (awaiting_idr_drops_ == 15 || (awaiting_idr_drops_ % 60) == 0) {
+                CLOG("v4l2: view 0 still awaiting IDR (%d P-frames dropped)", awaiting_idr_drops_);
             }
+            out_err_code = -10;
+            return false;
         }
         awaiting_idr_ = false;
         awaiting_idr_drops_ = 0;

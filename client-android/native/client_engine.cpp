@@ -380,8 +380,11 @@ void ClientEngine::ResetStreamSessionState() {
         ready_pool_.clear();
         pending_focus_.valid = false;
         pending_periph0_.valid = false;
+        pending_periph0_.seq_order = 0;
     }
     hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+    decode_frame_seq_order_ = 0;
+    hybrid_periph_guard_.Reset();
     for (int v = 0; v < 4; ++v) {
         decode_views_[v].reset();
         decode_view_bytes_[v] = 0;
@@ -502,7 +505,10 @@ void ClientEngine::ResetStreamSessionState() {
     pending_focus_.frame_index = UINT32_MAX;
     pending_periph0_.valid = false;
     pending_periph0_.frame_index = UINT32_MAX;
+    pending_periph0_.seq_order = 0;
     hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+    decode_frame_seq_order_ = 0;
+    hybrid_periph_guard_.Reset();
     fec_repairs_reported_ = 0;
     evicted_incomplete_reported_ = 0;
     evict_focus_reported_ = 0;
@@ -748,9 +754,10 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
         auto render_vortex = [this](float white_fade, bool lobby_backdrop,
                                     const VortexRenderer::OverlayQuad* e0, uint32_t c0,
                                     const VortexRenderer::OverlayQuad* e1, uint32_t c1,
-                                    double custom_start, float custom_intensity) {
+                                    double custom_start, float custom_intensity,
+                                    const LobbyPresenter::QuadLayerInfo* quad_layer) {
             return RenderVortexFrame(white_fade, lobby_backdrop, e0, c0, e1, c1,
-                                     custom_start, custom_intensity);
+                                     custom_start, custom_intensity, quad_layer);
         };
         xr_.UpdateAdaptivePerformance(false, 0.0, 0.0, false, static_cast<uint64_t>(NowMs()));
         if (!lobby_.RenderFrame(xr_, vortex_.is_ready(), speed_test_mode, speed_test_start, render_vortex)) {
@@ -955,8 +962,12 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
             } else {
                 bool ok = false;
                 if (pairing_pending) {
+                    LobbyPresenter::QuadLayerInfo status_quad{};
                     VortexRenderer::OverlayQuad panel_quads[2]{};
-                    if (lobby_.BuildStatusPanelQuads(xr_, panel_quads)) {
+                    if (lobby_.BuildStatusPanelQuadLayer(xr_, status_quad)) {
+                        ok = RenderVortexFrame(0.0f, /*lobby_backdrop=*/true,
+                                               nullptr, 0, nullptr, 0, -1.0, -1.0f, &status_quad);
+                    } else if (lobby_.BuildStatusPanelQuads(xr_, panel_quads)) {
                         ok = RenderVortexFrame(0.0f, /*lobby_backdrop=*/true,
                                                &panel_quads[0], 1, &panel_quads[1], 1);
                     } else {
@@ -1675,6 +1686,7 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
                     return false;
                 }
                 hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+                hybrid_periph_guard_.Reset();
                 hybrid_periph_active_ = true;
                 hybrid_periph_w_ = pw;
                 hybrid_periph_h_ = ph;
@@ -1752,6 +1764,7 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
     worker_ops.on_decode_failed = [this](uint32_t frame_index) {
         decoded_frame_ = frame_index;
         hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+        hybrid_periph_guard_.Reset();
         const bool has_inter = active_codec_is_inter_frame_.load(std::memory_order_relaxed) ||
                                active_codec_is_hybrid_.load(std::memory_order_relaxed);
         if (has_inter) {
@@ -1999,6 +2012,20 @@ void ClientEngine::RetireIncompleteAssemblerSlot(AssemblerSlot& slot, int requir
             // MediaCodec decodes it (even if View 0 itself arrived while Focus dropped a
             // packet), invalidating the HEVC DPB; request an immediate IDR on View 0.
             MarkInterFrameLossFromAnyThread(slot.frame_index);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> rlk(ready_mutex_);
+        if (pending_periph0_.valid && pending_periph0_.frame_index == slot.frame_index) {
+            pending_periph0_.valid = false;
+            pending_periph0_.frame_index = UINT32_MAX;
+            pending_periph0_.seq_order = 0;
+            pending_periph0_.view.reset();
+            pending_periph0_.view_bytes = 0;
+        }
+        if (pending_focus_.valid && pending_focus_.frame_index == slot.frame_index) {
+            pending_focus_.valid = false;
+            pending_focus_.frame_index = UINT32_MAX;
         }
     }
     slot.frame_index = UINT32_MAX;
@@ -2855,6 +2882,19 @@ void ClientEngine::ReceiveLoop() {
                 (can_stage_hybrid_p0 || (slot.focus_staged && !slot.view_copied[1])) &&
                 !slot.periph0_staged && slot.view_copied[0] &&
                 slot.staged.view_bytes[0] >= (size_t)kFoveatedViewHeaderSize) {
+                bool hybrid_oldest_slot = true;
+                if (can_stage_hybrid_p0) {
+                    // Never pre-push a newer Hybrid View 0 HEVC P-frame ahead of an older
+                    // still-assembling frame, which would scramble MediaCodec's ref=1 DPB.
+                    for (int s = 0; s < kAssemblerSlots; ++s) {
+                        if (s == slot_idx) continue;
+                        if (slots_[s].frame_index != UINT32_MAX && !slots_[s].completed &&
+                            slots_[s].seq_order < slot.seq_order) {
+                            hybrid_oldest_slot = false;
+                            break;
+                        }
+                    }
+                }
                 auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
                 const uint16_t raw_pw0 = read_u16(slot.staged.views[0]->data() + 8);
                 const uint16_t pw0 = raw_pw0 & kCodedWidthMask;
@@ -2864,18 +2904,28 @@ void ClientEngine::ReceiveLoop() {
                 const bool pcolor_ok = (raw_pw0 & kCodedWidthColorFlagPresent) == 0 ||
                                        (((raw_pw0 & kCodedWidthYCoCgFlag) != 0) == presenter_.ycocg());
                 const auto fov_geom = LoadFoveatedGeometry();
-                if (!pskip0 && pcolor_ok && pw0 == fov_geom.periph_w && ph0 == fov_geom.periph_h) {
-                    slot.periph0_staged = true;
+                if (hybrid_oldest_slot && !pskip0 && pcolor_ok && pw0 == fov_geom.periph_w && ph0 == fov_geom.periph_h) {
+                    bool staged_ok = false;
                     {
                         std::lock_guard<std::mutex> lk(ready_mutex_);
-                        pending_periph0_.frame_index = slot.frame_index;
-                        // Zero-copy ref-counted handoff: avoids full peripheral memcpy on RX thread.
-                        pending_periph0_.view = slot.staged.views[0];
-                        pending_periph0_.view_bytes = slot.staged.view_bytes[0];
-                        pending_periph0_.valid = true;
+                        const bool can_write_p0 = !can_stage_hybrid_p0 ||
+                            (ready_queue_.empty() &&
+                             (!pending_periph0_.valid || slot.seq_order < pending_periph0_.seq_order));
+                        if (can_write_p0) {
+                            pending_periph0_.frame_index = slot.frame_index;
+                            pending_periph0_.seq_order = slot.seq_order;
+                            // Zero-copy ref-counted handoff: avoids full peripheral memcpy on RX thread.
+                            pending_periph0_.view = slot.staged.views[0];
+                            pending_periph0_.view_bytes = slot.staged.view_bytes[0];
+                            pending_periph0_.valid = true;
+                            staged_ok = true;
+                        }
                     }
-                    ready_cv_.notify_one();
-                    decode_worker_.NotifyReadyFrame();
+                    if (staged_ok) {
+                        slot.periph0_staged = true;
+                        ready_cv_.notify_one();
+                        decode_worker_.NotifyReadyFrame();
+                    }
                 }
             }
             if (!all_complete_before && all_complete_after) {
@@ -2891,6 +2941,7 @@ void ClientEngine::ReceiveLoop() {
                 }
                 ReadyFrame rf = std::move(slot.staged);
                 rf.frame_index = slot.frame_index;
+                rf.seq_order = slot.seq_order;
                 rf.ready_ms = NowMs();
                 rf.is_partial = false;
                 rf.focus_only = false;
@@ -3085,6 +3136,7 @@ bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t s
     ReadyFrame front = std::move(ready_queue_.front());
     ready_queue_.pop_front();
     out_frame_index = front.frame_index;
+    decode_frame_seq_order_ = front.seq_order;
     out_meta.ready_ms = front.ready_ms;
     out_meta.rx_span_ms = front.rx_span_ms;
     out_meta.rx_focus_ms = front.rx_focus_ms;
@@ -3191,10 +3243,12 @@ bool ClientEngine::PushPendingHybridPeriph(uint32_t& out_frame_index) {
     }
     // Keep at most 1 early-pushed View 0 in flight (matching MediaCodec's single expected PTS)
     // and never push ahead of an older complete frame still waiting in ready_queue_.
-    if (hybrid_pre_pushed_frame_.load(std::memory_order_acquire) != UINT32_MAX) {
+    if (hybrid_periph_guard_.HasPrePushInFlight() ||
+        hybrid_pre_pushed_frame_.load(std::memory_order_acquire) != UINT32_MAX) {
         return false;
     }
     uint32_t fidx = UINT32_MAX;
+    uint64_t fseq = 0;
     SharedViewBuf view_buf;
     size_t view_bytes = 0;
     {
@@ -3204,10 +3258,12 @@ bool ClientEngine::PushPendingHybridPeriph(uint32_t& out_frame_index) {
             return false;
         }
         fidx = pending_periph0_.frame_index;
+        fseq = pending_periph0_.seq_order;
         view_buf = pending_periph0_.view;
         view_bytes = pending_periph0_.view_bytes;
         pending_periph0_.view.reset();
         pending_periph0_.view_bytes = 0;
+        pending_periph0_.seq_order = 0;
         pending_periph0_.valid = false;
     }
     if (view_bytes <= (size_t)kFoveatedViewHeaderSize || view_buf->size() < view_bytes) {
@@ -3221,8 +3277,15 @@ bool ClientEngine::PushPendingHybridPeriph(uint32_t& out_frame_index) {
         return false;
     }
     if (inter_frame_loss_pending_.exchange(false, std::memory_order_acq_rel)) {
+        hybrid_periph_guard_.Reset();
+        hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
         decoder_backend_->NotifyInterFrameLoss();
         SendKeyframeRequest(fidx);
+    }
+    if (!hybrid_periph_guard_.CanPrePush(fseq)) {
+        // Defer non-sequential View 0 to full-frame PushAndRecordDecode so it can never
+        // overtake an older in-flight frame or inject out-of-order P-frames into MediaCodec.
+        return false;
     }
     PartialDecodeParams partial_params{};
     int push_err = 0;
@@ -3234,6 +3297,7 @@ bool ClientEngine::PushPendingHybridPeriph(uint32_t& out_frame_index) {
         }
         return false;
     }
+    hybrid_periph_guard_.RecordPrePush(fseq, fidx);
     hybrid_pre_pushed_frame_.store(fidx, std::memory_order_release);
     out_frame_index = fidx;
     return true;
@@ -3351,16 +3415,49 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
     last_push_failed_view_ = -1;
     if (inter_frame_loss_pending_.exchange(false, std::memory_order_acq_rel) &&
         (active_codec_is_inter_frame_.load(std::memory_order_relaxed) || is_hybrid)) {
+        hybrid_periph_guard_.Reset();
+        hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
         if (decoder_backend_) {
             decoder_backend_->NotifyInterFrameLoss();
         }
         SendKeyframeRequest(frame_index);
     }
 
-    const uint32_t pre_pushed_p0 = (is_hybrid && sv == 0)
-        ? hybrid_pre_pushed_frame_.exchange(UINT32_MAX, std::memory_order_acq_rel)
-        : UINT32_MAX;
-    const bool hybrid_view0_already_pushed = (is_hybrid && sv == 0 && pre_pushed_p0 == frame_index);
+    bool hybrid_view0_already_pushed = false;
+    bool hybrid_record_full_push = false;
+    if (is_hybrid && sv == 0) {
+        const uint64_t prev_seq = hybrid_periph_guard_.last_pushed_seq;
+        const uint64_t prev_pre = hybrid_periph_guard_.pre_pushed_seq;
+        const HybridPeriphPushAction action =
+            hybrid_periph_guard_.EvaluateFullFrame(decode_frame_seq_order_, frame_index);
+        if (action == HybridPeriphPushAction::SkipAlreadyPrePushed) {
+            hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+            hybrid_view0_already_pushed = true;
+        } else if (action == HybridPeriphPushAction::PushNormal) {
+            hybrid_record_full_push = true;
+        } else if (action == HybridPeriphPushAction::ResetAllowIfIdr) {
+            CLOG("hybrid: view 0 sequence gap (seq=%llu last=%llu frame=%u); resetting to IDR",
+                 (unsigned long long)decode_frame_seq_order_, (unsigned long long)prev_seq, frame_index);
+            hybrid_periph_guard_.Reset();
+            hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+            if (decoder_backend_) {
+                decoder_backend_->NotifyInterFrameLoss();
+            }
+            SendKeyframeRequest(frame_index);
+            hybrid_record_full_push = true;
+        } else {
+            CLOG("hybrid: view 0 out-of-order/duplicate blocked (seq=%llu last=%llu pre=%llu frame=%u); requesting IDR",
+                 (unsigned long long)decode_frame_seq_order_, (unsigned long long)prev_seq,
+                 (unsigned long long)prev_pre, frame_index);
+            hybrid_periph_guard_.Reset();
+            hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+            if (decoder_backend_) {
+                decoder_backend_->NotifyInterFrameLoss();
+            }
+            SendKeyframeRequest(frame_index);
+            return false;
+        }
+    }
     const double push_start = NowMs();
     for (int v = sv; v < ev; v++) {
         if (is_hybrid && v == 1) continue;
@@ -3473,6 +3570,9 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
             CLOG("view %d push/ready failed (%d, partial=%d/%d) for frame %u (%zu bytes)",
                  v, push_err, partial_periph ? 1 : 0, partial_focus ? 1 : 0, frame_index, len);
             return false;
+        }
+        if (v == 0 && hybrid_record_full_push) {
+            hybrid_periph_guard_.RecordFullPush(decode_frame_seq_order_);
         }
     }
     out_push_ms = NowMs() - push_start;
@@ -3747,8 +3847,11 @@ bool ClientEngine::ApplyPendingCodecSwitchOnCodecThread() {
         ready_queue_.clear();
         pending_focus_.valid = false;
         pending_periph0_.valid = false;
+        pending_periph0_.seq_order = 0;
     }
     hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+    decode_frame_seq_order_ = 0;
+    hybrid_periph_guard_.Reset();
     codec_switch_generation_.fetch_add(1, std::memory_order_acq_rel);
     inter_frame_loss_pending_.store(false, std::memory_order_release);
     active_codec_is_inter_frame_.store(is_inter, std::memory_order_relaxed);
@@ -4529,7 +4632,11 @@ static float ComputeParallelEyeAspect(const XrFovf& fov, const XrQuaternionf& ey
 bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
                                      const VortexRenderer::OverlayQuad* eye0_overlays, uint32_t eye0_count,
                                      const VortexRenderer::OverlayQuad* eye1_overlays, uint32_t eye1_count,
-                                     double custom_start_ms, float custom_intensity) {
+                                     double custom_start_ms, float custom_intensity,
+                                     const LobbyPresenter::QuadLayerInfo* quad_layer) {
+    static_assert(XrSessionManager::kLobbyQuadWidth == VortexRenderer::kPanelWidth &&
+                  XrSessionManager::kLobbyQuadHeight == VortexRenderer::kPanelHeight,
+                  "OpenXR lobby quad swapchain must match VortexRenderer panel dimensions");
     if (!vortex_.is_ready() || xr_.eye_count() == 0) return false;
     if (xr_.have_pose) {
         // Head-parallel bounding aspect so canted displays (e.g. PFD MR +/-4 deg) report the
@@ -4659,6 +4766,47 @@ bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
                                xr_.eye_foveation_image(eye, image_index), pc, ov, ov_count, black_void)) {
             vortex_.Cancel();
             return false;
+        }
+    }
+
+    if (quad_layer && quad_layer->valid && xr_.supports_lobby_quad()) {
+        bool quad_ready = xr_.lobby_quad_has_image();
+        if (vortex_.has_panel_uploaded() && (vortex_.panel_quad_dirty() || !quad_ready)) {
+            uint32_t lq_idx = 0;
+            if (xr_.AcquireLobbyQuad(lq_idx)) {
+                quad_ready = vortex_.RecordQuadPanel(
+                    xr_.lobby_quad_image(lq_idx),
+                    xr_.lobby_quad_width(), xr_.lobby_quad_height(),
+                    xr_.lobby_quad_has_transfer_dst());
+            }
+        }
+        if (quad_ready) {
+            xr_.SetLobbyQuadLayer(quad_layer->position, quad_layer->orientation,
+                                  quad_layer->width, quad_layer->height);
+            if (xr_.supports_lobby_reticle()) {
+                bool reticle_ready[2] = {
+                    xr_.reticle_quad_has_image(0u),
+                    xr_.reticle_quad_has_image(1u)
+                };
+                for (uint32_t h = 0; h < 2u; ++h) {
+                    if (!quad_layer->reticles[h].valid) continue;
+                    const uint32_t sidx = quad_layer->reticles[h].down ? 1u : 0u;
+                    if (!reticle_ready[sidx] && vortex_.has_panel_uploaded()) {
+                        uint32_t rq_idx = 0;
+                        if (xr_.AcquireLobbyReticleQuad(sidx, rq_idx)) {
+                            reticle_ready[sidx] = vortex_.RecordReticleQuad(
+                                xr_.reticle_quad_image(sidx, rq_idx),
+                                xr_.reticle_quad_width(), xr_.reticle_quad_height(),
+                                sidx == 1u);
+                        }
+                    }
+                    if (reticle_ready[sidx]) {
+                        xr_.AddLobbyReticleQuadLayer(sidx, quad_layer->reticles[h].position,
+                                                     quad_layer->orientation,
+                                                     quad_layer->reticles[h].size);
+                    }
+                }
+            }
         }
     }
 

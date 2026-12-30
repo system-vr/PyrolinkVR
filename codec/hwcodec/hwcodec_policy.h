@@ -306,4 +306,27 @@ inline void ComputeHybridPeriphStereoExtent(uint32_t eye_w,
     out_stereo_h = std::max<uint32_t>(64u, static_cast<uint32_t>(std::floor(src_h * scale)) & ~63u);
 }
 
+// Defense-in-depth periodic IDR interval (in frames) for Hybrid peripheral HEVC (is_focus == false).
+// Focus / single-stream keeps infinite GOP (returns 0) to avoid unexpected keyframe spikes.
+// For peripheral HEVC (~50 Mbps), a 10-second periodic IDR (~150-190 KB, <0.8 ms on 6 GHz) guarantees
+// any unforeseen decoder firmware DPB glitch self-heals automatically without toggling the headset menu.
+// override_seconds: <0 = default (10 s), 0 = disabled, >0 = clamped to [2, 120] seconds.
+inline uint32_t ComputePeriodicIdrIntervalFrames(bool is_focus,
+                                                 int32_t fps,
+                                                 int32_t override_seconds = -1) noexcept {
+    if (is_focus) return 0u;
+    if (override_seconds == 0) return 0u;
+    const int32_t sec = (override_seconds < 0) ? 10 : std::clamp(override_seconds, 2, 120);
+    const uint32_t clamped_fps = static_cast<uint32_t>(std::clamp(fps, 30, 144));
+    return clamped_fps * static_cast<uint32_t>(sec);
+}
+
+// Returns true when enough frames have elapsed since last_idr_frame_idx to trigger a periodic IDR.
+inline bool ShouldTriggerPeriodicIdr(uint64_t next_frame_idx,
+                                     uint64_t last_idr_frame_idx,
+                                     uint32_t interval_frames) noexcept {
+    if (interval_frames == 0u || next_frame_idx <= last_idr_frame_idx) return false;
+    return (next_frame_idx - last_idr_frame_idx) >= static_cast<uint64_t>(interval_frames);
+}
+
 } // namespace pyrolinkvr::hwcodec

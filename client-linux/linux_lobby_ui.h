@@ -12,12 +12,19 @@
 
 namespace pyrolinkvr {
 
-/// Self-contained software RGBA8 (1280x800) VR lobby UI for the native Linux client.
+/// Self-contained software RGBA8 (2560x1600, 2x scaled from 1280x800 logical layout) VR lobby UI.
 /// Feeds VortexRenderer / LobbyPresenter directly via ClientEngine::UpdateLobbyPixels.
 class LinuxLobbyUi {
 public:
     static constexpr uint32_t kWidth = VortexRenderer::kPanelWidth;
     static constexpr uint32_t kHeight = VortexRenderer::kPanelHeight;
+    static constexpr int kLogicalWidth = 1280;
+    static constexpr int kLogicalHeight = 800;
+    static constexpr int kUiScale = static_cast<int>(kWidth / kLogicalWidth);
+    static_assert(kUiScale >= 1 &&
+                  kWidth == static_cast<uint32_t>(kLogicalWidth * kUiScale) &&
+                  kHeight == static_cast<uint32_t>(kLogicalHeight * kUiScale),
+                  "VortexRenderer panel dimensions must be an integer multiple of 1280x800");
 
     static constexpr int kCustomResMin = 1440;
     static constexpr int kCustomResMax = 5888;

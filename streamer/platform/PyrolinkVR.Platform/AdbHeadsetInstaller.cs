@@ -376,7 +376,7 @@ public static partial class AdbHeadsetInstaller
             var (dumpOk, dumpOut, _) = await RunAdbAsync(
                 adbPath,
                 $"-s {dev.Serial} shell dumpsys package {ClientPackageName}",
-                timeoutMs: 3000,
+                timeoutMs: 8000,
                 ct).ConfigureAwait(false);
 
             var finalPlatform = detectedPlatform == UsbDevicePlatform.Unknown ? UsbDevicePlatform.Android : detectedPlatform;
@@ -400,27 +400,137 @@ public static partial class AdbHeadsetInstaller
     }
 
     /// <summary>
+    /// Extracts the most informative error line from <c>adb install</c> output, skipping
+    /// benign preamble lines such as <c>Performing Streamed Install</c>.
+    /// </summary>
+    public static string ExtractAdbInstallErrorLine(string? stdout, string? stderr)
+    {
+        var candidates = new List<string>();
+        void AddLines(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            foreach (var raw in text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                var line = raw.Trim();
+                if (line.Length == 0) continue;
+                if (line.Equals("Performing Streamed Install", StringComparison.OrdinalIgnoreCase) ||
+                    line.Equals("Performing Push Install", StringComparison.OrdinalIgnoreCase) ||
+                    line.Equals("Success", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                candidates.Add(line);
+            }
+        }
+
+        // Inspect stderr first because modern adb writes "Performing Streamed Install" to stdout
+        // and the real "adb: failed to install ...: Failure [INSTALL_FAILED_...]" line to stderr.
+        AddLines(stderr);
+        AddLines(stdout);
+
+        foreach (var line in candidates)
+        {
+            if (line.Contains("Failure [", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("INSTALL_FAILED_", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("INSTALL_PARSE_FAILED_", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("adb: failed", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("error:", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Exception", StringComparison.OrdinalIgnoreCase))
+            {
+                return line;
+            }
+        }
+
+        return candidates.Count > 0 ? candidates[0] : "adb install failed";
+    }
+
+    /// <summary>
+    /// Evaluates whether <c>adb shell am start</c> genuinely launched the activity.
+    /// Android's <c>am start</c> often exits with code 0 even when printing <c>Error:</c>.
+    /// </summary>
+    public static bool IsActivityLaunchSuccessful(bool processOk, string? stdout, string? stderr)
+    {
+        if (!processOk)
+            return false;
+
+        var combined = (stdout + "\n" + stderr).Trim();
+        if (combined.Contains("Error:", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Error type", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("SecurityException", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Permission Denial", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("does not exist", StringComparison.OrdinalIgnoreCase) ||
+            combined.Contains("Exception", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsPermanentInstallFailure(string combined)
+    {
+        return combined.Contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("INSTALL_FAILED_VERSION_DOWNGRADE", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("INSTALL_FAILED_INSUFFICIENT_STORAGE", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("INSTALL_FAILED_OLDER_SDK", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("INSTALL_FAILED_NEWER_SDK", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("INSTALL_FAILED_NO_MATCHING_ABIS", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("INSTALL_FAILED_INVALID_APK", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("INSTALL_PARSE_FAILED_", StringComparison.OrdinalIgnoreCase) ||
+               combined.Contains("INSTALL_FAILED_USER_RESTRICTED", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// Sideloads <paramref name="apkPath"/> onto the specified USB headset and optionally launches
     /// <see cref="ClientMainActivity"/> immediately afterward.
     /// </summary>
     public static async Task<ApkInstallResult> InstallApkAsync(
         string serial,
         string apkPath,
-        bool launchAfterInstall = true,
+        bool launchAfterInstall = false,
         Action<string>? log = null,
         bool allowDowngrade = false,
+        CancellationToken ct = default)
+    {
+        var adbPath = AdbReverseManager.FindAdbPath();
+        if (adbPath is null)
+            return new ApkInstallResult(false, "ADB tool not found (expected tools/adb.exe).");
+
+        return await InstallApkWithRunnerAsync(
+            adbPath,
+            serial,
+            apkPath,
+            launchAfterInstall,
+            log,
+            allowDowngrade,
+            RunAdbAsync,
+            preInstallSettleMs: 500,
+            retrySettleMs: 1000,
+            postInstallSettleMs: 400,
+            ct).ConfigureAwait(false);
+    }
+
+    internal static async Task<ApkInstallResult> InstallApkWithRunnerAsync(
+        string adbPath,
+        string serial,
+        string apkPath,
+        bool launchAfterInstall,
+        Action<string>? log,
+        bool allowDowngrade,
+        Func<string, string, int, CancellationToken, Task<(bool Ok, string Stdout, string Stderr)>> runAdbAsync,
+        int preInstallSettleMs = 0,
+        int retrySettleMs = 0,
+        int postInstallSettleMs = 0,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(serial))
             return new ApkInstallResult(false, "No USB headset serial specified.");
         if (string.IsNullOrWhiteSpace(apkPath) || !File.Exists(apkPath))
             return new ApkInstallResult(false, "APK file was not found on disk.");
-
-        var adbPath = AdbReverseManager.FindAdbPath();
-        if (adbPath is null)
+        if (string.IsNullOrWhiteSpace(adbPath))
             return new ApkInstallResult(false, "ADB tool not found (expected tools/adb.exe).");
 
-        var platform = await ProbeDevicePlatformAsync(adbPath, serial, modelHint: null, ct).ConfigureAwait(false);
+        var platform = await ProbeDevicePlatformAsync(adbPath, serial, modelHint: null, runAdbAsync, ct).ConfigureAwait(false);
         if (platform == UsbDevicePlatform.SteamFrameLinux)
         {
             const string frameMsg = "Steam Frame runs native SteamOS Linux and uses pyrolinkvr-<version>-steamframe-arm64.zip instead of the Android APK. Extract the Steam Frame zip on the headset and run install-steamframe.sh.";
@@ -434,14 +544,25 @@ public static partial class AdbHeadsetInstaller
             return new ApkInstallResult(false, linuxMsg);
         }
 
+        // Force-stop any running headset client before sideloading so OpenXR, Vulkan,
+        // MediaCodec, and native .so handles are released cleanly before PackageManager swaps the APK.
+        log?.Invoke($"  usb         stopping {ClientPackageName} on device {serial} before install...");
+        await runAdbAsync(
+            adbPath,
+            $"-s {serial} shell am force-stop {ClientPackageName}",
+            5000,
+            ct).ConfigureAwait(false);
+        if (preInstallSettleMs > 0)
+            await Task.Delay(preInstallSettleMs, ct).ConfigureAwait(false);
+
         log?.Invoke($"  usb         installing {Path.GetFileName(apkPath)} to device {serial}...");
         var installArgs = allowDowngrade
             ? $"-s {serial} install -r -d \"{apkPath}\""
             : $"-s {serial} install -r \"{apkPath}\"";
-        var (ok, stdout, stderr) = await RunAdbAsync(
+        var (ok, stdout, stderr) = await runAdbAsync(
             adbPath,
             installArgs,
-            timeoutMs: 60_000,
+            60_000,
             ct).ConfigureAwait(false);
 
         var combined = (stdout + "\n" + stderr).Trim();
@@ -450,14 +571,41 @@ public static partial class AdbHeadsetInstaller
             // Retry without -d only if the device rejects the -d flag itself.
             if (combined.Contains("Unknown option", StringComparison.OrdinalIgnoreCase))
             {
-                var retry = await RunAdbAsync(
+                installArgs = $"-s {serial} install -r \"{apkPath}\"";
+                var retry = await runAdbAsync(
                     adbPath,
-                    $"-s {serial} install -r \"{apkPath}\"",
-                    timeoutMs: 60_000,
+                    installArgs,
+                    60_000,
                     ct).ConfigureAwait(false);
                 ok = retry.Ok;
-                combined = (retry.Stdout + "\n" + retry.Stderr).Trim();
+                stdout = retry.Stdout;
+                stderr = retry.Stderr;
+                combined = (stdout + "\n" + stderr).Trim();
             }
+        }
+
+        if ((!ok || !combined.Contains("Success", StringComparison.OrdinalIgnoreCase)) &&
+            !IsPermanentInstallFailure(combined))
+        {
+            // Transient install failure (e.g. OpenXR/PackageManager still tearing down a
+            // previously open VR session): force-stop again, pause briefly, and retry once.
+            log?.Invoke($"  usb         retrying {Path.GetFileName(apkPath)} install on {serial} after transient failure: {ExtractAdbInstallErrorLine(stdout, stderr)}");
+            await runAdbAsync(
+                adbPath,
+                $"-s {serial} shell am force-stop {ClientPackageName}",
+                5000,
+                ct).ConfigureAwait(false);
+            if (retrySettleMs > 0)
+                await Task.Delay(retrySettleMs, ct).ConfigureAwait(false);
+            var retry = await runAdbAsync(
+                adbPath,
+                installArgs,
+                60_000,
+                ct).ConfigureAwait(false);
+            ok = retry.Ok;
+            stdout = retry.Stdout;
+            stderr = retry.Stderr;
+            combined = (stdout + "\n" + stderr).Trim();
         }
 
         if (!ok || !combined.Contains("Success", StringComparison.OrdinalIgnoreCase))
@@ -475,7 +623,7 @@ public static partial class AdbHeadsetInstaller
                 return new ApkInstallResult(false, downMsg);
             }
 
-            var detail = string.IsNullOrWhiteSpace(combined) ? "adb install failed" : combined.Split('\n')[0].Trim();
+            var detail = ExtractAdbInstallErrorLine(stdout, stderr);
             log?.Invoke($"  usb         install failed on {serial}: {detail}");
             return new ApkInstallResult(false, detail);
         }
@@ -483,31 +631,48 @@ public static partial class AdbHeadsetInstaller
         bool launched = false;
         if (launchAfterInstall)
         {
-            var launch = await RunAdbAsync(
+            if (postInstallSettleMs > 0)
+                await Task.Delay(postInstallSettleMs, ct).ConfigureAwait(false);
+            var launch = await runAdbAsync(
                 adbPath,
-                $"-s {serial} shell am start -n {ClientMainActivity}",
-                timeoutMs: 5000,
+                $"-s {serial} shell am start -S -n {ClientMainActivity}",
+                8000,
                 ct).ConfigureAwait(false);
-            launched = launch.Ok;
+            launched = IsActivityLaunchSuccessful(launch.Ok, launch.Stdout, launch.Stderr);
+            if (!launched)
+            {
+                var launchDetail = ExtractAdbInstallErrorLine(launch.Stdout, launch.Stderr);
+                log?.Invoke($"  usb         WARN: installed APK on {serial}, but auto-launch did not succeed: {launchDetail}");
+            }
         }
 
         var doneMsg = launched
             ? "Installed and launched PyrolinkVR on headset."
-            : "Installed PyrolinkVR on headset.";
+            : (launchAfterInstall
+                ? "Installed PyrolinkVR on headset. Open PyrolinkVR from your headset library if it did not launch automatically."
+                : "Installed PyrolinkVR on headset.");
         log?.Invoke($"  usb         {doneMsg} ({serial})");
         return new ApkInstallResult(true, doneMsg, launched);
     }
+
+    private static Task<UsbDevicePlatform> ProbeDevicePlatformAsync(
+        string adbPath,
+        string serial,
+        string? modelHint,
+        CancellationToken ct) =>
+        ProbeDevicePlatformAsync(adbPath, serial, modelHint, RunAdbAsync, ct);
 
     private static async Task<UsbDevicePlatform> ProbeDevicePlatformAsync(
         string adbPath,
         string serial,
         string? modelHint,
+        Func<string, string, int, CancellationToken, Task<(bool Ok, string Stdout, string Stderr)>> runAdbAsync,
         CancellationToken ct)
     {
-        var (ok, stdout, _) = await RunAdbAsync(
+        var (ok, stdout, _) = await runAdbAsync(
             adbPath,
             $"-s {serial} shell \"{PlatformProbeCommand}\"",
-            timeoutMs: 2500,
+            2500,
             ct).ConfigureAwait(false);
         if (!ok && string.IsNullOrWhiteSpace(stdout))
             return UsbDevicePlatform.Unknown;

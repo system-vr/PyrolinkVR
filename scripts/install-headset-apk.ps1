@@ -5,6 +5,7 @@
 param(
     [string]$AppVersion = '',
     [string]$ApkPath = '',
+    [switch]$Launch,
     [switch]$NoPause
 )
 
@@ -162,16 +163,33 @@ try {
 
     $apk = Resolve-OrDownloadApk -Version $AppVersion -ExplicitPath $ApkPath
     foreach ($dev in $ready) {
+        Write-Host "Stopping any running PyrolinkVR app on $($dev.Model) ($($dev.Serial))..." -ForegroundColor Cyan
+        $null = Invoke-Adb -Adb $adb -Arguments @('-s', $dev.Serial, 'shell', 'am', 'force-stop', 'com.pyrolinkvr.client') -IncludeStderr
+        Start-Sleep -Milliseconds 500
+
         Write-Host "Installing $([IO.Path]::GetFileName($apk)) onto $($dev.Model) ($($dev.Serial))..." -ForegroundColor Cyan
-        $installOut = Invoke-Adb -Adb $adb -Arguments @('-s', $dev.Serial, 'install', '-r', '-d', $apk) -IncludeStderr | Out-String
-        if ($LASTEXITCODE -ne 0 -or $installOut -notmatch 'Success') {
-            $installOut = Invoke-Adb -Adb $adb -Arguments @('-s', $dev.Serial, 'install', '-r', $apk) -IncludeStderr | Out-String
+        $installArgs = @('-s', $dev.Serial, 'install', '-r', $apk)
+        $installOut = Invoke-Adb -Adb $adb -Arguments $installArgs -IncludeStderr | Out-String
+        if (($LASTEXITCODE -ne 0 -or $installOut -notmatch 'Success') -and
+            $installOut -notmatch 'INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_FAILED_VERSION_DOWNGRADE|INSTALL_FAILED_INSUFFICIENT_STORAGE|INSTALL_PARSE_FAILED_') {
+            Write-Host "Retrying APK install on $($dev.Model) after force-stop..." -ForegroundColor Yellow
+            $null = Invoke-Adb -Adb $adb -Arguments @('-s', $dev.Serial, 'shell', 'am', 'force-stop', 'com.pyrolinkvr.client') -IncludeStderr
+            Start-Sleep -Seconds 1
+            $installOut = Invoke-Adb -Adb $adb -Arguments $installArgs -IncludeStderr | Out-String
         }
         if ($LASTEXITCODE -ne 0 -or $installOut -notmatch 'Success') {
             throw "Failed to install APK on $($dev.Model): $($installOut.Trim())"
         }
-        Write-Host "Installed on $($dev.Model)! Launching PyrolinkVR..." -ForegroundColor Green
-        $null = Invoke-Adb -Adb $adb -Arguments @('-s', $dev.Serial, 'shell', 'am', 'start', '-n', 'com.pyrolinkvr.client/.VrActivity') -IncludeStderr
+        if ($Launch) {
+            Start-Sleep -Milliseconds 400
+            Write-Host "Installed on $($dev.Model)! Launching PyrolinkVR..." -ForegroundColor Green
+            $launchOut = Invoke-Adb -Adb $adb -Arguments @('-s', $dev.Serial, 'shell', 'am', 'start', '-S', '-n', 'com.pyrolinkvr.client/.VrActivity') -IncludeStderr | Out-String
+            if ($LASTEXITCODE -ne 0 -or $launchOut -match 'Error:|Exception|SecurityException') {
+                Write-Host "Installed, but auto-launch reported a warning. Open PyrolinkVR from your headset library." -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "Installed on $($dev.Model)!" -ForegroundColor Green
+        }
     }
 
     Write-Host ''

@@ -4,6 +4,19 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.125
+
+Lobby & vortex rendering refinements, MediaCodec/V4L2 & `pyrolinkvr_hwcodec` updates, USB headset installer improvements, and expanded native/Steam Frame tests.
+
+- **Lobby, Vortex & Client UI (`VrLobbyUi.kt`, `VrSpeedTestUi.kt`, `linux_lobby_ui.h/.cpp`, `lobby_presenter.h/.cpp`, `vortex_renderer.h/.cpp`, `lobby_quad.frag`, `vortex_copy.frag`, `spv_data.inc`, `xr_session.h/.cpp`, `client_engine.h/.cpp`):**
+  - Updated Android (`VrLobbyUi.kt`, `VrSpeedTestUi.kt`) and Linux (`linux_lobby_ui.h/.cpp`) lobby and speed-test UIs.
+  - Updated `lobby_presenter`, `vortex_renderer`, `lobby_quad.frag` / `vortex_copy.frag` (with regenerated `spv_data.inc`), `xr_session`, and `client_engine`.
+- **Hardware Codec, MediaCodec & V4L2 (`codec/hwcodec/hwcodec_policy.h`, `codec/hwcodec/pyrolinkvr_hwcodec.cpp`, `mediacodec_tuning.h`, `mediacodec_video_decoder.cpp`, `v4l2_video_decoder.cpp`):**
+  - Updated PC hardware encoder policy/implementation (`hwcodec_policy.h`, `pyrolinkvr_hwcodec.cpp`), Android MediaCodec tuning/decoder (`mediacodec_tuning.h`, `mediacodec_video_decoder.cpp`), and Linux V4L2 decoder (`v4l2_video_decoder.cpp`).
+- **USB Headset Installer & Tests (`AdbHeadsetInstaller.cs`, `UsbHeadsetCliRunner.cs`, `scripts/install-headset-apk.ps1`, `MainWindow.axaml.cs`, `native_tests.cpp`, `vulkan_steam_frame_test.cpp`):**
+  - Updated USB headset APK installer (`AdbHeadsetInstaller.cs`, `UsbHeadsetCliRunner.cs`, `scripts/install-headset-apk.ps1`) and Streamer GUI integration (`MainWindow.axaml.cs`), along with unit tests (`AdbHeadsetInstallerTests.cs`, `UsbHeadsetCliRunnerTests.cs`).
+  - Updated native and Steam Frame Vulkan test suites (`tests/native/native_tests.cpp`, `tests/native/vulkan_steam_frame_test.cpp`).
+
 ## 0.124
 
 USB headset installer, Android client build script, and Windows installer refinements.

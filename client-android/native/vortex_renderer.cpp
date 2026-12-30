@@ -76,7 +76,9 @@ bool VortexRenderer::Init(VkPhysicalDevice physical, VkDevice device, uint32_t q
     }
 
     ready_ = true;
-    CLOG("vortex: 3D bridge renderer ready (fmt=%d, max_dim=%u)", (int)format_, (unsigned)kMaxOffscreenDim);
+    CLOG("vortex: 3D bridge renderer ready (fmt=%d, max_dim=%u, panel=%ux%u mips=%u)",
+         (int)format_, (unsigned)kMaxOffscreenDim,
+         (unsigned)kPanelWidth, (unsigned)kPanelHeight, (unsigned)panel_mip_levels_);
     return true;
 }
 
@@ -111,6 +113,7 @@ void VortexRenderer::Shutdown(bool device_wide_idle) {
         std::lock_guard<std::mutex> lk(panel_mutex_);
         if (!panel_cpu_.empty()) {
             panel_dirty_ = true;
+            panel_quad_dirty_ = true;
         }
     }
     for (auto& kv : targets_) {
@@ -119,6 +122,11 @@ void VortexRenderer::Shutdown(bool device_wide_idle) {
         if (kv.second.view != VK_NULL_HANDLE) vkDestroyImageView(device_, kv.second.view, nullptr);
     }
     targets_.clear();
+    for (auto& kv : quad_targets_) {
+        if (kv.second.framebuffer != VK_NULL_HANDLE) vkDestroyFramebuffer(device_, kv.second.framebuffer, nullptr);
+        if (kv.second.view != VK_NULL_HANDLE) vkDestroyImageView(device_, kv.second.view, nullptr);
+    }
+    quad_targets_.clear();
     for (int s = 0; s < kSlots; s++) {
         for (int e = 0; e < 2; e++) {
             DestroyOffscreenTarget(offscreen_[s][e]);
@@ -134,14 +142,18 @@ void VortexRenderer::Shutdown(bool device_wide_idle) {
     if (panel_staging_ != VK_NULL_HANDLE) { vkDestroyBuffer(device_, panel_staging_, nullptr); panel_staging_ = VK_NULL_HANDLE; }
     if (panel_staging_mem_ != VK_NULL_HANDLE) { vkFreeMemory(device_, panel_staging_mem_, nullptr); panel_staging_mem_ = VK_NULL_HANDLE; }
     panel_staging_mapped_ = nullptr;
+    if (panel_sampler_ != VK_NULL_HANDLE) { vkDestroySampler(device_, panel_sampler_, nullptr); panel_sampler_ = VK_NULL_HANDLE; }
     if (panel_view_ != VK_NULL_HANDLE) { vkDestroyImageView(device_, panel_view_, nullptr); panel_view_ = VK_NULL_HANDLE; }
     if (panel_image_ != VK_NULL_HANDLE) { vkDestroyImage(device_, panel_image_, nullptr); panel_image_ = VK_NULL_HANDLE; }
     if (panel_memory_ != VK_NULL_HANDLE) { vkFreeMemory(device_, panel_memory_, nullptr); panel_memory_ = VK_NULL_HANDLE; }
     panel_descriptor_set_ = VK_NULL_HANDLE;
     panel_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    panel_mip_levels_ = 1;
     panel_uploaded_ = false;
+    if (quad_ui_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, quad_ui_pipeline_, nullptr); quad_ui_pipeline_ = VK_NULL_HANDLE; }
     if (ui_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, ui_pipeline_, nullptr); ui_pipeline_ = VK_NULL_HANDLE; }
     if (ui_pipeline_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, ui_pipeline_layout_, nullptr); ui_pipeline_layout_ = VK_NULL_HANDLE; }
+    if (quad_copy_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, quad_copy_pipeline_, nullptr); quad_copy_pipeline_ = VK_NULL_HANDLE; }
     if (copy_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, copy_pipeline_, nullptr); copy_pipeline_ = VK_NULL_HANDLE; }
     if (copy_pipeline_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, copy_pipeline_layout_, nullptr); copy_pipeline_layout_ = VK_NULL_HANDLE; }
     if (descriptor_pool_ != VK_NULL_HANDLE) { vkDestroyDescriptorPool(device_, descriptor_pool_, nullptr); descriptor_pool_ = VK_NULL_HANDLE; }
@@ -149,6 +161,7 @@ void VortexRenderer::Shutdown(bool device_wide_idle) {
     if (sampler_ != VK_NULL_HANDLE) { vkDestroySampler(device_, sampler_, nullptr); sampler_ = VK_NULL_HANDLE; }
     if (pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, pipeline_, nullptr); pipeline_ = VK_NULL_HANDLE; }
     if (pipeline_layout_ != VK_NULL_HANDLE) { vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr); pipeline_layout_ = VK_NULL_HANDLE; }
+    if (quad_render_pass_ != VK_NULL_HANDLE) { vkDestroyRenderPass(device_, quad_render_pass_, nullptr); quad_render_pass_ = VK_NULL_HANDLE; }
     if (render_pass_ != VK_NULL_HANDLE) { vkDestroyRenderPass(device_, render_pass_, nullptr); render_pass_ = VK_NULL_HANDLE; }
     if (offscreen_render_pass_ != VK_NULL_HANDLE) { vkDestroyRenderPass(device_, offscreen_render_pass_, nullptr); offscreen_render_pass_ = VK_NULL_HANDLE; }
     device_ = VK_NULL_HANDLE;
@@ -249,6 +262,28 @@ bool VortexRenderer::CreateRenderPasses(std::string& error) {
     rci.pDependencies = &dep;
     if (vkCreateRenderPass(device_, &rci, nullptr, &render_pass_) != VK_SUCCESS) {
         error = "vortex: vkCreateRenderPass failed";
+        return false;
+    }
+
+    // 3) Dedicated non-FDM render pass for OpenXR XrCompositionLayerQuad swapchain images.
+    VkAttachmentDescription qatt{};
+    qatt.format = format_;
+    qatt.samples = VK_SAMPLE_COUNT_1_BIT;
+    qatt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    qatt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    qatt.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    qatt.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    qatt.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    qatt.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkRenderPassCreateInfo qrci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    qrci.attachmentCount = 1u;
+    qrci.pAttachments = &qatt;
+    qrci.subpassCount = 1u;
+    qrci.pSubpasses = &subpass;
+    qrci.dependencyCount = 1u;
+    qrci.pDependencies = &dep;
+    if (vkCreateRenderPass(device_, &qrci, nullptr, &quad_render_pass_) != VK_SUCCESS) {
+        error = "vortex: quad vkCreateRenderPass failed";
         return false;
     }
     return true;
@@ -419,6 +454,10 @@ bool VortexRenderer::CreatePipelines(std::string& error) {
     gpci.layout = copy_pipeline_layout_;
     gpci.renderPass = render_pass_;
     res = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &copy_pipeline_);
+    if (res == VK_SUCCESS && quad_render_pass_ != VK_NULL_HANDLE) {
+        gpci.renderPass = quad_render_pass_;
+        res = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &quad_copy_pipeline_);
+    }
     vkDestroyShaderModule(device_, copy_vert, nullptr);
     vkDestroyShaderModule(device_, copy_frag, nullptr);
     if (res != VK_SUCCESS) {
@@ -470,6 +509,11 @@ bool VortexRenderer::CreatePipelines(std::string& error) {
     gpci.layout = ui_pipeline_layout_;
     gpci.renderPass = render_pass_;
     res = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &ui_pipeline_);
+    if (res == VK_SUCCESS && quad_render_pass_ != VK_NULL_HANDLE) {
+        gpci.pColorBlendState = &cbci; // direct write into cleared transparent quad swapchain
+        gpci.renderPass = quad_render_pass_;
+        res = vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &gpci, nullptr, &quad_ui_pipeline_);
+    }
     vkDestroyShaderModule(device_, ui_vert, nullptr);
     vkDestroyShaderModule(device_, ui_frag, nullptr);
     if (res != VK_SUCCESS) {
@@ -481,15 +525,32 @@ bool VortexRenderer::CreatePipelines(std::string& error) {
 
 bool VortexRenderer::CreatePanelResources(std::string& error) {
     constexpr VkDeviceSize kBytes = VkDeviceSize(kPanelWidth) * VkDeviceSize(kPanelHeight) * 4;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(physical_, VK_FORMAT_R8G8B8A8_SRGB, &fp);
+    const bool can_blit_mips =
+        (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0 &&
+        (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0 &&
+        (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    uint32_t mip_levels = 1;
+    if (can_blit_mips) {
+        uint32_t dim = std::max(kPanelWidth, kPanelHeight);
+        while (dim > 1u) {
+            dim >>= 1u;
+            ++mip_levels;
+        }
+    }
+    panel_mip_levels_ = mip_levels;
+
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = VK_FORMAT_R8G8B8A8_SRGB;
     ici.extent = {kPanelWidth, kPanelHeight, 1};
-    ici.mipLevels = 1;
+    ici.mipLevels = panel_mip_levels_;
     ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_SAMPLED_BIT;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(device_, &ici, nullptr, &panel_image_) != VK_SUCCESS) {
@@ -516,9 +577,29 @@ bool VortexRenderer::CreatePanelResources(std::string& error) {
     vci.image = panel_image_;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vci.format = VK_FORMAT_R8G8B8A8_SRGB;
-    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, panel_mip_levels_, 0, 1};
     if (vkCreateImageView(device_, &vci, nullptr, &panel_view_) != VK_SUCCESS) {
         error = "vortex: panel vkCreateImageView failed";
+        return false;
+    }
+
+    // Dedicated trilinear mipmapped sampler for the 2x supersampled floating UI panel.
+    VkPhysicalDeviceProperties dev_props{};
+    vkGetPhysicalDeviceProperties(physical_, &dev_props);
+    VkSamplerCreateInfo psci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    psci.magFilter = VK_FILTER_LINEAR;
+    psci.minFilter = VK_FILTER_LINEAR;
+    psci.mipmapMode = (panel_mip_levels_ > 1u)
+        ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+        : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    psci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    psci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    psci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    psci.minLod = 0.0f;
+    psci.maxLod = (panel_mip_levels_ > 1u) ? static_cast<float>(panel_mip_levels_ - 1u) : 0.0f;
+    psci.mipLodBias = (panel_mip_levels_ > 1u && dev_props.limits.maxSamplerLodBias >= 0.5f) ? -0.25f : 0.0f;
+    if (vkCreateSampler(device_, &psci, nullptr, &panel_sampler_) != VK_SUCCESS) {
+        error = "vortex: panel vkCreateSampler failed";
         return false;
     }
 
@@ -550,7 +631,7 @@ bool VortexRenderer::CreatePanelResources(std::string& error) {
     }
 
     VkDescriptorImageInfo di{};
-    di.sampler = sampler_;
+    di.sampler = panel_sampler_;
     di.imageView = panel_view_;
     di.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -562,6 +643,7 @@ bool VortexRenderer::CreatePanelResources(std::string& error) {
     vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
     panel_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     panel_uploaded_ = false;
+    panel_quad_dirty_ = true;
     return true;
 }
 
@@ -711,7 +793,7 @@ bool VortexRenderer::BeginFrame() {
             to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             to_dst.image = panel_image_;
-            to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, panel_mip_levels_, 0, 1};
             to_dst.srcAccessMask = (panel_layout_ == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
                 ? VK_ACCESS_SHADER_READ_BIT : 0;
             to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -726,13 +808,58 @@ bool VortexRenderer::BeginFrame() {
             vkCmdCopyBufferToImage(cmd, panel_staging_, panel_image_,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
+            int32_t mip_w = static_cast<int32_t>(kPanelWidth);
+            int32_t mip_h = static_cast<int32_t>(kPanelHeight);
+            for (uint32_t i = 1; i < panel_mip_levels_; ++i) {
+                VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                to_src.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                to_src.image = panel_image_;
+                to_src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1u, 1u, 0, 1};
+                to_src.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &to_src);
+
+                const int32_t next_w = std::max<int32_t>(1, mip_w / 2);
+                const int32_t next_h = std::max<int32_t>(1, mip_h / 2);
+                VkImageBlit blit{};
+                blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1u, 0, 1};
+                blit.srcOffsets[0] = {0, 0, 0};
+                blit.srcOffsets[1] = {mip_w, mip_h, 1};
+                blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+                blit.dstOffsets[0] = {0, 0, 0};
+                blit.dstOffsets[1] = {next_w, next_h, 1};
+                vkCmdBlitImage(cmd,
+                               panel_image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               panel_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               1, &blit, VK_FILTER_LINEAR);
+
+                VkImageMemoryBarrier prev_to_read{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                prev_to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                prev_to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                prev_to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                prev_to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                prev_to_read.image = panel_image_;
+                prev_to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, i - 1u, 1u, 0, 1};
+                prev_to_read.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                prev_to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     0, 0, nullptr, 0, nullptr, 1, &prev_to_read);
+
+                mip_w = next_w;
+                mip_h = next_h;
+            }
+
             VkImageMemoryBarrier to_read{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             to_read.image = panel_image_;
-            to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, panel_mip_levels_ - 1u, 1u, 0, 1};
             to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -740,6 +867,7 @@ bool VortexRenderer::BeginFrame() {
 
             panel_layout_ = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             panel_uploaded_ = true;
+            panel_quad_dirty_ = true;
         }
     }
     recording_ = true;
@@ -857,6 +985,194 @@ bool VortexRenderer::RecordEye(uint32_t eye, VkImage eye_image, uint32_t width, 
             vkCmdDraw(cmd, 6, 1, 0, 0);
         }
     }
+    vkCmdEndRenderPass(cmd);
+    return true;
+}
+
+bool VortexRenderer::RecordQuadPanel(VkImage quad_image, uint32_t width, uint32_t height, bool use_transfer_dst) {
+    if (!recording_ || !panel_uploaded_ || quad_image == VK_NULL_HANDLE || width < 2 || height < 2) {
+        return false;
+    }
+    VkCommandBuffer cmd = cmd_buffers_[slot_];
+
+    // Bit-exact zero-shader transfer when swapchain format & dimensions match panel_image_ 1:1.
+    if (use_transfer_dst && format_ == VK_FORMAT_R8G8B8A8_SRGB &&
+        width == kPanelWidth && height == kPanelHeight) {
+        VkImageMemoryBarrier pre[2]{};
+        pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        pre[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre[0].image = panel_image_;
+        pre[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        pre[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+        pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        pre[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        pre[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre[1].image = quad_image;
+        pre[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        pre[1].srcAccessMask = 0;
+        pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 0, nullptr, 2, pre);
+
+        VkImageCopy copy{};
+        copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.extent = {kPanelWidth, kPanelHeight, 1};
+        vkCmdCopyImage(cmd,
+                       panel_image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       quad_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &copy);
+
+        VkImageMemoryBarrier post[2]{};
+        post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        post[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        post[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post[0].image = panel_image_;
+        post[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        post[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+        post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        post[1].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        post[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post[1].image = quad_image;
+        post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             0, 0, nullptr, 0, nullptr, 2, post);
+        panel_quad_dirty_ = false;
+        return true;
+    }
+
+    if (quad_render_pass_ == VK_NULL_HANDLE || quad_copy_pipeline_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    auto it = quad_targets_.find(quad_image);
+    if (it == quad_targets_.end()) {
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = quad_image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = format_;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        if (vkCreateImageView(device_, &vci, nullptr, &view) != VK_SUCCESS) return false;
+        VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fci.renderPass = quad_render_pass_;
+        fci.attachmentCount = 1u;
+        fci.pAttachments = &view;
+        fci.width = width;
+        fci.height = height;
+        fci.layers = 1u;
+        if (vkCreateFramebuffer(device_, &fci, nullptr, &fb) != VK_SUCCESS) {
+            vkDestroyImageView(device_, view, nullptr);
+            return false;
+        }
+        quad_targets_[quad_image] = {view, VK_NULL_HANDLE, fb};
+    } else {
+        fb = it->second.framebuffer;
+    }
+
+    VkClearValue clr{};
+    VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rbi.renderPass = quad_render_pass_;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {width, height}};
+    rbi.clearValueCount = 1u;
+    rbi.pClearValues = &clr;
+    vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {width, height}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_copy_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, copy_pipeline_layout_,
+                            0, 1, &panel_descriptor_set_, 0, nullptr);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+    panel_quad_dirty_ = false;
+    return true;
+}
+
+bool VortexRenderer::RecordReticleQuad(VkImage quad_image, uint32_t width, uint32_t height, bool pressed) {
+    if (!recording_ || !panel_uploaded_ || quad_image == VK_NULL_HANDLE ||
+        quad_render_pass_ == VK_NULL_HANDLE || quad_ui_pipeline_ == VK_NULL_HANDLE ||
+        width < 2 || height < 2) {
+        return false;
+    }
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    auto it = quad_targets_.find(quad_image);
+    if (it == quad_targets_.end()) {
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = quad_image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = format_;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        if (vkCreateImageView(device_, &vci, nullptr, &view) != VK_SUCCESS) return false;
+        VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fci.renderPass = quad_render_pass_;
+        fci.attachmentCount = 1u;
+        fci.pAttachments = &view;
+        fci.width = width;
+        fci.height = height;
+        fci.layers = 1u;
+        if (vkCreateFramebuffer(device_, &fci, nullptr, &fb) != VK_SUCCESS) {
+            vkDestroyImageView(device_, view, nullptr);
+            return false;
+        }
+        quad_targets_[quad_image] = {view, VK_NULL_HANDLE, fb};
+    } else {
+        fb = it->second.framebuffer;
+    }
+
+    VkCommandBuffer cmd = cmd_buffers_[slot_];
+    VkClearValue clr{};
+    VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rbi.renderPass = quad_render_pass_;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {width, height}};
+    rbi.clearValueCount = 1u;
+    rbi.pClearValues = &clr;
+    vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{0.0f, 0.0f, (float)width, (float)height, 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {width, height}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_ui_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipeline_layout_,
+                            0, 1, &panel_descriptor_set_, 0, nullptr);
+    OverlayQuad rq{};
+    rq.c00[0] = -1.0f; rq.c00[1] = -1.0f; rq.c00[3] = 1.0f;
+    rq.c10[0] =  1.0f; rq.c10[1] = -1.0f; rq.c10[3] = 1.0f;
+    rq.c01[0] = -1.0f; rq.c01[1] =  1.0f; rq.c01[3] = 1.0f;
+    rq.c11[0] =  1.0f; rq.c11[1] =  1.0f; rq.c11[3] = 1.0f;
+    if (pressed) {
+        rq.color[0] = 0.95f; rq.color[1] = 0.45f; rq.color[2] = 1.0f; rq.color[3] = 1.0f;
+    } else {
+        rq.color[0] = 0.15f; rq.color[1] = 0.95f; rq.color[2] = 1.0f; rq.color[3] = 0.95f;
+    }
+    rq.style[0] = 2.0f;
+    vkCmdPushConstants(cmd, ui_pipeline_layout_,
+                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                       0, sizeof(OverlayQuad), &rq);
+    vkCmdDraw(cmd, 6, 1, 0, 0);
     vkCmdEndRenderPass(cmd);
     return true;
 }

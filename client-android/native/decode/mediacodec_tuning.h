@@ -313,4 +313,76 @@ inline void ComputeActiveAhbUvScale(uint32_t active_w,
     out_sy = (eff_bh > 0u) ? std::clamp(static_cast<float>(active_h) / static_cast<float>(eff_bh), 0.01f, 1.0f) : 1.0f;
 }
 
+enum class HybridPeriphPushAction : uint8_t {
+    PushNormal = 0,
+    SkipAlreadyPrePushed = 1,
+    ResetAllowIfIdr = 2,
+    DropAndResetToIdr = 3,
+};
+
+// Enforces strict monotonic View-0 HEVC bitstream ordering across Hybrid early pre-push
+// (PushPendingHybridPeriph) and full-frame decode (PushAndRecordDecode) so out-of-order
+// or duplicate P-frames can never poison MediaCodec/V4L2's ref=1 DPB.
+struct HybridPeriphOrderGuard {
+    uint64_t last_pushed_seq = 0;
+    uint64_t pre_pushed_seq = 0;
+    uint32_t pre_pushed_frame = UINT32_MAX;
+
+    void Reset() noexcept {
+        last_pushed_seq = 0;
+        pre_pushed_seq = 0;
+        pre_pushed_frame = UINT32_MAX;
+    }
+
+    bool HasPrePushInFlight() const noexcept {
+        return pre_pushed_seq != 0;
+    }
+
+    bool CanPrePush(uint64_t seq_order) const noexcept {
+        if (seq_order == 0 || pre_pushed_seq != 0) return false;
+        return last_pushed_seq == 0 || seq_order == last_pushed_seq + 1u;
+    }
+
+    void RecordPrePush(uint64_t seq_order, uint32_t frame_index) noexcept {
+        last_pushed_seq = seq_order;
+        pre_pushed_seq = seq_order;
+        pre_pushed_frame = frame_index;
+    }
+
+    void RecordFullPush(uint64_t seq_order) noexcept {
+        last_pushed_seq = seq_order;
+        pre_pushed_seq = 0;
+        pre_pushed_frame = UINT32_MAX;
+    }
+
+    // Evaluates a full-frame View-0 push for (seq_order, frame_index):
+    //  - SkipAlreadyPrePushed: matches the in-flight pre-push (consumes it).
+    //  - PushNormal: strictly sequential next frame with no dangling pre-push.
+    //  - ResetAllowIfIdr: forward sequence gap (seq_order > last_pushed_seq + 1) with no
+    //    dangling pre-push; caller resets to awaiting_idr + KEYR and tries pushing (an IDR
+    //    is accepted immediately while a P-frame is rejected cleanly with -10).
+    //  - DropAndResetToIdr: out-of-order/duplicate (seq_order <= last_pushed_seq) or
+    //    mismatched dangling pre-push; caller resets to awaiting_idr + KEYR and drops frame.
+    HybridPeriphPushAction EvaluateFullFrame(uint64_t seq_order, uint32_t frame_index) noexcept {
+        if (seq_order == 0) {
+            return HybridPeriphPushAction::DropAndResetToIdr;
+        }
+        if (pre_pushed_seq != 0) {
+            if (pre_pushed_seq == seq_order && pre_pushed_frame == frame_index) {
+                pre_pushed_seq = 0;
+                pre_pushed_frame = UINT32_MAX;
+                return HybridPeriphPushAction::SkipAlreadyPrePushed;
+            }
+            return HybridPeriphPushAction::DropAndResetToIdr;
+        }
+        if (last_pushed_seq == 0 || seq_order == last_pushed_seq + 1u) {
+            return HybridPeriphPushAction::PushNormal;
+        }
+        if (seq_order > last_pushed_seq + 1u) {
+            return HybridPeriphPushAction::ResetAllowIfIdr;
+        }
+        return HybridPeriphPushAction::DropAndResetToIdr;
+    }
+};
+
 } // namespace pyrolinkvr

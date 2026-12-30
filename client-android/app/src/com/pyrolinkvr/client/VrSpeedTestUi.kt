@@ -23,10 +23,13 @@ class VrSpeedTestUi(
     companion object {
         const val WIDTH = 1280
         const val HEIGHT = 800
+        const val RENDER_SCALE = 2
+        const val BITMAP_WIDTH = WIDTH * RENDER_SCALE
+        const val BITMAP_HEIGHT = HEIGHT * RENDER_SCALE
     }
 
-    val bitmap: Bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
-    private val canvas = Canvas(bitmap)
+    val bitmap: Bitmap = Bitmap.createBitmap(BITMAP_WIDTH, BITMAP_HEIGHT, Bitmap.Config.ARGB_8888)
+    private val canvas = Canvas(bitmap).apply { scale(RENDER_SCALE.toFloat(), RENDER_SCALE.toFloat()) }
 
     private var running = false
     private var completed = false
@@ -50,7 +53,7 @@ class VrSpeedTestUi(
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
     private val mono = Typeface.MONOSPACE
     private val monoBold = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
 

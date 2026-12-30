@@ -1,5 +1,5 @@
 #version 450
-precision mediump float;
+precision highp float;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 frag_color;

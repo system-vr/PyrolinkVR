@@ -1,5 +1,5 @@
 #version 450
-precision mediump float;
+precision highp float;
 
 layout(set = 0, binding = 0) uniform sampler2D u_vortex;
 

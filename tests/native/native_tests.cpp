@@ -2527,6 +2527,20 @@ static void test_single_stream_foveation_warp_roundtrip_and_qpmap() {
         CHECK(std::fabs(ForwardFoveationWarpAxis(u, 0.25f, 0.50f, 1.00f) - u) < 1e-5f);
         CHECK(std::fabs(InverseFoveationWarpAxis(u, 0.25f, 0.50f, 1.00f) - u) < 1e-5f);
     }
+
+    // 6. Hybrid peripheral periodic IDR defense-in-depth policy
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/true, 80, -1) == 0u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/true, 90, 5) == 0u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, -1) == 800u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 90, -1) == 900u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 0) == 0u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 1) == 160u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 300) == 9600u);
+    CHECK(!pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(799u, 0u, 800u));
+    CHECK(pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(800u, 0u, 800u));
+    CHECK(!pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(850u, 500u, 800u));
+    CHECK(pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(1300u, 500u, 800u));
+    CHECK(!pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(9999u, 0u, 0u));
     ++g_passed;
 }
 
@@ -2613,6 +2627,41 @@ int main() {
         pyrolinkvr::hwcodec::ComputeHybridPeriphStereoExtent(6528u, 5024u, sw, sh);
         CHECK((sw % 64u) == 0u && (sh % 64u) == 0u);
         CHECK(sw <= 3200u && sh <= 1280u && uint64_t(sw) * sh <= 4'200'000ULL);
+        ++g_passed;
+    }
+    // Hybrid View-0 strict monotonic pre-push & out-of-order / duplicate guard
+    {
+        pyrolinkvr::HybridPeriphOrderGuard g{};
+        // Normal sequential pre-push -> skip full push -> next frame normal push.
+        CHECK(g.CanPrePush(1));
+        g.RecordPrePush(1, 100);
+        CHECK(g.HasPrePushInFlight());
+        // Cannot pre-push frame 2 while frame 1 pre-push is still in flight.
+        CHECK(!g.CanPrePush(2));
+        CHECK(g.EvaluateFullFrame(1, 100) == pyrolinkvr::HybridPeriphPushAction::SkipAlreadyPrePushed);
+        CHECK(!g.HasPrePushInFlight());
+        CHECK(g.last_pushed_seq == 1);
+        // Cannot pre-push frame 3 skipping frame 2.
+        CHECK(!g.CanPrePush(3));
+        CHECK(g.CanPrePush(2));
+        // Normal full-frame push of frame 2 (without pre-push).
+        CHECK(g.EvaluateFullFrame(2, 101) == pyrolinkvr::HybridPeriphPushAction::PushNormal);
+        g.RecordFullPush(2);
+        // Duplicate or older out-of-order frame is strictly blocked (DropAndResetToIdr).
+        CHECK(g.EvaluateFullFrame(2, 101) == pyrolinkvr::HybridPeriphPushAction::DropAndResetToIdr);
+        CHECK(g.EvaluateFullFrame(1, 100) == pyrolinkvr::HybridPeriphPushAction::DropAndResetToIdr);
+        // Forward sequence gap (frame 4 after frame 2) triggers ResetAllowIfIdr.
+        CHECK(g.EvaluateFullFrame(4, 103) == pyrolinkvr::HybridPeriphPushAction::ResetAllowIfIdr);
+        g.Reset();
+        CHECK(g.EvaluateFullFrame(4, 103) == pyrolinkvr::HybridPeriphPushAction::PushNormal);
+        g.RecordFullPush(4);
+        // Mismatched dangling pre-push (frame 5 pre-pushed, frame 6 arrives instead) blocks push.
+        CHECK(g.CanPrePush(5));
+        g.RecordPrePush(5, 104);
+        CHECK(g.EvaluateFullFrame(6, 105) == pyrolinkvr::HybridPeriphPushAction::DropAndResetToIdr);
+        CHECK(g.EvaluateFullFrame(5, 999) == pyrolinkvr::HybridPeriphPushAction::DropAndResetToIdr);
+        g.Reset();
+        CHECK(!g.HasPrePushInFlight() && g.last_pushed_seq == 0);
         ++g_passed;
     }
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";

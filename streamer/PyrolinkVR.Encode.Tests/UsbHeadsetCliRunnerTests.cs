@@ -69,6 +69,7 @@ public sealed class UsbHeadsetCliRunnerTests
             var dev = new UsbHeadsetDevice("SER123", "Quest_3", UsbDeviceAuthState.Ready, false, null, 0);
             string? installedSerial = null;
             string? installedPath = null;
+            bool? launchRequested = null;
 
             var res = await UsbHeadsetCliRunner.RunInstallAsync(
                 new Version(0, 121),
@@ -76,17 +77,19 @@ public sealed class UsbHeadsetCliRunnerTests
                 isAdbAvailable: () => true,
                 listDevicesAsync: _ => Task.FromResult<IReadOnlyList<UsbHeadsetDevice>>([dev]),
                 findLocalApk: _ => fakeApk,
-                installApkAsync: (serial, path, _, _) =>
+                installApkAsync: (serial, path, launch, _) =>
                 {
                     installedSerial = serial;
                     installedPath = path;
-                    return Task.FromResult(new ApkInstallResult(true, "Installed and launched PyrolinkVR on headset.", true));
+                    launchRequested = launch;
+                    return Task.FromResult(new ApkInstallResult(true, "Installed PyrolinkVR on headset.", false));
                 });
 
             Assert.Equal(UsbHeadsetCliRunner.StateDoneOk, res.State);
             Assert.Equal(100, res.Percent);
             Assert.Equal("SER123", installedSerial);
             Assert.Equal(fakeApk, installedPath);
+            Assert.False(launchRequested);
 
             var lines = await File.ReadAllLinesAsync(statusPath);
             Assert.Equal(4, lines.Length);
@@ -194,10 +197,68 @@ public sealed class UsbHeadsetCliRunnerTests
             listDevicesAsync: _ => Task.FromResult<IReadOnlyList<UsbHeadsetDevice>>([staleDev]),
             findLocalApk: _ => "pyrolinkvr-0.122-android.apk",
             installApkAsync: (_, _, _, _) => Task.FromResult(new ApkInstallResult(true, "Installed.", true)),
-            verifyInstalledVersion: true);
+            verifyInstalledVersion: true,
+            verifyAttempts: 2,
+            verifyPollDelayMs: 1);
 
         Assert.Equal(UsbHeadsetCliRunner.StateDoneErr, res.State);
         Assert.Contains("0.121", res.Detail);
         Assert.Contains("v0.122", res.Detail);
+    }
+
+    [Fact]
+    public async Task RunInstallAsync_RetriesPostInstallVerificationAfterTransientOfflineBlip()
+    {
+        int listCalls = 0;
+        var before = new UsbHeadsetDevice("SER124", "PFD_MR", UsbDeviceAuthState.Ready, true, "0.123", 123);
+        var offline = new UsbHeadsetDevice("SER124", "PFD_MR", UsbDeviceAuthState.Offline, false, null, 0);
+        var updated = new UsbHeadsetDevice("SER124", "PFD_MR", UsbDeviceAuthState.Ready, true, "0.124", 124);
+
+        var res = await UsbHeadsetCliRunner.RunInstallAsync(
+            new Version(0, 124),
+            isAdbAvailable: () => true,
+            listDevicesAsync: _ =>
+            {
+                listCalls++;
+                return Task.FromResult<IReadOnlyList<UsbHeadsetDevice>>(listCalls switch
+                {
+                    1 => [before],
+                    2 => [offline],
+                    _ => [updated],
+                });
+            },
+            findLocalApk: _ => "pyrolinkvr-0.124-android.apk",
+            installApkAsync: (_, _, _, _) => Task.FromResult(new ApkInstallResult(true, "Installed and launched.", true)),
+            verifyInstalledVersion: true,
+            verifyAttempts: 3,
+            verifyPollDelayMs: 1);
+
+        Assert.Equal(UsbHeadsetCliRunner.StateDoneOk, res.State);
+        Assert.Equal(3, listCalls);
+    }
+
+    [Fact]
+    public async Task RunInstallAsync_ReportsErrorWhenHeadsetStaysOfflineDuringPostInstallVerification()
+    {
+        int listCalls = 0;
+        var before = new UsbHeadsetDevice("SER124", "PFD_MR", UsbDeviceAuthState.Ready, true, "0.123", 123);
+
+        var res = await UsbHeadsetCliRunner.RunInstallAsync(
+            new Version(0, 124),
+            isAdbAvailable: () => true,
+            listDevicesAsync: _ =>
+            {
+                listCalls++;
+                return Task.FromResult<IReadOnlyList<UsbHeadsetDevice>>(listCalls == 1 ? [before] : []);
+            },
+            findLocalApk: _ => "pyrolinkvr-0.124-android.apk",
+            installApkAsync: (_, _, _, _) => Task.FromResult(new ApkInstallResult(true, "Installed.", false)),
+            verifyInstalledVersion: true,
+            verifyAttempts: 2,
+            verifyPollDelayMs: 1);
+
+        Assert.Equal(UsbHeadsetCliRunner.StateDoneErr, res.State);
+        Assert.Contains("Could not verify", res.Headline);
+        Assert.Equal(3, listCalls);
     }
 }

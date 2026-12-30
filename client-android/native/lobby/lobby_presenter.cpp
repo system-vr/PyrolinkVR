@@ -146,6 +146,12 @@ void LobbyPresenter::UpdatePanelAnchor(const XrSessionManager& xr) {
         panel_normal_[0] = -fx;
         panel_normal_[1] = 0.0f;
         panel_normal_[2] = -fz;
+        // OpenXR quad local +X = panel_right_ (-fz,0,fx), +Y = (0,1,0), +Z = panel_normal_ (-fx,0,-fz).
+        const float yaw = std::atan2(-fx, -fz);
+        panel_orientation_[0] = 0.0f;
+        panel_orientation_[1] = std::sin(0.5f * yaw);
+        panel_orientation_[2] = 0.0f;
+        panel_orientation_[3] = std::cos(0.5f * yaw);
         panel_inited_ = true;
     }
 }
@@ -335,19 +341,46 @@ bool LobbyPresenter::RenderFrame(XrSessionManager& xr, bool vortex_ready,
         QRot(hq, z_neg, head_fwd);
     }
 
+    // Use native OpenXR XrCompositionLayerQuad for panel + reticles when supported so the
+    // compositor samples the 2560x1600 UI directly at native resolution; fall back cleanly
+    // to in-eye projection quads if either quad layer or reticle layer is unsupported.
+    const bool use_native_quad = panel_inited_ && xr.have_pose &&
+                                 xr.supports_lobby_quad() && xr.supports_lobby_reticle();
+    QuadLayerInfo quad_info{};
+    if (use_native_quad) {
+        quad_info.valid = true;
+        for (int i = 0; i < 3; i++) quad_info.position[i] = panel_center_[i];
+        for (int i = 0; i < 4; i++) quad_info.orientation[i] = panel_orientation_[i];
+        quad_info.width = kPanelW;
+        quad_info.height = kPanelH;
+        constexpr float kDot = 0.022f;
+        for (int h = 0; h < 2; h++) {
+            if (rays[h].valid && rays[h].hits_panel) {
+                quad_info.reticles[h].valid = true;
+                quad_info.reticles[h].down = rays[h].down;
+                quad_info.reticles[h].size = kDot * 2.0f;
+                for (int i = 0; i < 3; i++) {
+                    quad_info.reticles[h].position[i] = rays[h].hit[i] + panel_normal_[i] * 0.012f;
+                }
+            }
+        }
+    }
+
     if (panel_inited_ && xr.have_pose) {
         for (uint32_t eye = 0; eye < xr.eye_count() && eye < 2; eye++) {
             const XrPosef ep = xr.eye_view((int)eye);
             const XrFovf fov = xr.eye_fov[eye];
 
-            VortexRenderer::OverlayQuad panel_q{};
-            ProjectPoint(p00, ep, fov, panel_q.c00);
-            ProjectPoint(p10, ep, fov, panel_q.c10);
-            ProjectPoint(p01, ep, fov, panel_q.c01);
-            ProjectPoint(p11, ep, fov, panel_q.c11);
-            panel_q.color[0] = panel_q.color[1] = panel_q.color[2] = panel_q.color[3] = 1.0f;
-            panel_q.style[0] = 0.0f;
-            eye_quads[eye].push_back(panel_q);
+            if (!use_native_quad) {
+                VortexRenderer::OverlayQuad panel_q{};
+                ProjectPoint(p00, ep, fov, panel_q.c00);
+                ProjectPoint(p10, ep, fov, panel_q.c10);
+                ProjectPoint(p01, ep, fov, panel_q.c01);
+                ProjectPoint(p11, ep, fov, panel_q.c11);
+                panel_q.color[0] = panel_q.color[1] = panel_q.color[2] = panel_q.color[3] = 1.0f;
+                panel_q.style[0] = 0.0f;
+                eye_quads[eye].push_back(panel_q);
+            }
 
             for (int h = 0; h < 2; h++) {
                 if (!rays[h].valid) continue;
@@ -400,7 +433,7 @@ bool LobbyPresenter::RenderFrame(XrSessionManager& xr, bool vortex_ready,
                     eye_quads[eye].push_back(beam);
                 }
 
-                if (rays[h].hits_panel) {
+                if (!use_native_quad && rays[h].hits_panel) {
                     constexpr float kDot = 0.022f;
                     float rc[3]{}, r00[3]{}, r10[3]{}, r01[3]{}, r11[3]{};
                     for (int i = 0; i < 3; i++) {
@@ -434,7 +467,8 @@ bool LobbyPresenter::RenderFrame(XrSessionManager& xr, bool vortex_ready,
     if (!render_vortex(0.0f, !speed_test_mode,
                        eye_quads[0].empty() ? nullptr : eye_quads[0].data(), (uint32_t)eye_quads[0].size(),
                        eye_quads[1].empty() ? nullptr : eye_quads[1].data(), (uint32_t)eye_quads[1].size(),
-                       custom_start, custom_intensity)) {
+                       custom_start, custom_intensity,
+                       use_native_quad ? &quad_info : nullptr)) {
         xr.EndFrame(false);
     }
     return true;
@@ -465,6 +499,18 @@ bool LobbyPresenter::BuildStatusPanelQuads(const XrSessionManager& xr, VortexRen
         panel_q.style[0] = 0.0f;
         out_quads[eye] = panel_q;
     }
+    return true;
+}
+
+bool LobbyPresenter::BuildStatusPanelQuadLayer(const XrSessionManager& xr, QuadLayerInfo& out_quad) {
+    out_quad = QuadLayerInfo{};
+    UpdatePanelAnchor(xr);
+    if (!panel_inited_ || !xr.have_pose || !xr.supports_lobby_quad()) return false;
+    out_quad.valid = true;
+    for (int i = 0; i < 3; i++) out_quad.position[i] = panel_center_[i];
+    for (int i = 0; i < 4; i++) out_quad.orientation[i] = panel_orientation_[i];
+    out_quad.width = kPanelW;
+    out_quad.height = kPanelH;
     return true;
 }
 
