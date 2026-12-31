@@ -12,6 +12,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
+import android.os.SystemClock
 
 /**
  * Renders the floating 1280x800 logical (2560x1600 2x supersampled) in-VR Cyberpunk Setup Panel
@@ -76,6 +77,9 @@ class VrLobbyUi(
     private var customResDraftHeight: Int = alignCustomRes(initialCustomResHeight)
 
     private var autoResHeight: Int = 0
+    private var autoRefreshHz: Int = 0
+    private var liveEyeHeightM: Float = 0f
+    private var lastLiveEyeHeightUpdateMs: Long = 0L
 
     fun setEyeAspect(aspect: Float) {
         if (aspect.isFinite() && aspect in 0.5f..2.5f && kotlin.math.abs(aspect - eyeAspect) > 0.01f) {
@@ -89,6 +93,26 @@ class VrLobbyUi(
             autoResHeight = height
             dirty = true
         }
+    }
+
+    fun setAutoRefreshHz(hz: Int) {
+        if (hz in 50..240 && hz != autoRefreshHz) {
+            autoRefreshHz = hz
+            dirty = true
+        }
+    }
+
+    fun setLiveEyeHeight(meters: Float) {
+        if (!meters.isFinite() || meters !in 0.05f..4.0f) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val firstSample = liveEyeHeightM <= 0.05f
+        if (!firstSample) {
+            if (kotlin.math.abs(meters - liveEyeHeightM) < 0.02f) return
+            if (nowMs - lastLiveEyeHeightUpdateMs < 250L) return
+        }
+        liveEyeHeightM = meters
+        lastLiveEyeHeightUpdateMs = nowMs
+        dirty = true
     }
 
     private fun effectiveMaxResHeight(): Int {
@@ -696,8 +720,9 @@ class VrLobbyUi(
         textPaint.textSize = 18f
         textPaint.color = Color.parseColor("#D4E4F4")
         canvas.drawText("Refresh Rate Target", 634f, 404f, textPaint)
+        val autoHzSub = if (autoRefreshHz in 50..240) "$autoRefreshHz Hz" else null
         val hzChoices = listOf(
-            0 to ("Auto" to null),
+            0 to ("Auto" to autoHzSub),
             72 to ("72 Hz" to null),
             80 to ("80 Hz" to null),
             90 to ("90 Hz" to null),
@@ -715,8 +740,13 @@ class VrLobbyUi(
         textPaint.textSize = 18f
         textPaint.color = Color.parseColor("#D4E4F4")
         canvas.drawText("Floor / Eye Height Calibration", 634f, 542f, textPaint)
+        val autoFloorSub = if (liveEyeHeightM > 0.05f) {
+            String.format(java.util.Locale.US, "%.2fm", liveEyeHeightM)
+        } else {
+            null
+        }
         val floorChoices = listOf(
-            0 to ("Auto" to null),
+            0 to ("Auto" to autoFloorSub),
             165 to ("Stand" to "1.65m"),
             175 to ("Tall" to "1.75m"),
             120 to ("Seated" to "1.20m"),

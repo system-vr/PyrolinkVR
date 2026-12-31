@@ -2566,6 +2566,28 @@ static void test_hmd_standby_flag_and_wake_policy() {
     ++g_passed;
 }
 
+static void test_yvr_seated_floor_calibration_policy() {
+    using namespace pyrolinkvr;
+    // Seated DCS/sim pilot (1.00-1.24 m) must NOT be lifted up to 1.65 m.
+    CHECK(ComputeYvrAutoFloorOffset(1.12f, /*has_stage_y=*/true, 1.12f) == 0.0f);
+    CHECK(ComputeYvrAutoFloorOffset(1.12f, /*has_stage_y=*/false, 0.0f) == 0.0f);
+    CHECK(ComputeYvrAutoFloorOffset(0.95f, /*has_stage_y=*/false, 0.0f) == 0.0f);
+    // STAGE and LOCAL_FLOOR agreeing at 0.91 m trusts calibrated floor.
+    CHECK(ComputeYvrAutoFloorOffset(0.91f, /*has_stage_y=*/true, 0.92f) == 0.0f);
+    // Legacy YVR ~0.82 m floor quirk still gets lifted to 1.65 m.
+    CHECK(std::fabs(ComputeYvrAutoFloorOffset(0.82f, /*has_stage_y=*/false, 0.0f) - 0.83f) < 1e-4f);
+    // High unsettled wake (2.40 m) applies negative offset.
+    CHECK(std::fabs(ComputeYvrAutoFloorOffset(2.40f, /*has_stage_y=*/false, 0.0f) - (-0.75f)) < 1e-4f);
+    // Stale positive offset clears once seated or standing eye height (>= 0.95 m) is seen.
+    CHECK(ShouldClearYvrFloorOffset(1.08f, +0.55f, true, 0.82f));
+    CHECK(!ShouldClearYvrFloorOffset(0.82f, +0.83f, true, 0.82f));
+    // Stale negative offset clears on silent settle step down to seated (1.12 m) or standing (1.65 m).
+    CHECK(ShouldClearYvrFloorOffset(1.12f, -0.75f, true, 2.40f));
+    CHECK(ShouldClearYvrFloorOffset(1.65f, -0.75f, true, 2.40f));
+    CHECK(!ShouldClearYvrFloorOffset(2.35f, -0.75f, true, 2.40f));
+    ++g_passed;
+}
+
 int main() {
     test_device_traits();
     test_controller_selection_isolates_headsets();
@@ -2606,6 +2628,7 @@ int main() {
     test_mediacodec_csd_extraction_and_qualcomm_tuning();
     test_single_stream_foveation_warp_roundtrip_and_qpmap();
     test_hmd_standby_flag_and_wake_policy();
+    test_yvr_seated_floor_calibration_policy();
     // Hybrid Foveated Codec (HEVC Periphery + PyroWave Focus) policy & view-mask checks
     {
         CHECK(pyrolinkvr::IsHybridCodec(pyrolinkvr::VideoCodecId::HybridHevcPyroWave));

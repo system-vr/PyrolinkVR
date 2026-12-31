@@ -6,7 +6,7 @@
 namespace pyrolinkvr {
 
 enum class PerfTier {
-    LobbyLow,      // CPU: SUSTAINED_LOW,  GPU: SUSTAINED_LOW
+    LobbyLow,      // CPU: SUSTAINED_LOW,  GPU: SUSTAINED_HIGH
     StreamNormal,  // CPU: SUSTAINED_HIGH, GPU: SUSTAINED_HIGH
     StreamBoost,   // CPU: SUSTAINED_HIGH, GPU: BOOST
 };

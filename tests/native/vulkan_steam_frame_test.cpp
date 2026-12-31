@@ -323,9 +323,12 @@ bool TestVortexRenderer(VkPhysicalDevice phys, VkDevice device, uint32_t qfam, V
     // native OpenXR quad panel copy, and reticle quad rendering.
     for (int pass = 0; pass < 2; ++pass) {
         vortex.UpdatePanelPixels(panel_rgba.data(), panel_rgba.size());
+        const uint32_t off_cap = (pass == 0)
+            ? pyrolinkvr::VortexRenderer::kLobbyMaxOffscreenDim
+            : pyrolinkvr::VortexRenderer::kMaxOffscreenDim;
         if (vortex.BeginFrame()) {
-            vortex.RecordEye(0, eye_img.image, 2160, 2160, VK_NULL_HANDLE, pc, &quad, 1);
-            vortex.RecordEye(1, eye_img.image, 2160, 2160, VK_NULL_HANDLE, pc, &quad, 1);
+            vortex.RecordEye(0, eye_img.image, 2160, 2160, VK_NULL_HANDLE, pc, &quad, 1, false, off_cap);
+            vortex.RecordEye(1, eye_img.image, 2160, 2160, VK_NULL_HANDLE, pc, &quad, 1, false, off_cap);
             if (have_quad_imgs) {
                 vortex.RecordQuadPanel(panel_quad_img.image,
                                        pyrolinkvr::VortexRenderer::kPanelWidth,

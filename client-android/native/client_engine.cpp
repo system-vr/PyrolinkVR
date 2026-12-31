@@ -1015,6 +1015,17 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
          (int)optics.valid, optics.ipd_meters, optics.refresh_hz,
          optics.fov0[0], optics.fov0[1], optics.fov0[2], optics.fov0[3],
          optics.rel_rot0[0], optics.rel_rot0[1], optics.rel_rot0[2], optics.rel_rot0[3]);
+    {
+        float stage_y = 0.0f;
+        const bool have_stage_y = xr_.ProbeStageHeightMeters(stage_y);
+        const float raw_y = xr_.have_pose ? xr_.head_pose.position.y : 0.0f;
+        const float floor_off = xr_.floor_height_offset();
+        CLOG("floor: stream start space=%s target_cm=%d raw_y=%.3f offset=%+.3f eff_y=%.3f stage_y=%s%.3f space_gen=%llu",
+             xr_.reference_space_name(), xr_.floor_target_cm(),
+             raw_y, floor_off, raw_y + floor_off,
+             have_stage_y ? "" : "n/a:", stage_y,
+             (unsigned long long)xr_.space_generation());
+    }
 
     sockaddr_in host{};
     host.sin_family = AF_INET;
@@ -4662,6 +4673,10 @@ bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
         if (std::isfinite(asp) && asp >= 0.5f && asp <= 2.5f) {
             eye_aspect_.store(asp, std::memory_order_relaxed);
         }
+        const float auto_eye_h = xr_.PreviewAutoEyeHeightMeters();
+        if (auto_eye_h > 0.05f) {
+            live_eye_height_m_.store(auto_eye_h, std::memory_order_relaxed);
+        }
     }
     if (auto_res_height_.load(std::memory_order_relaxed) == 0) {
         uint32_t panel_h = xr_.device_traits().swapchain_floor_h;
@@ -4670,7 +4685,19 @@ bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
         const int auto_h = ComputeAutoResolutionHeight(xr_.device_traits().native_panel_eye_width, panel_h);
         if (auto_h > 0) auto_res_height_.store(auto_h, std::memory_order_relaxed);
     }
-    if (!vortex_.BeginFrame()) return false;
+    {
+        const float live_hz = xr_.refresh_hz();
+        if (std::isfinite(live_hz) && live_hz >= 50.0f && live_hz <= 240.0f) {
+            auto_refresh_hz_.store(static_cast<int>(std::lround(live_hz)), std::memory_order_relaxed);
+        }
+    }
+    const bool direct_staging_quad =
+        quad_layer && quad_layer->valid && xr_.supports_lobby_quad() &&
+        xr_.lobby_quad_has_transfer_dst() &&
+        xr_.swapchain_format() == VK_FORMAT_R8G8B8A8_SRGB &&
+        xr_.lobby_quad_width() == VortexRenderer::kPanelWidth &&
+        xr_.lobby_quad_height() == VortexRenderer::kPanelHeight;
+    if (!vortex_.BeginFrame(direct_staging_quad)) return false;
 
     auto qmul = [](const float a[4], const float b[4], float out[4]) {
         out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
@@ -4761,9 +4788,12 @@ bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
         const VortexRenderer::OverlayQuad* ov = (eye == 0) ? eye0_overlays : eye1_overlays;
         const uint32_t ov_count = (eye == 0) ? eye0_count : eye1_count;
         const bool black_void = turn_off_animation_.load(std::memory_order_relaxed);
+        const uint32_t max_off_dim = lobby_backdrop
+            ? VortexRenderer::kLobbyMaxOffscreenDim
+            : VortexRenderer::kMaxOffscreenDim;
         if (!vortex_.RecordEye(eye, xr_.eye_image(eye, image_index),
                                xr_.eye_width(eye), xr_.eye_height(eye),
-                               xr_.eye_foveation_image(eye, image_index), pc, ov, ov_count, black_void)) {
+                               xr_.eye_foveation_image(eye, image_index), pc, ov, ov_count, black_void, max_off_dim)) {
             vortex_.Cancel();
             return false;
         }

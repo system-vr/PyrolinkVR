@@ -35,6 +35,7 @@ HWCODEC_API int32_t hwenc_supports_10bit(HwEncoderDevice* dev, int32_t codec_id)
 HWCODEC_API uint32_t hwenc_get_device_id(HwEncoderDevice* dev);
 HWCODEC_API int32_t hwenc_get_encoder_engines(HwEncoderDevice* dev, int32_t codec_id);
 HWCODEC_API int32_t hwenc_get_fence_diag(HwEncoderDevice* dev, char* out_buf, int32_t out_cap);
+HWCODEC_API void hwenc_invalidate_shared_cache(HwEncoderDevice* dev);
 
 HWCODEC_API HwEncoderInstance* hwenc_create_encoder(
     HwEncoderDevice* dev,

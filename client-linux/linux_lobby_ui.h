@@ -62,8 +62,10 @@ public:
     void SetResolution(int req_height, bool is_custom, int custom_height);
     void SetEyeAspect(float aspect);
     void SetAutoResolutionHeight(int height);
+    void SetAutoRefreshHz(int hz);
     void SetRefreshHz(int hz);
     void SetFloorCm(int cm);
+    void SetLiveEyeHeight(float meters);
     void SetPairingHost(const std::string& host_or_empty);
     void SetSpeedTestStats(const SpeedTestWorker::Stats& stats, const std::string& target_host);
     void UpdateHover(float u, float v);
@@ -118,7 +120,10 @@ private:
     int res_draft_height_ = 0;
     int res_draft_custom_height_ = kCustomResDefault;
     int req_refresh_hz_ = 0;
+    int auto_refresh_hz_ = 0;
     int floor_cm_ = 0;
+    float live_eye_height_m_ = 0.0f;
+    double last_live_eye_height_ms_ = 0.0;
     Callbacks cb_;
 
     ViewMode view_mode_ = ViewMode::Main;

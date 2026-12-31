@@ -74,4 +74,50 @@ inline FovAngles StabilizeSteamFrameFov(
     return within_deadband ? prev : curr;
 }
 
+// YVR (Play For Dream MR) seated-safe auto floor-offset policy.
+// Only applies an upward lift for the legacy YVR ~0.82 m floor quirk (raw_y < 0.92 m),
+// never lifting seated pilots (0.95-1.25 m) up to standing height. When STAGE and
+// LOCAL_FLOOR agree on a valid eye height (>= 0.90 m), trusts the headset floor directly.
+inline float ComputeYvrAutoFloorOffset(
+    float raw_y,
+    bool has_stage_y,
+    float stage_y,
+    float nominal_standing_height = 1.65f) noexcept
+{
+    if (has_stage_y && std::fabs(stage_y - raw_y) <= 0.12f &&
+        raw_y >= 0.90f && raw_y <= 2.05f) {
+        return 0.0f;
+    }
+    if (raw_y > 0.25f && raw_y < 0.92f) {
+        float off = nominal_standing_height - raw_y;
+        if (off < 0.0f) off = 0.0f;
+        if (off > 1.20f) off = 1.20f;
+        return off;
+    }
+    if (raw_y > 2.05f && raw_y < 3.50f) {
+        float off = nominal_standing_height - raw_y;
+        if (off > 0.0f) off = 0.0f;
+        if (off < -1.20f) off = -1.20f;
+        return off;
+    }
+    return 0.0f;
+}
+
+// Clears any stale YVR auto floor offset once raw_y settles into a valid seated/standing
+// height range (>= 0.95 m), including silent high-origin wake settle steps.
+inline bool ShouldClearYvrFloorOffset(
+    float raw_y,
+    float floor_offset,
+    bool have_last_raw_y,
+    float last_raw_y) noexcept
+{
+    const bool silent_high_settle =
+        floor_offset < -0.01f && have_last_raw_y &&
+        (last_raw_y - raw_y) > 0.25f &&
+        raw_y >= 0.95f && raw_y <= 2.00f;
+    const bool positive_settled =
+        floor_offset > 0.01f && raw_y >= 0.95f && raw_y <= 2.05f;
+    return positive_settled || silent_high_settle;
+}
+
 } // namespace pyrolinkvr

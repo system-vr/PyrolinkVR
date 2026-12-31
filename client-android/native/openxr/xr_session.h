@@ -269,6 +269,28 @@ public:
     // a calibrated floor origin; auto-calibrated for LOCAL or YVR's ~0.82 m floor quirk, or
     // anchored to the user's explicit target height (standing/seated) on connect & recenter.
     float floor_height_offset() const { return floor_offset_; }
+    int floor_target_cm() const { return floor_target_cm_; }
+    const char* reference_space_name() const {
+        return reference_space_kind_ == 0 ? "STAGE"
+             : (reference_space_kind_ == 1 ? "LOCAL_FLOOR" : "LOCAL");
+    }
+    // Returns the live eye height (meters) that Auto floor mode (floor_target_cm == 0)
+    // would report to SteamVR right now, or 0.0f when no valid head pose is available.
+    float PreviewAutoEyeHeightMeters() const {
+        if (!have_pose) return 0.0f;
+        const float raw_y = head_pose.position.y;
+        float h = raw_y;
+        if (!space_is_floor_) {
+            h = (floor_target_cm_ == 0) ? (raw_y + floor_offset_) : kNominalStandingHeight;
+        } else if (is_yvr_runtime_) {
+            h = (floor_target_cm_ == 0)
+                ? (raw_y + floor_offset_)
+                : (raw_y + ComputeYvrAutoFloorOffset(raw_y, have_last_stage_y_, last_stage_y_, kNominalStandingHeight));
+        }
+        return (std::isfinite(h) && h > 0.05f && h < 4.0f) ? h : 0.0f;
+    }
+    // One-shot OpenXR STAGE eye-height probe for stream-start diagnostics (render thread only).
+    bool ProbeStageHeightMeters(float& out_stage_y) const;
     void set_floor_target_cm(int cm) { floor_target_cm_ = cm; floor_calibrated_ = false; }
     void set_yvr_device_hint(bool is_yvr) { if (is_yvr) { yvr_hint_ = true; is_yvr_runtime_ = true; } }
     bool has_local_floor() const { return has_local_floor_; }
@@ -352,6 +374,8 @@ public:
     uint64_t last_floor_space_gen_ = 0;
     float last_floor_raw_y_ = 0.0f;
     bool have_last_floor_raw_y_ = false;
+    float last_stage_y_ = 0.0f;
+    bool have_last_stage_y_ = false;
     bool logged_stage_diag_ = false;
     bool was_stopping_ = false;
     bool yvr_resume_floor_log_pending_ = false;
@@ -553,11 +577,13 @@ private:
         bool hud_layer_active_ = false;
         bool logged_hud_layer_ok_ = false;
         XrCompositionLayerQuad layer_lobby_{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        XrCompositionLayerSettingsFB layer_lobby_settings_{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
         XrPosef lobby_pose_{};
         XrExtent2Df lobby_size_{};
         bool lobby_quad_frame_acquired_ = false;
         bool lobby_quad_has_image_ = false;
         bool lobby_layer_active_ = false;
+        bool lobby_layer_settings_supported_ = true;
         bool logged_lobby_layer_ok_ = false;
         XrCompositionLayerQuad layer_lobby_reticle_[2]{};
         XrPosef lobby_reticle_pose_[2]{};

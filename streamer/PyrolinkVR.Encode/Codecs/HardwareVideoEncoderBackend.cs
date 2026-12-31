@@ -143,6 +143,25 @@ public sealed class HardwareVideoEncoderBackend : IVideoEncoderBackend
     }
 
     /// <summary>
+    /// Drops cached D3D11 shared stereo textures and the shared fence so the next frame
+    /// reopens fresh named NT handles (recovers from cold-boot or SteamVR swapchain races).
+    /// </summary>
+    public void InvalidateSharedCache()
+    {
+        if (_disposed || _device == 0) return;
+        try
+        {
+            Native.InvalidateSharedCache(_device);
+        }
+        catch (EntryPointNotFoundException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>
     /// Returns the cached (or freshly measured via 4 timed GPU warp+encode frames) median encode
     /// duration in milliseconds for this GPU, codec, bit depth, and probe resolution.
     /// </summary>
@@ -251,28 +270,31 @@ public sealed class HardwareVideoEncoderBackend : IVideoEncoderBackend
         if (!OperatingSystem.IsWindows())
             return false;
 
-        return s_supportCache.GetOrAdd(codecId, static id =>
+        if (s_supportCache.TryGetValue(codecId, out var cached))
+            return cached;
+
+        try
         {
+            EnsureDllResolver();
+            var errBuf = new byte[256];
+            var dev = Native.CreateDevice(errBuf, errBuf.Length);
+            if (dev == 0)
+                return false; // Do not permanently latch transient early-boot device init failures.
             try
             {
-                EnsureDllResolver();
-                var errBuf = new byte[256];
-                var dev = Native.CreateDevice(errBuf, errBuf.Length);
-                if (dev == 0) return false;
-                try
-                {
-                    return Native.SupportsCodec(dev, (int)id) != 0;
-                }
-                finally
-                {
-                    Native.DestroyDevice(dev);
-                }
+                var supported = Native.SupportsCodec(dev, (int)codecId) != 0;
+                s_supportCache[codecId] = supported;
+                return supported;
             }
-            catch
+            finally
             {
-                return false;
+                Native.DestroyDevice(dev);
             }
-        });
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public IVideoViewEncoder CreateViewEncoder(VideoViewEncoderConfig config)
@@ -427,6 +449,9 @@ public sealed class HardwareVideoEncoderBackend : IVideoEncoderBackend
 
         [DllImport(DllName, EntryPoint = "hwenc_get_fence_diag", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int GetFenceDiag(nint dev, byte[] outBuf, int outCap);
+
+        [DllImport(DllName, EntryPoint = "hwenc_invalidate_shared_cache", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void InvalidateSharedCache(nint dev);
 
         [DllImport(DllName, EntryPoint = "hwenc_create_encoder", CallingConvention = CallingConvention.Cdecl)]
         internal static extern nint CreateEncoder(

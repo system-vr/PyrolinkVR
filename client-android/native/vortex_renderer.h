@@ -18,6 +18,8 @@ class VortexRenderer {
 public:
     static constexpr uint32_t kPanelWidth = 2560;
     static constexpr uint32_t kPanelHeight = 1600;
+    static constexpr uint32_t kLobbyMaxOffscreenDim = 720;
+    static constexpr uint32_t kMaxOffscreenDim = 1440;
 
     struct PushConstants {
         float basis_c[4];     // xyz = center ray in tunnel space, w = time_sec
@@ -48,17 +50,20 @@ public:
     void SetQueueMutex(std::mutex* m) { queue_mutex_ = m; }
 
     bool is_ready() const { return ready_; }
-    bool has_panel_uploaded() const { return panel_uploaded_; }
+    bool has_panel_uploaded() const { return panel_uploaded_ || panel_staging_valid_; }
     bool panel_quad_dirty() const { return panel_quad_dirty_; }
 
     // Stages an updated RGBA8 (sRGB) bitmap for the floating VR setup panel; thread-safe.
     void UpdatePanelPixels(const uint8_t* rgba, size_t byte_len);
 
-    bool BeginFrame();
+    // When defer_panel_image_upload is true (native OpenXR RGBA8_SRGB TRANSFER_DST quad layer
+    // active), panel updates stage into host-coherent VRAM and bypass panel_image_ + 11 mipmap
+    // blits so RecordQuadPanel() can DMA-copy directly from panel_staging_ into the quad image.
+    bool BeginFrame(bool defer_panel_image_upload = false);
     bool RecordEye(uint32_t eye, VkImage eye_image, uint32_t width, uint32_t height,
                    VkImage fdm_image, const PushConstants& push,
                    const OverlayQuad* overlays = nullptr, uint32_t overlay_count = 0,
-                   bool black_void = false);
+                   bool black_void = false, uint32_t max_offscreen_dim = kMaxOffscreenDim);
     // Populates an OpenXR XrCompositionLayerQuad swapchain image (COLOR_ATTACHMENT_OPTIMAL)
     // with the latest 2560x1600 lobby panel texture (bit-exact transfer copy when formats match).
     bool RecordQuadPanel(VkImage quad_image, uint32_t width, uint32_t height, bool use_transfer_dst);
@@ -88,10 +93,9 @@ private:
     bool CreatePipelines(std::string& error);
     bool CreatePanelResources(std::string& error);
     void DestroyOffscreenTarget(OffscreenTarget& t);
-    bool EnsureOffscreenTarget(int slot, uint32_t eye, uint32_t eye_w, uint32_t eye_h);
+    bool EnsureOffscreenTarget(int slot, uint32_t eye, uint32_t eye_w, uint32_t eye_h, uint32_t max_dim_cap);
 
     static constexpr int kSlots = 2;
-    static constexpr uint32_t kMaxOffscreenDim = 1440;
 
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -128,6 +132,8 @@ private:
     VkDescriptorSet panel_descriptor_set_ = VK_NULL_HANDLE;
     VkImageLayout panel_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     bool panel_uploaded_ = false;
+    bool panel_staging_valid_ = false;
+    bool panel_image_stale_ = false;
     std::mutex panel_mutex_;
     std::vector<uint8_t> panel_cpu_;
     bool panel_dirty_ = false;
@@ -138,7 +144,8 @@ private:
     VkFence fences_[kSlots]{};
     bool in_flight_[kSlots]{};
     OffscreenTarget offscreen_[kSlots][2]{};
-    bool logged_offscreen_ = false;
+    uint32_t logged_offscreen_w_ = 0;
+    uint32_t logged_offscreen_h_ = 0;
     int slot_ = 0;
     bool recording_ = false;
     bool ready_ = false;

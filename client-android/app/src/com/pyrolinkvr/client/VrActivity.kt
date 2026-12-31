@@ -213,6 +213,14 @@ class VrActivity : Activity() {
                         if (liveAutoH > 0) {
                             ui.setAutoResHeight(liveAutoH)
                         }
+                        val liveEyeH = NativeBridge.liveEyeHeightMeters()
+                        if (liveEyeH > 0.05f) {
+                            ui.setLiveEyeHeight(liveEyeH)
+                        }
+                        val liveAutoHz = NativeBridge.autoRefreshHz()
+                        if (liveAutoHz > 0) {
+                            ui.setAutoRefreshHz(liveAutoHz)
+                        }
                     }
                     if (!inSpeedTestUi && (ui.renderIfDirty() || enteredLobby)) {
                         NativeBridge.updateLobbyPixels(ui.bitmap)

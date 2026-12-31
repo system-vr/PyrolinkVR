@@ -120,6 +120,8 @@ public:
     bool IsXrSessionReady() const { return xr_session_ready_.load(std::memory_order_acquire); }
     float GetEyeAspect() const { return eye_aspect_.load(std::memory_order_relaxed); }
     int GetAutoResolutionHeight() const { return auto_res_height_.load(std::memory_order_relaxed); }
+    float GetLiveEyeHeightMeters() const { return live_eye_height_m_.load(std::memory_order_relaxed); }
+    int GetAutoRefreshHz() const { return auto_refresh_hz_.load(std::memory_order_relaxed); }
     static int ComputeAutoResolutionHeight(uint32_t panel_eye_w, uint32_t panel_eye_h) {
         const uint32_t base = (panel_eye_h > 0) ? panel_eye_h : panel_eye_w;
         if (base == 0) return 0;
@@ -716,6 +718,8 @@ private:
     std::atomic<bool> xr_session_ready_{false};
     std::atomic<float> eye_aspect_{1.0f};
     std::atomic<int> auto_res_height_{0};
+    std::atomic<float> live_eye_height_m_{0.0f};
+    std::atomic<int> auto_refresh_hz_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> cancel_connect_requested_{false};

@@ -4,6 +4,19 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.126
+
+Vortex renderer & shader updates, OpenXR refresh/perf policy refinements, PC codec & streamer updates, Android/Linux lobby UI updates, and expanded tests.
+
+- **Vortex Renderer & Lobby UI (`vortex_renderer.h/.cpp`, `vortex.frag`, `spv_data.inc`, `NativeBridge.kt`, `VrActivity.kt`, `VrLobbyUi.kt`, `client_jni.cpp`, `linux_lobby_ui.h/.cpp`, `client-linux/main.cpp`):**
+  - Updated `vortex_renderer` and `vortex.frag` (with regenerated `spv_data.inc`).
+  - Updated Android (`NativeBridge.kt`, `VrActivity.kt`, `VrLobbyUi.kt`, `client_jni.cpp`) and Linux (`linux_lobby_ui.h/.cpp`, `main.cpp`) lobby integration.
+- **OpenXR Session & Client Engine (`xr_perf_policy.h`, `xr_refresh_policy.h`, `xr_session.h/.cpp`, `client_engine.h/.cpp`):**
+  - Updated OpenXR refresh/performance policies (`xr_refresh_policy.h`, `xr_perf_policy.h`), `xr_session`, and `client_engine`.
+- **Codec, Streamer & Tests (`CodecDevice.cs`, `pyrolinkvr_hwcodec.h/.cpp`, `HardwareVideoEncoderBackend.cs`, `BringUpStreamer.cs`, `HostSessionService.cs`, `EncodeFaultRecoveryTests.cs`, `native_tests.cpp`, `vulkan_steam_frame_test.cpp`):**
+  - Updated `CodecDevice`, `pyrolinkvr_hwcodec`, `HardwareVideoEncoderBackend`, `BringUpStreamer`, and `HostSessionService`.
+  - Expanded unit and native test coverage (`EncodeFaultRecoveryTests.cs`, `native_tests.cpp`, `vulkan_steam_frame_test.cpp`).
+
 ## 0.125
 
 In-headset Performance Overlay HUD Quality dB card, eye-tracked headset profile defaults (`Chroma444 = true`, `FocusCdf97 = false`), lobby & vortex rendering refinements, MediaCodec/V4L2 & `pyrolinkvr_hwcodec` updates, USB headset installer improvements, and expanded native/Steam Frame tests.

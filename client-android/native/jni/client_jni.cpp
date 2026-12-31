@@ -309,6 +309,18 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeGetAutoResolutionHeight(JNIEnv*, j
     return static_cast<jint>(g_engine->GetAutoResolutionHeight());
 }
 
+JNIEXPORT jfloat JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeGetLiveEyeHeightMeters(JNIEnv*, jobject) {
+    if (!g_engine) return 0.0f;
+    return static_cast<jfloat>(g_engine->GetLiveEyeHeightMeters());
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeGetAutoRefreshHz(JNIEnv*, jobject) {
+    if (!g_engine) return 0;
+    return static_cast<jint>(g_engine->GetAutoRefreshHz());
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeUploadLogToHost(
     JNIEnv* env, jobject, jstring j_host_ip, jint port, jstring j_log_path) {

@@ -941,6 +941,15 @@ HWCODEC_API int32_t hwenc_get_fence_diag(HwEncoderDevice* dev, char* out_buf, in
     return static_cast<int32_t>(n);
 }
 
+HWCODEC_API void hwenc_invalidate_shared_cache(HwEncoderDevice* dev) {
+    if (!dev) return;
+    std::lock_guard<std::mutex> dlk(dev->d3d_mutex);
+    dev->shared_cache.clear();
+    dev->fence.Reset();
+    dev->fence_name.clear();
+    dev->last_fence_retry_ms = 0;
+}
+
 HWCODEC_API int32_t hwenc_supports_codec(HwEncoderDevice* dev, int32_t codec_id) {
     if (!dev) return 0;
     if (dev->nvenc_ok) {
@@ -2229,6 +2238,7 @@ HWCODEC_API int32_t hwenc_prepare_d3d11_shared_batch(
                     enc->yuv_rtv_y.Get(), enc->yuv_rtv_uv.Get(),
                     static_cast<uint32_t>(enc->width), static_cast<uint32_t>(enc->height))) {
                 if (locked_km) st.km->ReleaseSync(0);
+                dev->shared_cache.erase(key);
                 return -14;
             }
         }
@@ -2563,7 +2573,10 @@ HWCODEC_API int32_t hwenc_prepare_d3d11_foveated_stereo_slot(
         it = dev->shared_cache.emplace(std::move(key), std::move(entry)).first;
     }
     CachedSharedTex& st = it->second;
-    if (!EnsureSharedTexSrv(dev, st)) return -13;
+    if (!EnsureSharedTexSrv(dev, st)) {
+        dev->shared_cache.erase(key);
+        return -13;
+    }
 
     if (fence_handle_name && fence_value != 0 && EnsureSharedFenceLocked(dev, fence_handle_name)) {
         dev->ctx4->Wait(dev->fence.Get(), fence_value);
@@ -2578,7 +2591,10 @@ HWCODEC_API int32_t hwenc_prepare_d3d11_foveated_stereo_slot(
         enc->pre_encode_cas_strength.load(std::memory_order_relaxed),
         fovea_frac_y);
     if (locked_km) st.km->ReleaseSync(0);
-    if (!ok) return -14;
+    if (!ok) {
+        dev->shared_cache.erase(key);
+        return -14;
+    }
     if (dev->warp_fence && dev->ctx4) {
         const uint64_t wval = ++dev->warp_fence_seq;
         dev->ctx4->Signal(dev->warp_fence.Get(), wval);

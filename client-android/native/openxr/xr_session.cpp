@@ -1507,6 +1507,7 @@ bool XrSessionManager::CreateSwapchains(std::string& error) {
     lobby_quad_frame_acquired_ = false;
     lobby_quad_has_image_ = false;
     lobby_layer_active_ = false;
+    lobby_layer_settings_supported_ = true;
     logged_lobby_layer_ok_ = false;
     lobby_reticle_supported_ = false;
     lobby_reticle_count_ = 0;
@@ -1684,7 +1685,7 @@ void XrSessionManager::SetPerformanceTier(PerfTier tier) {
     switch (tier) {
         case PerfTier::LobbyLow:
             cpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
-            gpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+            gpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
             break;
         case PerfTier::StreamNormal:
             cpu_level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
@@ -2004,9 +2005,15 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
                      floor_offset_, raw_y, raw_y + floor_offset_);
             }
         } else if (is_yvr_runtime_) {
-            if ((!logged_stage_diag_ || yvr_resume_floor_log_pending_) &&
-                reference_space_kind_ == 1 && view_space_ != XR_NULL_HANDLE) {
+            bool has_stage_y = false;
+            float stage_y = 0.0f;
+            const bool want_stage_probe =
+                (!logged_stage_diag_ || yvr_resume_floor_log_pending_ ||
+                 !floor_calibrated_ || floor_recenter_pending_) &&
+                reference_space_kind_ == 1 && view_space_ != XR_NULL_HANDLE;
+            if (want_stage_probe) {
                 const bool is_resume_check = yvr_resume_floor_log_pending_;
+                const bool log_diag = !logged_stage_diag_ || is_resume_check;
                 logged_stage_diag_ = true;
                 yvr_resume_floor_log_pending_ = false;
                 XrSpace stage_sp = XR_NULL_HANDLE;
@@ -2017,46 +2024,36 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
                     XrSpaceLocation sloc{XR_TYPE_SPACE_LOCATION};
                     if (xrLocateSpace(view_space_, stage_sp, frame_state_.predictedDisplayTime, &sloc) == XR_SUCCESS &&
                         (sloc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) {
-                        if (is_resume_check) {
-                            CLOG("YVR resume floor check: local_floor_y=%.3f stage_y=%.3f floor_offset=%.3f",
-                                 raw_y, sloc.pose.position.y, floor_offset_);
-                        } else {
-                            CLOG("floor: YVR diagnostic STAGE_y=%.3f m vs LOCAL_FLOOR_y=%.3f m",
-                                 sloc.pose.position.y, raw_y);
+                        has_stage_y = true;
+                        stage_y = sloc.pose.position.y;
+                        have_last_stage_y_ = true;
+                        last_stage_y_ = stage_y;
+                        if (log_diag) {
+                            if (is_resume_check) {
+                                CLOG("YVR resume floor check: local_floor_y=%.3f stage_y=%.3f floor_offset=%.3f",
+                                     raw_y, stage_y, floor_offset_);
+                            } else {
+                                CLOG("floor: YVR diagnostic STAGE_y=%.3f m vs LOCAL_FLOOR_y=%.3f m",
+                                     stage_y, raw_y);
+                            }
                         }
                     }
                     xrDestroySpace(stage_sp);
                 }
             }
-            const bool silent_high_settle =
-                floor_offset_ < -0.01f && have_last_floor_raw_y_ &&
-                (last_floor_raw_y_ - raw_y) > 0.25f &&
-                raw_y >= 1.30f && raw_y <= 2.00f;
-            if ((raw_y >= 1.32f && raw_y <= 2.05f && floor_offset_ > 0.01f) || silent_high_settle) {
+            if (ShouldClearYvrFloorOffset(raw_y, floor_offset_, have_last_floor_raw_y_, last_floor_raw_y_)) {
                 floor_offset_ = 0.0f;
                 floor_calibrated_ = true;
                 floor_recenter_pending_ = false;
                 CLOG("floor: calibrated headset floor detected (raw_y=%.3f m); cleared offset", raw_y);
             } else if (!floor_calibrated_ || floor_recenter_pending_) {
-                if (raw_y > 0.25f && raw_y < 1.25f) {
-                    float off = kNominalStandingHeight - raw_y;
-                    if (off < 0.0f) off = 0.0f;
-                    if (off > 1.20f) off = 1.20f;
-                    floor_offset_ = off;
-                } else if (raw_y > 2.05f && raw_y < 3.50f) {
-                    // Guard against stale/un-settled YVR LOCAL_FLOOR origins reporting ~2.2-2.6 m
-                    // at wake; automatically cleared on recenter or sudden floor-settle step.
-                    float off = kNominalStandingHeight - raw_y;
-                    if (off > 0.0f) off = 0.0f;
-                    if (off < -1.20f) off = -1.20f;
-                    floor_offset_ = off;
-                } else {
-                    floor_offset_ = 0.0f;
-                }
+                floor_offset_ = ComputeYvrAutoFloorOffset(
+                    raw_y, has_stage_y, stage_y, kNominalStandingHeight);
                 floor_calibrated_ = true;
                 floor_recenter_pending_ = false;
-                CLOG("floor: YVR auto offset %+.3f m (raw_y=%.3f -> %.3f m)",
-                     floor_offset_, raw_y, raw_y + floor_offset_);
+                CLOG("floor: YVR auto offset %+.3f m (raw_y=%.3f -> %.3f m, stage_y=%s%.3f)",
+                     floor_offset_, raw_y, raw_y + floor_offset_,
+                     has_stage_y ? "" : "n/a:", stage_y);
             }
             last_floor_raw_y_ = raw_y;
             have_last_floor_raw_y_ = true;
@@ -2069,6 +2066,39 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
     SyncActions();
     ReadHands();
     return true;
+}
+
+bool XrSessionManager::ProbeStageHeightMeters(float& out_stage_y) const {
+    out_stage_y = 0.0f;
+    if (session_ == XR_NULL_HANDLE || !have_pose) return false;
+    if (reference_space_kind_ == 0) {
+        out_stage_y = head_pose.position.y;
+        return std::isfinite(out_stage_y);
+    }
+    if (view_space_ == XR_NULL_HANDLE || frame_state_.predictedDisplayTime <= 0) {
+        if (have_last_stage_y_) {
+            out_stage_y = last_stage_y_;
+            return true;
+        }
+        return false;
+    }
+    XrSpace stage_sp = XR_NULL_HANDLE;
+    XrReferenceSpaceCreateInfo sci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    sci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    sci.poseInReferenceSpace = {{0, 0, 0, 1}, {0, 0, 0}};
+    if (xrCreateReferenceSpace(session_, &sci, &stage_sp) != XR_SUCCESS || stage_sp == XR_NULL_HANDLE) {
+        return false;
+    }
+    XrSpaceLocation sloc{XR_TYPE_SPACE_LOCATION};
+    const bool ok =
+        (xrLocateSpace(view_space_, stage_sp, frame_state_.predictedDisplayTime, &sloc) == XR_SUCCESS) &&
+        ((sloc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0) &&
+        std::isfinite(sloc.pose.position.y);
+    if (ok) {
+        out_stage_y = sloc.pose.position.y;
+    }
+    xrDestroySpace(stage_sp);
+    return ok;
 }
 
 bool XrSessionManager::SamplePoseAtElapsedNs(int64_t elapsed_since_wake_ns, TrackedPoseSnapshot& out) {
@@ -2597,7 +2627,19 @@ bool XrSessionManager::EndFrame(bool rendered) {
     uint32_t submit_reticle_count = 0;
     if (rendered && lobby_layer_active_ && lobby_quad_has_image_ && supports_lobby_quad()) {
         layer_lobby_.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
-        layer_lobby_.next = nullptr;
+        if (has_layer_settings_ && lobby_layer_settings_supported_) {
+            layer_lobby_settings_.type = XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB;
+            layer_lobby_settings_.next = nullptr;
+            layer_lobby_settings_.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB;
+            layer_lobby_.next = &layer_lobby_settings_;
+        } else {
+            layer_lobby_.next = nullptr;
+        }
+        // Strip compositor supersampling/sharpening from Layer 0 (vortex backdrop) while the
+        // native lobby quad layer is active to cut Quest 3 compositor load and prevent backdrop sparkles.
+        if (!submit_focus_layer && layer_.next == &layer_settings_) {
+            layer_.next = nullptr;
+        }
         // Android ARGB_8888 Canvas and LinuxLobbyUi emit premultiplied alpha matching OpenXR's default.
         layer_lobby_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         layer_lobby_.space = reference_space_;
@@ -2695,6 +2737,12 @@ bool XrSessionManager::EndFrame(bool rendered) {
             submit_reticle_count = 0;
             layer_count = build_layers();
             end_info.layerCount = layer_count;
+            r = xrEndFrame(session_, &end_info);
+        }
+        if (r != XR_SUCCESS && submit_lobby_layer && layer_lobby_.next != nullptr) {
+            CLOG("xrEndFrame with lobby quad layer settings failed (%s); retrying without layer settings", XrResultString(r));
+            lobby_layer_settings_supported_ = false;
+            layer_lobby_.next = nullptr;
             r = xrEndFrame(session_, &end_info);
         }
         if (r != XR_SUCCESS && submit_lobby_layer) {
@@ -2955,6 +3003,7 @@ void XrSessionManager::Shutdown() {
     lobby_quad_frame_acquired_ = false;
     lobby_quad_has_image_ = false;
     lobby_layer_active_ = false;
+    lobby_layer_settings_supported_ = true;
     logged_lobby_layer_ok_ = false;
     for (int ri = 0; ri < 2; ++ri) {
         if (lobby_reticle_quad_[ri].swapchain != XR_NULL_HANDLE) {
@@ -3036,6 +3085,8 @@ void XrSessionManager::Shutdown() {
     last_floor_space_gen_ = 0;
     last_floor_raw_y_ = 0.0f;
     have_last_floor_raw_y_ = false;
+    last_stage_y_ = 0.0f;
+    have_last_stage_y_ = false;
     logged_stage_diag_ = false;
     logged_not_running_ = false;
     logged_first_render_ = false;

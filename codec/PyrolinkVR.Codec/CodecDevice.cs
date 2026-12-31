@@ -176,18 +176,18 @@ public sealed class CodecDevice : IDisposable
     {
         var cached = Volatile.Read(ref _cachedDefaultLogQuantCompact1);
         if (cached >= 0) return cached != 0;
-        bool supported = true;
         try
         {
             using var dev = CreateDefault();
-            supported = dev.SupportsLogQuantCompact1;
+            var supported = dev.SupportsLogQuantCompact1;
+            Volatile.Write(ref _cachedDefaultLogQuantCompact1, supported ? 1 : 0);
+            return supported;
         }
         catch
         {
-            supported = false;
+            // Do not permanently latch a transient early-boot Vulkan probe failure.
+            return false;
         }
-        Volatile.Write(ref _cachedDefaultLogQuantCompact1, supported ? 1 : 0);
-        return supported;
     }
 
     /// <summary>Vulkan physical device name, when GPU encoding is active.</summary>

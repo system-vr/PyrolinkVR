@@ -154,14 +154,20 @@ public sealed class BringUpStreamer : IDisposable
     // Not readonly: the GPU path builds it on the first frame and rebuilds it if the
     // desktop changes size, because the encoder's view must stay inside the surface.
     private const int MaxConsecutiveEncodeFaults = 5;
+    public const int HwSharedCacheResetThreshold = 15;
+    public const int MaxConsecutiveHwEncodeFaults = 30;
+    public const int MaxZeroCopyFenceAttempts = 5;
+    public const int ZeroCopyFenceRetryIntervalMs = 500;
     private GpuCanvas? _canvas;
     private GpuCanvas? _externalFdCanvas;
     private GpuCanvas?[]? _zeroCopyCanvases;
     private string?[]? _zeroCopyHandleNames;
     private GpuExternalFence? _zeroCopyFence;
-    private bool _zeroCopyFenceTried;
+    private int _zeroCopyFenceAttempts;
+    private long _lastZeroCopyFenceAttemptTick;
     private bool _linuxDmaBufDisabled;
     private int _consecutiveEncodeFaults;
+    private int _consecutiveHwFinishFaults;
     private int _zeroCopyImportFailures;
     private SecureSession _session;
     private DatagramCodec _wire;
@@ -1674,7 +1680,10 @@ public sealed class BringUpStreamer : IDisposable
         DisposeZeroCopyCanvases();
         _zeroCopyFence?.Dispose();
         _zeroCopyFence = null;
-        _zeroCopyFenceTried = false;
+        _zeroCopyFenceAttempts = 0;
+        _lastZeroCopyFenceAttemptTick = 0;
+        _consecutiveEncodeFaults = 0;
+        Interlocked.Exchange(ref _consecutiveHwFinishFaults, 0);
 
         if (_foveatedEncoders is not null)
         {
@@ -3562,16 +3571,25 @@ public sealed class BringUpStreamer : IDisposable
                     cap, activeMbps, frameFecGroupSize,
                     captureMs, gameMs, driverMs, handoffMs, poseAgeCapMs, poseToSubMs);
             }
-            if (zeroCopySlot >= 0 && zeroCopyFenceVal > 0 && !_zeroCopyFenceTried && _device is not null)
+            if (zeroCopySlot >= 0 && zeroCopyFenceVal > 0 && _zeroCopyFence is null && _device is not null)
             {
-                _zeroCopyFenceTried = true;
-                if (OperatingSystem.IsWindows())
+                var nowFenceTick = Stopwatch.GetTimestamp();
+                if (ShouldRetryZeroCopyFenceImport(_zeroCopyFenceAttempts, _lastZeroCopyFenceAttemptTick, nowFenceTick))
                 {
-                    _zeroCopyFence = _device.TryImportD3D11Fence(VrZeroCopy.FenceHandleName);
-                }
-                else if (OperatingSystem.IsLinux() && _capture is IVrFrameTelemetry { LinuxSemaphoreFd: >= 0 } vrSem)
-                {
-                    _zeroCopyFence = _device.TryImportOpaqueFdSemaphore(vrSem.LinuxSemaphoreFd);
+                    _zeroCopyFenceAttempts++;
+                    _lastZeroCopyFenceAttemptTick = nowFenceTick;
+                    if (OperatingSystem.IsWindows())
+                    {
+                        _zeroCopyFence = _device.TryImportD3D11Fence(VrZeroCopy.FenceHandleName);
+                    }
+                    else if (OperatingSystem.IsLinux() && _capture is IVrFrameTelemetry { LinuxSemaphoreFd: >= 0 } vrSem)
+                    {
+                        _zeroCopyFence = _device.TryImportOpaqueFdSemaphore(vrSem.LinuxSemaphoreFd);
+                    }
+                    if (_zeroCopyFence is not null && _zeroCopyFenceAttempts > 1)
+                    {
+                        Console.WriteLine($"  zero-copy   imported shared fence on retry attempt {_zeroCopyFenceAttempts}/{MaxZeroCopyFenceAttempts}");
+                    }
                 }
             }
             GpuCanvas? activeGpuCanvas = null;
@@ -6136,22 +6154,21 @@ public sealed class BringUpStreamer : IDisposable
                         _lastHwSendMs = sendElapsed;
                         Volatile.Write(ref _lastHwTotalBytes, totalBytes);
                         Volatile.Write(ref _lastHwDatagrams, dgrams);
-                        _consecutiveEncodeFaults = 0;
+                        Interlocked.Exchange(ref _consecutiveHwFinishFaults, 0);
                     }
-                    else if (_consecutiveEncodeFaults < 6)
+                    else
                     {
-                        _consecutiveEncodeFaults++;
-                        Console.WriteLine($"  hwcodec     async finish non-positive (rc={encBytes}, slot={slot}, enc={trueEncMs:0.0}ms)");
+                        var ff = Interlocked.Increment(ref _consecutiveHwFinishFaults);
+                        if (ff <= 6 || (ff % 15) == 0)
+                            Console.WriteLine($"  hwcodec     async finish non-positive (rc={encBytes}, slot={slot}, enc={trueEncMs:0.0}ms, count={ff})");
                     }
                 }
             }
             catch (Exception ex)
             {
-                if (_consecutiveEncodeFaults < 6)
-                {
-                    _consecutiveEncodeFaults++;
-                    Console.WriteLine($"  hwcodec     async finish worker error: {ex.Message}");
-                }
+                var ff = Interlocked.Increment(ref _consecutiveHwFinishFaults);
+                if (ff <= 6 || (ff % 15) == 0)
+                    Console.WriteLine($"  hwcodec     async finish worker error (count={ff}): {ex.Message}");
             }
             finally
             {
@@ -6505,12 +6522,8 @@ public sealed class BringUpStreamer : IDisposable
             encodeMs = Elapsed(encodeStart);
             if (lenF0 <= 0 || lenF1 <= 0 || lenP0 <= 0 || lenP1 <= 0)
             {
-                if (_consecutiveEncodeFaults < 6)
-                {
-                    _consecutiveEncodeFaults++;
-                    Console.WriteLine($"  hwcodec     foveated encode non-positive (codec={_backend.CodecId}, f0={lenF0}, f1={lenF1}, p0={lenP0}, p1={lenP1}, zc={useZeroCopy}, elapsed={encodeMs:0.0}ms)");
-                }
-                // Hardware MFT may return 0 bytes while priming on frame 0; wait for next frame.
+                HandleHwEncodeFailure($"hwcodec foveated encode non-positive (codec={_backend.CodecId}, f0={lenF0}, f1={lenF1}, p0={lenP0}, p1={lenP1}, zc={useZeroCopy}, elapsed={encodeMs:0.0}ms)");
+                // Hardware MFT may return 0 bytes while priming on early frames; wait until recovery/fault threshold.
                 return null;
             }
             _consecutiveEncodeFaults = 0;
@@ -6639,27 +6652,31 @@ public sealed class BringUpStreamer : IDisposable
                 }
                 if (prepRc != 0)
                 {
-                    if (_consecutiveEncodeFaults < 6)
-                    {
-                        _consecutiveEncodeFaults++;
-                        Console.WriteLine($"  hwcodec     single-stream warped prepare failed (codec={_backend.CodecId}, rc={prepRc})");
-                    }
+                    HandleHwEncodeFailure($"hwcodec single-stream warped prepare failed (codec={_backend.CodecId}, rc={prepRc})");
                     return null;
                 }
                 var subRc = hwWarp.SubmitPreparedAsync(slot, bps);
                 if (subRc < 0)
                 {
-                    if (_consecutiveEncodeFaults < 6)
-                    {
-                        _consecutiveEncodeFaults++;
-                        Console.WriteLine($"  hwcodec     single-stream async submit failed (codec={_backend.CodecId}, rc={subRc})");
-                    }
+                    HandleHwEncodeFailure($"hwcodec single-stream async submit failed (codec={_backend.CodecId}, rc={subRc})");
                     return null;
                 }
+                _consecutiveEncodeFaults = 0;
 
                 // Drain frame N-1's finish/send right before handing off frame N so P-frames
                 // always hit the wire in strict presentation order while GPU/NVENC overlapped.
                 DrainHwFinish();
+                var asyncFinishFaults = Volatile.Read(ref _consecutiveHwFinishFaults);
+                if (ShouldResetSharedHandlesForRecovery(asyncFinishFaults))
+                {
+                    ResetZeroCopyResourcesForRecovery();
+                    hwWarp.RequestKeyframe();
+                }
+                if (ShouldFaultAfterConsecutiveErrors(asyncFinishFaults, MaxConsecutiveHwEncodeFaults))
+                {
+                    throw new InvalidOperationException(
+                        $"Hardware async encoder produced {asyncFinishFaults} consecutive non-positive frames (codec={_backend.CodecId}).");
+                }
                 EnsureHwFinishWorkerStarted();
                 _hwWarpNextSlot = slot ^ 1;
                 _hwJobEnc = hwWarp;
@@ -6695,11 +6712,7 @@ public sealed class BringUpStreamer : IDisposable
                 encodeMs = Elapsed(encodeStart);
                 if (encBytes <= 0)
                 {
-                    if (_consecutiveEncodeFaults < 6)
-                    {
-                        _consecutiveEncodeFaults++;
-                        Console.WriteLine($"  hwcodec     single-stream warped encode non-positive (codec={_backend.CodecId}, rc={encBytes}, zc=False, elapsed={encodeMs:0.0}ms)");
-                    }
+                    HandleHwEncodeFailure($"hwcodec single-stream warped encode non-positive (codec={_backend.CodecId}, rc={encBytes}, zc=False, elapsed={encodeMs:0.0}ms)");
                     return null;
                 }
                 _consecutiveEncodeFaults = 0;
@@ -6719,7 +6732,12 @@ public sealed class BringUpStreamer : IDisposable
                 ? hwSingle.EncodeD3D11Shared(sharedHandleName!, fenceHandleName, zeroCopyFenceVal, 0, 0, sourceWidth, sourceHeight, bps, _singleViewPayloadBuffer, 0, out _)
                 : hwSingle.EncodeBgra(frame.Codec!, sourceWidth, sourceHeight, sourceWidth * 4, 0, 0, sourceWidth, sourceHeight, bps, _singleViewPayloadBuffer, 0, out _);
             encodeMs = Elapsed(encodeStart);
-            if (encBytes <= 0) return null;
+            if (encBytes <= 0)
+            {
+                HandleHwEncodeFailure($"hwcodec single-stream encode non-positive (codec={_backend.CodecId}, rc={encBytes}, zc={useZeroCopy})");
+                return null;
+            }
+            _consecutiveEncodeFaults = 0;
             totalEncodedBytes = encBytes;
             var sendStart = Stopwatch.GetTimestamp();
             datagrams = Send(_singleViewPayloadBuffer.AsSpan(0, encBytes));
@@ -7061,13 +7079,9 @@ public sealed class BringUpStreamer : IDisposable
             // or Focus fault after View 0 succeeded); force an immediate IDR on the next frame
             // so MediaCodec never receives a P-frame referencing an unsent frame.
             hwPeriph.RequestKeyframe();
-            if (_consecutiveEncodeFaults < 6)
-            {
-                _consecutiveEncodeFaults++;
-                Console.WriteLine(
-                    $"  hybrid      encode non-positive (p0={lenP0}, f0={lenF0}, f1={lenF1}, " +
-                    $"periph={encPeriphMs:0.0}ms, focus={encFocusMs:0.0}ms, wall={encodeMs:0.0}ms)");
-            }
+            HandleHwEncodeFailure(
+                $"hybrid encode non-positive (p0={lenP0}, f0={lenF0}, f1={lenF1}, " +
+                $"periph={encPeriphMs:0.0}ms, focus={encFocusMs:0.0}ms, wall={encodeMs:0.0}ms)");
             return null;
         }
         _consecutiveEncodeFaults = 0;
@@ -7177,6 +7191,65 @@ public sealed class BringUpStreamer : IDisposable
 
     public static bool ShouldFaultAfterConsecutiveErrors(int consecutiveFaults, int maxAllowed = MaxConsecutiveEncodeFaults) =>
         consecutiveFaults >= maxAllowed;
+
+    public static bool ShouldResetSharedHandlesForRecovery(int consecutiveFaults, int resetThreshold = HwSharedCacheResetThreshold) =>
+        resetThreshold > 0 && consecutiveFaults == resetThreshold;
+
+    public static bool ShouldRetryZeroCopyFenceImport(
+        int attempts,
+        long lastAttemptTick,
+        long nowTick,
+        int maxAttempts = MaxZeroCopyFenceAttempts,
+        int retryIntervalMs = ZeroCopyFenceRetryIntervalMs,
+        long tickFrequency = 0)
+    {
+        if (attempts < 0 || attempts >= maxAttempts) return false;
+        if (attempts == 0 || lastAttemptTick <= 0) return true;
+        var freq = tickFrequency > 0 ? tickFrequency : Stopwatch.Frequency;
+        if (freq <= 0) return true;
+        var elapsedMs = (nowTick - lastAttemptTick) * 1000.0 / freq;
+        return elapsedMs >= Math.Max(0, retryIntervalMs);
+    }
+
+    private void ResetZeroCopyResourcesForRecovery()
+    {
+        if (_viewFinishPending)
+        {
+            try { double ignored = 0.0; DrainViewFinish(ref ignored); } catch { }
+        }
+        DisposeZeroCopyCanvases();
+        _zeroCopyFence?.Dispose();
+        _zeroCopyFence = null;
+        _zeroCopyFenceAttempts = 0;
+        _lastZeroCopyFenceAttemptTick = 0;
+        if (_backend is HardwareVideoEncoderBackend hwBackend)
+        {
+            hwBackend.InvalidateSharedCache();
+        }
+        else if (_backend is HybridFoveatedEncoderBackend hybridBackend)
+        {
+            hybridBackend.HevcPeriph.InvalidateSharedCache();
+        }
+        Console.WriteLine("  zero-copy   invalidated cached D3D11 shared textures and fence for recovery");
+    }
+
+    private void HandleHwEncodeFailure(string stageDescription)
+    {
+        _consecutiveEncodeFaults++;
+        if (_consecutiveEncodeFaults <= 6 || (_consecutiveEncodeFaults % 15) == 0)
+        {
+            Console.WriteLine($"  {stageDescription} (fault {_consecutiveEncodeFaults}/{MaxConsecutiveHwEncodeFaults})");
+        }
+        if (ShouldResetSharedHandlesForRecovery(_consecutiveEncodeFaults))
+        {
+            ResetZeroCopyResourcesForRecovery();
+        }
+        if (ShouldFaultAfterConsecutiveErrors(_consecutiveEncodeFaults, MaxConsecutiveHwEncodeFaults))
+        {
+            throw new InvalidOperationException(
+                $"Sustained hardware/hybrid encode failure ({_consecutiveEncodeFaults} consecutive frames): {stageDescription}");
+        }
+    }
 
     private void DisposeZeroCopyCanvases()
     {

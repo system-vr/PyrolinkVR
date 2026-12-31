@@ -1,4 +1,5 @@
 #include "linux_lobby_ui.h"
+#include "clock.h"
 
 #include <algorithm>
 #include <cctype>
@@ -288,6 +289,15 @@ void LinuxLobbyUi::SetAutoResolutionHeight(int height) {
     }
 }
 
+void LinuxLobbyUi::SetAutoRefreshHz(int hz) {
+    if (hz < 50 || hz > 240 || auto_refresh_hz_ == hz) return;
+    auto_refresh_hz_ = hz;
+    if (view_mode_ == ViewMode::Main && req_refresh_hz_ <= 0) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
+}
+
 void LinuxLobbyUi::SetRefreshHz(int hz) {
     if (req_refresh_hz_ == hz) return;
     req_refresh_hz_ = hz;
@@ -302,6 +312,22 @@ void LinuxLobbyUi::SetFloorCm(int cm) {
     if (floor_cm_ == clamped) return;
     floor_cm_ = clamped;
     if (view_mode_ == ViewMode::Main) {
+        RebuildLayout();
+        layout_dirty_ = true;
+    }
+}
+
+void LinuxLobbyUi::SetLiveEyeHeight(float meters) {
+    if (!std::isfinite(meters) || meters <= 0.05f || meters >= 4.0f) return;
+    const double now_ms = SteadyNowMs();
+    const bool first_sample = (live_eye_height_m_ <= 0.05f);
+    if (!first_sample) {
+        if (std::fabs(meters - live_eye_height_m_) < 0.02f) return;
+        if ((now_ms - last_live_eye_height_ms_) < 250.0) return;
+    }
+    live_eye_height_m_ = meters;
+    last_live_eye_height_ms_ = now_ms;
+    if (view_mode_ == ViewMode::Main && floor_cm_ <= 0) {
         RebuildLayout();
         layout_dirty_ = true;
     }
@@ -655,7 +681,9 @@ void LinuxLobbyUi::RebuildLayout() {
         false, 2
     });
     const std::string hz_label = (req_refresh_hz_ <= 0)
-        ? "HZ: AUTO"
+        ? ((auto_refresh_hz_ >= 50 && auto_refresh_hz_ <= 240)
+            ? ("AUTO " + std::to_string(auto_refresh_hz_) + "HZ")
+            : "HZ: AUTO")
         : ("HZ: " + std::to_string(req_refresh_hz_));
     buttons_.push_back({
         464, set_y, 156, 58, hz_label,
@@ -667,9 +695,18 @@ void LinuxLobbyUi::RebuildLayout() {
         },
         false, 2
     });
-    const std::string floor_label = (floor_cm_ <= 0)
-        ? "FLOOR: AUTO"
-        : ("FLOOR: " + std::to_string(floor_cm_) + " CM");
+    std::string floor_label;
+    if (floor_cm_ <= 0) {
+        if (live_eye_height_m_ > 0.05f) {
+            char fbuf[32];
+            std::snprintf(fbuf, sizeof(fbuf), "FLOOR AUTO %.2fM", live_eye_height_m_);
+            floor_label = fbuf;
+        } else {
+            floor_label = "FLOOR: AUTO";
+        }
+    } else {
+        floor_label = "FLOOR: " + std::to_string(floor_cm_) + " CM";
+    }
     buttons_.push_back({
         632, set_y, 224, 58, floor_label,
         [this]() {

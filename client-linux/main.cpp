@@ -356,6 +356,8 @@ int main(int argc, char** argv) {
             }
             lobby_ui.SetEyeAspect(engine.GetEyeAspect());
             lobby_ui.SetAutoResolutionHeight(engine.GetAutoResolutionHeight());
+            lobby_ui.SetAutoRefreshHz(engine.GetAutoRefreshHz());
+            lobby_ui.SetLiveEyeHeight(engine.GetLiveEyeHeightMeters());
             lobby_ui.SetHosts(discovery.Snapshot());
             const auto st_stats = engine.GetSpeedTestStats();
             if (st_stats.ui_active) {

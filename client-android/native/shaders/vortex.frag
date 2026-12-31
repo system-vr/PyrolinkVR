@@ -33,15 +33,13 @@ float fastAtan2(float y, float x) {
     return r;
 }
 
-vec3 sampleCylinderLayer(vec3 ro, vec3 rd, float radius, float twist, float speed,
+vec3 sampleCylinderLayer(vec3 ro, vec3 rd, float a, float invA, float b, float ro2, float dTheta,
+                         float radius, float twist, float speed,
                          float sectorCount, float zScale, float layerSeed, float timeSec) {
-    float a = dot(rd.xy, rd.xy);
-    if (a < 1e-6) return vec3(0.0);
-    float b = dot(ro.xy, rd.xy);
-    float c = dot(ro.xy, ro.xy) - radius * radius;
+    float c = ro2 - radius * radius;
     float disc = b * b - a * c;
     if (disc <= 0.0) return vec3(0.0);
-    float t = (-b + sqrt(disc)) / a;
+    float t = (-b + sqrt(disc)) * invA;
     if (t <= 0.05) return vec3(0.0);
 
     vec3 hit = ro + rd * t;
@@ -49,6 +47,13 @@ vec3 sampleCylinderLayer(vec3 ro, vec3 rd, float radius, float twist, float spee
     // Fade cleanly before grazing sectors become sub-pixel static noise.
     float depthFade = exp(-dist * 0.105) * smoothstep(0.22, 1.45, dist);
     if (depthFade < 0.004) return vec3(0.0);
+
+    // Branch-safe analytical cell footprint (zero screen-space derivative quad-lane artifacts on Adreno).
+    float dz = (radius * invA) * dTheta;
+    float fwX = ((t * dTheta) / max(radius, 0.1) + abs(twist) * dz) * (0.15915494 * sectorCount);
+    float fwZ = dz * zScale;
+    float aliasFade = 1.0 - smoothstep(0.28, 0.78, max(fwX, fwZ));
+    if (aliasFade <= 0.002) return vec3(0.0);
 
     float ang = fastAtan2(hit.y, hit.x) + twist * hit.z + timeSec * (0.08 * (layerSeed - 1.5));
     float zCoord = (hit.z + timeSec * speed) * zScale;
@@ -62,8 +67,10 @@ vec3 sampleCylinderLayer(vec3 ro, vec3 rd, float radius, float twist, float spee
 
     float padX = 0.14 + 0.12 * hash21(cell + 7.1);
     float padZ = 0.08 + 0.14 * hash21(cell + 19.7);
-    float bx = smoothstep(padX, padX + 0.11, f.x) * (1.0 - smoothstep(1.0 - padX - 0.11, 1.0 - padX, f.x));
-    float bz = smoothstep(padZ, padZ + 0.10, f.y) * (1.0 - smoothstep(1.0 - padZ - 0.10, 1.0 - padZ, f.y));
+    float aaX = clamp(fwX * 0.85, 0.11, 0.45);
+    float aaZ = clamp(fwZ * 0.85, 0.10, 0.45);
+    float bx = smoothstep(padX, padX + aaX, f.x) * (1.0 - smoothstep(1.0 - padX - aaX, 1.0 - padX, f.x));
+    float bz = smoothstep(padZ, padZ + aaZ, f.y) * (1.0 - smoothstep(1.0 - padZ - aaZ, 1.0 - padZ, f.y));
     float block = bx * bz;
     if (block <= 0.002) return vec3(0.0);
 
@@ -87,7 +94,7 @@ vec3 sampleCylinderLayer(vec3 ro, vec3 rd, float radius, float twist, float spee
     }
 
     float bright = (0.45 + 1.15 * (h0 * h0)) * pulse;
-    return baseCol * (block * bright * depthFade);
+    return baseCol * (block * bright * depthFade * aliasFade);
 }
 
 void main() {
@@ -114,12 +121,24 @@ void main() {
     float ringWave = 0.08 * wv * rimGlow;
     backdrop += vec3(0.03, 0.22, 0.45) * ringWave;
 
-    // Three nested stereoscopic 3D cyber-data cylinder layers moving toward the viewer
-    vec3 c0 = sampleCylinderLayer(ro, rd, 2.15,  0.045, 5.4 * speedBoost, 72.0,  1.25, 1.0, timeSec);
-    vec3 c1 = sampleCylinderLayer(ro, rd, 3.05, -0.032, 4.1 * speedBoost, 96.0,  0.92, 2.0, timeSec);
-    vec3 c2 = sampleCylinderLayer(ro, rd, 4.25,  0.018, 2.8 * speedBoost, 128.0, 0.65, 3.0, timeSec);
-
-    vec3 col = backdrop + c0 * 0.95 + c1 * 0.80 + c2 * 0.62;
+    // Hoist shared ray-cylinder quadratic terms once per pixel across nested layers.
+    // In calm lobby mode (intensity <= 0.35, 720px offscreen), skip the tightest 128-sector layer.
+    vec3 col = backdrop;
+    float rayA = dot(rd.xy, rd.xy);
+    if (rayA >= 1e-6) {
+        bool calmLobby = (intensity <= 0.35);
+        float dTheta = calmLobby ? 0.0025 : 0.0013;
+        float invRayA = 1.0 / rayA;
+        float rayB = dot(ro.xy, rd.xy);
+        float ro2 = dot(ro.xy, ro.xy);
+        vec3 c0 = sampleCylinderLayer(ro, rd, rayA, invRayA, rayB, ro2, dTheta, 2.15,  0.045, 5.4 * speedBoost, 72.0,  1.25, 1.0, timeSec);
+        vec3 c1 = sampleCylinderLayer(ro, rd, rayA, invRayA, rayB, ro2, dTheta, 3.05, -0.032, 4.1 * speedBoost, 96.0,  0.92, 2.0, timeSec);
+        col += c0 * 0.95 + c1 * 0.80;
+        if (!calmLobby) {
+            vec3 c2 = sampleCylinderLayer(ro, rd, rayA, invRayA, rayB, ro2, dTheta, 4.25,  0.018, 2.8 * speedBoost, 128.0, 0.65, 3.0, timeSec);
+            col += c2 * 0.62;
+        }
+    }
 
     // Subtle soft bloom boost around bright cores + gentle filmic roll-off
     col = max(vec3(0.0), col * intensity);

@@ -1779,11 +1779,12 @@ public sealed class HostSessionService : IDisposable
                     break;
                 }
                 var silenceSeconds = (now - lastClientActivityTick) / (double)Stopwatch.Frequency;
+                var startupElapsedSec = (now - started) / (double)Stopwatch.Frequency;
                 if (continuous && silenceSeconds >= 10.0)
                 {
                     var lastVrFrameAgeSec = lastDeliveredTick != 0
                         ? (now - lastDeliveredTick) / (double)Stopwatch.Frequency
-                        : (now - started) / (double)Stopwatch.Frequency;
+                        : startupElapsedSec;
                     var captureStalled = (noFrame - lastNoFrame) > 0 && frames == lastFrames;
                     EmitLog(string.Create(
                         System.Globalization.CultureInfo.InvariantCulture,
@@ -1791,6 +1792,20 @@ public sealed class HostSessionService : IDisposable
                         $"(lastVrFrameAge={lastVrFrameAgeSec:F1} s, maxFrameGapMs={maxFrameGapMs:F1}, " +
                         $"framesSent={frames}, captureStalled={captureStalled}); " +
                         $"returning to standby (SteamVR stays running)."));
+                    break;
+                }
+                if (ShouldTriggerZeroVideoStartupWatchdog(
+                        options.Source == FrameSource.Vr,
+                        continuous,
+                        frames,
+                        startupElapsedSec,
+                        lastTrackingSeen,
+                        silenceSeconds))
+                {
+                    EmitLog(string.Create(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        $"  watchdog    0 video frames sent after {startupElapsedSec:F1} s while headset tracking is active " +
+                        $"(poses={lastTrackingSeen}, noFrame={noFrame}); recycling capture and encoder automatically."));
                     break;
                 }
                 var fps = (frames - lastFrames) / sinceReport;
@@ -1995,6 +2010,23 @@ public sealed class HostSessionService : IDisposable
         }
         return pids;
     }
+
+    /// <summary>
+    /// Detects a cold-boot / startup capture stall where the headset is actively sending
+    /// tracking poses yet zero VR video frames have been delivered for <paramref name="thresholdSeconds"/>.
+    /// Never fires once at least one frame has been delivered (so mid-session game loads are untouched).
+    /// </summary>
+    public static bool ShouldTriggerZeroVideoStartupWatchdog(
+        bool isVr,
+        bool continuous,
+        long framesSent,
+        double elapsedSeconds,
+        long trackingDatagramsSeen,
+        double clientSilenceSeconds,
+        double thresholdSeconds = 8.0) =>
+        isVr && continuous && framesSent == 0 && trackingDatagramsSeen > 0 &&
+        double.IsFinite(elapsedSeconds) && elapsedSeconds >= thresholdSeconds &&
+        double.IsFinite(clientSilenceSeconds) && clientSilenceSeconds < 5.0;
 
     public static bool HasVrServerExitedOrRestarted(
         IReadOnlyCollection<int> initialPids,
