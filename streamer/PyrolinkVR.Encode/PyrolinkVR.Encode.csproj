@@ -7,6 +7,9 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="PyrolinkVR.Encode.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <!-- The encode host composes four lower layers and owns none of them:
              the codec binding, the view geometry/budget, the wire codec, and capture. -->
     <ProjectReference Include="..\..\codec\PyrolinkVR.Codec\PyrolinkVR.Codec.csproj" />

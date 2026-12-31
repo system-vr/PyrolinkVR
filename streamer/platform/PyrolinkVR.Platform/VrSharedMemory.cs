@@ -63,15 +63,30 @@ public static partial class VrSharedMemory
                 FileMode.Open,
                 writable ? FileAccess.ReadWrite : FileAccess.Read,
                 FileShare.ReadWrite);
-            var mapCapacity = Math.Max(size ?? 0L, fs.Length);
-            var viewSize = size ?? fs.Length;
-            mapping = MemoryMappedFile.CreateFromFile(
-                fs,
-                mapName: null,
-                mapCapacity,
-                writable ? MemoryMappedFileAccess.ReadWrite : MemoryMappedFileAccess.Read,
-                HandleInheritability.None,
-                leaveOpen: false);
+            long viewSize;
+            try
+            {
+                var fileLength = fs.Length;
+                if (fileLength <= 0 || (size.HasValue && fileLength < size.Value))
+                {
+                    fs.Dispose();
+                    return false;
+                }
+
+                viewSize = size ?? fileLength;
+                mapping = MemoryMappedFile.CreateFromFile(
+                    fs,
+                    mapName: null,
+                    fileLength,
+                    writable ? MemoryMappedFileAccess.ReadWrite : MemoryMappedFileAccess.Read,
+                    HandleInheritability.None,
+                    leaveOpen: false);
+            }
+            catch
+            {
+                fs.Dispose();
+                throw;
+            }
             view = mapping.CreateViewAccessor(
                 0,
                 viewSize,
@@ -95,7 +110,7 @@ public static partial class VrSharedMemory
             mapping = null;
             return false;
         }
-        catch (IOException ex)
+        catch (Exception ex) when (ex is IOException or ArgumentException)
         {
             error = ex.Message;
             view?.Dispose();
@@ -132,16 +147,24 @@ public static partial class VrSharedMemory
 
         var path = LinuxShmPath(name);
         var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
-        if (fs.Length < size)
-            fs.SetLength(size);
+        try
+        {
+            if (fs.Length < size)
+                fs.SetLength(size);
 
-        mapping = MemoryMappedFile.CreateFromFile(
-            fs,
-            mapName: null,
-            size,
-            MemoryMappedFileAccess.ReadWrite,
-            HandleInheritability.None,
-            leaveOpen: false);
+            mapping = MemoryMappedFile.CreateFromFile(
+                fs,
+                mapName: null,
+                size,
+                MemoryMappedFileAccess.ReadWrite,
+                HandleInheritability.None,
+                leaveOpen: false);
+        }
+        catch
+        {
+            fs.Dispose();
+            throw;
+        }
         try
         {
             view = mapping.CreateViewAccessor(0, size, MemoryMappedFileAccess.ReadWrite);
@@ -225,16 +248,47 @@ public static partial class VrSharedMemory
                     n = LinuxNative.recvmsg(fd, &msg, 0);
                 } while (n < 0 && Marshal.GetLastPInvokeError() == LinuxNative.Eintr);
 
-                if (n < 20)
+                // Parse cmsghdr chain for SCM_RIGHTS immediately whenever recvmsg succeeded so any
+                // kernel-installed FDs are always closed even if payload length or magic is invalid.
+                if (n >= 0)
                 {
-                    socket.Dispose();
-                    return null;
+                    var offset = 0;
+                    var ctrlLen = (int)msg.MsgControlLen;
+                    while (offset + 16 <= ctrlLen)
+                    {
+                        var cmsgLen = (int)*(nuint*)(ctrlBuf + offset);
+                        var level = *(int*)(ctrlBuf + offset + 8);
+                        var type = *(int*)(ctrlBuf + offset + 12);
+                        if (cmsgLen < 16 || offset + cmsgLen > ctrlLen)
+                            break;
+
+                        if (level == LinuxNative.SolSocket && type == LinuxNative.ScmRights)
+                        {
+                            var dataBytes = cmsgLen - 16;
+                            var count = dataBytes / 4;
+                            for (var i = 0; i < count; i++)
+                            {
+                                var rfd = *(int*)(ctrlBuf + offset + 16 + i * 4);
+                                if (fdCount < 8)
+                                    fds[fdCount++] = rfd;
+                                else if (rfd >= 0)
+                                    LinuxNative.close(rfd);
+                            }
+                        }
+
+                        var aligned = (cmsgLen + 7) & ~7;
+                        if (aligned <= 0) break;
+                        offset += aligned;
+                    }
                 }
 
                 // Header layout: magic('PLVT' = 0x54564C50), width, height, stride, format, targetCount(optional).
-                var magic = MemoryMarshal.Read<uint>(payload.AsSpan(0, 4));
-                if (magic != 0x54564C50u)
+                if (n < 20 || MemoryMarshal.Read<uint>(payload.AsSpan(0, 4)) != 0x54564C50u || fdCount < 3)
                 {
+                    for (var i = 0; i < fdCount; i++)
+                    {
+                        if (fds[i] >= 0) LinuxNative.close(fds[i]);
+                    }
                     socket.Dispose();
                     return null;
                 }
@@ -244,45 +298,15 @@ public static partial class VrSharedMemory
                 var stride = MemoryMarshal.Read<uint>(payload.AsSpan(12, 4));
                 var format = MemoryMarshal.Read<uint>(payload.AsSpan(16, 4));
 
-                // Parse cmsghdr chain for SCM_RIGHTS.
-                var offset = 0;
-                var ctrlLen = (int)msg.MsgControlLen;
-                while (offset + 16 <= ctrlLen)
-                {
-                    var cmsgLen = (int)*(nuint*)(ctrlBuf + offset);
-                    var level = *(int*)(ctrlBuf + offset + 8);
-                    var type = *(int*)(ctrlBuf + offset + 12);
-                    if (cmsgLen < 16 || offset + cmsgLen > ctrlLen)
-                        break;
-
-                    if (level == LinuxNative.SolSocket && type == LinuxNative.ScmRights)
-                    {
-                        var dataBytes = cmsgLen - 16;
-                        var count = dataBytes / 4;
-                        for (var i = 0; i < count && fdCount < 8; i++)
-                        {
-                            fds[fdCount++] = *(int*)(ctrlBuf + offset + 16 + i * 4);
-                        }
-                    }
-
-                    var aligned = (cmsgLen + 7) & ~7;
-                    if (aligned <= 0) break;
-                    offset += aligned;
-                }
-
-                if (fdCount < 3)
-                {
-                    for (var i = 0; i < fdCount; i++) LinuxNative.close(fds[i]);
-                    socket.Dispose();
-                    return null;
-                }
-
                 var targets = new int[3];
                 targets[0] = fds[0];
                 targets[1] = fds[1];
                 targets[2] = fds[2];
                 var semFd = fdCount >= 4 ? fds[3] : -1;
-                for (var i = 4; i < fdCount; i++) LinuxNative.close(fds[i]);
+                for (var i = 4; i < fdCount; i++)
+                {
+                    if (fds[i] >= 0) LinuxNative.close(fds[i]);
+                }
 
                 return new LinuxVrTargetChannel(socket, targets, semFd, width, height, stride, format);
             }

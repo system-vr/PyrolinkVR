@@ -74,7 +74,8 @@ bool DecodeWorker::Start(Presenter& presenter, HostOps ops, int initial_target_s
     return FinishStart(start_future);
 }
 
-void DecodeWorker::Stop() {
+void DecodeWorker::RequestStop() {
+    Presenter* p = nullptr;
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
@@ -89,19 +90,28 @@ void DecodeWorker::Stop() {
         reprime_cooldown_frames_ = 0;
         for (int i = 0; i < kMaxQueueDepth; ++i) queue_[i] = {};
         resize_acked_ = false;
+        p = presenter_;
     }
     resize_requested_.store(false, std::memory_order_release);
     paused_.store(false, std::memory_order_release);
-    if (presenter_) {
-        presenter_->AbortDrawWaits();
+    if (p) {
+        p->AbortDrawWaits();
     }
     cv_.notify_all();
     consume_cv_.notify_all();
+}
+
+void DecodeWorker::Stop() {
+    std::lock_guard<std::mutex> stop_lk(lifecycle_mu_);
+    RequestStop();
     if (thread_.joinable()) {
         thread_.join();
     }
-    presenter_ = nullptr;
-    ops_ = {};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        presenter_ = nullptr;
+        ops_ = {};
+    }
 }
 
 void DecodeWorker::SetDecodeEnabled(bool enabled) {

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -168,27 +169,37 @@ public sealed class PairingStore
 
     public void Reload() => Load();
 
+    private bool TryLoadFromFileLocked(string path)
+    {
+        if (!File.Exists(path)) return false;
+        try
+        {
+            var json = File.ReadAllText(path);
+            var items = JsonSerializer.Deserialize<List<ApprovedDeviceRecord>>(json, JsonOptions);
+            if (items is null) return false;
+            foreach (var item in items)
+            {
+                if (!string.IsNullOrWhiteSpace(item.DeviceIdBase64))
+                    _records[item.DeviceIdBase64] = item;
+            }
+            return true;
+        }
+        catch
+        {
+            _records.Clear();
+            return false;
+        }
+    }
+
     private void Load()
     {
         lock (_lock)
         {
             _records.Clear();
-            if (!File.Exists(_filePath)) return;
-            try
-            {
-                var json = File.ReadAllText(_filePath);
-                var items = JsonSerializer.Deserialize<List<ApprovedDeviceRecord>>(json, JsonOptions);
-                if (items is null) return;
-                foreach (var item in items)
-                {
-                    if (!string.IsNullOrWhiteSpace(item.DeviceIdBase64))
-                        _records[item.DeviceIdBase64] = item;
-                }
-            }
-            catch
-            {
-                // Corrupt store must not crash startup; treated as empty until next approval saves cleanly.
-            }
+            if (TryLoadFromFileLocked(_filePath))
+                return;
+            // Fall back to the last known-good backup if the primary file was truncated on crash/power loss.
+            _ = TryLoadFromFileLocked(_filePath + ".bak");
         }
     }
 
@@ -197,8 +208,22 @@ public sealed class PairingStore
         var dir = Path.GetDirectoryName(_filePath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         var tmp = _filePath + ".tmp";
+        var bak = _filePath + ".bak";
         var json = JsonSerializer.Serialize(_records.Values.OrderBy(r => r.FirstApprovedUtc).ToList(), JsonOptions);
-        File.WriteAllText(tmp, json);
-        File.Move(tmp, _filePath, overwrite: true);
+        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+        {
+            writer.Write(json);
+            writer.Flush();
+            fs.Flush(flushToDisk: true);
+        }
+        if (File.Exists(_filePath))
+        {
+            File.Replace(tmp, _filePath, bak, ignoreMetadataErrors: true);
+        }
+        else
+        {
+            File.Move(tmp, _filePath, overwrite: true);
+        }
     }
 }

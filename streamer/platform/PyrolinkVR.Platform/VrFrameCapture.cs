@@ -244,7 +244,7 @@ public sealed class VrFrameCapture : IScreenCapture, IVrFrameTelemetry
                 MemoryMappedFileAccess.Read);
             return new VrFrameCapture(mapping, view, width, height, stride, version, headerSize);
         }
-        catch (IOException e)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
         {
             reason = $"cannot open the VR frame channel: {e.Message}";
             view?.Dispose();

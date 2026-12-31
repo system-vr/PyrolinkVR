@@ -679,6 +679,16 @@ public static partial class AdbHeadsetInstaller
         return ClassifyDevicePlatform(stdout, modelHint);
     }
 
+    private static void TryKillProcess(Process? proc)
+    {
+        if (proc is null) return;
+        try
+        {
+            if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+        }
+        catch { }
+    }
+
     private static async Task<(bool Ok, string Stdout, string Stderr)> RunAdbAsync(
         string adbPath,
         string arguments,
@@ -687,9 +697,10 @@ public static partial class AdbHeadsetInstaller
     {
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeoutMs);
+        Process? proc = null;
         try
         {
-            using var proc = new Process
+            proc = new Process
             {
                 StartInfo = new ProcessStartInfo(adbPath, arguments)
                 {
@@ -708,11 +719,17 @@ public static partial class AdbHeadsetInstaller
         }
         catch (OperationCanceledException)
         {
-            return (false, string.Empty, "ADB command timed out.");
+            TryKillProcess(proc);
+            return (false, string.Empty, ct.IsCancellationRequested ? "ADB command cancelled." : "ADB command timed out.");
         }
         catch (Exception ex)
         {
+            TryKillProcess(proc);
             return (false, string.Empty, ex.Message);
+        }
+        finally
+        {
+            proc?.Dispose();
         }
     }
 }

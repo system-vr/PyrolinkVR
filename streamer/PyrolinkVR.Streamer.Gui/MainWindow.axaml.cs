@@ -1981,11 +1981,15 @@ public sealed partial class MainWindow : Window
             try
             {
                 await Task.Run(() => _session.Stop());
-                ClearConnectedResolutionState();
-                SetRunningState(false, "Idle");
+            }
+            catch (Exception ex)
+            {
+                LogLine($"  session     stop error: {ex.Message}");
             }
             finally
             {
+                ClearConnectedResolutionState();
+                SetRunningState(false, "Idle");
                 _isStopping = false;
             }
             return;

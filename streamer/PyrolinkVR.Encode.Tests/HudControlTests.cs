@@ -213,4 +213,16 @@ public sealed class HudControlTests
         Assert.Equal(2, calls);
         Assert.False(lastEnabled);
     }
+
+    [Fact]
+    public void ComputeMeasuredWireMbps_UsesActualWireBytesAndFallsBackOnFirstWindow()
+    {
+        // 16,250,000 bytes over 0.25 s == 520.0 Mbps regardless of a 1500 Mbps target cap.
+        float measured = BringUpStreamer.ComputeMeasuredWireMbps(16_250_000L, 0.25, fallbackMbps: 1500.0);
+        Assert.InRange(measured, 519.9f, 520.1f);
+
+        // Before the first 250 ms window elapses (elapsedSec == 0), fall back to target Mbps.
+        float initial = BringUpStreamer.ComputeMeasuredWireMbps(500_000L, 0.0, fallbackMbps: 500.0);
+        Assert.Equal(500.0f, initial);
+    }
 }

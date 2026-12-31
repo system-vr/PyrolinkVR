@@ -20,6 +20,10 @@
   <a href="./CHANGELOG.md">Changelog</a>
 </p>
 
+<p align="center">
+  <a href="https://ko-fi.com/systemvr"><img src="https://storage.ko-fi.com/cdn/brandasset/v2/support_me_on_kofi_blue.png" alt="Support me on Ko-fi" height="36" /></a>
+</p>
+
 ## Demo
 
 https://github.com/user-attachments/assets/26e6de7f-81f3-4db0-9e44-75cf5ca568ea

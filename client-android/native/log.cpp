@@ -95,6 +95,12 @@ void CrashSignalHandler(int sig) {
 void InstallCrashHandlers() {
     static std::atomic<bool> installed{false};
     if (installed.exchange(true, std::memory_order_relaxed)) return;
+#if !defined(__ANDROID__) && defined(__GLIBC__)
+    // Pre-warm glibc backtrace() so libgcc_s.so.1 is loaded eagerly rather than
+    // via dlopen()/malloc() inside CrashSignalHandler (which is not async-signal-safe).
+    void* warm_frame[1];
+    (void)::backtrace(warm_frame, 1);
+#endif
     struct sigaction sa{};
     sa.sa_handler = CrashSignalHandler;
     sigemptyset(&sa.sa_mask);

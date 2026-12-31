@@ -182,14 +182,16 @@ public static class PipeWireAudioDevices
     {
         node = default;
 
-        if (!element.TryGetProperty("type", out var type) ||
-            type.GetString() != "PipeWire:Interface:Node")
-        {
+        if (element.ValueKind != JsonValueKind.Object)
             return false;
-        }
+
+        if (GetString(element, "type") != "PipeWire:Interface:Node")
+            return false;
 
         if (!element.TryGetProperty("info", out var info) ||
-            !info.TryGetProperty("props", out var props))
+            info.ValueKind != JsonValueKind.Object ||
+            !info.TryGetProperty("props", out var props) ||
+            props.ValueKind != JsonValueKind.Object)
         {
             return false;
         }
@@ -216,7 +218,8 @@ public static class PipeWireAudioDevices
 
     private static string? GetString(JsonElement element, string property)
     {
-        if (!element.TryGetProperty(property, out var value)) return null;
+        if (element.ValueKind != JsonValueKind.Object || !element.TryGetProperty(property, out var value))
+            return null;
         return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
     }
 

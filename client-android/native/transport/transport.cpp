@@ -963,16 +963,25 @@ bool FrameAssembler::TakeContiguous(std::vector<uint8_t>& out_slab, size_t& out_
 // ---- FramedTcpSocket ----
 
 void FramedTcpSocket::Close() {
-    std::lock_guard<std::mutex> lk(send_mu_);
-    if (fd_ >= 0) {
+    // Two-phase close: hold send_mu_, issue ::shutdown() and publish fd_ = -1 to wake
+    // any blocked RecvDatagram() immediately, then acquire rx_mu_ before ::close(fd)
+    // so the kernel can never reuse the descriptor while RefillRxBuffer() still holds it.
+    std::lock_guard<std::mutex> send_lk(send_mu_);
+    const int fd = fd_.exchange(-1, std::memory_order_acq_rel);
+    if (fd >= 0) {
 #ifdef _WIN32
-        ::shutdown(static_cast<SOCKET>(fd_), SD_BOTH);
-        ::closesocket(static_cast<SOCKET>(fd_));
+        ::shutdown(static_cast<SOCKET>(fd), SD_BOTH);
 #else
-        ::shutdown(fd_, SHUT_RDWR);
-        ::close(fd_);
+        ::shutdown(fd, SHUT_RDWR);
 #endif
-        fd_ = -1;
+    }
+    std::lock_guard<std::mutex> rx_lk(rx_mu_);
+    if (fd >= 0) {
+#ifdef _WIN32
+        ::closesocket(static_cast<SOCKET>(fd));
+#else
+        ::close(fd);
+#endif
     }
     rx_head_ = 0;
     rx_tail_ = 0;
@@ -1021,7 +1030,11 @@ bool FramedTcpSocket::Connect(const char* ip, uint16_t port, int timeout_ms) {
     }
     nb = 0;
     ::ioctlsocket(s, FIONBIO, &nb);
-    fd_ = static_cast<int>(s);
+    {
+        std::lock_guard<std::mutex> send_lk(send_mu_);
+        std::lock_guard<std::mutex> rx_lk(rx_mu_);
+        fd_.store(static_cast<int>(s), std::memory_order_release);
+    }
     return true;
 #else
     int s = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1055,21 +1068,25 @@ bool FramedTcpSocket::Connect(const char* ip, uint16_t port, int timeout_ms) {
         }
     }
     if (flags >= 0) ::fcntl(s, F_SETFL, flags);
-    fd_ = s;
+    {
+        std::lock_guard<std::mutex> send_lk(send_mu_);
+        std::lock_guard<std::mutex> rx_lk(rx_mu_);
+        fd_.store(s, std::memory_order_release);
+    }
     return true;
 #endif
 }
 
-bool FramedTcpSocket::WriteAll(const uint8_t* src, size_t len) {
+bool FramedTcpSocket::WriteAll(int fd, const uint8_t* src, size_t len) {
     size_t off = 0;
     while (off < len) {
 #ifdef _WIN32
-        int n = ::send(static_cast<SOCKET>(fd_), reinterpret_cast<const char*>(src + off),
+        int n = ::send(static_cast<SOCKET>(fd), reinterpret_cast<const char*>(src + off),
                        static_cast<int>(len - off), 0);
         if (n <= 0) return false;
         off += static_cast<size_t>(n);
 #else
-        ssize_t n = ::send(fd_, src + off, len - off, MSG_NOSIGNAL);
+        ssize_t n = ::send(fd, src + off, len - off, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -1084,7 +1101,8 @@ bool FramedTcpSocket::WriteAll(const uint8_t* src, size_t len) {
 bool FramedTcpSocket::SendDatagram(const uint8_t* data, size_t len) {
     if (!data || len == 0 || len > kMaxFrameSize) return false;
     std::lock_guard<std::mutex> lk(send_mu_);
-    if (fd_ < 0) return false;
+    const int fd = fd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
 
     uint8_t hdr[2] = {
         static_cast<uint8_t>(len & 0xFFu),
@@ -1100,33 +1118,34 @@ bool FramedTcpSocket::SendDatagram(const uint8_t* data, size_t len) {
     msghdr msg{};
     msg.msg_iov = iov;
     msg.msg_iovlen = 2;
-    const ssize_t n = ::sendmsg(fd_, &msg, MSG_NOSIGNAL);
+    const ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
     if (n == static_cast<ssize_t>(2 + len)) return true;
     if (n < 0) {
         if (errno != EINTR) return false;
-        return WriteAll(hdr, 2) && WriteAll(data, len);
+        return WriteAll(fd, hdr, 2) && WriteAll(fd, data, len);
     }
     // Partial sendmsg: finish remaining bytes.
     size_t sent = static_cast<size_t>(n);
     if (sent < 2) {
-        return WriteAll(hdr + sent, 2 - sent) && WriteAll(data, len);
+        return WriteAll(fd, hdr + sent, 2 - sent) && WriteAll(fd, data, len);
     }
-    return WriteAll(data + (sent - 2), len - (sent - 2));
+    return WriteAll(fd, data + (sent - 2), len - (sent - 2));
 #else
     if (len <= 2048) {
         uint8_t stack_buf[2050];
         stack_buf[0] = hdr[0];
         stack_buf[1] = hdr[1];
         std::memcpy(stack_buf + 2, data, len);
-        return WriteAll(stack_buf, 2 + len);
+        return WriteAll(fd, stack_buf, 2 + len);
     }
-    return WriteAll(hdr, 2) && WriteAll(data, len);
+    return WriteAll(fd, hdr, 2) && WriteAll(fd, data, len);
 #endif
 }
 
 bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
     timed_out = false;
-    if (fd_ < 0) return false;
+    const int fd = fd_.load(std::memory_order_acquire);
+    if (fd < 0) return false;
     if (rx_buf_.size() < kRxBufSize) rx_buf_.resize(kRxBufSize);
 
     const size_t avail = rx_tail_ - rx_head_;
@@ -1140,23 +1159,34 @@ bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
     }
 
 #ifdef _WIN32
-    WSAPOLLFD pfd{};
-    pfd.fd = static_cast<SOCKET>(fd_);
-    pfd.events = POLLIN;
-    int pr = ::WSAPoll(&pfd, 1, timeout_ms);
-    if (pr == 0) { timed_out = true; return false; }
-    if (pr < 0 || ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN))) {
-        return false;
+    int remaining_ms = timeout_ms;
+    for (;;) {
+        if (fd_.load(std::memory_order_acquire) < 0) return false;
+        const int slice_ms = (remaining_ms > 50) ? 50 : remaining_ms;
+        WSAPOLLFD pfd{};
+        pfd.fd = static_cast<SOCKET>(fd);
+        pfd.events = POLLIN;
+        int pr = ::WSAPoll(&pfd, 1, slice_ms);
+        if (pr == 0) {
+            remaining_ms -= slice_ms;
+            if (remaining_ms <= 0) { timed_out = true; return false; }
+            continue;
+        }
+        if (pr < 0 || ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfd.revents & POLLIN))) {
+            return false;
+        }
+        break;
     }
-    int n = ::recv(static_cast<SOCKET>(fd_), reinterpret_cast<char*>(rx_buf_.data() + rx_tail_),
+    int n = ::recv(static_cast<SOCKET>(fd), reinterpret_cast<char*>(rx_buf_.data() + rx_tail_),
                    static_cast<int>(kRxBufSize - rx_tail_), 0);
     if (n <= 0) return false;
     rx_tail_ += static_cast<size_t>(n);
     return true;
 #else
     for (;;) {
+        if (fd_.load(std::memory_order_acquire) < 0) return false;
         if (timeout_ms > 0) {
-            pollfd pfd{fd_, POLLIN, 0};
+            pollfd pfd{fd, POLLIN, 0};
             int pr = ::poll(&pfd, 1, timeout_ms);
             if (pr == 0) { timed_out = true; return false; }
             if (pr < 0) {
@@ -1168,7 +1198,7 @@ bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
             }
         }
         const int recv_flags = (timeout_ms <= 0) ? MSG_DONTWAIT : 0;
-        ssize_t n = ::recv(fd_, rx_buf_.data() + rx_tail_, kRxBufSize - rx_tail_, recv_flags);
+        ssize_t n = ::recv(fd, rx_buf_.data() + rx_tail_, kRxBufSize - rx_tail_, recv_flags);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (timeout_ms <= 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -1181,7 +1211,7 @@ bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
         rx_tail_ += static_cast<size_t>(n);
 #ifdef TCP_QUICKACK
         int one = 1;
-        ::setsockopt(fd_, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+        ::setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
 #endif
         return true;
     }
@@ -1189,7 +1219,9 @@ bool FramedTcpSocket::RefillRxBuffer(int timeout_ms, bool& timed_out) {
 }
 
 int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_ms) {
-    if (fd_ < 0 || !out_buf || max_len == 0) return -1;
+    if (!out_buf || max_len == 0) return -1;
+    std::unique_lock<std::mutex> rx_lk(rx_mu_);
+    if (fd_.load(std::memory_order_acquire) < 0) return -1;
 
     // Fast path: serve complete framed datagrams directly out of the 512 KB user-space read
     // buffer with zero kernel syscalls. Leave partial headers/payloads intact and return 0
@@ -1198,6 +1230,7 @@ int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_
         bool timed_out = false;
         if (!RefillRxBuffer(timeout_ms, timed_out)) {
             if (timed_out) return 0;
+            rx_lk.unlock();
             Close();
             return -1;
         }
@@ -1209,6 +1242,7 @@ int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_
     const size_t frame_len = static_cast<size_t>(rx_buf_[rx_head_]) |
                              (static_cast<size_t>(rx_buf_[rx_head_ + 1]) << 8);
     if (frame_len == 0 || frame_len > kMaxFrameSize || frame_len > max_len) {
+        rx_lk.unlock();
         Close();
         return -1;
     }
@@ -1218,6 +1252,7 @@ int FramedTcpSocket::RecvDatagram(uint8_t* out_buf, size_t max_len, int timeout_
         bool timed_out = false;
         if (!RefillRxBuffer(timeout_ms, timed_out)) {
             if (timed_out) return 0;
+            rx_lk.unlock();
             Close();
             return -1;
         }

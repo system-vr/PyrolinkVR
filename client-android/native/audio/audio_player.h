@@ -38,6 +38,7 @@ private:
     static constexpr size_t kRingMask = kRingFrames - 1;
     static constexpr int kMinTargetMs = 24;
     static constexpr int kMaxTargetMs = 64;
+    static constexpr double kOpenRetryCooldownMs = 3000.0;
     std::vector<int16_t> ring_;
     std::atomic<size_t> write_pos_{0};
     std::atomic<size_t> read_pos_{0};
@@ -55,6 +56,7 @@ private:
     int sample_rate_ = 0;
     int channels_ = 0;
     bool open_failed_ = false;
+    double last_open_fail_ms_ = 0.0;
     std::mutex push_mutex_;
     std::atomic<uint64_t> packets_received_{0};
     std::atomic<uint64_t> underruns_{0};

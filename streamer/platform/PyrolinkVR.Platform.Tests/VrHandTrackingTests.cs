@@ -116,4 +116,75 @@ public sealed class VrHandTrackingTests
             Assert.Equal((byte)0x00, view.ReadByte(24 + 1200)); // zeroed aim tail for right
         }
     }
+
+    [Fact]
+    public void VrHandTrackingPublisher_ConcurrentPublishModeColorAndDispose_NeverThrowsOrLeavesOddSequence()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux())
+            return;
+
+        var channel = $"Local\\PyrolinkVR.HandTracking.Race.{Guid.NewGuid():N}";
+        try
+        {
+            var publisher = new VrHandTrackingPublisher(channel);
+            publisher.SetMode(2);
+
+            Assert.True(VrSharedMemory.TryOpenExisting(
+                channel, VrHandTrackingPublisher.ShmSize, writable: false,
+                out var mapping, out var view, out var err), err);
+
+            using (mapping)
+            using (view)
+            {
+                var pkt = new byte[VrHandTrackingPublisher.WireSize];
+                MemoryMarshal.Write(pkt.AsSpan(0, 4), VrHandTrackingPublisher.Magic);
+                MemoryMarshal.Write(pkt.AsSpan(4, 2), VrHandTrackingPublisher.Version);
+                pkt[6] = 2;
+
+                Exception? writerError = null;
+                Exception? controlError = null;
+                using var go = new ManualResetEventSlim(false);
+
+                var writer = new Thread(() =>
+                {
+                    try
+                    {
+                        go.Wait();
+                        for (var i = 0; i < 400; i++)
+                            publisher.PublishPacket(pkt);
+                    }
+                    catch (Exception ex) { writerError = ex; }
+                });
+                var controller = new Thread(() =>
+                {
+                    try
+                    {
+                        go.Wait();
+                        for (var i = 0; i < 200; i++)
+                        {
+                            publisher.SetMode((byte)((i % 3) + 1));
+                            publisher.SetVoidHandColor((VoidHandColor)(i % 9));
+                        }
+                    }
+                    catch (Exception ex) { controlError = ex; }
+                });
+
+                writer.Start();
+                controller.Start();
+                go.Set();
+                Thread.Sleep(5);
+                publisher.Dispose();
+                writer.Join(3000);
+                controller.Join(3000);
+
+                Assert.Null(writerError);
+                Assert.Null(controlError);
+                Assert.Equal(0UL, view!.ReadUInt64(0) & 1UL);
+            }
+        }
+        finally
+        {
+            VrSharedMemory.TryDelete(channel);
+        }
+    }
 }

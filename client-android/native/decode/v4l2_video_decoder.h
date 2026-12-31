@@ -156,6 +156,8 @@ private:
     std::atomic<bool> stop_worker_{false};
     std::atomic<bool> device_error_{false};
     std::thread worker_;
+    VideoDecoderViewConfig last_cfg_{};
+    MediaCodecErrorRecoveryTracker recovery_tracker_;
 #endif
 };
 

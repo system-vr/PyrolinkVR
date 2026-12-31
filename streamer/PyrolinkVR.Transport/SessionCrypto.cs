@@ -467,13 +467,14 @@ public sealed class SessionKeys : IDisposable
         private readonly int _replayWindowBits;
         private readonly uint _rotationThreshold;
         private readonly object _sendRotateLock = new();
+        private readonly object _recvLock = new();
         private readonly uint[] _sendSequence = new uint[ChannelSlots];
         private SendEpochSlot _sendCurr;
         private readonly List<SendEpochSlot> _retiredSendSlots = new();
         private RecvEpochSlot _recvCurr;
         private RecvEpochSlot _recvNext;
         private RecvEpochSlot? _recvPrev;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         public SecureSession(
             SessionKeys keys,
@@ -501,7 +502,7 @@ public sealed class SessionKeys : IDisposable
         public uint SendEpoch => Volatile.Read(ref _sendCurr).Epoch;
 
         /// <summary>Current authenticated incoming AEAD key epoch.</summary>
-        public uint RecvEpoch => _recvCurr.Epoch;
+        public uint RecvEpoch { get { lock (_recvLock) return _recvCurr.Epoch; } }
 
         /// <summary>
         /// Encrypts one outgoing datagram. The header is the AAD per §6.5, so the
@@ -602,52 +603,57 @@ public sealed class SessionKeys : IDisposable
 
             var ch = (byte)header.Channel;
             var pktEpochBit = (header.Flags & DatagramFlags.KeyEpoch) != 0;
-            var currEpochBit = (_recvCurr.Epoch & 1u) != 0;
 
-            if (pktEpochBit == currEpochBit)
+            lock (_recvLock)
             {
-                // Hot path: current key epoch. Open before committing the replay window so a
-                // failed open never burns a slot or slides the window.
-                if (!SessionCrypto.TryOpen(_recvCurr.Aead, _recvCurr.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
-                    return false;
+                if (_disposed) return false;
+                var currEpochBit = (_recvCurr.Epoch & 1u) != 0;
 
-                if (!_recvCurr.Windows[ch].TryAccept(header.Sequence))
+                if (pktEpochBit == currEpochBit)
                 {
-                    CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
-                    return false;
-                }
-                return true;
-            }
+                    // Hot path: current key epoch. Open before committing the replay window so a
+                    // failed open never burns a slot or slides the window.
+                    if (!SessionCrypto.TryOpen(_recvCurr.Aead, _recvCurr.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
+                        return false;
 
-            // Opposite KeyEpoch parity bit: try next epoch (advance) first, then previous epoch
-            // (reordered UDP tail packets). A forged KeyEpoch bit fails both opens with zero state mutation.
-            if (SessionCrypto.TryOpen(_recvNext.Aead, _recvNext.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
-            {
-                if (!_recvNext.Windows[ch].TryAccept(header.Sequence))
-                {
-                    CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
-                    return false;
+                    if (!_recvCurr.Windows[ch].TryAccept(header.Sequence))
+                    {
+                        CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
+                        return false;
+                    }
+                    return true;
                 }
 
-                _recvPrev?.Dispose();
-                _recvPrev = _recvCurr;
-                _recvCurr = _recvNext;
-                _recvNext = DeriveNextRecvSlot(_recvCurr, _replayWindowBits);
-                return true;
-            }
-
-            if (_recvPrev is not null &&
-                SessionCrypto.TryOpen(_recvPrev.Aead, _recvPrev.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
-            {
-                if (!_recvPrev.Windows[ch].TryAccept(header.Sequence))
+                // Opposite KeyEpoch parity bit: try next epoch (advance) first, then previous epoch
+                // (reordered UDP tail packets). A forged KeyEpoch bit fails both opens with zero state mutation.
+                if (SessionCrypto.TryOpen(_recvNext.Aead, _recvNext.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
                 {
-                    CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
-                    return false;
-                }
-                return true;
-            }
+                    if (!_recvNext.Windows[ch].TryAccept(header.Sequence))
+                    {
+                        CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
+                        return false;
+                    }
 
-            return false;
+                    _recvPrev?.Dispose();
+                    _recvPrev = _recvCurr;
+                    _recvCurr = _recvNext;
+                    _recvNext = DeriveNextRecvSlot(_recvCurr, _replayWindowBits);
+                    return true;
+                }
+
+                if (_recvPrev is not null &&
+                    SessionCrypto.TryOpen(_recvPrev.Aead, _recvPrev.NoncePrefix, header, ciphertext, plaintext, out plaintextLength))
+                {
+                    if (!_recvPrev.Windows[ch].TryAccept(header.Sequence))
+                    {
+                        CryptographicOperations.ZeroMemory(plaintext[..plaintextLength]);
+                        return false;
+                    }
+                    return true;
+                }
+
+                return false;
+            }
         }
 
         private void RotateSendEpochLocked()
@@ -695,19 +701,20 @@ public sealed class SessionKeys : IDisposable
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
             lock (_sendRotateLock)
+            lock (_recvLock)
             {
+                if (_disposed) return;
+                _disposed = true;
                 _sendCurr.Dispose();
                 foreach (var retired in _retiredSendSlots)
                     retired.Dispose();
                 _retiredSendSlots.Clear();
+                _recvCurr.Dispose();
+                _recvNext.Dispose();
+                _recvPrev?.Dispose();
+                _recvPrev = null;
             }
-            _recvCurr.Dispose();
-            _recvNext.Dispose();
-            _recvPrev?.Dispose();
-            _recvPrev = null;
             _keys.Dispose();
         }
     }

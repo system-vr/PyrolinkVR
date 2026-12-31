@@ -139,6 +139,7 @@ class VrActivity : Activity() {
     private var discoveryScanner: DiscoveryScanner? = null
     @Volatile private var usbProbeRunning = false
     @Volatile private var lastUsbAvailable = false
+    private val usbProbePauseCount = java.util.concurrent.atomic.AtomicInteger(0)
     private var usbProbeThread: Thread? = null
     private val lobbyInput = FloatArray(8)
     private var lastClickSeq = 0
@@ -455,6 +456,9 @@ class VrActivity : Activity() {
                 NativeBridge.log(this, "in-VR connecting to $host (res=$resH hz=$hz floorCm=$floorCm)")
                 lobbyUi?.setStatus("CONNECTING TO $host...", isError = false)
                 lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
+                // Stop the 127.0.0.1:40221 USB reachability probe before starting the handshake so a
+                // probe connect/close cannot displace the pending Direct-USB ClientHello on the PC.
+                stopUsbProbe()
                 NativeBridge.connectFromLobby(host, resH, hz, floorCm)
             },
             onOptionChanged = { resH, hz, floorCm ->
@@ -479,16 +483,25 @@ class VrActivity : Activity() {
                     isError = false
                 )
                 lobbyUi?.renderIfDirty()?.let { if (it) NativeBridge.updateLobbyPixels(lobbyUi!!.bitmap) }
+                usbProbePauseCount.incrementAndGet()
                 Thread {
-                    val (logText, savedLocal) = NativeBridge.saveLogToDownloads(this)
+                    var logText = ""
+                    var savedLocal = false
                     var targetHost = initialHost
                     var uploaded = false
-                    if (initialHost.isNotEmpty()) {
-                        uploaded = NativeBridge.uploadLogToHost(this, targetHost)
-                        if (!uploaded && usbReady && targetHost != "127.0.0.1") {
-                            targetHost = "127.0.0.1"
+                    try {
+                        val saved = NativeBridge.saveLogToDownloads(this)
+                        logText = saved.first
+                        savedLocal = saved.second
+                        if (initialHost.isNotEmpty()) {
                             uploaded = NativeBridge.uploadLogToHost(this, targetHost)
+                            if (!uploaded && usbReady && targetHost != "127.0.0.1") {
+                                targetHost = "127.0.0.1"
+                                uploaded = NativeBridge.uploadLogToHost(this, targetHost)
+                            }
                         }
+                    } finally {
+                        usbProbePauseCount.decrementAndGet()
                     }
                     handler.post {
                         NativeBridge.copyLogToClipboard(this, logText)
@@ -655,6 +668,7 @@ class VrActivity : Activity() {
     }
 
     private fun startDiscovery() {
+        startUsbProbe()
         if (discoveryScanner != null) return
         val scanner = DiscoveryScanner(
             context = this,
@@ -688,22 +702,24 @@ class VrActivity : Activity() {
         usbProbeRunning = true
         val t = Thread({
             while (usbProbeRunning) {
-                val reachable = try {
-                    java.net.Socket().use { s ->
-                        s.connect(java.net.InetSocketAddress("127.0.0.1", 40221), 150)
+                if (usbProbePauseCount.get() == 0) {
+                    val reachable = try {
+                        java.net.Socket().use { s ->
+                            s.connect(java.net.InetSocketAddress("127.0.0.1", 40221), 150)
+                        }
+                        true
+                    } catch (_: Throwable) {
+                        false
                     }
-                    true
-                } catch (_: Throwable) {
-                    false
-                }
-                runOnUiThread {
-                    lastUsbAvailable = reachable
-                    if (lobbyUi?.setUsbAvailable(reachable) == true) {
-                        NativeBridge.log(
-                            this@VrActivity,
-                            if (reachable) "Direct USB tunnel detected on 127.0.0.1:40221"
-                            else "Direct USB tunnel no longer reachable"
-                        )
+                    runOnUiThread {
+                        lastUsbAvailable = reachable
+                        if (lobbyUi?.setUsbAvailable(reachable) == true) {
+                            NativeBridge.log(
+                                this@VrActivity,
+                                if (reachable) "Direct USB tunnel detected on 127.0.0.1:40221"
+                                else "Direct USB tunnel no longer reachable"
+                            )
+                        }
                     }
                 }
                 try {
@@ -721,8 +737,12 @@ class VrActivity : Activity() {
 
     private fun stopUsbProbe() {
         usbProbeRunning = false
-        usbProbeThread?.interrupt()
+        val prev = usbProbeThread
         usbProbeThread = null
+        prev?.interrupt()
+        if (prev != null && prev !== Thread.currentThread()) {
+            try { prev.join(200) } catch (_: InterruptedException) {}
+        }
     }
 
     private fun acquireLowLatencyWifiLock() {

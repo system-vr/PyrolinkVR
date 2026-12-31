@@ -185,4 +185,18 @@ public class SteamVrEnvironmentTests
         Assert.DoesNotContain(existing[2], stale);
         Assert.DoesNotContain(existing[3], stale);
     }
+
+    [Fact]
+    public void BuildLinuxOpenXrLayerManifestJson_DeclaresHandTrackingExtension()
+    {
+        var json = SteamVrEnvironment.BuildLinuxOpenXrLayerManifestJson("/opt/pyrolinkvr/libpyrolinkvr_openxr_layer.so");
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        var exts = doc.RootElement.GetProperty("api_layer").GetProperty("instance_extensions");
+        var names = new List<string>();
+        foreach (var e in exts.EnumerateArray())
+            names.Add(e.GetProperty("name").GetString() ?? string.Empty);
+        Assert.Contains("XR_EXT_eye_gaze_interaction", names);
+        Assert.Contains("XR_FB_eye_tracking_social", names);
+        Assert.Contains("XR_EXT_hand_tracking", names);
+    }
 }

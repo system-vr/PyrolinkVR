@@ -40,6 +40,8 @@ public sealed class PipeWireAudioCapture : IAudioCapture
     private readonly string _target;
     private readonly string _pwCatPath;
     private readonly Thread _thread;
+    private readonly object _procLock = new();
+    private Process? _activeProcess;
     private volatile bool _stop;
     private bool _disposed;
 
@@ -128,6 +130,15 @@ public sealed class PipeWireAudioCapture : IAudioCapture
                 Thread.Sleep(500);
                 continue;
             }
+            lock (_procLock)
+            {
+                if (_stop)
+                {
+                    TryKill(process);
+                    break;
+                }
+                _activeProcess = process;
+            }
 
             try
             {
@@ -165,6 +176,10 @@ public sealed class PipeWireAudioCapture : IAudioCapture
             }
             finally
             {
+                lock (_procLock)
+                {
+                    if (ReferenceEquals(_activeProcess, process)) _activeProcess = null;
+                }
                 TryKill(process);
             }
 
@@ -271,6 +286,15 @@ public sealed class PipeWireAudioCapture : IAudioCapture
         if (_disposed) return;
         _disposed = true;
         _stop = true;
+        Process? active;
+        lock (_procLock)
+        {
+            active = _activeProcess;
+            _activeProcess = null;
+        }
+        // Kill pw-cat immediately so a blocking stdout.Read() on an idle/suspended
+        // PipeWire sink unblocks cleanly instead of hanging Dispose() and leaking pw-cat.
+        if (active is not null) TryKill(active);
         _thread.Join(1500);
     }
 }

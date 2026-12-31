@@ -133,6 +133,15 @@ bool LoadOpenVrApi(const char* explicit_path)
 #endif
 
     if (!g_vr_init2 || !g_vr_shutdown || !g_vr_get_iface) {
+#ifdef _WIN32
+        ::FreeLibrary(g_openvr_lib);
+#else
+        ::dlclose(g_openvr_lib);
+#endif
+        g_openvr_lib = nullptr;
+        g_vr_init2 = nullptr;
+        g_vr_shutdown = nullptr;
+        g_vr_get_iface = nullptr;
         return false;
     }
     return true;

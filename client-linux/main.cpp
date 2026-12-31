@@ -161,6 +161,8 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, HandleTerminationSignal);
     std::signal(SIGTERM, HandleTerminationSignal);
+    // Prevent stray SIGPIPE from closed PipeWire/OpenXR/IPC pipes killing the process.
+    std::signal(SIGPIPE, SIG_IGN);
 
     pyrolinkvr::LinuxSettings settings = pyrolinkvr::LoadLinuxSettings(config_dir);
     if (cli_disable_animation) settings.disable_vortex_animation = true;

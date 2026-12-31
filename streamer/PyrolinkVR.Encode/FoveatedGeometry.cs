@@ -952,11 +952,11 @@ public static class FoveatedGeometry
     /// Splits total link bitrate between View 0 packed stereo HEVC periphery (25%, clamped to 25-50 Mbps)
     /// and Views 2 &amp; 3 PyroWave focus tiles (remaining 75%+, min 15 Mbps).
     /// </summary>
-    public static (int PeriphHevcBps, int FocusPyroWaveBps) SplitHybridBitrateBps(int totalBitrateBps)
+    public static (int PeriphHevcBps, long FocusPyroWaveBps) SplitHybridBitrateBps(long totalBitrateBps)
     {
-        int clampedTotal = Math.Clamp(totalBitrateBps, 40_000_000, 600_000_000);
+        long clampedTotal = Math.Clamp(totalBitrateBps, 40_000_000L, 4_000_000_000L);
         int periphBps = Math.Clamp((int)Math.Round(clampedTotal * 0.25), 25_000_000, 50_000_000);
-        int focusBps = Math.Max(15_000_000, clampedTotal - periphBps);
+        long focusBps = Math.Max(15_000_000L, clampedTotal - periphBps);
         return (periphBps, focusBps);
     }
 
@@ -966,15 +966,15 @@ public static class FoveatedGeometry
     /// and Focus bitrate headroom so small peripheral scales never waste bitrate (down to 12 Mbps)
     /// while high-res 90 Hz / 4K+ peripheries unlock up to 90 Mbps (capped at 25–28% of link).
     /// </summary>
-    public static (int PeriphHevcBps, int FocusPyroWaveBps) SplitHybridBitrateBps(
-        int totalBitrateBps,
+    public static (int PeriphHevcBps, long FocusPyroWaveBps) SplitHybridBitrateBps(
+        long totalBitrateBps,
         int periphStereoW,
         int periphStereoH,
         int targetFps,
         int focusEyeW = 0,
         int focusEyeH = 0)
     {
-        int clampedTotal = Math.Clamp(totalBitrateBps, 40_000_000, 600_000_000);
+        long clampedTotal = Math.Clamp(totalBitrateBps, 40_000_000L, 4_000_000_000L);
         double fps = Math.Clamp(targetFps > 0 ? targetFps : 90, 60, 144);
         long periphPx = Math.Max(640L * 256L, (long)Math.Max(64, periphStereoW) * Math.Max(64, periphStereoH));
         double periphPxPerSec = periphPx * fps;
@@ -997,12 +997,12 @@ public static class FoveatedGeometry
             }
         }
 
-        int demandBps = (int)Math.Round(periphPxPerSec * targetBpp);
+        long demandBps = (long)Math.Round(periphPxPerSec * targetBpp);
         double maxShare = targetBpp < 0.115 ? 0.25 : 0.28;
-        int maxPeriphBps = Math.Min(90_000_000, (int)Math.Round(clampedTotal * maxShare));
+        int maxPeriphBps = (int)Math.Min(90_000_000L, (long)Math.Round(clampedTotal * maxShare));
         int minPeriphBps = Math.Min(maxPeriphBps, 12_000_000);
-        int periphBps = Math.Clamp(demandBps, minPeriphBps, maxPeriphBps);
-        int focusBps = Math.Max(15_000_000, clampedTotal - periphBps);
+        int periphBps = (int)Math.Clamp(demandBps, minPeriphBps, maxPeriphBps);
+        long focusBps = Math.Max(15_000_000L, clampedTotal - periphBps);
         return (periphBps, focusBps);
     }
 

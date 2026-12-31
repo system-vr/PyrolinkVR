@@ -134,7 +134,7 @@ public static unsafe class WasapiAudioDevices
         return nint.Zero;
     }
 
-    private static string? ReadDeviceId(nint device)
+    internal static string? ReadDeviceId(nint device)
     {
         var fn = (delegate* unmanaged[Stdcall]<nint, out nint, int>)(*(nint**)device)[5];
         if (fn(device, out var ptr) < 0 || ptr == nint.Zero) return null;

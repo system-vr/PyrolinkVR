@@ -752,6 +752,28 @@ void DirectMode::stop_publish_thread() {
             if (kv.second.texture != nullptr) kv.second.texture->Release();
         }
         opened_handles_.clear();
+        std::vector<TextureSet*> remaining;
+        for (auto& kv : sets_) {
+            TextureSet* set = kv.second.first;
+            if (set != nullptr && std::find(remaining.begin(), remaining.end(), set) == remaining.end()) {
+                remaining.push_back(set);
+            }
+        }
+        sets_.clear();
+        for (TextureSet* set : remaining) {
+            for (ID3D11Texture2D* texture : set->textures) {
+                if (texture != nullptr) {
+                    if (blitter_) blitter_->evict_texture(texture);
+                    texture->Release();
+                }
+            }
+            delete set;
+        }
+        if (probe_staging_ != nullptr) {
+            probe_staging_->Release();
+            probe_staging_ = nullptr;
+            probe_format_ = DXGI_FORMAT_UNKNOWN;
+        }
     }
     release_zero_copy();
     void_hand_renderer_.release();

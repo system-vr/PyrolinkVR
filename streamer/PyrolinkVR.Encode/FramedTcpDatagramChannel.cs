@@ -586,6 +586,15 @@ public sealed class FramedTcpDatagramChannel : IDisposable
     private async Task<bool> ReceiveExactAsync(Memory<byte> dst, CancellationToken ct)
     {
         int offset = 0;
+        int avail = _rxTail - _rxHead;
+        if (avail > 0)
+        {
+            int take = Math.Min(avail, dst.Length);
+            _rxBuf.AsSpan(_rxHead, take).CopyTo(dst.Span.Slice(0, take));
+            _rxHead += take;
+            if (_rxHead == _rxTail) _rxHead = _rxTail = 0;
+            offset += take;
+        }
         while (offset < dst.Length)
         {
             int n = await _socket.ReceiveAsync(dst[offset..], SocketFlags.None, ct);
@@ -612,19 +621,33 @@ public sealed class FramedTcpDatagramChannel : IDisposable
     /// <see cref="TcpClient"/> to the caller without closing the socket (used when handing a
     /// loopback TCP connection directly to <see cref="UdpSpeedTestHost.HandleTcpSpeedTestAsync"/>).
     /// </summary>
-    internal TcpClient DetachTcpClient()
+    internal TcpClient DetachTcpClient() => DetachTcpClient(out _);
+
+    internal TcpClient DetachTcpClient(out byte[] prefetchedRxBytes)
     {
         _detached = true;
         MarkClosed();
         try { _writerThread.Join(500); } catch { }
+        int avail = _rxTail - _rxHead;
+        if (avail > 0)
+        {
+            prefetchedRxBytes = _rxBuf.AsSpan(_rxHead, avail).ToArray();
+            _rxHead = _rxTail = 0;
+        }
+        else
+        {
+            prefetchedRxBytes = [];
+        }
         return _client;
     }
 
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
+        // Signal _sendSignal before setting _disposed so WriterLoop wakes immediately
+        // instead of stalling up to 25 ms in WaitOne(25).
         MarkClosed();
+        _disposed = true;
         if (!_detached)
         {
             try { _socket.Shutdown(SocketShutdown.Both); } catch { }

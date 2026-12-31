@@ -261,6 +261,9 @@ public sealed partial class App : Application
             sigTerm?.Dispose();
             _shutdown?.Dispose();
             _updateMonitor?.Dispose();
+            _updateMonitor = null;
+            _dashboardOverlay?.Dispose();
+            _dashboardOverlay = null;
             _tray?.Dispose();
             _session?.Dispose();
         };

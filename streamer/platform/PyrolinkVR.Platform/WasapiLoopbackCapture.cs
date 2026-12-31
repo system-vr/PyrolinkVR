@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace PyrolinkVR.Platform;
@@ -70,6 +71,37 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
     private const uint AUDCLNT_BUFFERFLAGS_SILENT = 0x2;
     private const int AUDCLNT_E_DEVICE_INVALIDATED = unchecked((int)0x88890004);
     private const int RPC_E_CHANGED_MODE = unchecked((int)0x80010106);
+    private const string VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK = "VAD\\Process_Loopback";
+    private const uint AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1;
+    private const uint PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1;
+    private const ushort VT_BLOB = 65;
+    private const int E_NOINTERFACE = unchecked((int)0x80004002);
+    private const int E_POINTER = unchecked((int)0x80004003);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS
+    {
+        public uint TargetProcessId;
+        public uint ProcessLoopbackMode;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct AUDIOCLIENT_ACTIVATION_PARAMS
+    {
+        public uint ActivationType;
+        public AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS ProcessLoopbackParams;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PROPVARIANT_BLOB
+    {
+        public ushort vt;
+        public ushort r1;
+        public ushort r2;
+        public ushort r3;
+        public uint cbSize;
+        public nint pBlobData;
+    }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct WAVEFORMATEX
@@ -93,6 +125,7 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
     private readonly object _muteGuardLock = new();
     private volatile bool _stop;
     private bool _disposed;
+    private bool _loggedProcessLoopbackFallback;
 
     private WasapiLoopbackCapture(Action<ReadOnlySpan<byte>> onChunk, string? deviceId, bool useProcessLoopback)
     {
@@ -181,7 +214,20 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
         {
             while (!_stop)
             {
-                var objects = OpenCaptureObjects(_deviceId, out _);
+                ComObjects objects = default;
+                if (_useProcessLoopback && OperatingSystem.IsWindows())
+                {
+                    objects = OpenProcessLoopbackObjects(_deviceId, out var procReason);
+                    if (objects.Client == nint.Zero && !_loggedProcessLoopbackFallback)
+                    {
+                        _loggedProcessLoopbackFallback = true;
+                        Console.WriteLine($"  audio       Windows Process Loopback unavailable ({procReason}); falling back to unmuted endpoint loopback so headset audio stays audible");
+                    }
+                }
+                if (objects.Client == nint.Zero)
+                {
+                    objects = OpenCaptureObjects(_deviceId, out _);
+                }
                 if (objects.Client == nint.Zero)
                 {
                     Thread.Sleep(250);
@@ -196,7 +242,9 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
                         Thread.Sleep(250);
                         continue;
                     }
-                    if (_useProcessLoopback && OperatingSystem.IsWindows())
+                    // Only mute the render endpoint when pre-mute Process Loopback is active;
+                    // muting an endpoint under standard endpoint loopback silences the capture tap.
+                    if (objects.IsProcessLoopback && OperatingSystem.IsWindows())
                     {
                         EngageEndpointMute(objects.Device);
                     }
@@ -328,9 +376,247 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
         return true;
     }
 
-    private readonly record struct ComObjects(nint Enumerator, nint Device, nint AudioClient, nint CaptureClient)
+    private readonly record struct ComObjects(
+        nint Enumerator,
+        nint Device,
+        nint AudioClient,
+        nint CaptureClient,
+        bool IsProcessLoopback = false)
     {
         public nint Client => CaptureClient;
+    }
+
+    private sealed class ActivationCompletionState
+    {
+        public readonly object Lock = new();
+        public readonly ManualResetEventSlim Done = new(false);
+        public int ActivateHr = unchecked((int)0x80004005);
+        public nint AudioClient;
+        public bool Abandoned;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeCompletionHandler
+    {
+        public nint Vtbl;
+        public int RefCount;
+        public nint StateHandle;
+    }
+
+    private static readonly nint s_completionHandlerVtbl = CreateCompletionHandlerVtbl();
+    private static readonly Guid s_iidUnknown = new("00000000-0000-0000-C000-000000000046");
+    private static readonly Guid s_iidCompletionHandler = new("41D949AB-9862-444A-80F6-C261334DA5EB");
+    private static readonly Guid s_iidAgileObject = new("94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90");
+
+    private static nint CreateCompletionHandlerVtbl()
+    {
+        var vtbl = (nint*)NativeMemory.Alloc(4, (nuint)sizeof(nint));
+        vtbl[0] = (nint)(delegate* unmanaged[Stdcall]<NativeCompletionHandler*, Guid*, nint*, int>)&HandlerQueryInterface;
+        vtbl[1] = (nint)(delegate* unmanaged[Stdcall]<NativeCompletionHandler*, uint>)&HandlerAddRef;
+        vtbl[2] = (nint)(delegate* unmanaged[Stdcall]<NativeCompletionHandler*, uint>)&HandlerRelease;
+        vtbl[3] = (nint)(delegate* unmanaged[Stdcall]<NativeCompletionHandler*, nint, int>)&HandlerActivateCompleted;
+        return (nint)vtbl;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int HandlerQueryInterface(NativeCompletionHandler* self, Guid* riid, nint* ppv)
+    {
+        if (ppv == null) return E_POINTER;
+        *ppv = nint.Zero;
+        if (riid == null) return E_NOINTERFACE;
+        var id = *riid;
+        if (id == s_iidUnknown || id == s_iidCompletionHandler || id == s_iidAgileObject)
+        {
+            Interlocked.Increment(ref self->RefCount);
+            *ppv = (nint)self;
+            return 0;
+        }
+        return E_NOINTERFACE;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static uint HandlerAddRef(NativeCompletionHandler* self) =>
+        (uint)Interlocked.Increment(ref self->RefCount);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static uint HandlerRelease(NativeCompletionHandler* self)
+    {
+        int count = Interlocked.Decrement(ref self->RefCount);
+        if (count == 0)
+        {
+            if (self->StateHandle != nint.Zero)
+            {
+                var gch = GCHandle.FromIntPtr(self->StateHandle);
+                if (gch.Target is ActivationCompletionState st)
+                    st.Done.Dispose();
+                gch.Free();
+                self->StateHandle = nint.Zero;
+            }
+            NativeMemory.Free(self);
+        }
+        return (uint)Math.Max(0, count);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int HandlerActivateCompleted(NativeCompletionHandler* self, nint operation)
+    {
+        try
+        {
+            if (self == null || self->StateHandle == nint.Zero || operation == nint.Zero) return 0;
+            if (GCHandle.FromIntPtr(self->StateHandle).Target is not ActivationCompletionState state) return 0;
+
+            int activateHr = unchecked((int)0x80004005);
+            nint iface = nint.Zero;
+            var getResult = (delegate* unmanaged[Stdcall]<nint, out int, out nint, int>)(*(nint**)operation)[3];
+            int opHr = getResult(operation, out activateHr, out iface);
+            if (opHr < 0)
+            {
+                activateHr = opHr;
+                if (iface != nint.Zero) { ReleaseCom(iface); iface = nint.Zero; }
+            }
+
+            lock (state.Lock)
+            {
+                if (state.Abandoned)
+                {
+                    if (iface != nint.Zero) ReleaseCom(iface);
+                }
+                else
+                {
+                    state.ActivateHr = activateHr;
+                    state.AudioClient = iface;
+                }
+            }
+            state.Done.Set();
+        }
+        catch { }
+        return 0;
+    }
+
+    private static ComObjects OpenProcessLoopbackObjects(string? deviceId, out string? reason)
+    {
+        reason = null;
+        var clsidEnum = new Guid("BCDE0395-E52F-467C-8E3D-C4579291692E");
+        var iidEnum = new Guid("A95664D2-9614-4F35-A746-DE8DB63617E6");
+        var iidAudioClient = new Guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
+        var iidCaptureClient = new Guid("C8ADBD64-E71E-48A0-A4DE-185C395CD317");
+
+        nint enumerator = nint.Zero, device = nint.Zero, audioClient = nint.Zero, captureClient = nint.Zero;
+        nint asyncOp = nint.Zero;
+        var state = new ActivationCompletionState();
+        NativeCompletionHandler* handler = null;
+        try
+        {
+            handler = (NativeCompletionHandler*)NativeMemory.AllocZeroed((nuint)sizeof(NativeCompletionHandler));
+            handler->Vtbl = s_completionHandlerVtbl;
+            handler->RefCount = 1;
+            handler->StateHandle = GCHandle.ToIntPtr(GCHandle.Alloc(state));
+
+            var actParams = new AUDIOCLIENT_ACTIVATION_PARAMS
+            {
+                ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                ProcessLoopbackParams = new AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS
+                {
+                    TargetProcessId = (uint)Environment.ProcessId,
+                    ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                },
+            };
+            var pv = new PROPVARIANT_BLOB
+            {
+                vt = VT_BLOB,
+                cbSize = (uint)sizeof(AUDIOCLIENT_ACTIVATION_PARAMS),
+                pBlobData = (nint)(&actParams),
+            };
+
+            int hr = ActivateAudioInterfaceAsync(
+                VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+                in iidAudioClient,
+                ref pv,
+                (nint)handler,
+                out asyncOp);
+            if (hr < 0)
+            {
+                reason = $"ActivateAudioInterfaceAsync failed (0x{hr:X8})";
+                return default;
+            }
+
+            if (!state.Done.Wait(2000))
+            {
+                lock (state.Lock)
+                {
+                    state.Abandoned = true;
+                    if (state.AudioClient != nint.Zero)
+                    {
+                        ReleaseCom(state.AudioClient);
+                        state.AudioClient = nint.Zero;
+                    }
+                }
+                reason = "ActivateAudioInterfaceAsync timed out";
+                return default;
+            }
+
+            lock (state.Lock)
+            {
+                hr = state.ActivateHr;
+                audioClient = state.AudioClient;
+                state.AudioClient = nint.Zero;
+            }
+            if (hr < 0 || audioClient == nint.Zero)
+            {
+                reason = $"Process loopback activation result 0x{hr:X8}";
+                return default;
+            }
+
+            var fmt = new WAVEFORMATEX
+            {
+                wFormatTag = 1,
+                nChannels = Channels,
+                nSamplesPerSec = SampleRate,
+                wBitsPerSample = BitsPerSample,
+                nBlockAlign = BlockAlign,
+                nAvgBytesPerSec = SampleRate * BlockAlign,
+                cbSize = 0,
+            };
+            const uint streamFlags = AUDCLNT_STREAMFLAGS_LOOPBACK |
+                                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            hr = InitializeAudioClient(audioClient, AUDCLNT_SHAREMODE_SHARED, streamFlags, 400_000, 0, &fmt, nint.Zero);
+            if (hr < 0)
+            {
+                reason = $"IAudioClient::Initialize(process loopback) failed (0x{hr:X8})";
+                ReleaseCom(audioClient);
+                return default;
+            }
+
+            hr = GetService(audioClient, in iidCaptureClient, out captureClient);
+            if (hr < 0 || captureClient == nint.Zero)
+            {
+                reason = $"IAudioClient::GetService(process loopback) failed (0x{hr:X8})";
+                ReleaseCom(audioClient);
+                return default;
+            }
+
+            // Open the target render endpoint solely to mute/unmute PC speakers by concrete device ID.
+            if (CoCreateInstance(in clsidEnum, nint.Zero, CLSCTX_ALL, in iidEnum, out enumerator) >= 0 && enumerator != nint.Zero)
+            {
+                device = WasapiAudioDevices.OpenRenderDeviceOrDefault(enumerator, deviceId);
+            }
+            return new ComObjects(enumerator, device, audioClient, captureClient, IsProcessLoopback: true);
+        }
+        catch (Exception ex)
+        {
+            ReleaseCom(captureClient);
+            ReleaseCom(audioClient);
+            ReleaseCom(device);
+            ReleaseCom(enumerator);
+            reason = ex.Message;
+            return default;
+        }
+        finally
+        {
+            ReleaseCom(asyncOp);
+            if (handler != null) ReleaseCom((nint)handler);
+        }
     }
 
     private static ComObjects OpenCaptureObjects(string? deviceId, out string? reason)
@@ -493,6 +779,14 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
     [DllImport("ole32.dll")]
     private static extern int CoCreateInstance(in Guid rclsid, nint pUnkOuter, uint dwClsContext, in Guid riid, out nint ppv);
 
+    [DllImport("mmdevapi.dll", CharSet = CharSet.Unicode)]
+    private static extern int ActivateAudioInterfaceAsync(
+        string deviceInterfacePath,
+        in Guid riid,
+        ref PROPVARIANT_BLOB activationParams,
+        nint completionHandler,
+        out nint activationOperation);
+
     /// <summary>
     /// Names the endpoint being captured, for the session status line.
     /// </summary>
@@ -532,7 +826,9 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
 
         if (didMute)
         {
-            var deviceId = _deviceId;
+            // Capture the concrete IMMDevice ID so Dispose() always unmutes the exact
+            // endpoint we muted even if Windows switches the default playback device mid-session.
+            var mutedDeviceId = WasapiAudioDevices.ReadDeviceId(device) ?? _deviceId;
             lock (_muteGuardLock)
             {
                 _muteGuard?.Dispose();
@@ -541,7 +837,7 @@ public sealed unsafe class WasapiLoopbackCapture : IAudioCapture
                     getMute: () => false,
                     setMute: mute =>
                     {
-                        if (!mute) SetEndpointMuteByDeviceId(deviceId, false);
+                        if (!mute) SetEndpointMuteByDeviceId(mutedDeviceId, false);
                     });
                 _muteGuard.Engage();
             }

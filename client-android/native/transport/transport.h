@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <vector>
 #include <string>
@@ -433,7 +434,7 @@ public:
 
     bool Connect(const char* ip, uint16_t port, int timeout_ms = 2000);
     void Close();
-    bool IsOpen() const { return fd_ >= 0; }
+    bool IsOpen() const { return fd_.load(std::memory_order_acquire) >= 0; }
     bool HasBufferedData() const { return rx_tail_ > rx_head_; }
     // True ONLY when at least one complete [uint16_le len][payload] frame is buffered,
     // preventing ReceiveLoop from busy-spinning on partial 48 KB TCP chunks.
@@ -445,7 +446,7 @@ public:
             (static_cast<uint16_t>(rx_buf_[rx_head_ + 1]) << 8));
         return avail >= (2u + static_cast<size_t>(frame_len));
     }
-    int NativeFd() const { return fd_; }
+    int NativeFd() const { return fd_.load(std::memory_order_acquire); }
 
     // Sends [uint16_le len][data] in a single syscall where supported. Thread-safe via send_mu_.
     bool SendDatagram(const uint8_t* data, size_t len);
@@ -456,11 +457,12 @@ public:
 
 private:
     bool RefillRxBuffer(int timeout_ms, bool& timed_out);
-    bool WriteAll(const uint8_t* src, size_t len);
+    bool WriteAll(int fd, const uint8_t* src, size_t len);
 
     static constexpr size_t kRxBufSize = 512 * 1024;
-    int fd_ = -1;
+    std::atomic<int> fd_{-1};
     std::mutex send_mu_;
+    std::mutex rx_mu_;
     std::vector<uint8_t> rx_buf_;
     size_t rx_head_ = 0;
     size_t rx_tail_ = 0;

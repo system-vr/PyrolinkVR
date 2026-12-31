@@ -39,6 +39,7 @@ internal sealed class TrayController : IDisposable
     private readonly NativeMenuItem _collectLogsItem;
     private ReleaseInfo? _availableRelease;
     private MainWindow? _window;
+    private bool _stoppingSession;
     private bool _disposed;
 
     public TrayController(HostSessionService session, bool startMinimized, ReleaseUpdateMonitor? updateMonitor = null)
@@ -214,11 +215,32 @@ internal sealed class TrayController : IDisposable
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : value[..(max - 1)] + "\u2026";
 
-    private void ToggleSession()
+    private async void ToggleSession()
     {
+        if (_disposed || _stoppingSession)
+            return;
+
         if (_session.IsRunning)
         {
-            _session.Stop();
+            _stoppingSession = true;
+            _toggleItem.IsEnabled = false;
+            try
+            {
+                await Task.Run(() => _session.Stop());
+            }
+            catch (Exception ex)
+            {
+                _window?.ReportTrayError($"Could not stop broadcast cleanly: {ex.Message}");
+            }
+            finally
+            {
+                _stoppingSession = false;
+                if (!_disposed)
+                {
+                    _toggleItem.IsEnabled = true;
+                    ApplyStatus(_session.CurrentStatus);
+                }
+            }
             return;
         }
 
@@ -376,9 +398,24 @@ internal sealed class TrayController : IDisposable
         }
     }
 
-    private void Quit()
+    private async void Quit()
     {
-        _session.Stop();
+        if (_stoppingSession)
+            return;
+        _stoppingSession = true;
+        _toggleItem.IsEnabled = false;
+        try
+        {
+            await Task.Run(() => _session.Stop());
+        }
+        catch
+        {
+            // Best-effort teardown on app quit; always proceed to exit.
+        }
+        finally
+        {
+            _stoppingSession = false;
+        }
         QuitRequested?.Invoke();
     }
 

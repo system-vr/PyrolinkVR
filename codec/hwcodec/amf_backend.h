@@ -421,7 +421,22 @@ public:
             }
         }
 
-        AMF_RESULT res = encoder_->SubmitInput(surface);
+        // Handle AMF_INPUT_FULL (e.g. after a previous QueryOutput deadline miss left a
+        // finished bitstream packet queued inside AMF) by draining stale outputs and retrying.
+        AMF_RESULT res = AMF_INPUT_FULL;
+        const ULONGLONG submit_deadline = GetTickCount64() + 25ULL;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            res = encoder_->SubmitInput(surface);
+            if (res == AMF_OK || res == AMF_NEED_MORE_INPUT) break;
+            if (res != AMF_INPUT_FULL) return -41;
+            for (int drain = 0; drain < 4; ++drain) {
+                amf::AMFDataPtr stale;
+                const AMF_RESULT qres = encoder_->QueryOutput(&stale);
+                if (qres != AMF_OK || !stale) break;
+            }
+            if (GetTickCount64() >= submit_deadline) break;
+            Sleep(0);
+        }
         if (res != AMF_OK && res != AMF_NEED_MORE_INPUT) {
             return -41;
         }

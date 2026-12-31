@@ -1,4 +1,5 @@
 #include "audio_player.h"
+#include "../clock.h"
 #include "../log.h"
 
 #include <aaudio/AAudio.h>
@@ -31,6 +32,7 @@ void AudioPlayer::Stop() {
     sample_rate_ = 0;
     channels_ = 0;
     open_failed_ = false;
+    last_open_fail_ms_ = 0.0;
 }
 
 bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
@@ -49,9 +51,16 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
         sample_rate_ = 0;
         channels_ = 0;
         open_failed_ = false;
+        last_open_fail_ms_ = 0.0;
     }
     if (stream_ != nullptr) return true;
-    if (open_failed_) return false;
+    if (open_failed_) {
+        if (last_open_fail_ms_ > 0.0 && (SteadyNowMs() - last_open_fail_ms_) < kOpenRetryCooldownMs) {
+            return false;
+        }
+        open_failed_ = false;
+        last_open_fail_ms_ = 0.0;
+    }
 
     if (sample_rate < 8000 || sample_rate > 192000 || (channels != 1 && channels != 2)) {
         return false;
@@ -75,6 +84,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     if (r != AAUDIO_OK || !builder) {
         CLOG("audio: createStreamBuilder failed (%d)", (int)r);
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
 
@@ -94,6 +104,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     if (r != AAUDIO_OK || !stream) {
         CLOG("audio: openStream failed (%d)", (int)r);
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
 
@@ -105,17 +116,25 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
         AAudioStream_setBufferSizeInFrames(stream, target_buf);
     }
 
+    // Publish stream format before starting the real-time AAudio callback thread so OnData()
+    // never observes channels_ == 0 or sample_rate_ == 0 on the first audio burst.
+    sample_rate_ = sample_rate;
+    channels_ = channels;
+
     r = AAudioStream_requestStart(stream);
     if (r != AAUDIO_OK) {
         CLOG("audio: requestStart failed (%d)", (int)r);
         AAudioStream_close(stream);
+        sample_rate_ = 0;
+        channels_ = 0;
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
 
     stream_ = stream;
-    sample_rate_ = sample_rate;
-    channels_ = channels;
+    open_failed_ = false;
+    last_open_fail_ms_ = 0.0;
     CLOG("audio: AAudio started %d Hz %d ch (burst %d frames)", sample_rate, channels, burst);
     return true;
 }

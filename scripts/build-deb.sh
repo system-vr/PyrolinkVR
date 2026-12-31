@@ -99,12 +99,23 @@ chmod 755 "$stage/DEBIAN/postinst"
 cat > "$stage/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = "remove" ] || [ "$1" = "upgrade" ]; then
+    if command -v pyrolinkvr >/dev/null 2>&1; then
+        if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+            uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+            if [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
+                su - "$SUDO_USER" -c "XDG_RUNTIME_DIR='/run/user/$uid' pyrolinkvr --quit" >/dev/null 2>&1 || true
+            else
+                su - "$SUDO_USER" -c "pyrolinkvr --quit" >/dev/null 2>&1 || true
+            fi
+        else
+            pyrolinkvr --quit >/dev/null 2>&1 || true
+        fi
+    fi
+fi
 if [ "$1" = "remove" ]; then
     if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ] && [ -x /opt/pyrolinkvr/install-driver.sh ]; then
         su - "$SUDO_USER" -c "/opt/pyrolinkvr/install-driver.sh --remove --driver-dir /opt/pyrolinkvr/driver/pyrolinkvr --quiet" || true
-    fi
-    if command -v pyrolinkvr >/dev/null 2>&1; then
-        pyrolinkvr --quit >/dev/null 2>&1 || true
     fi
 fi
 exit 0

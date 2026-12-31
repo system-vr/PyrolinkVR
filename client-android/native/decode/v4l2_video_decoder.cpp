@@ -2,6 +2,7 @@
 // with zero-copy DMA-BUF -> Vulkan YCbCr import for Steam Frame Hybrid mode.
 #include "decode/v4l2_video_decoder.h"
 
+#include "clock.h"
 #include "log.h"
 #include "presenter.h"
 
@@ -161,11 +162,6 @@ uint32_t FindCompatibleMemoryType(VkPhysicalDevice phys, uint32_t type_bits) {
         }
     }
     return UINT32_MAX;
-}
-
-int64_t SteadyNowNs() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 } // namespace
@@ -823,6 +819,7 @@ bool V4l2HevcDecoderBackend::CreateViewDecoder(int view_idx, const VideoDecoderV
         return true;
     }
     DestroyViewDecoder(0);
+    last_cfg_ = cfg;
     requested_w_ = cfg.width;
     requested_h_ = cfg.height;
     target_fps_ = cfg.target_fps > 1.0f ? cfg.target_fps : 90.0f;
@@ -865,6 +862,8 @@ bool V4l2HevcDecoderBackend::HasAnyDecoder() const {
 void V4l2HevcDecoderBackend::Shutdown(Presenter& presenter) {
     presenter.DrainDecodeFencesForShutdown();
     CloseDevice();
+    recovery_tracker_.Reset();
+    last_cfg_ = {};
 }
 
 void V4l2HevcDecoderBackend::Warmup(Presenter&, int) {}
@@ -1105,10 +1104,30 @@ bool V4l2HevcDecoderBackend::PushViewBitstream(int view_idx, const uint8_t* data
                                                const PartialDecodeParams& partial, int& out_err_code) {
     (void)partial;
     out_err_code = 0;
-    if (view_idx != 0 || !data || len == 0 || v4l2_fd_ < 0 ||
-        device_error_.load(std::memory_order_acquire)) {
-        out_err_code = -12;
+    if (view_idx != 0 || !data || len == 0) {
+        out_err_code = -1;
         return false;
+    }
+    if (v4l2_fd_ < 0 || device_error_.load(std::memory_order_acquire)) {
+        if (last_cfg_.width > 0 && last_cfg_.height > 0 &&
+            recovery_tracker_.TryBeginRecovery(SteadyNowMs())) {
+            const VideoDecoderViewConfig saved_cfg = last_cfg_;
+            const MediaCodecErrorRecoveryTracker saved_tracker = recovery_tracker_;
+            CLOG("v4l2_hevc: view 0 device error — reopening V4L2 decoder for clean IDR recovery (%d/%d in 60s)",
+                 saved_tracker.recoveries_in_window,
+                 MediaCodecErrorRecoveryTracker::kMaxRecoveriesPerWindow);
+            std::string rec_err;
+            if (CreateViewDecoder(0, saved_cfg, rec_err)) {
+                recovery_tracker_ = saved_tracker;
+            } else {
+                CLOG("v4l2_hevc: view 0 recovery reopen failed: %s", rec_err.c_str());
+                out_err_code = -12;
+                return false;
+            }
+        } else {
+            out_err_code = -12;
+            return false;
+        }
     }
     if (awaiting_idr_) {
         if (!IsBitstreamKeyframe(VideoCodecId::Hevc, data, len)) {

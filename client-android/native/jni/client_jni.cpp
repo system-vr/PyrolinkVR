@@ -32,29 +32,73 @@ jobject g_activity = nullptr;  // global ref to the Activity, for the OpenXR And
 // runtime permissions. The loader can find the runtime through the broker and still be
 // refused by it, and the refusal reason is not surfaced through the OpenXR API, so this is
 // the cheapest place to see a permission problem.
+std::string JStringToStdString(JNIEnv* env, jstring js) {
+    if (!env || !js) return {};
+    const char* raw = env->GetStringUTFChars(js, nullptr);
+    if (!raw) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return {};
+    }
+    std::string out(raw);
+    env->ReleaseStringUTFChars(js, raw);
+    return out;
+}
+
 void ReportSystemSession(JNIEnv* env, jobject activity) {
+    if (!env || !activity) return;
     jclass activity_class = env->GetObjectClass(activity);
+    if (env->ExceptionCheck() || !activity_class) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
     jmethodID get_package = env->GetMethodID(activity_class, "getPackageName",
                                              "()Ljava/lang/String;");
-    if (!get_package) return;
-    auto package = (jstring)env->CallObjectMethod(activity, get_package);
-    const char* pkg = package ? env->GetStringUTFChars(package, nullptr) : nullptr;
-    CLOG("process package: %s", pkg ? pkg : "(unknown)");
-    if (pkg) env->ReleaseStringUTFChars(package, pkg);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        get_package = nullptr;
+    }
+    if (get_package) {
+        auto package = (jstring)env->CallObjectMethod(activity, get_package);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            package = nullptr;
+        }
+        const std::string pkg = JStringToStdString(env, package);
+        if (package) env->DeleteLocalRef(package);
+        CLOG("process package: %s", !pkg.empty() ? pkg.c_str() : "(unknown)");
+    }
+    env->DeleteLocalRef(activity_class);
 
     jclass context_class = env->FindClass("android/content/Context");
+    if (env->ExceptionCheck() || !context_class) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
     jmethodID check = env->GetMethodID(context_class, "checkSelfPermission",
                                        "(Ljava/lang/String;)I");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        check = nullptr;
+    }
     const char* perms[] = {
         "org.khronos.openxr.permission.OPENXR",
         "org.khronos.openxr.permission.OPENXR_SYSTEM",
     };
     for (const char* name : perms) {
         jstring perm = env->NewStringUTF(name);
-        const jint granted = check ? env->CallIntMethod(activity, check, perm) : -1;
+        if (env->ExceptionCheck() || !perm) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            continue;
+        }
+        jint granted = check ? env->CallIntMethod(activity, check, perm) : -1;
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            granted = -1;
+        }
         env->DeleteLocalRef(perm);
         CLOG("permission %s: %s (%d)", name, granted == 0 ? "GRANTED" : "DENIED", (int)granted);
     }
+    env->DeleteLocalRef(context_class);
 }
 }
 
@@ -68,10 +112,9 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 // Called from Kotlin right after load, with the app's external files dir + "/client.log".
 JNIEXPORT void JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeSetLogPath(JNIEnv* env, jobject, jstring path) {
-    const char* p = env->GetStringUTFChars(path, nullptr);
-    if (p) {
-        pyrolinkvr::SetLogPath(p);
-        env->ReleaseStringUTFChars(path, p);
+    const std::string p = JStringToStdString(env, path);
+    if (!p.empty()) {
+        pyrolinkvr::SetLogPath(p.c_str());
     }
     CLOG("nativeSetLogPath done");
 }
@@ -86,11 +129,8 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeSetFloorConfig(JNIEnv*, jobject,
 
 JNIEXPORT void JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeSetIdentityKeyPath(JNIEnv* env, jobject, jstring jpath) {
-    if (!jpath) return;
-    const char* raw = env->GetStringUTFChars(jpath, nullptr);
-    if (!raw) return;
-    std::string path(raw);
-    env->ReleaseStringUTFChars(jpath, raw);
+    const std::string path = JStringToStdString(env, jpath);
+    if (path.empty()) return;
     if (!g_engine) g_engine = std::make_unique<pyrolinkvr::ClientEngine>();
     g_engine->SetIdentityKeyPath(path);
 }
@@ -145,9 +185,8 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeStart(JNIEnv* env, jobject thiz, j
     g_activity = activity ? env->NewGlobalRef(activity) : nullptr;
     if (activity) ReportSystemSession(env, activity);
 
-    const char* ip = env->GetStringUTFChars(hostIp, nullptr);
-    g_engine->Start(ip ? ip : "", port, g_vm, g_activity, reqHeight, reqRefreshHz);
-    if (ip) env->ReleaseStringUTFChars(hostIp, ip);
+    const std::string ip = JStringToStdString(env, hostIp);
+    g_engine->Start(ip, port, g_vm, g_activity, reqHeight, reqRefreshHz);
 }
 
 JNIEXPORT void JNICALL
@@ -161,9 +200,8 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeStartLobby(JNIEnv* env, jobject, j
     g_activity = activity ? env->NewGlobalRef(activity) : nullptr;
     if (activity) ReportSystemSession(env, activity);
 
-    const char* ip = env->GetStringUTFChars(hostIp, nullptr);
-    g_engine->StartLobby(ip ? ip : "", port, g_vm, g_activity, reqHeight, reqRefreshHz, autoConnect != JNI_FALSE);
-    if (ip) env->ReleaseStringUTFChars(hostIp, ip);
+    const std::string ip = JStringToStdString(env, hostIp);
+    g_engine->StartLobby(ip, port, g_vm, g_activity, reqHeight, reqRefreshHz, autoConnect != JNI_FALSE);
 }
 
 JNIEXPORT void JNICALL
@@ -171,9 +209,8 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeConnectFromLobby(JNIEnv* env, jobj
                                                                jint port, jint reqHeight,
                                                                jint reqRefreshHz, jint floorTargetCm) {
     if (!g_engine) return;
-    const char* ip = env->GetStringUTFChars(hostIp, nullptr);
-    g_engine->ConnectFromLobby(ip ? ip : "", port, reqHeight, reqRefreshHz, floorTargetCm);
-    if (ip) env->ReleaseStringUTFChars(hostIp, ip);
+    const std::string ip = JStringToStdString(env, hostIp);
+    g_engine->ConnectFromLobby(ip, port, reqHeight, reqRefreshHz, floorTargetCm);
 }
 
 JNIEXPORT void JNICALL
@@ -216,9 +253,8 @@ JNIEXPORT void JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeStartSpeedTest(JNIEnv* env, jobject, jstring hostIp,
                                                               jint port, jint durationMs, jint maxMbps) {
     if (!g_engine || !hostIp) return;
-    const char* ip = env->GetStringUTFChars(hostIp, nullptr);
-    g_engine->StartSpeedTest(ip ? ip : "", port, durationMs, maxMbps);
-    if (ip) env->ReleaseStringUTFChars(hostIp, ip);
+    const std::string ip = JStringToStdString(env, hostIp);
+    g_engine->StartSpeedTest(ip, port, durationMs, maxMbps);
 }
 
 JNIEXPORT void JNICALL
@@ -325,12 +361,10 @@ JNIEXPORT jboolean JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeUploadLogToHost(
     JNIEnv* env, jobject, jstring j_host_ip, jint port, jstring j_log_path) {
     if (!j_host_ip || !j_log_path) return JNI_FALSE;
-    const char* host_ip = env->GetStringUTFChars(j_host_ip, nullptr);
-    const char* log_path = env->GetStringUTFChars(j_log_path, nullptr);
-    const bool ok = pyrolinkvr::UploadLogFileToHost(
-        host_ip ? host_ip : "", static_cast<int>(port), log_path ? log_path : "");
-    if (host_ip) env->ReleaseStringUTFChars(j_host_ip, host_ip);
-    if (log_path) env->ReleaseStringUTFChars(j_log_path, log_path);
+    const std::string host_ip = JStringToStdString(env, j_host_ip);
+    const std::string log_path = JStringToStdString(env, j_log_path);
+    if (host_ip.empty() || log_path.empty()) return JNI_FALSE;
+    const bool ok = pyrolinkvr::UploadLogFileToHost(host_ip, static_cast<int>(port), log_path);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 

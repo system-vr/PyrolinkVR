@@ -17,6 +17,7 @@ struct LinuxAudioCapturerState {
     pa_context* ctx = nullptr;
     pa_stream* stream = nullptr;
     AudioCapturer* owner = nullptr;
+    bool ml_started = false;
 };
 
 void ContextStateCb(pa_context*, void* userdata) {
@@ -27,7 +28,9 @@ void ContextStateCb(pa_context*, void* userdata) {
 void DestroyPulseCapturer(LinuxAudioCapturerState* st) {
     if (!st) return;
     if (st->ml) {
-        pa_threaded_mainloop_lock(st->ml);
+        if (st->ml_started) {
+            pa_threaded_mainloop_lock(st->ml);
+        }
         if (st->stream) {
             pa_stream_set_read_callback(st->stream, nullptr, nullptr);
             pa_stream_set_state_callback(st->stream, nullptr, nullptr);
@@ -41,8 +44,11 @@ void DestroyPulseCapturer(LinuxAudioCapturerState* st) {
             pa_context_unref(st->ctx);
             st->ctx = nullptr;
         }
-        pa_threaded_mainloop_unlock(st->ml);
-        pa_threaded_mainloop_stop(st->ml);
+        if (st->ml_started) {
+            pa_threaded_mainloop_unlock(st->ml);
+            pa_threaded_mainloop_stop(st->ml);
+            st->ml_started = false;
+        }
         pa_threaded_mainloop_free(st->ml);
         st->ml = nullptr;
     }
@@ -111,18 +117,15 @@ bool AudioCapturer::Start() {
         return false;
     }
 
+    // Hold mainloop lock before starting the thread so ContextStateCb cannot race startup.
+    pa_threaded_mainloop_lock(st->ml);
     if (pa_threaded_mainloop_start(st->ml) < 0) {
         CLOG("audio mic: pa_threaded_mainloop_start failed");
-        pa_context_disconnect(st->ctx);
-        pa_context_unref(st->ctx);
-        st->ctx = nullptr;
-        pa_threaded_mainloop_free(st->ml);
-        st->ml = nullptr;
-        delete st;
+        pa_threaded_mainloop_unlock(st->ml);
+        DestroyPulseCapturer(st);
         return false;
     }
-
-    pa_threaded_mainloop_lock(st->ml);
+    st->ml_started = true;
     while (true) {
         const pa_context_state_t cs = pa_context_get_state(st->ctx);
         if (cs == PA_CONTEXT_READY) break;

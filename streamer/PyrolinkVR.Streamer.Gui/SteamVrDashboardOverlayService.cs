@@ -94,10 +94,14 @@ public sealed class SteamVrDashboardOverlayService : IDisposable
     private readonly Action<string> _log;
     private readonly CancellationTokenSource _cts = new();
     private readonly Thread _loopThread;
+    private readonly object _cleanupLock = new();
 
     private volatile bool _enabled;
     private bool _attached;
     private bool _nativeUnavailable;
+    private bool _disposeRequested;
+    private bool _loopExited;
+    private bool _resourcesDisposed;
 
     public SteamVrDashboardOverlayService(
         SteamVrDashboardRenderer renderer,
@@ -162,6 +166,8 @@ public sealed class SteamVrDashboardOverlayService : IDisposable
 
     private void RunLoop(CancellationToken ct)
     {
+        try
+        {
         while (!ct.IsCancellationRequested)
         {
             try
@@ -285,25 +291,64 @@ public sealed class SteamVrDashboardOverlayService : IDisposable
             {
                 break;
             }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
             catch (Exception ex)
             {
                 _log($"  overlay     error: {ex.Message}");
-                ct.WaitHandle.WaitOne(1000);
+                try { ct.WaitHandle.WaitOne(1000); } catch (ObjectDisposedException) { break; }
             }
         }
-
-        if (_attached)
+        }
+        finally
         {
-            try { Native.pl_overlay_shutdown(); } catch { }
-            _attached = false;
+            if (_attached)
+            {
+                try { Native.pl_overlay_shutdown(); } catch { }
+                _attached = false;
+            }
+
+            bool disposeNow;
+            lock (_cleanupLock)
+            {
+                _loopExited = true;
+                disposeNow = _disposeRequested && !_resourcesDisposed;
+                if (disposeNow)
+                    _resourcesDisposed = true;
+            }
+            if (disposeNow)
+                DisposeResources();
         }
     }
 
     public void Dispose()
     {
-        _cts.Cancel();
+        lock (_cleanupLock)
+        {
+            if (_disposeRequested)
+                return;
+            _disposeRequested = true;
+        }
+
+        try { _cts.Cancel(); } catch (ObjectDisposedException) { }
         try { _loopThread.Join(1500); } catch { }
-        _cts.Dispose();
-        _renderer.Dispose();
+
+        bool disposeNow;
+        lock (_cleanupLock)
+        {
+            disposeNow = _loopExited && !_resourcesDisposed;
+            if (disposeNow)
+                _resourcesDisposed = true;
+        }
+        if (disposeNow)
+            DisposeResources();
+    }
+
+    private void DisposeResources()
+    {
+        try { _cts.Dispose(); } catch { }
+        try { _renderer.Dispose(); } catch { }
     }
 }

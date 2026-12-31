@@ -438,6 +438,49 @@ public class SessionCryptoTests
     }
 
     [Fact]
+    public void SecureSession_concurrentTryOpenAndDisposeNeverThrows()
+    {
+        for (var round = 0; round < 20; round++)
+        {
+            var keys = Handshake();
+            using var sender = new SecureSession(keys.Streamer, SessionId);
+            var receiver = new SecureSession(keys.Client, SessionId);
+
+            var payload = "datagram"u8.ToArray();
+            var packets = new (DatagramHeader Header, byte[] Ciphertext)[64];
+            for (var i = 0; i < packets.Length; i++)
+            {
+                var ct = new byte[payload.Length + SessionCrypto.TagSize];
+                var h = Header((uint)i);
+                sender.Protect(ref h, payload, ct);
+                packets[i] = (h, ct);
+            }
+
+            Exception? workerError = null;
+            var reader = new Thread(() =>
+            {
+                try
+                {
+                    var opened = new byte[payload.Length];
+                    for (var i = 0; i < packets.Length; i++)
+                    {
+                        _ = receiver.TryOpen(packets[i].Header, packets[i].Ciphertext, opened, out _);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    workerError = ex;
+                }
+            });
+            reader.Start();
+            Thread.Sleep(0);
+            receiver.Dispose();
+            reader.Join(2000);
+            Assert.Null(workerError);
+        }
+    }
+
+    [Fact]
     public void SecureSession_shortReplayWindowRejectsTooOld()
     {
             var keys = Handshake();

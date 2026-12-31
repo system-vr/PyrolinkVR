@@ -194,7 +194,12 @@ public:
                 dxgi_dev->Release();
             }
         }
-        if (!blitter_.init(device_)) return VRInitError_Init_HmdNotFound;
+        if (!blitter_.init(device_)) {
+            blitter_.release();
+            if (context_) { context_->Release(); context_ = nullptr; }
+            if (device_)  { device_->Release();  device_ = nullptr; }
+            return VRInitError_Init_HmdNotFound;
+        }
 
         {
             ID3D11Multithread* mt = nullptr;

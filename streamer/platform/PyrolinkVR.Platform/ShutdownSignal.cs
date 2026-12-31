@@ -175,19 +175,22 @@ public static class ShutdownSignal
     private static IShutdownListener? ListenUnix(Action onRequested, string name)
     {
         var path = UnixSocketPath(name);
+        Socket? server = null;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             if (File.Exists(path)) File.Delete(path);
-            var server = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            server = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
             server.Bind(new UnixDomainSocketEndPoint(path));
             server.Listen(1);
             var listener = new UnixListener(server, path, onRequested);
+            server = null;
             listener.Start();
             return listener;
         }
         catch (Exception ex) when (ex is SocketException or IOException or UnauthorizedAccessException)
         {
+            server?.Dispose();
             return null;
         }
     }

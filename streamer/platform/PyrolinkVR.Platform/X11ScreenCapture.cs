@@ -173,10 +173,13 @@ public sealed unsafe class X11ScreenCapture : IScreenCapture
                             return new X11ScreenCapture(xlib, xext, display, root, rawW, rawH,
                                 useShm: true, img, seg, shmId, shmAddr);
                         }
+                        // Clear XImage->data before XDestroyImage so libX11 never calls free(shmAddr).
+                        *(nint*)(img + 16) = 0;
                         X11Api.shmdt(shmAddr);
                     }
                     X11Api.shmctl(shmId, IpcRmid, 0);
                 }
+                *(nint*)(img + 16) = 0;
                 X11Api.XDestroyImage(img);
             }
             Marshal.FreeHGlobal((nint)seg);
@@ -235,6 +238,7 @@ public sealed unsafe class X11ScreenCapture : IScreenCapture
         if (data is null || bpp != 32) return;
 
         var dstStride = Width * 4;
+        if (stride < dstStride) return;
         fixed (byte* dst = _pixels)
         {
             if (stride == dstStride)
@@ -266,10 +270,19 @@ public sealed unsafe class X11ScreenCapture : IScreenCapture
 
         if (_shmAttached && _display != 0 && _shmSegInfo is not null)
         {
-            try { X11Api.XShmDetach(_display, _shmSegInfo); } catch { }
+            try
+            {
+                X11Api.XShmDetach(_display, _shmSegInfo);
+                X11Api.XSync(_display, 0);
+            }
+            catch { }
+            _shmAttached = false;
         }
         if (_shmImage != 0)
         {
+            // Clear XImage->data before XDestroyImage so libX11's _XDestroyImage does not
+            // call free() on the shmat() shared-memory segment pointer.
+            *(nint*)(_shmImage + 16) = 0;
             try { X11Api.XDestroyImage(_shmImage); } catch { }
             _shmImage = 0;
         }

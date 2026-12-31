@@ -95,6 +95,24 @@ public class EncodeScaleTests
         Assert.True(codedWidth <= width && codedHeight <= height,
             "the coded extent must never exceed the source");
     }
+
+    [Fact]
+    public void SplitHybridBitrateBps_AllowsAbove600MbpsAndOverflowsInt32Safely()
+    {
+        var (periph1000, focus1000) = FoveatedGeometry.SplitHybridBitrateBps(
+            1_000_000_000L, 3968, 2112, 90, 1490, 2016);
+        Assert.Equal(90_000_000, periph1000);
+        Assert.Equal(910_000_000L, focus1000);
+
+        var (periph3000, focus3000) = FoveatedGeometry.SplitHybridBitrateBps(
+            3_000_000_000L, 3968, 2112, 90, 1490, 2016);
+        Assert.Equal(90_000_000, periph3000);
+        Assert.Equal(2_910_000_000L, focus3000);
+
+        var (periphClamped, focusClamped) = FoveatedGeometry.SplitHybridBitrateBps(8_000_000_000L);
+        Assert.Equal(50_000_000, periphClamped);
+        Assert.Equal(3_950_000_000L, focusClamped);
+    }
 }
 
 /// <summary>

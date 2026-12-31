@@ -415,6 +415,7 @@ public sealed class BringUpStreamer : IDisposable
     private long _lastGameMsSampleTick;
     private double _statGameMsSum;
     private double _statEncodeMsSum;
+    private long _statWireBytesSum;
     private double _statMbpsSum;
     private int _statSamples;
     private uint _statControlFrameIndex;
@@ -3793,13 +3794,15 @@ public sealed class BringUpStreamer : IDisposable
                     var cpuSendStart = Stopwatch.GetTimestamp();
                     var cpuDatagrams = Send(encoded);
                     var cpuSendMs = Elapsed(cpuSendStart);
+                    var cpuWireBytes = totalEncodedBytes + (long)cpuDatagrams * (DatagramHeader.Size + SessionCrypto.TagSize);
                     MaybeSendTelemetryStat(gameMs, convertMs + encodeMs, activeMbps,
-                        poseAgeCapMs > 0.0 ? (poseAgeCapMs + convertMs + encodeMs) : (gameMs + driverMs + handoffMs + convertMs + encodeMs));
+                        poseAgeCapMs > 0.0 ? (poseAgeCapMs + convertMs + encodeMs) : (gameMs + driverMs + handoffMs + convertMs + encodeMs),
+                        cpuWireBytes);
                     _frameIndex++;
                     return new Stats(
                         Frames: 1,
                         Datagrams: cpuDatagrams,
-                        WireBytes: totalEncodedBytes + (long)cpuDatagrams * (DatagramHeader.Size + SessionCrypto.TagSize),
+                        WireBytes: cpuWireBytes,
                         CaptureMs: captureMs,
                         BlitMs: _capture.BlitMs,
                         GetDIBitsMs: _capture.ReadbackMs,
@@ -4479,7 +4482,8 @@ public sealed class BringUpStreamer : IDisposable
                     const int skipPayloadBytes = 4 * FoveatedGeometry.FoveatedViewHeaderSize;
                     var skipWireBytes = skipPayloadBytes + (long)skipDatagrams * (DatagramHeader.Size + SessionCrypto.TagSize);
                     MaybeSendTelemetryStat(gameMs, 0.0, activeMbps,
-                        poseAgeCapMs > 0.0 ? poseAgeCapMs : (gameMs + driverMs + handoffMs));
+                        poseAgeCapMs > 0.0 ? poseAgeCapMs : (gameMs + driverMs + handoffMs),
+                        skipWireBytes);
                     _frameIndex++;
                     return new Stats(
                         Frames: 1,
@@ -4704,7 +4708,8 @@ public sealed class BringUpStreamer : IDisposable
             MaybeSendTelemetryStat(gameMs, convertMs + encodeMs, activeMbps,
                 poseAgeCapMs > 0.0
                     ? (poseAgeCapMs + _lastFenceWaitMs + convertMs + encodeMs)
-                    : ((_smoothedPoseToSubMs > gameMs ? _smoothedPoseToSubMs : gameMs) + driverMs + handoffMs + convertMs + encodeMs));
+                    : ((_smoothedPoseToSubMs > gameMs ? _smoothedPoseToSubMs : gameMs) + driverMs + handoffMs + convertMs + encodeMs),
+                frameWireBytes);
 
             _frameIndex++;
 
@@ -5456,6 +5461,7 @@ public sealed class BringUpStreamer : IDisposable
                 _lastStatSendTick = 0;
                 _statGameMsSum = 0;
                 _statEncodeMsSum = 0;
+                _statWireBytesSum = 0;
                 _statMbpsSum = 0;
                 _statSamples = 0;
                 _diagFeedbackCount = 0;
@@ -5540,11 +5546,19 @@ public sealed class BringUpStreamer : IDisposable
         }
     }
 
-    private void MaybeSendTelemetryStat(double gameMs, double encodeMs, double effectiveMbps, double rttPcWorkMs = -1.0)
+    internal static float ComputeMeasuredWireMbps(long wireBytes, double elapsedSec, double fallbackMbps)
+    {
+        if (wireBytes > 0 && elapsedSec > 0.001)
+            return (float)(wireBytes * 8.0 / elapsedSec / 1e6);
+        return (float)Math.Max(0.0, fallbackMbps);
+    }
+
+    private void MaybeSendTelemetryStat(double gameMs, double encodeMs, double effectiveMbps, double rttPcWorkMs = -1.0, long wireBytes = 0)
     {
         if (_options.Source != FrameSource.Vr || _disposed) return;
         _statGameMsSum += gameMs;
         _statEncodeMsSum += encodeMs;
+        _statWireBytesSum += wireBytes;
         _statMbpsSum += effectiveMbps;
         _statSamples++;
 
@@ -5572,16 +5586,20 @@ public sealed class BringUpStreamer : IDisposable
         }
 
         var nowTick = Stopwatch.GetTimestamp();
-        if (_lastStatSendTick != 0 && (nowTick - _lastStatSendTick) * 1000.0 / Stopwatch.Frequency < 250.0)
+        var prevTick = _lastStatSendTick;
+        var elapsedSec = prevTick != 0 ? (nowTick - prevTick) / (double)Stopwatch.Frequency : 0.0;
+        if (prevTick != 0 && elapsedSec < 0.250)
             return;
         _lastStatSendTick = nowTick;
 
         var n = Math.Max(1, _statSamples);
         var avgGame = (float)(_statGameMsSum / n);
         var avgEncode = (float)(_statEncodeMsSum / n);
-        var avgMbps = (float)(_statMbpsSum / n);
+        var fallbackMbps = _statMbpsSum / n;
+        var avgMbps = ComputeMeasuredWireMbps(_statWireBytesSum, elapsedSec, fallbackMbps);
         _statGameMsSum = 0;
         _statEncodeMsSum = 0;
+        _statWireBytesSum = 0;
         _statMbpsSum = 0;
         _statSamples = 0;
 
@@ -6779,7 +6797,8 @@ public sealed class BringUpStreamer : IDisposable
         }
         var fenceWaitOffset = _singleStreamHwWarpActive ? _lastHwFenceWaitMs : 0.0;
         MaybeSendTelemetryStat(gameMs, totalHostEncMs, activeMbps,
-            poseAgeCapMs > 0.0 ? (poseAgeCapMs + fenceWaitOffset + totalHostEncMs) : (gameMs + driverMs + handoffMs + totalHostEncMs));
+            poseAgeCapMs > 0.0 ? (poseAgeCapMs + fenceWaitOffset + totalHostEncMs) : (gameMs + driverMs + handoffMs + totalHostEncMs),
+            frameWireBytes);
         _frameIndex++;
         return new Stats(
             Frames: 1,
@@ -6876,7 +6895,7 @@ public sealed class BringUpStreamer : IDisposable
             requestedFocusWavelet = _focusWavelet;
             focusQualDb = _focusQualityCeilingDb;
         }
-        var totalBps = (int)Math.Clamp((long)(activeMbps * 1_000_000.0), 40_000_000L, 600_000_000L);
+        var totalBps = Math.Clamp((long)(activeMbps * 1_000_000.0), 40_000_000L, 4_000_000_000L);
         var resizeDebounceReady = Volatile.Read(ref _pendingResizeApplyTick) == 0 ||
                                   Stopwatch.GetTimestamp() >= Volatile.Read(ref _pendingResizeApplyTick);
         var (desiredPeriphW, desiredPeriphH) = FoveatedGeometry.ComputeHybridPeriphStereoExtent(hdrEyeW, hdrEyeH, split.PeripheralScale, _clientFamily, _targetFps);
@@ -7169,7 +7188,8 @@ public sealed class BringUpStreamer : IDisposable
         }
         var totalHostEncMs = driverMs + handoffMs + encodeMs;
         MaybeSendTelemetryStat(gameMs, totalHostEncMs, activeMbps,
-            poseAgeCapMs > 0.0 ? (poseAgeCapMs + fenceWaitMs + totalHostEncMs) : (gameMs + totalHostEncMs));
+            poseAgeCapMs > 0.0 ? (poseAgeCapMs + fenceWaitMs + totalHostEncMs) : (gameMs + totalHostEncMs),
+            frameWireBytes);
         _frameIndex++;
         return new Stats(
             Frames: 1,

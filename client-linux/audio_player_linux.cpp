@@ -1,4 +1,5 @@
 #include "audio/audio_player.h"
+#include "clock.h"
 #include "log.h"
 
 #include <pulse/error.h>
@@ -20,13 +21,16 @@ struct LinuxAudioPlayerState {
     pa_context* ctx = nullptr;
     pa_stream* stream = nullptr;
     int channels = 2;
+    bool ml_started = false;
     std::atomic<bool> failed{false};
 };
 
 void DestroyPulseState(LinuxAudioPlayerState* st) {
     if (!st) return;
     if (st->ml) {
-        pa_threaded_mainloop_lock(st->ml);
+        if (st->ml_started) {
+            pa_threaded_mainloop_lock(st->ml);
+        }
         if (st->stream) {
             pa_stream_set_write_callback(st->stream, nullptr, nullptr);
             pa_stream_set_state_callback(st->stream, nullptr, nullptr);
@@ -40,8 +44,11 @@ void DestroyPulseState(LinuxAudioPlayerState* st) {
             pa_context_unref(st->ctx);
             st->ctx = nullptr;
         }
-        pa_threaded_mainloop_unlock(st->ml);
-        pa_threaded_mainloop_stop(st->ml);
+        if (st->ml_started) {
+            pa_threaded_mainloop_unlock(st->ml);
+            pa_threaded_mainloop_stop(st->ml);
+            st->ml_started = false;
+        }
         pa_threaded_mainloop_free(st->ml);
         st->ml = nullptr;
     }
@@ -85,10 +92,13 @@ void AudioPlayer::Stop() {
     sample_rate_ = 0;
     channels_ = 0;
     open_failed_ = false;
+    last_open_fail_ms_ = 0.0;
     primed_.store(false, std::memory_order_relaxed);
     needs_restart_.store(false, std::memory_order_relaxed);
     write_pos_.store(0, std::memory_order_relaxed);
     read_pos_.store(0, std::memory_order_relaxed);
+    clean_frames_ = 0;
+    startup_grace_frames_ = 0;
     adaptive_target_ms_.store(kMinTargetMs, std::memory_order_relaxed);
 }
 
@@ -110,7 +120,11 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
         }
     }
     if (open_failed_ && sample_rate == sample_rate_ && channels == channels_) {
-        return false;
+        if (last_open_fail_ms_ > 0.0 && (SteadyNowMs() - last_open_fail_ms_) < kOpenRetryCooldownMs) {
+            return false;
+        }
+        open_failed_ = false;
+        last_open_fail_ms_ = 0.0;
     }
 
     if (stream_) {
@@ -120,6 +134,10 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
         }
         DestroyPulseState(st);
         stream_ = nullptr;
+    }
+
+    if (sample_rate < 8000 || sample_rate > 192000 || (channels != 1 && channels != 2)) {
+        return false;
     }
 
     sample_rate_ = sample_rate;
@@ -132,6 +150,9 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     last_sample_[0] = last_sample_[1] = 0.0f;
     fade_in_rem_ = 0;
     clean_frames_ = 0;
+    // Initialize startup grace BEFORE starting the PulseAudio mainloop thread so OnData()
+    // never races on clean_frames_ or startup_grace_frames_ on the first audio callback.
+    startup_grace_frames_ = static_cast<size_t>(sample_rate) * 3 / 2; // 1.5 s startup grace
 
     auto* st = new LinuxAudioPlayerState();
     st->owner = this;
@@ -140,6 +161,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     if (!st->ml) {
         delete st;
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
 
@@ -148,6 +170,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     if (!st->ctx) {
         DestroyPulseState(st);
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
 
@@ -156,6 +179,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
         CLOG("audio: pa_context_connect failed: %s", pa_strerror(pa_context_errno(st->ctx)));
         DestroyPulseState(st);
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
 
@@ -164,8 +188,10 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
         pa_threaded_mainloop_unlock(st->ml);
         DestroyPulseState(st);
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
+    st->ml_started = true;
 
     while (true) {
         const pa_context_state_t cs = pa_context_get_state(st->ctx);
@@ -175,6 +201,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
             pa_threaded_mainloop_unlock(st->ml);
             DestroyPulseState(st);
             open_failed_ = true;
+            last_open_fail_ms_ = SteadyNowMs();
             return false;
         }
         pa_threaded_mainloop_wait(st->ml);
@@ -191,6 +218,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
         pa_threaded_mainloop_unlock(st->ml);
         DestroyPulseState(st);
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
 
@@ -242,6 +270,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
         pa_threaded_mainloop_unlock(st->ml);
         DestroyPulseState(st);
         open_failed_ = true;
+        last_open_fail_ms_ = SteadyNowMs();
         return false;
     }
 
@@ -253,6 +282,7 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
             pa_threaded_mainloop_unlock(st->ml);
             DestroyPulseState(st);
             open_failed_ = true;
+            last_open_fail_ms_ = SteadyNowMs();
             return false;
         }
         pa_threaded_mainloop_wait(st->ml);
@@ -261,14 +291,13 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     pa_threaded_mainloop_unlock(st->ml);
     stream_ = reinterpret_cast<AAudioStreamStruct*>(st);
     open_failed_ = false;
-    clean_frames_ = 0;
-    startup_grace_frames_ = static_cast<size_t>(sample_rate) * 3 / 2; // 1.5 s startup grace
+    last_open_fail_ms_ = 0.0;
     CLOG("audio: PulseAudio async stream started %d Hz %d ch (10 ms tlength, 5 ms quantum)", sample_rate, channels);
     return true;
 }
 
 void AudioPlayer::PushPcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels) {
-    if (!samples || frame_count == 0 || sample_rate <= 0 || (channels != 1 && channels != 2)) return;
+    if (!samples || frame_count == 0 || sample_rate < 8000 || sample_rate > 192000 || (channels != 1 && channels != 2)) return;
     std::lock_guard<std::mutex> lk(push_mutex_);
     if (!EnsureStarted(sample_rate, channels)) return;
 

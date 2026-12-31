@@ -69,24 +69,56 @@ public sealed class AdbReverseManager : IDisposable
         return null;
     }
 
-    private static bool TryProbeAdb(string candidate)
+    private static void TryKillProcess(Process? proc)
     {
+        if (proc is null) return;
         try
         {
-            using var p = Process.Start(new ProcessStartInfo(candidate, "version")
+            if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+        }
+        catch { }
+    }
+
+    private static bool RunAdbSyncDiscardOutput(string executable, string arguments, int timeoutMs)
+    {
+        Process? p = null;
+        try
+        {
+            p = new Process
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            });
-            return p is not null && p.WaitForExit(1500) && p.ExitCode == 0;
+                StartInfo = new ProcessStartInfo(executable, arguments)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                }
+            };
+            p.OutputDataReceived += static (_, _) => { };
+            p.ErrorDataReceived += static (_, _) => { };
+            if (!p.Start()) return false;
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            if (!p.WaitForExit(timeoutMs))
+            {
+                TryKillProcess(p);
+                return false;
+            }
+            return p.ExitCode == 0;
         }
         catch
         {
+            TryKillProcess(p);
             return false;
         }
+        finally
+        {
+            p?.Dispose();
+        }
     }
+
+    private static bool TryProbeAdb(string candidate) =>
+        RunAdbSyncDiscardOutput(candidate, "version", 1500);
 
     private async Task WatchLoopAsync()
     {
@@ -169,9 +201,10 @@ public sealed class AdbReverseManager : IDisposable
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(2000);
 
+        Process? proc = null;
         try
         {
-            using var proc = new Process
+            proc = new Process
             {
                 StartInfo = new ProcessStartInfo(_adbPath, arguments)
                 {
@@ -191,11 +224,17 @@ public sealed class AdbReverseManager : IDisposable
         }
         catch (OperationCanceledException)
         {
+            TryKillProcess(proc);
             return (false, string.Empty);
         }
         catch
         {
+            TryKillProcess(proc);
             return (false, string.Empty);
+        }
+        finally
+        {
+            proc?.Dispose();
         }
     }
 
@@ -216,27 +255,9 @@ public sealed class AdbReverseManager : IDisposable
             }
             foreach (string serial in active)
             {
-                try
-                {
-                    using var p = Process.Start(new ProcessStartInfo(_adbPath, $"-s {serial} reverse --remove tcp:{_port}")
-                    {
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                    });
-                    p?.WaitForExit(800);
-                    int ctrlPort = _port + ControlPortOffset;
-                    using var p2 = Process.Start(new ProcessStartInfo(_adbPath, $"-s {serial} reverse --remove tcp:{ctrlPort}")
-                    {
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                    });
-                    p2?.WaitForExit(800);
-                }
-                catch { }
+                RunAdbSyncDiscardOutput(_adbPath, $"-s {serial} reverse --remove tcp:{_port}", 800);
+                int ctrlPort = _port + ControlPortOffset;
+                RunAdbSyncDiscardOutput(_adbPath, $"-s {serial} reverse --remove tcp:{ctrlPort}", 800);
             }
         }
 

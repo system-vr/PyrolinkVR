@@ -390,7 +390,10 @@ private:
     size_t decode_view_bytes_[4]{};
     bool decode_view_is_partial_ = false;
     bool focus_decode_is_partial_ = false;
+    std::mutex partial_wake_mu_;
     int partial_wake_fd_ = -1;
+    void WakePartialFd();
+    void ClosePartialFd();
     std::atomic<bool> partial_flush_requested_{false};
     std::atomic<uint64_t> partial_decodes_{0};
     std::atomic<uint64_t> focus_only_decodes_{0};
@@ -520,6 +523,8 @@ private:
     uint32_t mic_prev_frame_index_ = 0;
     bool mic_has_prev_ = false;
     bool mic_prev_focused_ = false;
+    double mic_last_start_attempt_ms_ = 0.0;
+    int mic_start_retries_ = 0;
     uint64_t mic_packets_sent_ = 0;
     int64_t mic_watchdog_window_start_ns_ = 0;
     uint64_t mic_watchdog_window_pkts_ = 0;

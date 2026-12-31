@@ -90,6 +90,39 @@ public class PairingStoreTests
         finally
         {
             if (File.Exists(tempFile)) File.Delete(tempFile);
+            if (File.Exists(tempFile + ".bak")) File.Delete(tempFile + ".bak");
+            if (File.Exists(tempFile + ".tmp")) File.Delete(tempFile + ".tmp");
+        }
+    }
+
+    [Fact]
+    public void Load_recovers_approved_devices_from_backup_when_primary_is_corrupt()
+    {
+        var tempFile = Path.Combine(Path.GetTempPath(), $"pyrolink_pair_bak_{Guid.NewGuid():N}.json");
+        try
+        {
+            var store = new PairingStore(tempFile);
+            var k1 = SessionCrypto.GenerateKeyPair();
+            var id1 = SHA256.HashData(k1.PublicKey);
+            var k2 = SessionCrypto.GenerateKeyPair();
+            var id2 = SHA256.HashData(k2.PublicKey);
+
+            // Two saves ensure the first approved record is snapshotted into .bak.
+            store.Approve(id1, "Quest 3");
+            store.Approve(id2, "Play For Dream MR");
+            Assert.True(File.Exists(tempFile + ".bak"));
+
+            // Simulate a truncated / corrupt primary file after power loss.
+            File.WriteAllText(tempFile, "{corrupt");
+
+            var recovered = new PairingStore(tempFile);
+            Assert.True(recovered.IsApproved(id1));
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+            if (File.Exists(tempFile + ".bak")) File.Delete(tempFile + ".bak");
+            if (File.Exists(tempFile + ".tmp")) File.Delete(tempFile + ".tmp");
         }
     }
 }

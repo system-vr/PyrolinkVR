@@ -2238,7 +2238,7 @@ HWCODEC_API int32_t hwenc_prepare_d3d11_shared_batch(
                     enc->yuv_rtv_y.Get(), enc->yuv_rtv_uv.Get(),
                     static_cast<uint32_t>(enc->width), static_cast<uint32_t>(enc->height))) {
                 if (locked_km) st.km->ReleaseSync(0);
-                dev->shared_cache.erase(key);
+                dev->shared_cache.erase(it);
                 return -14;
             }
         }
@@ -2574,7 +2574,7 @@ HWCODEC_API int32_t hwenc_prepare_d3d11_foveated_stereo_slot(
     }
     CachedSharedTex& st = it->second;
     if (!EnsureSharedTexSrv(dev, st)) {
-        dev->shared_cache.erase(key);
+        dev->shared_cache.erase(it);
         return -13;
     }
 
@@ -2592,7 +2592,7 @@ HWCODEC_API int32_t hwenc_prepare_d3d11_foveated_stereo_slot(
         fovea_frac_y);
     if (locked_km) st.km->ReleaseSync(0);
     if (!ok) {
-        dev->shared_cache.erase(key);
+        dev->shared_cache.erase(it);
         return -14;
     }
     if (dev->warp_fence && dev->ctx4) {

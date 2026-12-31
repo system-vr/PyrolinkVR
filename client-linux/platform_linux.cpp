@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,17 +11,21 @@
 #include <cstring>
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <ifaddrs.h>
 #include <linux/wireless.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
 #include <sstream>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -320,16 +325,112 @@ std::vector<std::string> EnumerateWirelessInterfaces(const std::string& sysfs_ne
     return result;
 }
 
-std::string RunCommandCapture(const std::string& cmd) {
-    FILE* pipe = ::popen(cmd.c_str(), "r");
-    if (!pipe) return {};
-    std::string out;
-    char buf[512];
-    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
-        out += buf;
+// Executes exe_path directly via fork() + execv() without invoking /bin/sh, preventing
+// shell metacharacter injection and bounding child execution to timeout_ms.
+int RunExecCapture(const std::string& exe_path,
+                   const std::vector<std::string>& args,
+                   std::string* out_stdout,
+                   int timeout_ms = 3000) {
+    if (out_stdout) out_stdout->clear();
+    int pipe_fds[2] = {-1, -1};
+    if (out_stdout) {
+        if (::pipe(pipe_fds) != 0) return -1;
+        ::fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
+        ::fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC);
     }
-    ::pclose(pipe);
-    return out;
+
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(const_cast<char*>(exe_path.c_str()));
+    for (const auto& a : args) {
+        argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        if (pipe_fds[0] >= 0) ::close(pipe_fds[0]);
+        if (pipe_fds[1] >= 0) ::close(pipe_fds[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        const int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            ::dup2(devnull, STDERR_FILENO);
+            if (!out_stdout) {
+                ::dup2(devnull, STDOUT_FILENO);
+            }
+            if (devnull > STDERR_FILENO) ::close(devnull);
+        }
+        if (out_stdout) {
+            ::dup2(pipe_fds[1], STDOUT_FILENO);
+            ::close(pipe_fds[0]);
+            ::close(pipe_fds[1]);
+        }
+        ::execv(exe_path.c_str(), argv.data());
+        ::_exit(127);
+    }
+
+    if (pipe_fds[1] >= 0) ::close(pipe_fds[1]);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    bool timed_out = false;
+
+    if (out_stdout && pipe_fds[0] >= 0) {
+        const int rflags = ::fcntl(pipe_fds[0], F_GETFL, 0);
+        if (rflags >= 0) ::fcntl(pipe_fds[0], F_SETFL, rflags | O_NONBLOCK);
+        constexpr size_t kMaxCaptureBytes = 256 * 1024;
+        char buf[1024];
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) { timed_out = true; break; }
+            const int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            pollfd pfd{pipe_fds[0], POLLIN, 0};
+            const int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
+            if (pr == 0) { timed_out = true; break; }
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            const ssize_t n = ::read(pipe_fds[0], buf, sizeof(buf));
+            if (n > 0) {
+                if (out_stdout->size() < kMaxCaptureBytes) {
+                    const size_t keep = std::min(static_cast<size_t>(n), kMaxCaptureBytes - out_stdout->size());
+                    out_stdout->append(buf, keep);
+                }
+            } else if (n == 0) {
+                break;
+            } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                break;
+            }
+        }
+        ::close(pipe_fds[0]);
+    }
+
+    int status = 0;
+    pid_t wr = 0;
+    if (!timed_out) {
+        for (;;) {
+            wr = ::waitpid(pid, &status, WNOHANG);
+            if (wr == pid) break;
+            if (wr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                timed_out = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    if (timed_out) {
+        ::kill(pid, SIGKILL);
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+    return (wr == pid && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
 }
 
 std::string ReadTextFile(const std::string& path) {
@@ -462,7 +563,8 @@ void UnlockSteamFrameRefreshRate(float target_hz, bool force_update) {
         steam_app_id && steam_app_id[0] != '\0' && std::strcmp(steam_app_id, "0") != 0) {
         app_key = std::string("steam.app.") + steam_app_id;
     } else {
-        std::string apps = RunCommandCapture("\"" + vrcmd + "\" --dumpapps 2>/dev/null");
+        std::string apps;
+        RunExecCapture(vrcmd, {"--dumpapps"}, &apps);
         std::istringstream iss(apps);
         std::string line;
         while (std::getline(iss, line)) {
@@ -486,8 +588,8 @@ void UnlockSteamFrameRefreshRate(float target_hz, bool force_update) {
     const std::string setting_key = app_key + ".preferredRefreshRate";
     float existing = 0.0f;
     {
-        std::string current = RunCommandCapture(
-            "\"" + vrcmd + "\" --settings-float \"" + setting_key + "\" 2>/dev/null");
+        std::string current;
+        RunExecCapture(vrcmd, {"--settings-float", setting_key}, &current);
         if (!current.empty()) {
             existing = std::strtof(current.c_str(), nullptr);
         }
@@ -500,9 +602,7 @@ void UnlockSteamFrameRefreshRate(float target_hz, bool force_update) {
 
     char hz_buf[32];
     std::snprintf(hz_buf, sizeof(hz_buf), "%.1f", effective_hz);
-    std::string set_cmd = "\"" + vrcmd + "\" --set-settings-float \"" +
-                          setting_key + "\" " + hz_buf + " >/dev/null 2>&1";
-    const int rc = std::system(set_cmd.c_str());
+    const int rc = RunExecCapture(vrcmd, {"--set-settings-float", setting_key, hz_buf}, nullptr);
     CLOG("steamframe: vrcmd=%s app_key=%s preferredRefreshRate %.1f -> %.1f Hz (force=%d, rc=%d)",
          vrcmd.c_str(), app_key.c_str(), existing, effective_hz, force_update ? 1 : 0, rc);
 }

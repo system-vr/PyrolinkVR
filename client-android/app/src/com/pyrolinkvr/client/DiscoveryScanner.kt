@@ -29,6 +29,8 @@ class DiscoveryScanner(
 
     @Volatile
     private var stopRequested = false
+    private val socketLock = Any()
+    private var activeSocket: DatagramSocket? = null
     private var thread: Thread? = null
 
     @Synchronized
@@ -44,6 +46,14 @@ class DiscoveryScanner(
     @Synchronized
     fun stop() {
         stopRequested = true
+        // Close the active socket so DatagramSocket.receive() unblocks immediately instead of
+        // waiting up to soTimeout (850 ms) because receive() ignores Thread.interrupt().
+        val toClose = synchronized(socketLock) {
+            val s = activeSocket
+            activeSocket = null
+            s
+        }
+        try { toClose?.close() } catch (_: Throwable) {}
         thread?.interrupt()
         thread = null
     }
@@ -56,6 +66,15 @@ class DiscoveryScanner(
                 broadcast = true
                 soTimeout = PROBE_INTERVAL_MS.toInt()
             }
+            val alreadyStopped = synchronized(socketLock) {
+                if (stopRequested) {
+                    true
+                } else {
+                    activeSocket = sock
+                    false
+                }
+            }
+            if (alreadyStopped) return
             val probe = ByteArray(37)
             probe[0] = 0xA6.toByte()
             probe[1] = 1
@@ -106,6 +125,11 @@ class DiscoveryScanner(
             }
         } catch (_: Throwable) {
         } finally {
+            synchronized(socketLock) {
+                if (activeSocket === sock) {
+                    activeSocket = null
+                }
+            }
             try { sock?.close() } catch (_: Throwable) {}
         }
     }

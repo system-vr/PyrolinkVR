@@ -301,7 +301,7 @@ void ClientEngine::CleanupStreamSessionResources() {
     mic_.Stop();
     audio_.Stop();
     ShutdownCodec();
-    if (partial_wake_fd_ >= 0) { close(partial_wake_fd_); partial_wake_fd_ = -1; }
+    ClosePartialFd();
     if (sock_ >= 0) { close(sock_); sock_ = -1; }
     usb_tcp_.Close();
     usb_ctrl_tcp_.Close();
@@ -311,19 +311,33 @@ void ClientEngine::CleanupStreamSessionResources() {
     keys_.ClearCryptoStates();
 }
 
+void ClientEngine::WakePartialFd() {
+    std::lock_guard<std::mutex> lk(partial_wake_mu_);
+    if (partial_wake_fd_ >= 0) {
+        const uint64_t one = 1;
+        (void)write(partial_wake_fd_, &one, sizeof(one));
+    }
+}
+
+void ClientEngine::ClosePartialFd() {
+    std::lock_guard<std::mutex> lk(partial_wake_mu_);
+    if (partial_wake_fd_ >= 0) {
+        close(partial_wake_fd_);
+        partial_wake_fd_ = -1;
+    }
+}
+
 void ClientEngine::Stop() {
     CLOG("Stop requested");
     stop_requested_.store(true);
     StopSpeedTest(true);
     running_.store(false);
-    if (partial_wake_fd_ >= 0) {
-        const uint64_t one = 1;
-        (void)write(partial_wake_fd_, &one, sizeof(one));
-    }
+    WakePartialFd();
     ready_cv_.notify_all();
     presenter_.AbortDrawWaits();
-    decode_worker_.Stop();
-    if (rx_thread_.joinable()) rx_thread_.join();
+    // Wake DecodeWorker without joining here: thread_ owns rx_thread_ and decode_worker_
+    // while running, so joining thread_ first prevents concurrent std::thread::join() races.
+    decode_worker_.RequestStop();
     if (thread_.joinable()) thread_.join();
     CleanupStreamSessionResources();
     xr_session_ready_.store(false, std::memory_order_release);
@@ -794,8 +808,11 @@ bool ClientEngine::OpenSessionSocket(const std::string& host_ip, int port) {
         ReportSessionFailure(FormatNoVideoTimeoutError(false, 0, 0, 0));
         return false;
     }
-    if (partial_wake_fd_ < 0) {
-        partial_wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    {
+        std::lock_guard<std::mutex> lk(partial_wake_mu_);
+        if (partial_wake_fd_ < 0) {
+            partial_wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        }
     }
     is_wired_ethernet_ = false;
     eth_tcp_timed_out_ = false;
@@ -1530,13 +1547,15 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     LogFlush();
     mic_has_prev_ = false;
     mic_prev_focused_ = xr_.session_focused();
+    mic_last_start_attempt_ms_ = SteadyNowMs();
+    mic_start_retries_ = 0;
     mic_tx_seq_ = 1;
     mic_frame_index_ = 0;
     mic_packets_sent_ = 0;
     mic_watchdog_window_start_ns_ = 0;
     mic_watchdog_window_pkts_ = 0;
     if (!mic_.Start()) {
-        CLOG("audio mic: AudioCapturer::Start failed; continuing stream without microphone uplink");
+        CLOG("audio mic: AudioCapturer::Start failed; will retry on focus regain or cooldown");
     }
     LogSetStage("StreamOnce:Running");
     LogFlush();
@@ -2048,10 +2067,7 @@ void ClientEngine::RetireIncompleteAssemblerSlot(AssemblerSlot& slot, int requir
 
 void ClientEngine::RequestPartialFrameFlush() {
     partial_flush_requested_.store(true, std::memory_order_release);
-    if (partial_wake_fd_ >= 0) {
-        const uint64_t one = 1;
-        (void)write(partial_wake_fd_, &one, sizeof(one));
-    }
+    WakePartialFd();
 }
 
 bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
@@ -4313,14 +4329,22 @@ void ClientEngine::FlushMicAudio() {
         mic_watchdog_window_pkts_ = 0;
     }
 
-    if (focus_regained && mic_.is_running()) {
-        CLOG("audio mic: OpenXR focus regained; restarting AAudio input stream");
-        mic_.Stop();
+    if (focus_regained) {
+        // Always reset retry budget on focus regain (e.g. after dismissing an Android
+        // RECORD_AUDIO permission dialog or returning from OS audio settings).
+        mic_start_retries_ = 0;
+        mic_last_start_attempt_ms_ = SteadyNowMs();
+        if (mic_.is_running()) {
+            CLOG("audio mic: OpenXR focus regained; restarting AAudio input stream");
+            mic_.Stop();
+        } else {
+            CLOG("audio mic: OpenXR focus regained; retrying AAudio input stream start");
+        }
         mic_has_prev_ = false;
         mic_watchdog_window_start_ns_ = 0;
         mic_watchdog_window_pkts_ = 0;
         if (!mic_.Start()) {
-            CLOG("audio mic: failed to restart AAudio input stream after focus regain");
+            CLOG("audio mic: failed to start AAudio input stream after focus regain");
             return;
         }
     }
@@ -4329,12 +4353,27 @@ void ClientEngine::FlushMicAudio() {
         CLOG("audio mic: restarting disconnected AAudio input stream");
         mic_.Stop();
         mic_has_prev_ = false;
+        mic_last_start_attempt_ms_ = SteadyNowMs();
         if (!mic_.Start()) {
             CLOG("audio mic: failed to restart AAudio input stream");
             return;
         }
     }
-    if (!mic_.is_running()) return;
+    if (!mic_.is_running()) {
+        constexpr int kMaxMicAutoRetries = 5;
+        constexpr double kMicRetryCooldownMs = 3000.0;
+        const double now_ms = SteadyNowMs();
+        if (focused && mic_start_retries_ < kMaxMicAutoRetries &&
+            (mic_last_start_attempt_ms_ <= 0.0 || (now_ms - mic_last_start_attempt_ms_) >= kMicRetryCooldownMs)) {
+            mic_last_start_attempt_ms_ = now_ms;
+            mic_start_retries_++;
+            if (mic_.Start()) {
+                CLOG("audio mic: AAudio input started on retry %d/%d", mic_start_retries_, kMaxMicAutoRetries);
+                mic_start_retries_ = 0;
+            }
+        }
+        if (!mic_.is_running()) return;
+    }
 
     auto send_chunk = [&](uint32_t chunk_seq, uint16_t flags, const int16_t* samples, size_t n) {
         const size_t plain_len = 8 + n * sizeof(int16_t);

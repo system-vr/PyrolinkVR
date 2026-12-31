@@ -507,6 +507,8 @@ public sealed class BatchDatagramSocket : IDisposable
         public uint _pad;
     }
 
+    private const int LinuxEintr = 4;
+
     [DllImport("libc", EntryPoint = "sendmmsg", SetLastError = true)]
     private static extern unsafe int LinuxSendMmsg(int sockfd, LinuxMmsgHdr* msgvec, uint vlen, int flags);
 
@@ -546,7 +548,12 @@ public sealed class BatchDatagramSocket : IDisposable
                     pMsgs[i].MsgLen = 0;
                 }
 
-                var res = LinuxSendMmsg(sockfd, pMsgs, (uint)chunk, 0);
+                int res;
+                do
+                {
+                    res = LinuxSendMmsg(sockfd, pMsgs, (uint)chunk, 0);
+                } while (res < 0 && Marshal.GetLastPInvokeError() == LinuxEintr);
+
                 if (res > 0)
                 {
                     totalSent += res;
@@ -555,6 +562,9 @@ public sealed class BatchDatagramSocket : IDisposable
                 }
                 else
                 {
+                    // Fall back to Socket.Send when sendmmsg fails before transmitting any
+                    // datagram so callers see EMSGSIZE/ENOBUFS instead of a silent drop.
+                    if (totalSent == 0) return -1;
                     break;
                 }
             }

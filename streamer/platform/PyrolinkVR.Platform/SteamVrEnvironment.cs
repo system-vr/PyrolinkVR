@@ -699,19 +699,29 @@ public static class SteamVrEnvironment
             error = "failed to start vrpathreg";
             return false;
         }
+        // Drain both redirected streams concurrently before waiting so a chatty vrpathreg
+        // can never fill the OS pipe buffer (~4 KB) and deadlock until the 5 s timeout.
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
         if (!proc.WaitForExit(5000))
         {
-            try { proc.Kill(); } catch { }
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            _ = stdoutTask.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
+            _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
             error = "vrpathreg timed out";
             return false;
         }
         if (proc.ExitCode != 0)
         {
-            var stderr = proc.StandardError.ReadToEnd().Trim();
-            var stdout = proc.StandardOutput.ReadToEnd().Trim();
+            string stderr = string.Empty;
+            string stdout = string.Empty;
+            try { if (stderrTask.Wait(500)) stderr = stderrTask.Result.Trim(); } catch { }
+            try { if (stdoutTask.Wait(500)) stdout = stdoutTask.Result.Trim(); } catch { }
             error = !string.IsNullOrEmpty(stderr) ? stderr : (!string.IsNullOrEmpty(stdout) ? stdout : $"exit code {proc.ExitCode}");
             return false;
         }
+        _ = stdoutTask.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
+        _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
         return true;
     }
 
@@ -770,17 +780,12 @@ public static class SteamVrEnvironment
         }
     }
 
-    private static void EnsureLinuxOpenXrLayerRegistered(string driverDir, IReadOnlyList<string> openVrCfgDirs)
-    {
-        var layerSo = Path.Combine(driverDir, "bin", "linux64", "libpyrolinkvr_openxr_layer.so");
-        if (!File.Exists(layerSo)) return;
-
-        var layerJson = $$"""
+    internal static string BuildLinuxOpenXrLayerManifestJson(string layerSoPath) => $$"""
             {
               "file_format_version": "1.0.0",
               "api_layer": {
                 "name": "XR_APILAYER_PYROLINKVR_face_eye",
-                "library_path": "{{layerSo.Replace("\\", "\\\\").Replace("\"", "\\\"")}}",
+                "library_path": "{{layerSoPath.Replace("\\", "\\\\").Replace("\"", "\\\"")}}",
                 "api_version": "1.0",
                 "implementation_version": "1",
                 "description": "PyrolinkVR OpenXR Eye & Face Tracking Passthrough Layer",
@@ -789,12 +794,20 @@ public static class SteamVrEnvironment
                   { "name": "XR_FB_eye_tracking_social", "extension_version": 1 },
                   { "name": "XR_FB_face_tracking2", "extension_version": 1 },
                   { "name": "XR_FB_face_tracking", "extension_version": 1 },
-                  { "name": "XR_HTC_facial_tracking", "extension_version": 3 }
+                  { "name": "XR_HTC_facial_tracking", "extension_version": 3 },
+                  { "name": "XR_EXT_hand_tracking", "extension_version": 4 }
                 ],
                 "disable_environment": "DISABLE_PYROLINKVR_OPENXR_LAYER"
               }
             }
             """;
+
+    private static void EnsureLinuxOpenXrLayerRegistered(string driverDir, IReadOnlyList<string> openVrCfgDirs)
+    {
+        var layerSo = Path.Combine(driverDir, "bin", "linux64", "libpyrolinkvr_openxr_layer.so");
+        if (!File.Exists(layerSo)) return;
+
+        var layerJson = BuildLinuxOpenXrLayerManifestJson(layerSo);
 
         foreach (var openVrDir in openVrCfgDirs)
         {

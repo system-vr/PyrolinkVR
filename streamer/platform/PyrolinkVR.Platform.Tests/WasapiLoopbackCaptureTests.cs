@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using PyrolinkVR.Platform;
 using Xunit;
 
@@ -26,5 +27,17 @@ public sealed class WasapiLoopbackCaptureTests
             Assert.False(string.IsNullOrWhiteSpace(reason));
         else
             Assert.Null(reason);
+    }
+
+    [Fact]
+    public void ProcessLoopbackInteropStructs_MatchWindowsAbiLayout()
+    {
+        Assert.Equal(8, Marshal.SizeOf<WasapiLoopbackCapture.AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS>());
+        Assert.Equal(12, Marshal.SizeOf<WasapiLoopbackCapture.AUDIOCLIENT_ACTIVATION_PARAMS>());
+        Assert.Equal(8, (int)Marshal.OffsetOf<WasapiLoopbackCapture.PROPVARIANT_BLOB>(nameof(WasapiLoopbackCapture.PROPVARIANT_BLOB.cbSize)));
+        int expectedBlobPtrOffset = IntPtr.Size == 8 ? 16 : 12;
+        int expectedPropVariantSize = IntPtr.Size == 8 ? 24 : 16;
+        Assert.Equal(expectedBlobPtrOffset, (int)Marshal.OffsetOf<WasapiLoopbackCapture.PROPVARIANT_BLOB>(nameof(WasapiLoopbackCapture.PROPVARIANT_BLOB.pBlobData)));
+        Assert.Equal(expectedPropVariantSize, Marshal.SizeOf<WasapiLoopbackCapture.PROPVARIANT_BLOB>());
     }
 }

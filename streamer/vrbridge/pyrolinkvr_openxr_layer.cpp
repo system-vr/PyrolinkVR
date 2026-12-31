@@ -271,6 +271,7 @@ struct LayerSession {
     LayerInstance* inst = nullptr;
     XrSession handle = XR_NULL_HANDLE;
     XrSpace view_space = XR_NULL_HANDLE;
+    XrSpace stage_space = XR_NULL_HANDLE;
 };
 
 struct ActionSpaceInfo {
@@ -440,6 +441,9 @@ XrResult XRAPI_CALL Hook_xrDestroyInstance(XrInstance instance) {
                     if (sit->second->view_space != XR_NULL_HANDLE) {
                         orphan_view_spaces.push_back(sit->second->view_space);
                     }
+                    if (sit->second->stage_space != XR_NULL_HANDLE) {
+                        orphan_view_spaces.push_back(sit->second->stage_space);
+                    }
                     CleanupSessionChildrenLocked(sit->first, sit->second.get());
                     sit = g_sessions.erase(sit);
                 } else {
@@ -585,6 +589,10 @@ XrResult XRAPI_CALL Hook_xrCreateSession(XrInstance instance, const XrSessionCre
             if (inst->next_create_reference_space(*session, &rsci, &ls->view_space) != XR_SUCCESS) {
                 ls->view_space = XR_NULL_HANDLE;
             }
+            rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+            if (inst->next_create_reference_space(*session, &rsci, &ls->stage_space) != XR_SUCCESS) {
+                ls->stage_space = XR_NULL_HANDLE;
+            }
         }
         std::lock_guard<std::mutex> lk(g_lock);
         g_sessions[*session] = std::move(ls);
@@ -596,6 +604,7 @@ XrResult XRAPI_CALL Hook_xrDestroySession(XrSession session) {
     LayerInstance* inst = nullptr;
     PFN_xrDestroySession next_fn = nullptr;
     XrSpace view_sp = XR_NULL_HANDLE;
+    XrSpace stage_sp = XR_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_sessions.find(session);
@@ -603,12 +612,16 @@ XrResult XRAPI_CALL Hook_xrDestroySession(XrSession session) {
             inst = it->second->inst;
             next_fn = inst->next_destroy_session;
             view_sp = it->second->view_space;
+            stage_sp = it->second->stage_space;
             CleanupSessionChildrenLocked(session, it->second.get());
             g_sessions.erase(it);
         }
     }
     if (view_sp != XR_NULL_HANDLE && inst && inst->next_destroy_space) {
         inst->next_destroy_space(view_sp);
+    }
+    if (stage_sp != XR_NULL_HANDLE && inst && inst->next_destroy_space) {
+        inst->next_destroy_space(stage_sp);
     }
     return next_fn ? next_fn(session) : XR_ERROR_HANDLE_INVALID;
 }
@@ -1622,21 +1635,40 @@ XrResult XRAPI_CALL Hook_xrLocateHandJointsEXT(
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto rit = g_ref_spaces.find(locateInfo->baseSpace);
-        if (rit != g_ref_spaces.end()) {
-            if (rit->second.type != XR_REFERENCE_SPACE_TYPE_STAGE && rit->second.session != nullptr) {
-                for (const auto& kv : g_ref_spaces) {
-                    if (kv.second.session == rit->second.session && kv.second.type == XR_REFERENCE_SPACE_TYPE_STAGE) {
-                        stage_space = kv.first;
-                        auto sit = g_sessions.find(rit->second.session);
-                        if (sit != g_sessions.end() && sit->second && sit->second->inst) {
-                            next_locate_space_fn = sit->second->inst->next_locate_space;
-                        }
-                        need_stage_locate = (next_locate_space_fn != nullptr);
-                        break;
-                    }
+        const bool base_is_stage = (rit != g_ref_spaces.end() && rit->second.type == XR_REFERENCE_SPACE_TYPE_STAGE);
+        if (base_is_stage) {
+            // Base space is already STAGE (possibly with a poseInReferenceSpace offset).
+            inv_base = InvPose(rit->second.pose);
+            apply_inv_base = true;
+        } else {
+            // Non-STAGE base space (LOCAL, LOCAL_FLOOR, VIEW, or custom action space): locate the
+            // session's internal STAGE space relative to baseSpace so joints map accurately even
+            // in apps that never created their own STAGE reference space.
+            LayerSession* ls = nullptr;
+            if (info.session != nullptr) {
+                for (const auto& kv : g_sessions) {
+                    if (kv.second.get() == info.session) { ls = kv.second.get(); break; }
                 }
             }
-            if (!need_stage_locate) {
+            if (!ls && rit != g_ref_spaces.end()) {
+                auto sit = g_sessions.find(rit->second.session);
+                if (sit != g_sessions.end()) ls = sit->second.get();
+            }
+            if (ls && ls->inst && ls->inst->next_locate_space) {
+                next_locate_space_fn = ls->inst->next_locate_space;
+                if (ls->stage_space != XR_NULL_HANDLE) {
+                    stage_space = ls->stage_space;
+                } else {
+                    for (const auto& kv : g_ref_spaces) {
+                        if (kv.second.session == ls->handle && kv.second.type == XR_REFERENCE_SPACE_TYPE_STAGE) {
+                            stage_space = kv.first;
+                            break;
+                        }
+                    }
+                }
+                need_stage_locate = (stage_space != XR_NULL_HANDLE);
+            }
+            if (!need_stage_locate && rit != g_ref_spaces.end()) {
                 inv_base = InvPose(rit->second.pose);
                 apply_inv_base = true;
             }

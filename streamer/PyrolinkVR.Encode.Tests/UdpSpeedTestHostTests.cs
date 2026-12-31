@@ -294,6 +294,22 @@ public sealed class UdpSpeedTestHostTests
     }
 
     [Fact]
+    public void StartPacketAfterDispose_DoesNotThrowOrReplyBusy()
+    {
+        var host = new UdpSpeedTestHost(isAuthorizedPeer: _ => true, perIpCooldown: TimeSpan.Zero);
+        host.Dispose();
+
+        using var client = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var clientEp = (IPEndPoint)client.Client.LocalEndPoint!;
+        var spd1 = BuildSpd1Request(0xABCD1234u, 1000, 50);
+
+        Assert.True(host.TryHandlePacket(spd1, clientEp));
+        Assert.True(host.TryHandlePacket(BuildSpd1Request(0xABCD1235u, 1000, 50), clientEp));
+        // Neither disposed request should wedge _activeTests into emitting ReasonBusy.
+        Assert.False(client.Client.Poll(100_000, SelectMode.SelectRead));
+    }
+
+    [Fact]
     public void PrivateLanHelper_MatchesRfc1918AndLinkLocalOnly()
     {
         Assert.True(BringUpHandshakeHost.IsPrivateOrLinkLocalLan(IPAddress.Parse("192.168.7.169")));

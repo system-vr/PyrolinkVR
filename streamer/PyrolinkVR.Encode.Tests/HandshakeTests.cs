@@ -724,6 +724,16 @@ public class HandshakeTests
     }
 
     [Fact]
+    public void HostSessionService_LocalAddresses_IncludesLoopbackAndUniqueIpv4Only()
+    {
+        var addresses = HostSessionService.LocalAddresses();
+        Assert.NotEmpty(addresses);
+        Assert.Equal(IPAddress.Loopback, addresses[0]);
+        Assert.All(addresses, a => Assert.Equal(AddressFamily.InterNetwork, a.AddressFamily));
+        Assert.Equal(addresses.Count, addresses.Distinct().Count());
+    }
+
+    [Fact]
     public void FlatBuffers_Settings_StreamerVersion_RoundTripsAndIsOptional()
     {
         var fb = new Google.FlatBuffers.FlatBufferBuilder(128);

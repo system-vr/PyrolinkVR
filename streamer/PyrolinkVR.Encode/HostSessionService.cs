@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using PyrolinkVR.Codec;
@@ -640,6 +641,7 @@ public sealed class HostSessionService : IDisposable
         lock (_stateLock)
         {
             if (_runTask is { IsCompleted: false }) return false;
+            _cts?.Dispose();
             _cts = new CancellationTokenSource();
             var ct = _cts.Token;
             _runTask = Task.Run(() => RunHostInternal(config, ct), CancellationToken.None);
@@ -2043,14 +2045,57 @@ public sealed class HostSessionService : IDisposable
         return true;
     }
 
-    private static IEnumerable<IPAddress> LocalAddresses()
+    internal static IReadOnlyList<IPAddress> LocalAddresses()
     {
-        yield return IPAddress.Loopback;
-        foreach (var address in Dns.GetHostAddresses(Dns.GetHostName()))
+        var results = new List<IPAddress> { IPAddress.Loopback };
+        var seen = new HashSet<IPAddress> { IPAddress.Loopback };
+
+        try
         {
-            if (address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address))
-                yield return address;
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    continue;
+
+                foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
+                {
+                    var address = unicast.Address;
+                    if (address.AddressFamily == AddressFamily.InterNetwork &&
+                        !IPAddress.IsLoopback(address) &&
+                        seen.Add(address))
+                    {
+                        results.Add(address);
+                    }
+                }
+            }
         }
+        catch
+        {
+            // Fall through to DNS fallback if interface enumeration is restricted.
+        }
+
+        if (results.Count == 1)
+        {
+            try
+            {
+                foreach (var address in Dns.GetHostAddresses(Dns.GetHostName()))
+                {
+                    if (address.AddressFamily == AddressFamily.InterNetwork &&
+                        !IPAddress.IsLoopback(address) &&
+                        seen.Add(address))
+                    {
+                        results.Add(address);
+                    }
+                }
+            }
+            catch
+            {
+                // Unresolvable hostnames (e.g., Linux /etc/hosts missing local name) must never abort host startup.
+            }
+        }
+
+        return results;
     }
 
     public void Dispose()
@@ -2058,5 +2103,13 @@ public sealed class HostSessionService : IDisposable
         if (_disposed) return;
         _disposed = true;
         Stop();
+        lock (_stateLock)
+        {
+            if (_runTask is null || _runTask.IsCompleted)
+            {
+                _cts?.Dispose();
+                _cts = null;
+            }
+        }
     }
 }

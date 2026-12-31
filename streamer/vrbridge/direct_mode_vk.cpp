@@ -521,9 +521,35 @@ void DirectMode::stop_publish_thread() {
     }
     publish_cv_.notify_all();
     if (publish_thread_.joinable()) publish_thread_.join();
-    for (auto& kv : opened_handles_) blitter_->destroy_imported_image(kv.second);
-    opened_handles_.clear();
-    for (int i = 0; i < kTargets; ++i) blitter_->destroy_target(targets_[i]);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if ((!sets_.empty() || !opened_handles_.empty()) && blitter_ != nullptr) {
+            blitter_->wait_idle();
+        }
+        std::vector<VkSwapSet*> remaining;
+        for (auto& kv : sets_) {
+            VkSwapSet* set = kv.second.first;
+            if (set != nullptr && std::find(remaining.begin(), remaining.end(), set) == remaining.end()) {
+                remaining.push_back(set);
+            }
+        }
+        sets_.clear();
+        auto* ipc = vr::VRIPCResourceManager();
+        for (VkSwapSet* set : remaining) {
+            for (int i = 0; i < 3; ++i) {
+                if (blitter_ != nullptr) blitter_->destroy_imported_image(set->images[i]);
+                if (ipc != nullptr && set->handles[i] != 0) ipc->UnrefResource(set->handles[i]);
+            }
+            delete set;
+        }
+        for (auto& kv : opened_handles_) {
+            if (blitter_ != nullptr) blitter_->destroy_imported_image(kv.second);
+        }
+        opened_handles_.clear();
+        for (int i = 0; i < kTargets; ++i) {
+            if (blitter_ != nullptr) blitter_->destroy_target(targets_[i]);
+        }
+    }
 }
 
 void DirectMode::GetFrameTiming(vr::DriverDirectMode_FrameTiming* timing) {

@@ -59,7 +59,19 @@ public sealed class SteamVrProcessControl : ISteamVrProcessControl
 
     public static SteamVrProcessControl Instance { get; } = new();
 
-    public bool IsRunning() => ProcessNames.Any(name => Process.GetProcessesByName(name).Length > 0);
+    public bool IsRunning()
+    {
+        foreach (var name in ProcessNames)
+        {
+            var procs = Process.GetProcessesByName(name);
+            var found = procs.Length > 0;
+            foreach (var p in procs)
+                p.Dispose();
+            if (found)
+                return true;
+        }
+        return false;
+    }
 
     public bool Stop(CancellationToken ct = default)
     {

@@ -337,10 +337,17 @@ public sealed class UdpSpeedTestHost : IDisposable
 
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed)
+            {
+                Interlocked.Exchange(ref _activeTests, 0);
+                return;
+            }
             // Ignore duplicate retries for a run that is already active.
             if (_activeCts is not null && _activeNonce == nonce)
+            {
+                Interlocked.Exchange(ref _activeTests, 0);
                 return;
+            }
 
             prevCts = _activeCts;
             newCts = new CancellationTokenSource();

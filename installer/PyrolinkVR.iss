@@ -346,6 +346,8 @@ end;
   --------------------------------------------------------------------------------------- }
 
 procedure InitializeWizard;
+var
+  SavedMode: String;
 begin
   ModePage := CreateInputOptionPage(wpSelectTasks,
     'Startup mode',
@@ -356,7 +358,12 @@ begin
   ModePage.CheckListBox.Offset := ScaleX(4);
   ModePage.Add('Run in the system tray (recommended)');
   ModePage.Add('Run as a normal window');
-  ModePage.Values[0] := True;
+  { Preserve the user's existing startup mode across upgrades (especially /SILENT self-updates). }
+  if RegQueryStringValue(HKCU, ModeKey, ModeValue, SavedMode) and
+     (CompareText(Trim(SavedMode), 'window') = 0) then
+    ModePage.Values[1] := True
+  else
+    ModePage.Values[0] := True;
 
   WizardForm.TasksList.Offset := ScaleX(4);
   WizardForm.RunList.Offset := ScaleX(4);
@@ -689,7 +696,7 @@ var
   ResultCode: Integer;
 begin
   Result := True;
-  if not WizardIsTaskSelected('firewall') then
+  if WizardSilent or (not WizardIsTaskSelected('firewall')) then
     Exit;
 
   Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "' +
@@ -709,31 +716,46 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Message: String;
+  ExistingAutostart: String;
 begin
   if CurStep = ssPostInstall then
   begin
     WriteInstallSettings;
 
-    if WizardIsTaskSelected('autostart') then
+    if WizardSilent then
+    begin
+      { Preserve the user's live Run-key preference (which may have been toggled from the tray
+        menu after the initial install) instead of reverting to the saved task checkbox. }
+      if RegQueryStringValue(HKCU, RunKey, RunValue, ExistingAutostart) and
+         (Trim(ExistingAutostart) <> '') then
+        WriteAutostartEntry;
+    end
+    else if WizardIsTaskSelected('autostart') then
       WriteAutostartEntry
     else
       RemoveAutostartEntry;
 
     if not ConfigureFirewall then
     begin
-      Message := 'Adding Windows Firewall rules was declined or failed.' + #13#10 + #13#10 +
-                 'Windows will prompt you on first launch instead.';
-      MsgBox(Message, mbInformation, MB_OK);
+      if not WizardSilent then
+      begin
+        Message := 'Adding Windows Firewall rules was declined or failed.' + #13#10 + #13#10 +
+                   'Windows will prompt you on first launch instead.';
+        MsgBox(Message, mbInformation, MB_OK);
+      end;
     end;
 
     if not RegisterDriver then
     begin
-      Message := 'The SteamVR driver could not be registered. SteamVR may not be ' +
-                 'installed, or it may be running.' + #13#10 + #13#10 +
-                 'PyrolinkVR is installed. To finish the SteamVR driver setup, close ' +
-                 'SteamVR and run:' + #13#10 + #13#10 +
-                 ExpandConstant('{app}') + '\vrdriver\pyrolinkvr\install-driver.ps1';
-      MsgBox(Message, mbInformation, MB_OK);
+      if not WizardSilent then
+      begin
+        Message := 'The SteamVR driver could not be registered. SteamVR may not be ' +
+                   'installed, or it may be running.' + #13#10 + #13#10 +
+                   'PyrolinkVR is installed. To finish the SteamVR driver setup, close ' +
+                   'SteamVR and run:' + #13#10 + #13#10 +
+                   ExpandConstant('{app}') + '\vrdriver\pyrolinkvr\install-driver.ps1';
+        MsgBox(Message, mbInformation, MB_OK);
+      end;
     end;
   end;
 end;

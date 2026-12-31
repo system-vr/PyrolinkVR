@@ -263,4 +263,46 @@ public sealed class FramedTcpDatagramChannelTests
         Assert.Equal(payload.Length, got);
         Assert.Equal(payload, rx.AsSpan(0, got).ToArray());
     }
+
+    [Fact]
+    public async Task TryReceiveDatagramAsync_AndDetach_PreservePrefetchedRxBufferBytes()
+    {
+        using var listener = new FramedTcpListener(0);
+        using var clientTcp = new TcpClient();
+        clientTcp.Connect(IPAddress.Loopback, listener.Port);
+        FramedTcpDatagramChannel? server = null;
+        var deadline = Environment.TickCount64 + 2000;
+        while (Environment.TickCount64 < deadline && !listener.TryAccept(out server))
+            Thread.Sleep(5);
+        Assert.NotNull(server);
+        using var serverOwned = server!;
+        using var client = new FramedTcpDatagramChannel(clientTcp);
+
+        // Send three pipelined frames so the first TryReceiveDatagram buffers all three into _rxBuf.
+        var p1 = new byte[] { 1, 2, 3, 4 };
+        var p2 = new byte[] { 5, 6, 7, 8, 9 };
+        var p3 = new byte[] { 10, 11, 12 };
+        Assert.True(serverOwned.EnqueueSend(p1, isVideo: false));
+        Assert.True(serverOwned.EnqueueSend(p2, isVideo: false));
+        Assert.True(serverOwned.EnqueueSend(p3, isVideo: false));
+        Thread.Sleep(30);
+
+        var rx = new byte[64];
+        int n1 = client.TryReceiveDatagram(rx, timeoutMs: 2000);
+        Assert.Equal(p1.Length, n1);
+        Assert.Equal(p1, rx.AsSpan(0, n1).ToArray());
+
+        using var cts = new CancellationTokenSource(2000);
+        int n2 = await client.TryReceiveDatagramAsync(rx, cts.Token);
+        Assert.Equal(p2.Length, n2);
+        Assert.Equal(p2, rx.AsSpan(0, n2).ToArray());
+
+        using var detached = client.DetachTcpClient(out var leftover);
+        // If p3 was already prefetched into _rxBuf, DetachTcpClient preserves its exact [len][payload] bytes.
+        if (leftover.Length > 0)
+        {
+            Assert.Equal(2 + p3.Length, leftover.Length);
+            Assert.Equal(p3, leftover[2..]);
+        }
+    }
 }

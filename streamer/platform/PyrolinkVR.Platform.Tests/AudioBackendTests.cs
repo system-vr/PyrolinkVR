@@ -191,4 +191,25 @@ public sealed class AudioBackendTests
         Assert.Null(capture);
         Assert.False(string.IsNullOrWhiteSpace(reason));
     }
+
+    [Fact]
+    public void PipeWireAudioDevices_ParseNodes_ignores_null_or_non_object_entries()
+    {
+        const string json = """
+        [
+          null,
+          42,
+          { "type": 123 },
+          { "type": "PipeWire:Interface:Node", "info": null },
+          { "type": "PipeWire:Interface:Node", "info": { "props": null } },
+          { "type": "PipeWire:Interface:Node", "info": { "props": { "media.class": "Audio/Sink", "node.name": "valid_sink", "node.description": "Valid Sink" } } }
+        ]
+        """;
+
+        var nodes = PipeWireAudioDevices.ParseNodes(json);
+        var only = Assert.Single(nodes);
+        Assert.Equal("valid_sink", only.Name);
+        Assert.Equal("Valid Sink", only.Description);
+        Assert.True(only.IsSink);
+    }
 }

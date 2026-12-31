@@ -662,6 +662,15 @@ public sealed class PortalScreenCapture : IScreenCapture
         }
     }
 
+    internal static bool HasValidFrameBounds(int width, int height, int stride, uint chunkSize)
+    {
+        if (width < 2 || height < 2) return false;
+        long dstStride = (long)width * 4L;
+        if (stride < dstStride) return false;
+        long requiredBytes = (long)(height - 1) * stride + dstStride;
+        return requiredBytes > 0 && (long)chunkSize >= requiredBytes;
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnProcess(nint userData)
     {
@@ -698,7 +707,8 @@ public sealed class PortalScreenCapture : IScreenCapture
             if (dataType == SpaDataDmaBuf && rawFd >= 0)
                 dupedDmaBuf = PwApi.dup(rawFd);
 
-            if (dataPtr is null && dupedDmaBuf < 0)
+            var canCopyMemFd = dataPtr is not null && HasValidFrameBounds(w, h, stride, chunkSize);
+            if (!canCopyMemFd && dupedDmaBuf < 0)
                 return;
 
             var neededBytes = w * h * 4;
@@ -720,7 +730,7 @@ public sealed class PortalScreenCapture : IScreenCapture
                     self._latestDmaBufFd = -1;
                 }
 
-                if (dataPtr is not null)
+                if (canCopyMemFd)
                 {
                     var src = dataPtr + chunkOffset;
                     if (self._latestBgra is null || self._latestBgra.Length != neededBytes)

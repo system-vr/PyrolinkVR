@@ -102,6 +102,10 @@ public:
     std::future<bool> StartAsync(Presenter& presenter, HostOps ops, int initial_target_slot, bool start_enabled);
     bool FinishStart(std::future<bool>& start_future);
 
+    // Non-blocking stop signal: sets stop_ and wakes all waits without joining the worker thread.
+    // Safe to call from an external thread (e.g. ClientEngine::Stop) while the owner thread tears down.
+    void RequestStop();
+
     // Signals stop, unblocks any pending mailbox/resize/draw waits, and joins the worker thread.
     void Stop();
 
@@ -186,6 +190,7 @@ private:
     std::atomic<uint64_t> mailbox_overwritten_{0};
     uint32_t last_decoded_frame_ = UINT32_MAX;
     int last_decoded_slot_ = -1;
+    std::mutex lifecycle_mu_;
 };
 
 } // namespace pyrolinkvr

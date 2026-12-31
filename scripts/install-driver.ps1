@@ -27,7 +27,7 @@ if (-not $driver) {
     }
 }
 
-if (-not (Test-Path (Join-Path $driver 'driver.vrdrivermanifest'))) {
+if (-not $Remove -and -not (Test-Path (Join-Path $driver 'driver.vrdrivermanifest'))) {
     Write-Host "ERROR: no driver.vrdrivermanifest in '$driver'." -ForegroundColor Red
     Write-Host 'Pass -DriverDir with the folder that contains the driver package.'
     exit 1

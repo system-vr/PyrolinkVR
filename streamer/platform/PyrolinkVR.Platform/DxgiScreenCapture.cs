@@ -39,6 +39,7 @@ public sealed unsafe class DxgiScreenCapture : IScreenCapture
     private int _stagingWidth;
     private int _stagingHeight;
     private readonly byte[] _pixels;
+    private long _lastReopenAttemptMs;
     private bool _disposed;
 
     private DxgiScreenCapture(int width, int height)
@@ -174,6 +175,9 @@ public sealed unsafe class DxgiScreenCapture : IScreenCapture
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        if (_duplication is null && !TryReopenDuplication(recreateDevice: _device is null))
+            return null;
+
         var acquireStart = System.Diagnostics.Stopwatch.GetTimestamp();
         DxgiOutduplFrameInfo frameInfo = default;
         void* resource = null;
@@ -184,8 +188,18 @@ public sealed unsafe class DxgiScreenCapture : IScreenCapture
             return null;
         if (hr < 0 || resource is null)
         {
-            // ACCESS_LOST means the desktop changed (mode switch, secure desktop). The caller
-            // recreates the capture; report no frame this tick rather than throwing.
+            // ACCESS_LOST / DEVICE_REMOVED / DEVICE_RESET / INVALID_CALL occur on UAC secure
+            // desktop, lock screen, HDR toggles, or display mode changes. Tear down the stale
+            // duplication and re-acquire in-place so desktop streaming never wedges permanently.
+            if (hr == DXGI_ERROR_ACCESS_LOST ||
+                hr == DXGI_ERROR_INVALID_CALL ||
+                hr == DXGI_ERROR_DEVICE_REMOVED ||
+                hr == DXGI_ERROR_DEVICE_RESET)
+            {
+                bool recreateDevice = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+                ReleaseDuplication(releaseDevice: recreateDevice);
+                TryReopenDuplication(recreateDevice);
+            }
             return null;
         }
 
@@ -246,6 +260,92 @@ public sealed unsafe class DxgiScreenCapture : IScreenCapture
         {
             if (resource is not null) Release(resource);
             ReleaseFrame(_duplication);
+        }
+    }
+
+    private void ReleaseDuplication(bool releaseDevice)
+    {
+        if (_duplication is not null) { Release(_duplication); _duplication = null; }
+        if (releaseDevice)
+        {
+            if (_staging is not null) { Release(_staging); _staging = null; _stagingWidth = 0; _stagingHeight = 0; }
+            if (_context is not null) { Release(_context); _context = null; }
+            if (_device is not null) { Release(_device); _device = null; }
+        }
+    }
+
+    private bool TryReopenDuplication(bool recreateDevice)
+    {
+        long nowMs = Environment.TickCount64;
+        if (_lastReopenAttemptMs != 0 && (nowMs - _lastReopenAttemptMs) < ReopenCooldownMs)
+            return false;
+        _lastReopenAttemptMs = nowMs;
+
+        void* factory = null;
+        void* adapter = null;
+        void* output = null;
+        void* output1 = null;
+        void* newDevice = null;
+        void* newContext = null;
+        void* duplication = null;
+
+        try
+        {
+            Guid iidFactory = IidOf("IDXGIFactory1");
+            if (CreateDXGIFactory1(&iidFactory, &factory) < 0 || factory is null)
+                return false;
+            if (EnumAdapters(factory, 0, &adapter) < 0 || adapter is null)
+                return false;
+            if (EnumOutputs(adapter, 0, &output) < 0 || output is null)
+                return false;
+            Guid iidOutput1 = IidOf("IDXGIOutput1");
+            if (QueryInterface(output, &iidOutput1, &output1) < 0 || output1 is null)
+                return false;
+
+            bool needDevice = recreateDevice || _device is null || _context is null;
+            if (!needDevice)
+            {
+                int dupHr = DuplicateOutput(output1, _device, &duplication);
+                if (dupHr < 0 || duplication is null)
+                {
+                    // Old device may have been invalidated across an adapter/driver reset; retry with fresh device.
+                    needDevice = true;
+                }
+            }
+
+            if (needDevice)
+            {
+                if (D3D11CreateDevice(
+                        adapter, 0, null, 0, null, 0, D3D11SdkVersion,
+                        &newDevice, null, &newContext) < 0 || newDevice is null || newContext is null)
+                {
+                    return false;
+                }
+                if (DuplicateOutput(output1, newDevice, &duplication) < 0 || duplication is null)
+                {
+                    return false;
+                }
+                ReleaseDuplication(releaseDevice: true);
+                _device = newDevice;
+                _context = newContext;
+                newDevice = null;
+                newContext = null;
+            }
+
+            _duplication = duplication;
+            duplication = null;
+            Array.Clear(_pixels);
+            return true;
+        }
+        finally
+        {
+            if (duplication is not null) Release(duplication);
+            if (newContext is not null) Release(newContext);
+            if (newDevice is not null) Release(newDevice);
+            if (output1 is not null) Release(output1);
+            if (output is not null) Release(output);
+            if (adapter is not null) Release(adapter);
+            if (factory is not null) Release(factory);
         }
     }
 
@@ -403,7 +503,12 @@ public sealed unsafe class DxgiScreenCapture : IScreenCapture
     private const uint D3D11UsageStaging = 3;
     private const uint D3D11CpuAccessRead = 0x20000;
     private const uint DXGI_FORMAT_B8G8R8A8_UNORM = 87;
+    private const int DXGI_ERROR_INVALID_CALL = unchecked((int)0x887A0001);
+    private const int DXGI_ERROR_DEVICE_REMOVED = unchecked((int)0x887A0005);
+    private const int DXGI_ERROR_DEVICE_RESET = unchecked((int)0x887A0007);
+    private const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
     private const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
+    private const long ReopenCooldownMs = 250;
 
     [DllImport("dxgi.dll")]
     private static extern int CreateDXGIFactory1(Guid* riid, void** ppFactory);

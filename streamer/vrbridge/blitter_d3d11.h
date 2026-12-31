@@ -115,19 +115,33 @@ float4 ps(VsOut i) : SV_TARGET {
         ID3DBlob* ps_blob = nullptr;
         ID3DBlob* errors = nullptr;
         if (FAILED(D3DCompile(kShader, strlen(kShader), nullptr, nullptr, nullptr, "vs", "vs_4_0", 0, 0,
-                              &vs_blob, &errors)) ||
-            FAILED(D3DCompile(kShader, strlen(kShader), nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0,
-                              &ps_blob, &errors))) {
-            log(std::string("blit shader failed: ") +
+                              &vs_blob, &errors))) {
+            log(std::string("blit VS failed: ") +
                 (errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "?"));
             if (errors != nullptr) errors->Release();
+            if (vs_blob != nullptr) vs_blob->Release();
             return false;
         }
-        device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_);
-        device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps_);
+        if (errors != nullptr) { errors->Release(); errors = nullptr; }
+        if (FAILED(D3DCompile(kShader, strlen(kShader), nullptr, nullptr, nullptr, "ps", "ps_4_0", 0, 0,
+                              &ps_blob, &errors))) {
+            log(std::string("blit PS failed: ") +
+                (errors != nullptr ? static_cast<const char*>(errors->GetBufferPointer()) : "?"));
+            if (errors != nullptr) errors->Release();
+            if (ps_blob != nullptr) ps_blob->Release();
+            vs_blob->Release();
+            return false;
+        }
+        if (errors != nullptr) { errors->Release(); errors = nullptr; }
+        const HRESULT hr_vs = device->CreateVertexShader(
+            vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs_);
+        const HRESULT hr_ps = device->CreatePixelShader(
+            ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps_);
         vs_blob->Release();
         ps_blob->Release();
-        if (errors != nullptr) errors->Release();
+        if (FAILED(hr_vs) || FAILED(hr_ps) || vs_ == nullptr || ps_ == nullptr) {
+            return false;
+        }
 
         D3D11_SAMPLER_DESC sampler = {};
         sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;

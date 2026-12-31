@@ -32,6 +32,8 @@ public sealed class PipeWireAudioRenderer : IAudioRenderer
     private readonly string _pwCatPath;
     private readonly Thread _thread;
     private readonly MicJitterBuffer _jitter = new();
+    private readonly object _procLock = new();
+    private Process? _activeProcess;
     private volatile bool _stop;
     private bool _disposed;
 
@@ -127,6 +129,15 @@ public sealed class PipeWireAudioRenderer : IAudioRenderer
                 Thread.Sleep(500);
                 continue;
             }
+            lock (_procLock)
+            {
+                if (_stop)
+                {
+                    TryKill(process);
+                    break;
+                }
+                _activeProcess = process;
+            }
 
             try
             {
@@ -154,6 +165,10 @@ public sealed class PipeWireAudioRenderer : IAudioRenderer
             }
             finally
             {
+                lock (_procLock)
+                {
+                    if (ReferenceEquals(_activeProcess, process)) _activeProcess = null;
+                }
                 TryKill(process);
             }
 
@@ -216,6 +231,13 @@ public sealed class PipeWireAudioRenderer : IAudioRenderer
         if (_disposed) return;
         _disposed = true;
         _stop = true;
+        Process? active;
+        lock (_procLock)
+        {
+            active = _activeProcess;
+            _activeProcess = null;
+        }
+        if (active is not null) TryKill(active);
         _thread.Join(1500);
     }
 }

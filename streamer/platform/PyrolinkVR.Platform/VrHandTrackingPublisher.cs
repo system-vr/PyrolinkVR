@@ -45,11 +45,13 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
     private const int OffsetPacket = 24;
 
     private readonly string _channelName;
+    private readonly object _sync = new();
     private MemoryMappedFile? _mapping;
     private MemoryMappedViewAccessor? _view;
     private ulong _sequence;
     private uint _enabled;
     private uint _hostMode;
+    private long _published;
     private bool _disposed;
 
     public VrHandTrackingPublisher(string? channelName = null)
@@ -57,9 +59,17 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
         _channelName = string.IsNullOrWhiteSpace(channelName) ? ChannelName : channelName;
     }
 
-    public long Published { get; private set; }
+    public long Published => Volatile.Read(ref _published);
 
-    public unsafe void SetMode(byte mode)
+    public void SetMode(byte mode)
+    {
+        lock (_sync)
+        {
+            SetModeLocked(mode);
+        }
+    }
+
+    private unsafe void SetModeLocked(byte mode)
     {
         if (_disposed) return;
         _hostMode = mode <= 3 ? mode : 0u;
@@ -67,7 +77,7 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
 
         // Avoid creating shared memory while mode is Off unless already mapped.
         if (_enabled == 0 && _view is null) return;
-        if (!EnsureMapping()) return;
+        if (!EnsureMappingLocked()) return;
 
         var view = _view;
         if (view is null) return;
@@ -109,84 +119,90 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
     public unsafe void SetVoidHandColor(VoidHandColor color)
     {
         var value = (uint)color;
-        Volatile.Write(ref _voidHandColor, value);
-        if (_disposed || !EnsureMapping()) return;
-
-        var view = _view;
-        if (view is null) return;
-
-        byte* ptr = null;
-        view.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
-        try
+        lock (_sync)
         {
-            if (ptr is null) return;
-            var seqStart = ++_sequence;
-            if ((seqStart & 1) == 0) seqStart = ++_sequence;
-            Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), seqStart);
-            Thread.MemoryBarrier();
-            *(uint*)(ptr + VoidHandColorOffset) = value;
-            Thread.MemoryBarrier();
-            _sequence = seqStart + 1;
-            Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), _sequence);
-        }
-        finally
-        {
-            if (ptr is not null)
-                view.SafeMemoryMappedViewHandle.ReleasePointer();
+            Volatile.Write(ref _voidHandColor, value);
+            if (_disposed || !EnsureMappingLocked()) return;
+
+            var view = _view;
+            if (view is null) return;
+
+            byte* ptr = null;
+            view.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+            try
+            {
+                if (ptr is null) return;
+                var seqStart = ++_sequence;
+                if ((seqStart & 1) == 0) seqStart = ++_sequence;
+                Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), seqStart);
+                Thread.MemoryBarrier();
+                *(uint*)(ptr + VoidHandColorOffset) = value;
+                Thread.MemoryBarrier();
+                _sequence = seqStart + 1;
+                Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), _sequence);
+            }
+            finally
+            {
+                if (ptr is not null)
+                    view.SafeMemoryMappedViewHandle.ReleasePointer();
+            }
         }
     }
 
     public unsafe void PublishPacket(ReadOnlySpan<byte> plhtPacket)
     {
-        if (_disposed || plhtPacket.Length < LegacyWireSize) return;
+        if (plhtPacket.Length < LegacyWireSize) return;
         if (MemoryMarshal.Read<uint>(plhtPacket) != Magic) return;
-        if (!EnsureMapping()) return;
-
-        var view = _view;
-        if (view is null) return;
-
-        byte* ptr = null;
-        view.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
-        try
+        lock (_sync)
         {
-            if (ptr is null) return;
-            var seqStart = ++_sequence;
-            if ((seqStart & 1) == 0) seqStart = ++_sequence;
-            Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), seqStart);
-            *(uint*)(ptr + VoidHandColorOffset) = Volatile.Read(ref _voidHandColor);
+            if (_disposed || !EnsureMappingLocked()) return;
 
-            Thread.MemoryBarrier();
+            var view = _view;
+            if (view is null) return;
 
-            *(long*)(ptr + OffsetTimestampQpc) = Stopwatch.GetTimestamp();
-            Volatile.Write(ref *(uint*)(ptr + OffsetEnabled), _enabled);
-            Volatile.Write(ref *(uint*)(ptr + OffsetHostMode), _hostMode);
-            var dstSpan = new Span<byte>(ptr + OffsetPacket, WireSize);
-            if (plhtPacket.Length >= WireSize)
+            byte* ptr = null;
+            view.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
+            try
             {
-                plhtPacket.Slice(0, WireSize).CopyTo(dstSpan);
+                if (ptr is null) return;
+                var seqStart = ++_sequence;
+                if ((seqStart & 1) == 0) seqStart = ++_sequence;
+                Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), seqStart);
+                *(uint*)(ptr + VoidHandColorOffset) = Volatile.Read(ref _voidHandColor);
+
+                Thread.MemoryBarrier();
+
+                *(long*)(ptr + OffsetTimestampQpc) = Stopwatch.GetTimestamp();
+                Volatile.Write(ref *(uint*)(ptr + OffsetEnabled), _enabled);
+                Volatile.Write(ref *(uint*)(ptr + OffsetHostMode), _hostMode);
+                var dstSpan = new Span<byte>(ptr + OffsetPacket, WireSize);
+                if (plhtPacket.Length >= WireSize)
+                {
+                    plhtPacket.Slice(0, WireSize).CopyTo(dstSpan);
+                }
+                else
+                {
+                    // Legacy 1,176-byte layout: [0..23] header, [24..599] left (576 B), [600..1175] right (576 B)
+                    // Target 1,224-byte layout: left at 24 (600..623 zeroed), right at 624 (1200..1223 zeroed).
+                    dstSpan.Clear();
+                    plhtPacket.Slice(0, HeaderSize).CopyTo(dstSpan.Slice(0, HeaderSize));
+                    plhtPacket.Slice(HeaderSize, LegacyHandStateSize).CopyTo(dstSpan.Slice(HeaderSize, LegacyHandStateSize));
+                    plhtPacket.Slice(HeaderSize + LegacyHandStateSize, LegacyHandStateSize)
+                              .CopyTo(dstSpan.Slice(HeaderSize + HandStateSize, LegacyHandStateSize));
+                }
+
+                *(uint*)(ptr + VoidHandColorOffset) = Volatile.Read(ref _voidHandColor);
+
+                Thread.MemoryBarrier();
+                _sequence = seqStart + 1;
+                Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), _sequence);
+                Interlocked.Increment(ref _published);
             }
-            else
+            finally
             {
-                // Legacy 1,176-byte layout: [0..23] header, [24..599] left (576 B), [600..1175] right (576 B)
-                // Target 1,224-byte layout: left at 24 (600..623 zeroed), right at 624 (1200..1223 zeroed).
-                dstSpan.Clear();
-                plhtPacket.Slice(0, HeaderSize).CopyTo(dstSpan.Slice(0, HeaderSize));
-                plhtPacket.Slice(HeaderSize, LegacyHandStateSize).CopyTo(dstSpan.Slice(HeaderSize, LegacyHandStateSize));
-                plhtPacket.Slice(HeaderSize + LegacyHandStateSize, LegacyHandStateSize)
-                          .CopyTo(dstSpan.Slice(HeaderSize + HandStateSize, LegacyHandStateSize));
+                if (ptr is not null)
+                    view.SafeMemoryMappedViewHandle.ReleasePointer();
             }
-
-            *(uint*)(ptr + VoidHandColorOffset) = Volatile.Read(ref _voidHandColor);
-
-            Thread.MemoryBarrier();
-            _sequence = seqStart + 1;
-            Volatile.Write(ref *(ulong*)(ptr + OffsetSequence), _sequence);
-            Published++;
-        }
-        finally
-        {
-            if (ptr is not null)
-                view.SafeMemoryMappedViewHandle.ReleasePointer();
         }
     }
 
@@ -201,7 +217,7 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
     public static float DequantizeQuaternionComponent(short quantized) =>
         quantized / 32767.0f;
 
-    private bool EnsureMapping()
+    private bool EnsureMappingLocked()
     {
         if (_view is not null) return true;
         try
@@ -223,19 +239,22 @@ public sealed class VrHandTrackingPublisher : IVrHandTrackingPublisher
 
     public void Dispose()
     {
-        if (_disposed) return;
-        try
+        lock (_sync)
         {
-            if (_view is not null)
-                SetMode(0);
+            if (_disposed) return;
+            try
+            {
+                if (_view is not null)
+                    SetModeLocked(0);
+            }
+            catch
+            {
+            }
+            _disposed = true;
+            _view?.Dispose();
+            _mapping?.Dispose();
+            _view = null;
+            _mapping = null;
         }
-        catch
-        {
-        }
-        _disposed = true;
-        _view?.Dispose();
-        _mapping?.Dispose();
-        _view = null;
-        _mapping = null;
     }
 }

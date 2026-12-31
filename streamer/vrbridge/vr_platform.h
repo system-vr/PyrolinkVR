@@ -228,13 +228,27 @@ public:
         size_ = size;
         return true;
 #else
+        if (size == 0) return false;
         posix_name_ = posix_ipc_name(name);
         fd_ = ::shm_open(posix_name_.c_str(), O_RDONLY, 0);
-        if (fd_ < 0) return false;
+        if (fd_ < 0) {
+            posix_name_.clear();
+            return false;
+        }
+        // Verify backing length before mmap(): mapping a 0-byte or truncated POSIX shm
+        // object succeeds on Linux and triggers SIGBUS on the first memory read.
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0 || st.st_size < static_cast<off_t>(size)) {
+            ::close(fd_);
+            fd_ = -1;
+            posix_name_.clear();
+            return false;
+        }
         void* p = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd_, 0);
         if (p == MAP_FAILED) {
             ::close(fd_);
             fd_ = -1;
+            posix_name_.clear();
             return false;
         }
         base_ = static_cast<uint8_t*>(p);

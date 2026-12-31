@@ -19,6 +19,19 @@ public sealed class LinuxPlatformTests
         Assert.Equal(expectedVirtual, DiscoverySocket.IsVirtualInterfaceName(name));
     }
 
+    [Theory]
+    [InlineData(1920, 1080, 7680, 1920u * 1080u * 4u, true)]
+    [InlineData(1920, 1080, 8192, 1079u * 8192u + 7680u, true)]
+    [InlineData(1920, 1080, 7680, 1920u * 1080u * 4u - 1u, false)]
+    [InlineData(1920, 1080, 4096, 1920u * 1080u * 4u, false)]
+    [InlineData(1, 1080, 4, 4320u, false)]
+    [InlineData(640, 480, 2560, 0u, false)]
+    public void PortalScreenCapture_HasValidFrameBounds_rejects_truncated_buffers(
+        int width, int height, int stride, uint chunkSize, bool expectedValid)
+    {
+        Assert.Equal(expectedValid, PortalScreenCapture.HasValidFrameBounds(width, height, stride, chunkSize));
+    }
+
     [Fact]
     public void InstallSettings_LinuxConfig_round_trips_mode_preserving_other_keys()
     {

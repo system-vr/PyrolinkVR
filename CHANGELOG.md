@@ -4,6 +4,16 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.128
+
+Broad reliability, audio, capture, security, and installer improvements across Windows, Linux / Steam Frame, and Android headsets.
+
+- **Audio Stability & Recovery:** Major improvements to Windows audio loopback capture, Android playback, and Linux / Steam Frame audio capture and playback for cleaner, more reliable sound and microphone routing across device changes and reconnects.
+- **Capture & Hardware Encoding:** Hardened desktop and VR frame capture (including DXGI, X11, and Wayland portal capture), SteamVR Direct Mode blitting on D3D11 and Vulkan, and hardware encoding across AMD AMF and general GPU encoders.
+- **Headset Decoding & Connectivity:** Improved LAN discovery, encrypted USB/TCP and UDP transport stability, Steam Frame hardware video decoding, decode worker shutdown/safety, and Android client logging and lifecycle handling.
+- **Security & Pairing:** Strengthened session encryption, key handling, and device pairing persistence across reconnects.
+- **SteamVR Dashboard, Tray & Installer:** Refined the SteamVR dashboard overlay, desktop tray controls, Windows/Linux driver installation scripts, USB headset installer, and Windows setup wizard, plus updated default headset profiles and expanded automated test coverage.
+
 ## 0.127
 
 Improved eye and face tracking reliability across headsets, automatic decoder and cold-start recovery, per-headset SteamVR tracking separation, and cleaner GPU resource management.

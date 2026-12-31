@@ -49,11 +49,13 @@ if [ -z "$driver_dir" ]; then
     fi
 fi
 
-if [ ! -f "$driver_dir/driver.vrdrivermanifest" ]; then
+if [ "$remove" -eq 0 ] && [ ! -f "$driver_dir/driver.vrdrivermanifest" ]; then
     echo "ERROR: driver.vrdrivermanifest not found in '$driver_dir'." >&2
     exit 1
 fi
-driver_dir="$(cd "$driver_dir" && pwd)"
+if [ -d "$driver_dir" ]; then
+    driver_dir="$(cd "$driver_dir" && pwd)"
+fi
 
 xdg_config="${XDG_CONFIG_HOME:-$HOME/.config}"
 vrpath_file="$xdg_config/openvr/openvrpaths.vrpath"
@@ -201,7 +203,8 @@ if [ -f "$layer_so" ]; then
       { "name": "XR_FB_eye_tracking_social", "extension_version": 1 },
       { "name": "XR_FB_face_tracking2", "extension_version": 1 },
       { "name": "XR_FB_face_tracking", "extension_version": 1 },
-      { "name": "XR_HTC_facial_tracking", "extension_version": 3 }
+      { "name": "XR_HTC_facial_tracking", "extension_version": 3 },
+      { "name": "XR_EXT_hand_tracking", "extension_version": 4 }
     ],
     "disable_environment": "DISABLE_PYROLINKVR_OPENXR_LAYER"
   }

@@ -145,4 +145,33 @@ public class PlatformSeamTests
             VrSharedMemory.TryDelete(VrFaceEyePublisher.ChannelName);
         }
     }
+
+    [Fact]
+    public void VrSharedMemory_TryOpenExisting_rejects_zero_byte_and_undersized_linux_shm()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        var channel = $"Local\\PyrolinkVR.Undersized.{Guid.NewGuid():N}";
+        var shmPath = VrSharedMemory.LinuxShmPath(channel);
+        try
+        {
+            // 0-byte file (creator raced between open and ftruncate).
+            File.WriteAllBytes(shmPath, []);
+            Assert.False(VrSharedMemory.TryOpenExisting(channel, 64, writable: false, out var m0, out var v0, out _));
+            Assert.Null(m0);
+            Assert.Null(v0);
+
+            // Undersized file: must fail cleanly without expanding the file when opened writable.
+            File.WriteAllBytes(shmPath, new byte[32]);
+            Assert.False(VrSharedMemory.TryOpenExisting(channel, 64, writable: true, out var m1, out var v1, out _));
+            Assert.Null(m1);
+            Assert.Null(v1);
+            Assert.Equal(32L, new FileInfo(shmPath).Length);
+        }
+        finally
+        {
+            VrSharedMemory.TryDelete(channel);
+        }
+    }
 }
