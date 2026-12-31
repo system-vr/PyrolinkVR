@@ -165,4 +165,24 @@ public class SteamVrEnvironmentTests
         Assert.Equal(expectedIsSteamVr, status.IsSteamVr);
         Assert.Equal(expectedFriendly, status.FriendlyName);
     }
+
+    [Fact]
+    public void FindStaleWindowsOpenXrLayerValues_PrunesOnlyStalePyrolinkEntries()
+    {
+        const string expected = @"C:\Portable\PyrolinkVR\vrdriver\pyrolinkvr\bin\win64\pyrolinkvr_openxr_layer.json";
+        var existing = new[]
+        {
+            @"C:\Old\PyrolinkVR\vrdriver\pyrolinkvr\bin\win64\pyrolinkvr_openxr_layer.json",
+            "pyrolinkvr_openxr_layer.json",
+            expected.ToLowerInvariant(),
+            @"C:\Program Files\OpenXR-Toolkit\XR_APILAYER_NOVENDOR_toolkit.json",
+        };
+
+        var stale = SteamVrEnvironment.FindStaleWindowsOpenXrLayerValues(existing, expected);
+        Assert.Equal(2, stale.Count);
+        Assert.Contains(existing[0], stale);
+        Assert.Contains(existing[1], stale);
+        Assert.DoesNotContain(existing[2], stale);
+        Assert.DoesNotContain(existing[3], stale);
+    }
 }

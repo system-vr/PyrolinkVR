@@ -2687,6 +2687,35 @@ int main() {
         CHECK(!g.HasPrePushInFlight() && g.last_pushed_seq == 0);
         ++g_passed;
     }
+    // MediaCodec async error recovery rate-limiter & per-headset chaperone universe ID
+    {
+        pyrolinkvr::MediaCodecErrorRecoveryTracker rt{};
+        CHECK(rt.TryBeginRecovery(1000.0));
+        // Cooldown blocks immediate back-to-back retry (< 2000 ms).
+        CHECK(!rt.TryBeginRecovery(1500.0));
+        CHECK(rt.TryBeginRecovery(3500.0));
+        CHECK(rt.TryBeginRecovery(6000.0));
+        // 4th attempt inside 60 s window is rejected.
+        CHECK(!rt.TryBeginRecovery(10000.0));
+        // After 60 s rolling window expires, recovery budget resets.
+        CHECK(rt.TryBeginRecovery(62000.0));
+        rt.Reset();
+        CHECK(rt.recoveries_in_window == 0);
+
+        using pyrolinkvr::bridge::ComputeHeadsetUniverseId;
+        using pyrolinkvr::bridge::default_chaperone_json;
+        using pyrolinkvr::bridge::kUniverseId;
+        CHECK(ComputeHeadsetUniverseId("") == kUniverseId);
+        CHECK(ComputeHeadsetUniverseId("PyrolinkVR HMD") == kUniverseId);
+        const uint64_t u_q3 = ComputeHeadsetUniverseId("Meta Quest 3");
+        const uint64_t u_pfd = ComputeHeadsetUniverseId("Play For Dream MR");
+        const uint64_t u_qp = ComputeHeadsetUniverseId("Meta Quest Pro");
+        CHECK(u_q3 != kUniverseId && u_pfd != kUniverseId && u_qp != kUniverseId);
+        CHECK(u_q3 != u_pfd && u_q3 != u_qp && u_pfd != u_qp);
+        CHECK(ComputeHeadsetUniverseId("Meta Quest 3") == u_q3);
+        CHECK(default_chaperone_json(u_q3).find(std::to_string(u_q3)) != std::string::npos);
+        ++g_passed;
+    }
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";
     return 0;
 }

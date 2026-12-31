@@ -1805,7 +1805,8 @@ public sealed class HostSessionService : IDisposable
                     EmitLog(string.Create(
                         System.Globalization.CultureInfo.InvariantCulture,
                         $"  watchdog    0 video frames sent after {startupElapsedSec:F1} s while headset tracking is active " +
-                        $"(poses={lastTrackingSeen}, noFrame={noFrame}); recycling capture and encoder automatically."));
+                        $"(poses={lastTrackingSeen}, noFrame={noFrame}); requesting clean headset reconnect and recycling capture/encoder."));
+                    streamer.RequestClientReconnectForRecovery();
                     break;
                 }
                 var fps = (frames - lastFrames) / sinceReport;

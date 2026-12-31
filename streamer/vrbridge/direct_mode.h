@@ -75,7 +75,14 @@ public:
 private:
     void publish_loop();
     void release_zero_copy();
+    struct CachedOpenedHandle {
+        ID3D11Texture2D* texture = nullptr;
+        uint64_t last_used_frame = 0;
+    };
+    static constexpr size_t kMaxOpenedHandles = 64;
+    static constexpr uint64_t kOpenedHandleMaxIdleFrames = 120;
     ID3D11Texture2D* shared_texture(HANDLE handle);
+    void prune_stale_opened_handles(uint64_t current_frame);
     uint32_t texture_pid(HANDLE handle) const;
     static double relative_yaw_deg(const vr::HmdMatrix34_t& a, const vr::HmdMatrix34_t& b);
 
@@ -110,7 +117,7 @@ private:
     uint32_t latched_game_eye_h_ = 0;
     std::mutex mutex_;
     std::map<HANDLE, std::pair<TextureSet*, int>> sets_;
-    std::map<HANDLE, ID3D11Texture2D*> opened_handles_;
+    std::map<HANDLE, CachedOpenedHandle> opened_handles_;
     ID3D11Texture2D* probe_staging_ = nullptr;
     DXGI_FORMAT probe_format_ = DXGI_FORMAT_UNKNOWN;
     SubmitLayerPerEye_t submitted_layers_[16][2] = {};

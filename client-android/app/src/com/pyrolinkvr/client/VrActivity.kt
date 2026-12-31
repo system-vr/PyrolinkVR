@@ -335,15 +335,54 @@ class VrActivity : Activity() {
         }
     }
 
+    private fun requestHeadsetRuntimePermissions() {
+        val needed = mutableListOf<String>()
+        fun addIfGrantedNeeded(perm: String, requireDangerousOnOs: Boolean = false) {
+            if (checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED) return
+            if (requireDangerousOnOs) {
+                val info = try {
+                    packageManager.getPermissionInfo(perm, 0)
+                } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                    return
+                }
+                val baseLevel = info.protectionLevel and android.content.pm.PermissionInfo.PROTECTION_MASK_BASE
+                if (baseLevel != android.content.pm.PermissionInfo.PROTECTION_DANGEROUS) return
+            }
+            needed.add(perm)
+        }
+        addIfGrantedNeeded(android.Manifest.permission.RECORD_AUDIO)
+
+        val mfgModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".lowercase()
+        val isMeta = mfgModel.contains("oculus") || mfgModel.contains("meta")
+        val isPico = mfgModel.contains("pico") || mfgModel.contains("bytedance")
+        val isQuestPro = android.os.Build.DEVICE.equals("seacliff", ignoreCase = true) ||
+            mfgModel.contains("quest pro")
+        if (isMeta) {
+            if (isQuestPro || packageManager.hasSystemFeature("oculus.software.eye_tracking")) {
+                addIfGrantedNeeded("com.oculus.permission.EYE_TRACKING", requireDangerousOnOs = true)
+            }
+            if (isQuestPro || packageManager.hasSystemFeature("oculus.software.face_tracking")) {
+                addIfGrantedNeeded("com.oculus.permission.FACE_TRACKING", requireDangerousOnOs = true)
+            }
+        } else if (isPico) {
+            addIfGrantedNeeded("com.picovr.permission.EYE_TRACKING", requireDangerousOnOs = true)
+            addIfGrantedNeeded("com.picovr.permission.FACE_TRACKING", requireDangerousOnOs = true)
+        } else {
+            addIfGrantedNeeded("android.permission.EYE_TRACKING_FINE", requireDangerousOnOs = true)
+            addIfGrantedNeeded("android.permission.EYE_TRACKING_COARSE", requireDangerousOnOs = true)
+            addIfGrantedNeeded("android.permission.FACE_TRACKING", requireDangerousOnOs = true)
+        }
+        if (needed.isNotEmpty()) {
+            NativeBridge.log(this, "requesting runtime permissions: ${needed.joinToString(", ")}")
+            requestPermissions(needed.toTypedArray(), 101)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 101)
-        }
+        requestHeadsetRuntimePermissions()
 
         val version = try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0"

@@ -61,13 +61,13 @@ inline EyeTargetSize ComputeSafeEyeTarget(
 
 namespace pyrolinkvr::bridge {
 
-inline std::string default_chaperone_json() {
+inline std::string default_chaperone_json(uint64_t universe_id = kUniverseId) {
     return R"({"jsonid":"chaperone_info","version":5,"time":"2026-11-13T00:00:00.000Z","universes":[{)"
            R"("collision_bounds":[[[1,0,1],[1,2,1],[-1,2,1],[-1,0,1]],[[-1,0,1],[-1,2,1],[-1,2,-1],[-1,0,-1]],)"
            R"([[-1,0,-1],[-1,2,-1],[1,2,-1],[1,0,-1]],[[1,0,-1],[1,2,-1],[1,2,1],[1,0,1]]],)"
            R"("play_area":[2,2],"seated":{"translation":[0,0,0],"yaw":0},"standing":{"translation":[0,0,0],"yaw":0},)"
            R"("setup_standing2":{"translation":[0,0,0],"yaw":0},"universeID":)" +
-           std::to_string(kUniverseId) + "}]}";
+           std::to_string(universe_id) + "}]}";
 }
 
 class Hmd final : public vr::ITrackedDeviceServerDriver, public vr::IVRDisplayComponent {
@@ -207,12 +207,13 @@ public:
         vr::VRProperties()->SetFloatProperty(container, vr::Prop_DisplayFrequency_Float, effective_initial_hz());
         vr::VRProperties()->SetFloatProperty(container, vr::Prop_SecondsFromVsyncToPhotons_Float, 0.0f);
         vr::VRProperties()->SetFloatProperty(container, vr::Prop_UserHeadToEyeDepthMeters_Float, 0.0f);
-        vr::VRProperties()->SetUint64Property(container, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+        const uint64_t universe_id = ComputeHeadsetUniverseId(specs_.hmd_model_number);
+        vr::VRProperties()->SetUint64Property(container, vr::Prop_CurrentUniverseId_Uint64, universe_id);
         if (graphics_adapter_luid_ != 0) {
             vr::VRProperties()->SetUint64Property(container, vr::Prop_GraphicsAdapterLuid_Uint64, graphics_adapter_luid_);
         }
         vr::VRProperties()->SetStringProperty(container, vr::Prop_DriverProvidedChaperoneJson_String,
-                                          default_chaperone_json().c_str());
+                                          default_chaperone_json(universe_id).c_str());
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_DriverProvidedChaperoneVisibility_Bool, false);
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_IsOnDesktop_Bool, false);
         vr::VRProperties()->SetBoolProperty(container, vr::Prop_DisplayDebugMode_Bool, false);

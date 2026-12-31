@@ -9,10 +9,25 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <string>
 
 namespace pyrolinkvr::bridge {
 
 constexpr uint64_t kUniverseId = 47310;
+
+// Derives a deterministic per-headset SteamVR tracking universe ID from the HMD model
+// name so floor/chaperone offsets saved for one headset never bleed onto another headset.
+inline uint64_t ComputeHeadsetUniverseId(const std::string& hmd_model_number) {
+    if (hmd_model_number.empty() || hmd_model_number == "PyrolinkVR HMD") {
+        return kUniverseId;
+    }
+    uint32_t h = 2166136261u; // FNV-1a 32-bit
+    for (unsigned char c : hmd_model_number) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return kUniverseId + static_cast<uint64_t>((h % 65535u) + 1u);
+}
 
 struct PoseState {
     ControllerState left;

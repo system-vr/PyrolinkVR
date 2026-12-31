@@ -149,6 +149,8 @@ private:
         uint64_t reused_slot_fallbacks = 0;
         uint64_t out_of_order_ts = 0;
         uint64_t pts_warp_misses = 0;
+        VideoDecoderViewConfig last_cfg{};
+        MediaCodecErrorRecoveryTracker recovery_tracker;
     };
 
     bool ConfigureAndStartCodec(ViewDecoder& vd, const uint8_t* csd_source, size_t csd_len, std::string& error);

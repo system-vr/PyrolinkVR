@@ -9,6 +9,7 @@
 #include <openxr/openxr_loader_negotiation.h>
 
 #include "face_eye_channel.h"
+#include "frame_channel.h"
 #include "hand_tracking_channel.h"
 
 #include <algorithm>
@@ -31,11 +32,15 @@ namespace {
 
 using namespace pyrolinkvr;
 
+void WriteXrLog(const std::string& line);
+
 struct ShmReader {
     pyrolinkvr::bridge::SharedMemoryRegion mapping;
     const FaceEyeSharedMemory* view = nullptr;
     uint64_t last_open_attempt_ms = 0;
-    bool ever_connected = false;
+    uint64_t last_driver_probe_ms = 0;
+    bool last_driver_active = false;
+    bool logged_shm_connected = false;
 
     ~ShmReader() { Close(); }
 
@@ -44,16 +49,34 @@ struct ShmReader {
         view = nullptr;
     }
 
-    bool ReadFresh(FaceEyeWirePacket& out) {
+    // Lightweight throttled probe (250 ms) that checks whether PyrolinkVR's SteamVR driver
+    // frame channel is currently active without holding a mapping handle open.
+    bool IsPyrolinkDriverActive(bool force_probe = false) {
+        const uint64_t now_ms = pyrolinkvr::bridge::now_us() / 1000ULL;
+        if (!force_probe && last_driver_probe_ms != 0 && (now_ms - last_driver_probe_ms) < 250ULL) {
+            return last_driver_active;
+        }
+        last_driver_probe_ms = now_ms;
+        pyrolinkvr::bridge::SharedMemoryRegion probe;
+        if (!probe.open_read_only(kFrameChannelName, sizeof(uint32_t) * 2)) {
+            last_driver_active = false;
+            return false;
+        }
+        const auto* hdr = reinterpret_cast<const uint32_t*>(probe.data());
+        last_driver_active = (hdr != nullptr && hdr[0] == kFrameChannelMagic);
+        probe.close();
+        return last_driver_active;
+    }
+
+    bool ReadFresh(FaceEyeWirePacket& out, bool force_open = false) {
+        const uint64_t now_ms = pyrolinkvr::bridge::now_us() / 1000ULL;
         if (!view) {
-            const uint64_t now_ms = pyrolinkvr::bridge::now_us() / 1000ULL;
-            if (now_ms - last_open_attempt_ms < 250) return false;
+            if (!force_open && last_open_attempt_ms != 0 && (now_ms - last_open_attempt_ms) < 250ULL) return false;
             last_open_attempt_ms = now_ms;
             if (!mapping.open_read_only(kFaceEyeChannelName, kFaceEyeShmSize)) return false;
             view = reinterpret_cast<const FaceEyeSharedMemory*>(mapping.data());
             if (!view) { Close(); return false; }
         }
-        ever_connected = true;
 
 #ifdef _WIN32
         LARGE_INTEGER freq{}, now_qpc{};
@@ -80,17 +103,34 @@ struct ShmReader {
             if (pkt.magic != kFaceEyeMagic || pkt.version != kFaceEyeVersion || pkt.pose_id == 0)
                 return false;
 
-            // Consider stale after 1.0 s without updates from headset/streamer.
+            // Consider stale after 1.0 s without updates from headset/streamer; release the
+            // stale mapping after 2.0 s so recreated channels are picked up and idle
+            // background apps never pin an orphaned section.
+            double age_sec = 0.0;
 #ifdef _WIN32
-            if (freq.QuadPart > 0 && now_qpc.QuadPart > ts &&
-                double(now_qpc.QuadPart - ts) / double(freq.QuadPart) > 1.0) {
-                return false;
+            if (freq.QuadPart > 0 && now_qpc.QuadPart > ts) {
+                age_sec = double(now_qpc.QuadPart - ts) / double(freq.QuadPart);
             }
 #else
-            if (now_mono_ns > ts && double(now_mono_ns - ts) / 1000000000.0 > 1.0) {
-                return false;
+            if (now_mono_ns > ts) {
+                age_sec = double(now_mono_ns - ts) / 1000000000.0;
             }
 #endif
+            if (age_sec > 1.0) {
+                if (age_sec > 2.0) {
+                    Close();
+                    last_open_attempt_ms = now_ms;
+                }
+                return false;
+            }
+            if (!logged_shm_connected) {
+                logged_shm_connected = true;
+                char msg[160];
+                std::snprintf(msg, sizeof(msg),
+                              "face_eye shm: connected (flags=0x%x pose=%llu)",
+                              unsigned(pkt.flags), static_cast<unsigned long long>(pkt.pose_id));
+                WriteXrLog(msg);
+            }
             out = pkt;
             return true;
         }
@@ -186,6 +226,7 @@ struct LayerInstance {
     PFN_xrCreateAction next_create_action = nullptr;
     PFN_xrDestroyAction next_destroy_action = nullptr;
     PFN_xrSuggestInteractionProfileBindings next_suggest_bindings = nullptr;
+    PFN_xrGetCurrentInteractionProfile next_get_current_interaction_profile = nullptr;
     PFN_xrCreateActionSpace next_create_action_space = nullptr;
     PFN_xrDestroySpace next_destroy_space = nullptr;
     PFN_xrGetActionStatePose next_get_action_state_pose = nullptr;
@@ -195,6 +236,18 @@ struct LayerInstance {
     PFN_xrEndFrame next_end_frame = nullptr;
     PFN_xrStringToPath next_string_to_path = nullptr;
     PFN_xrPathToString next_path_to_string = nullptr;
+    PFN_xrCreateEyeTrackerFB next_create_eye_tracker_fb = nullptr;
+    PFN_xrDestroyEyeTrackerFB next_destroy_eye_tracker_fb = nullptr;
+    PFN_xrGetEyeGazesFB next_get_eye_gazes_fb = nullptr;
+    PFN_xrCreateFaceTracker2FB next_create_face_tracker2_fb = nullptr;
+    PFN_xrDestroyFaceTracker2FB next_destroy_face_tracker2_fb = nullptr;
+    PFN_xrGetFaceExpressionWeights2FB next_get_face_weights2_fb = nullptr;
+    PFN_xrCreateFaceTrackerFB next_create_face_tracker1_fb = nullptr;
+    PFN_xrDestroyFaceTrackerFB next_destroy_face_tracker1_fb = nullptr;
+    PFN_xrGetFaceExpressionWeightsFB next_get_face_weights1_fb = nullptr;
+    PFN_xrCreateFacialTrackerHTC next_create_facial_tracker_htc = nullptr;
+    PFN_xrDestroyFacialTrackerHTC next_destroy_facial_tracker_htc = nullptr;
+    PFN_xrGetFacialExpressionsHTC next_get_facial_expressions_htc = nullptr;
     PFN_xrCreateHandTrackerEXT next_create_hand_tracker = nullptr;
     PFN_xrDestroyHandTrackerEXT next_destroy_hand_tracker = nullptr;
     PFN_xrLocateHandJointsEXT next_locate_hand_joints = nullptr;
@@ -224,6 +277,7 @@ struct ActionSpaceInfo {
     XrSession session = XR_NULL_HANDLE;
     XrAction action = XR_NULL_HANDLE;
     bool synthetic = false;
+    XrPosef pose_in_action_space{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
 };
 
 struct RefSpaceInfo {
@@ -255,6 +309,17 @@ std::atomic<uint64_t> g_synth_handle_counter{0x504C0001ULL};
 template <typename H>
 H AllocSyntheticHandle() {
     return reinterpret_cast<H>(static_cast<uintptr_t>(g_synth_handle_counter.fetch_add(1)));
+}
+
+XrQuaternionf NormalizeQuat(const float q[4]) {
+    if (!q) return {0.0f, 0.0f, 0.0f, 1.0f};
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(w)) {
+        return {0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    const float n = std::sqrt(x * x + y * y + z * z + w * w);
+    if (n <= 1e-5f) return {0.0f, 0.0f, 0.0f, 1.0f};
+    return {x / n, y / n, z / n, w / n};
 }
 
 XrPosef InvPose(const XrPosef& p) {
@@ -297,8 +362,23 @@ XrPosef MulPose(const XrPosef& a, const XrPosef& b) {
     return out;
 }
 
-bool TryReadSnapshotLocked(FaceEyeWirePacket& out) {
-    return g_shm.ReadFresh(out);
+bool TryReadSnapshotLocked(FaceEyeWirePacket& out, bool force_open = false) {
+    return g_shm.ReadFresh(out, force_open);
+}
+
+bool HasFreshFaceEyeLocked(uint16_t required_mask = 0, bool force_open = false) {
+    FaceEyeWirePacket pkt{};
+    if (!g_shm.ReadFresh(pkt, force_open)) return false;
+    return required_mask == 0 || ((pkt.flags & required_mask) != 0);
+}
+
+// True when PyrolinkVR should handle an extension locally rather than passing through.
+// - When the downstream runtime lacks the extension (e.g. SteamVR for FB/HTC), PyrolinkVR always handles it.
+// - When the downstream runtime natively implements it (e.g. VDXR / Meta Link), PyrolinkVR only
+//   intercepts if fresh PyrolinkVR face/eye data is actively streaming right now.
+bool ShouldPyrolinkHandleExtensionLocked(bool runtime_supports_ext, uint16_t required_mask = 0, bool force_open = false) {
+    if (!runtime_supports_ext) return true;
+    return HasFreshFaceEyeLocked(required_mask, force_open);
 }
 
 std::string GetPathStr(LayerInstance* inst, XrPath path) {
@@ -386,31 +466,92 @@ XrResult XRAPI_CALL Hook_xrGetSystemProperties(XrInstance instance, XrSystemId s
         next_fn = inst->next_get_system_properties;
     }
 
-    // Temporarily unlink synthetic system property structs when downstream runtime doesn't know them.
+    // Temporarily unlink synthetic system property structs the downstream runtime does not
+    // advertise so strict runtimes/layers never reject unknown extension structs.
+    std::vector<XrBaseOutStructure*> orig_chain;
+    if (properties && properties->next) {
+        auto should_unlink = [&](XrStructureType t) -> bool {
+            if (t == XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT && !inst->rt_ext_eye_gaze) return true;
+            if (t == XR_TYPE_SYSTEM_EYE_TRACKING_PROPERTIES_FB && !inst->rt_ext_fb_eye_social) return true;
+            if (t == XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES2_FB && !inst->rt_ext_fb_face2) return true;
+            if (t == XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES_FB && !inst->rt_ext_fb_face1) return true;
+            if (t == XR_TYPE_SYSTEM_FACIAL_TRACKING_PROPERTIES_HTC && !inst->rt_ext_htc_facial) return true;
+            if (t == XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT && !inst->rt_ext_hand_tracking) return true;
+            return false;
+        };
+        bool any_unlinked = false;
+        for (auto* cur = reinterpret_cast<XrBaseOutStructure*>(properties->next); cur; cur = cur->next) {
+            orig_chain.push_back(cur);
+            if (should_unlink(cur->type)) any_unlinked = true;
+        }
+        if (any_unlinked) {
+            XrBaseOutStructure* filtered_head = nullptr;
+            XrBaseOutStructure* filtered_tail = nullptr;
+            for (auto* node : orig_chain) {
+                if (should_unlink(node->type)) continue;
+                if (!filtered_head) filtered_head = node;
+                else filtered_tail->next = node;
+                filtered_tail = node;
+            }
+            if (filtered_tail) filtered_tail->next = nullptr;
+            properties->next = filtered_head;
+        } else {
+            orig_chain.clear();
+        }
+    }
+
     const XrResult res = next_fn(instance, systemId, properties);
+
+    if (properties && !orig_chain.empty()) {
+        properties->next = orig_chain[0];
+        for (size_t i = 0; i + 1 < orig_chain.size(); ++i) {
+            orig_chain[i]->next = orig_chain[i + 1];
+        }
+        orig_chain.back()->next = nullptr;
+    }
     if (XR_FAILED(res) || !properties) return res;
+
+    bool has_fresh_fe = false;
+    bool driver_active = false;
+    bool hand_enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        has_fresh_fe = HasFreshFaceEyeLocked(/*required_mask=*/0, /*force_open=*/true);
+        driver_active = g_shm.IsPyrolinkDriverActive(/*force_probe=*/true);
+        if (inst->app_ext_hand_tracking) hand_enabled = g_hand_shm.IsEnabled();
+    }
+    // On SteamVR (which advertises EXT_eye_gaze but not FB_eye_social), advertise eye gaze
+    // whenever PyrolinkVR's driver or face/eye channel is active; on native runtimes like
+    // VDXR / Meta Link (where PyrolinkVR is idle), preserve the runtime's own properties.
+    const bool advertise_ext_gaze =
+        !inst->rt_ext_eye_gaze || has_fresh_fe || (driver_active && !inst->rt_ext_fb_eye_social);
 
     for (auto* hdr = reinterpret_cast<XrBaseOutStructure*>(properties->next); hdr; hdr = hdr->next) {
         if (hdr->type == XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT && inst->app_ext_eye_gaze) {
-            reinterpret_cast<XrSystemEyeGazeInteractionPropertiesEXT*>(hdr)->supportsEyeGazeInteraction = XR_TRUE;
+            if (advertise_ext_gaze) {
+                reinterpret_cast<XrSystemEyeGazeInteractionPropertiesEXT*>(hdr)->supportsEyeGazeInteraction = XR_TRUE;
+            }
         } else if (hdr->type == XR_TYPE_SYSTEM_EYE_TRACKING_PROPERTIES_FB && inst->app_ext_fb_eye_social) {
-            reinterpret_cast<XrSystemEyeTrackingPropertiesFB*>(hdr)->supportsEyeTracking = XR_TRUE;
+            if (!inst->rt_ext_fb_eye_social || has_fresh_fe) {
+                reinterpret_cast<XrSystemEyeTrackingPropertiesFB*>(hdr)->supportsEyeTracking = XR_TRUE;
+            }
         } else if (hdr->type == XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES2_FB && inst->app_ext_fb_face2) {
-            auto* p = reinterpret_cast<XrSystemFaceTrackingProperties2FB*>(hdr);
-            p->supportsVisualFaceTracking = XR_TRUE;
+            if (!inst->rt_ext_fb_face2 || has_fresh_fe) {
+                auto* p = reinterpret_cast<XrSystemFaceTrackingProperties2FB*>(hdr);
+                p->supportsVisualFaceTracking = XR_TRUE;
+            }
         } else if (hdr->type == XR_TYPE_SYSTEM_FACE_TRACKING_PROPERTIES_FB && inst->app_ext_fb_face1) {
-            reinterpret_cast<XrSystemFaceTrackingPropertiesFB*>(hdr)->supportsFaceTracking = XR_TRUE;
+            if (!inst->rt_ext_fb_face1 || has_fresh_fe) {
+                reinterpret_cast<XrSystemFaceTrackingPropertiesFB*>(hdr)->supportsFaceTracking = XR_TRUE;
+            }
         } else if (hdr->type == XR_TYPE_SYSTEM_FACIAL_TRACKING_PROPERTIES_HTC && inst->app_ext_htc_facial) {
-            auto* p = reinterpret_cast<XrSystemFacialTrackingPropertiesHTC*>(hdr);
-            p->supportEyeFacialTracking = XR_TRUE;
-            p->supportLipFacialTracking = XR_TRUE;
+            if (!inst->rt_ext_htc_facial || has_fresh_fe) {
+                auto* p = reinterpret_cast<XrSystemFacialTrackingPropertiesHTC*>(hdr);
+                p->supportEyeFacialTracking = XR_TRUE;
+                p->supportLipFacialTracking = XR_TRUE;
+            }
         } else if (hdr->type == XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT && inst->app_ext_hand_tracking) {
             auto* p = reinterpret_cast<XrSystemHandTrackingPropertiesEXT*>(hdr);
-            bool hand_enabled = false;
-            {
-                std::lock_guard<std::mutex> lk(g_lock);
-                hand_enabled = g_hand_shm.IsEnabled();
-            }
             if (hand_enabled) {
                 p->supportsHandTracking = XR_TRUE;
             } else if (!inst->rt_ext_hand_tracking) {
@@ -494,19 +635,62 @@ XrResult XRAPI_CALL Hook_xrSuggestInteractionProfileBindings(
         next_fn = inst->next_suggest_bindings;
     }
 
+    bool is_gaze_profile = false;
     if (suggestedBindings) {
         const std::string prof = GetPathStr(inst, suggestedBindings->interactionProfile);
-        if (prof == "/interaction_profiles/ext/eye_gaze_interaction") {
-            std::lock_guard<std::mutex> lk(g_lock);
-            for (uint32_t i = 0; i < suggestedBindings->countSuggestedBindings; i++) {
-                g_gaze_actions.insert(suggestedBindings->suggestedBindings[i].action);
+        is_gaze_profile = (prof == "/interaction_profiles/ext/eye_gaze_interaction");
+        for (uint32_t i = 0; i < suggestedBindings->countSuggestedBindings; i++) {
+            const auto& b = suggestedBindings->suggestedBindings[i];
+            if (is_gaze_profile || GetPathStr(inst, b.binding) == "/user/eyes_ext/input/gaze_ext/pose") {
+                std::lock_guard<std::mutex> lk(g_lock);
+                g_gaze_actions.insert(b.action);
             }
-            if (!inst->rt_ext_eye_gaze) {
+        }
+        if (is_gaze_profile && !inst->rt_ext_eye_gaze) {
+            return XR_SUCCESS;
+        }
+    }
+    const XrResult r = next_fn(instance, suggestedBindings);
+    if (XR_FAILED(r) && is_gaze_profile) {
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (HasFreshFaceEyeLocked(0, true) || (g_shm.IsPyrolinkDriverActive(true) && !inst->rt_ext_fb_eye_social)) {
+            return XR_SUCCESS;
+        }
+    }
+    return r;
+}
+
+XrResult XRAPI_CALL Hook_xrGetCurrentInteractionProfile(
+    XrSession session, XrPath topLevelUserPath, XrInteractionProfileState* interactionProfile) {
+    LayerSession* ls = nullptr;
+    PFN_xrGetCurrentInteractionProfile next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto sit = g_sessions.find(session);
+        if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
+        ls = sit->second.get();
+        next_fn = ls->inst ? ls->inst->next_get_current_interaction_profile : nullptr;
+    }
+    if (interactionProfile && ls && ls->inst && ls->inst->app_ext_eye_gaze &&
+        GetPathStr(ls->inst, topLevelUserPath) == "/user/eyes_ext") {
+        bool should_supply = false;
+        {
+            std::lock_guard<std::mutex> lk(g_lock);
+            const bool fresh_gaze = HasFreshFaceEyeLocked(kFaceEyeFlagGaze | kFaceEyeFlagSocialEyes, /*force_open=*/true);
+            should_supply = fresh_gaze || (!ls->inst->rt_ext_eye_gaze && !g_gaze_actions.empty());
+        }
+        if (should_supply && ls->inst->next_string_to_path) {
+            XrPath eye_prof = XR_NULL_PATH;
+            if (ls->inst->next_string_to_path(
+                    ls->inst->handle, "/interaction_profiles/ext/eye_gaze_interaction", &eye_prof) == XR_SUCCESS &&
+                eye_prof != XR_NULL_PATH) {
+                interactionProfile->type = XR_TYPE_INTERACTION_PROFILE_STATE;
+                interactionProfile->interactionProfile = eye_prof;
                 return XR_SUCCESS;
             }
         }
     }
-    return next_fn(instance, suggestedBindings);
+    return next_fn ? next_fn(session, topLevelUserPath, interactionProfile) : XR_ERROR_HANDLE_INVALID;
 }
 
 XrResult XRAPI_CALL Hook_xrCreateActionSpace(
@@ -521,10 +705,13 @@ XrResult XRAPI_CALL Hook_xrCreateActionSpace(
         if (createInfo && g_gaze_actions.count(createInfo->action) != 0) is_gaze = true;
     }
 
+    const XrPosef action_pose = createInfo
+        ? createInfo->poseInActionSpace
+        : XrPosef{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     if (is_gaze && !ls->inst->rt_ext_eye_gaze && createInfo && space) {
         XrSpace sp = AllocSyntheticHandle<XrSpace>();
         std::lock_guard<std::mutex> lk(g_lock);
-        g_action_spaces[sp] = {session, createInfo->action, true};
+        g_action_spaces[sp] = {session, createInfo->action, true, action_pose};
         *space = sp;
         return XR_SUCCESS;
     }
@@ -534,7 +721,15 @@ XrResult XRAPI_CALL Hook_xrCreateActionSpace(
         // Always record action spaces even if xrSuggestInteractionProfileBindings is called later
         // (as OpenXR layers like Quad-Views-Foveated do when attaching session action sets).
         std::lock_guard<std::mutex> lk(g_lock);
-        g_action_spaces[*space] = {session, createInfo->action, false};
+        g_action_spaces[*space] = {session, createInfo->action, false, action_pose};
+    } else if (XR_FAILED(r) && is_gaze && createInfo && space) {
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (HasFreshFaceEyeLocked(0, true) || (g_shm.IsPyrolinkDriverActive(true) && !ls->inst->rt_ext_fb_eye_social)) {
+            XrSpace sp = AllocSyntheticHandle<XrSpace>();
+            g_action_spaces[sp] = {session, createInfo->action, true, action_pose};
+            *space = sp;
+            return XR_SUCCESS;
+        }
     }
     return r;
 }
@@ -594,7 +789,7 @@ XrResult XRAPI_CALL Hook_xrGetActionStatePose(
         FaceEyeWirePacket pkt{};
         std::lock_guard<std::mutex> lk(g_lock);
         const bool ok = TryReadSnapshotLocked(pkt) && ((pkt.flags & (kFaceEyeFlagGaze | kFaceEyeFlagSocialEyes)) != 0);
-        if (ok || !ls->inst->rt_ext_eye_gaze || g_shm.ever_connected) {
+        if (ok || !ls->inst->rt_ext_eye_gaze) {
             state->type = XR_TYPE_ACTION_STATE_POSE;
             state->isActive = ok ? XR_TRUE : XR_FALSE;
             return XR_SUCCESS;
@@ -609,6 +804,7 @@ XrResult XRAPI_CALL Hook_xrLocateSpace(
     bool base_is_view_ref = false;
     RefSpaceInfo base_ref{};
     bool own_gaze_channel = false;
+    XrPosef action_pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_action_spaces.find(space);
@@ -620,7 +816,8 @@ XrResult XRAPI_CALL Hook_xrLocateSpace(
                 base_is_view_ref = true;
                 base_ref = rit->second;
             }
-            own_gaze_channel = it->second.synthetic || g_shm.ever_connected || (ls && !ls->inst->rt_ext_eye_gaze);
+            action_pose = it->second.pose_in_action_space;
+            own_gaze_channel = it->second.synthetic || (ls && !ls->inst->rt_ext_eye_gaze);
         }
     }
 
@@ -633,11 +830,10 @@ XrResult XRAPI_CALL Hook_xrLocateSpace(
         {
             std::lock_guard<std::mutex> lk(g_lock);
             ok = TryReadSnapshotLocked(pkt) && ((pkt.flags & (kFaceEyeFlagGaze | kFaceEyeFlagSocialEyes)) != 0);
-            own_gaze_channel = own_gaze_channel || g_shm.ever_connected;
         }
         if (ok) {
             const float* q = (pkt.flags & kFaceEyeFlagGaze) ? pkt.gaze_rot : pkt.eye_l_rot;
-            const XrPosef gaze_local{{q[0], q[1], q[2], q[3]}, {0.0f, 0.0f, 0.0f}};
+            const XrPosef gaze_local = MulPose({NormalizeQuat(q), {0.0f, 0.0f, 0.0f}}, action_pose);
             auto fill_valid = [&](const XrPosef& world_or_base_pose) {
                 location->pose = MulPose(world_or_base_pose, gaze_local);
                 location->locationFlags =
@@ -687,51 +883,104 @@ XrResult XRAPI_CALL Hook_xrLocateSpace(
 // --- XR_FB_eye_tracking_social ---
 
 XrResult XRAPI_CALL Hook_xrCreateEyeTrackerFB(
-    XrSession session, const XrEyeTrackerCreateInfoFB*, XrEyeTrackerFB* eyeTracker) {
+    XrSession session, const XrEyeTrackerCreateInfoFB* createInfo, XrEyeTrackerFB* eyeTracker) {
     if (!eyeTracker) return XR_ERROR_VALIDATION_FAILURE;
-    std::lock_guard<std::mutex> lk(g_lock);
-    auto sit = g_sessions.find(session);
-    if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
-    *eyeTracker = AllocSyntheticHandle<XrEyeTrackerFB>();
-    g_eye_trackers[*eyeTracker] = sit->second.get();
-    return XR_SUCCESS;
+    LayerSession* ls = nullptr;
+    PFN_xrCreateEyeTrackerFB next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto sit = g_sessions.find(session);
+        if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
+        ls = sit->second.get();
+        if (ls->inst && !ShouldPyrolinkHandleExtensionLocked(ls->inst->rt_ext_fb_eye_social, 0, true) &&
+            ls->inst->next_create_eye_tracker_fb) {
+            next_fn = ls->inst->next_create_eye_tracker_fb;
+        } else {
+            *eyeTracker = AllocSyntheticHandle<XrEyeTrackerFB>();
+            g_eye_trackers[*eyeTracker] = ls;
+            return XR_SUCCESS;
+        }
+    }
+    return next_fn(session, createInfo, eyeTracker);
 }
 
 XrResult XRAPI_CALL Hook_xrDestroyEyeTrackerFB(XrEyeTrackerFB eyeTracker) {
-    std::lock_guard<std::mutex> lk(g_lock);
-    return g_eye_trackers.erase(eyeTracker) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
+    PFN_xrDestroyEyeTrackerFB next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (g_eye_trackers.erase(eyeTracker)) return XR_SUCCESS;
+        for (const auto& kv : g_instances) {
+            if (kv.second->next_destroy_eye_tracker_fb) {
+                next_fn = kv.second->next_destroy_eye_tracker_fb;
+                break;
+            }
+        }
+    }
+    return next_fn ? next_fn(eyeTracker) : XR_ERROR_HANDLE_INVALID;
 }
 
 XrResult XRAPI_CALL Hook_xrGetEyeGazesFB(
     XrEyeTrackerFB eyeTracker, const XrEyeGazesInfoFB* gazeInfo, XrEyeGazesFB* eyeGazes) {
     if (!gazeInfo || !eyeGazes) return XR_ERROR_VALIDATION_FAILURE;
     LayerSession* ls = nullptr;
+    PFN_xrGetEyeGazesFB next_fn = nullptr;
     FaceEyeWirePacket pkt{};
     bool ok = false;
+    bool base_is_view_ref = false;
+    RefSpaceInfo base_ref{};
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_eye_trackers.find(eyeTracker);
-        if (it == g_eye_trackers.end()) return XR_ERROR_HANDLE_INVALID;
-        ls = it->second;
-        ok = TryReadSnapshotLocked(pkt) && ((pkt.flags & (kFaceEyeFlagSocialEyes | kFaceEyeFlagGaze)) != 0);
+        if (it == g_eye_trackers.end()) {
+            for (const auto& kv : g_instances) {
+                if (kv.second->next_get_eye_gazes_fb) {
+                    next_fn = kv.second->next_get_eye_gazes_fb;
+                    break;
+                }
+            }
+        } else {
+            ls = it->second;
+            ok = TryReadSnapshotLocked(pkt) && ((pkt.flags & (kFaceEyeFlagSocialEyes | kFaceEyeFlagGaze)) != 0);
+            auto rit = g_ref_spaces.find(gazeInfo->baseSpace);
+            if (rit != g_ref_spaces.end() && rit->second.type == XR_REFERENCE_SPACE_TYPE_VIEW) {
+                base_is_view_ref = true;
+                base_ref = rit->second;
+            }
+        }
+    }
+    if (!ls) {
+        return next_fn ? next_fn(eyeTracker, gazeInfo, eyeGazes) : XR_ERROR_HANDLE_INVALID;
     }
 
     eyeGazes->time = gazeInfo->time;
     eyeGazes->gaze[0].isValid = XR_FALSE;
     eyeGazes->gaze[1].isValid = XR_FALSE;
-    if (!ok || ls->view_space == XR_NULL_HANDLE || !ls->inst->next_locate_space) return XR_SUCCESS;
+    if (!ok) return XR_SUCCESS;
+
+    auto fill_gazes = [&](const XrPosef& view_in_base) {
+        const bool social = (pkt.flags & kFaceEyeFlagSocialEyes) != 0;
+        const XrQuaternionf ql = NormalizeQuat(social ? pkt.eye_l_rot : pkt.gaze_rot);
+        const XrQuaternionf qr = NormalizeQuat(social ? pkt.eye_r_rot : pkt.gaze_rot);
+        const XrPosef pl{ql, {-0.032f, 0.0f, 0.0f}};
+        const XrPosef pr{qr, {+0.032f, 0.0f, 0.0f}};
+        eyeGazes->gaze[0] = {XR_TRUE, MulPose(view_in_base, pl), 1.0f};
+        eyeGazes->gaze[1] = {XR_TRUE, MulPose(view_in_base, pr), 1.0f};
+    };
+
+    // VIEW-space fast path: headless/background OpenXR apps (e.g. VRCFaceTracking) often
+    // query XR_FB_eye_tracking_social against a VIEW reference space where SteamVR's
+    // xrLocateSpace(view, view) may return invalid flags outside a compositor frame loop.
+    if (base_is_view_ref) {
+        fill_gazes(InvPose(base_ref.pose));
+        return XR_SUCCESS;
+    }
+    if (ls->view_space == XR_NULL_HANDLE || !ls->inst->next_locate_space) return XR_SUCCESS;
 
     XrSpaceLocation view_loc{};
     view_loc.type = XR_TYPE_SPACE_LOCATION;
     if (XR_SUCCEEDED(ls->inst->next_locate_space(ls->view_space, gazeInfo->baseSpace, gazeInfo->time, &view_loc)) &&
         (view_loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
-        const bool social = (pkt.flags & kFaceEyeFlagSocialEyes) != 0;
-        const float* ql = social ? pkt.eye_l_rot : pkt.gaze_rot;
-        const float* qr = social ? pkt.eye_r_rot : pkt.gaze_rot;
-        const XrPosef pl{{ql[0], ql[1], ql[2], ql[3]}, {-0.032f, 0.0f, 0.0f}};
-        const XrPosef pr{{qr[0], qr[1], qr[2], qr[3]}, {+0.032f, 0.0f, 0.0f}};
-        eyeGazes->gaze[0] = {XR_TRUE, MulPose(view_loc.pose, pl), 1.0f};
-        eyeGazes->gaze[1] = {XR_TRUE, MulPose(view_loc.pose, pr), 1.0f};
+        fill_gazes(view_loc.pose);
     }
     return XR_SUCCESS;
 }
@@ -739,19 +988,40 @@ XrResult XRAPI_CALL Hook_xrGetEyeGazesFB(
 // --- XR_FB_face_tracking2 & XR_FB_face_tracking ---
 
 XrResult XRAPI_CALL Hook_xrCreateFaceTracker2FB(
-    XrSession session, const XrFaceTrackerCreateInfo2FB*, XrFaceTracker2FB* faceTracker) {
+    XrSession session, const XrFaceTrackerCreateInfo2FB* createInfo, XrFaceTracker2FB* faceTracker) {
     if (!faceTracker) return XR_ERROR_VALIDATION_FAILURE;
-    std::lock_guard<std::mutex> lk(g_lock);
-    auto sit = g_sessions.find(session);
-    if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
-    *faceTracker = AllocSyntheticHandle<XrFaceTracker2FB>();
-    g_face2_trackers[*faceTracker] = sit->second.get();
-    return XR_SUCCESS;
+    LayerSession* ls = nullptr;
+    PFN_xrCreateFaceTracker2FB next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto sit = g_sessions.find(session);
+        if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
+        ls = sit->second.get();
+        if (ls->inst && !ShouldPyrolinkHandleExtensionLocked(ls->inst->rt_ext_fb_face2, 0, true) &&
+            ls->inst->next_create_face_tracker2_fb) {
+            next_fn = ls->inst->next_create_face_tracker2_fb;
+        } else {
+            *faceTracker = AllocSyntheticHandle<XrFaceTracker2FB>();
+            g_face2_trackers[*faceTracker] = ls;
+            return XR_SUCCESS;
+        }
+    }
+    return next_fn(session, createInfo, faceTracker);
 }
 
 XrResult XRAPI_CALL Hook_xrDestroyFaceTracker2FB(XrFaceTracker2FB faceTracker) {
-    std::lock_guard<std::mutex> lk(g_lock);
-    return g_face2_trackers.erase(faceTracker) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
+    PFN_xrDestroyFaceTracker2FB next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (g_face2_trackers.erase(faceTracker)) return XR_SUCCESS;
+        for (const auto& kv : g_instances) {
+            if (kv.second->next_destroy_face_tracker2_fb) {
+                next_fn = kv.second->next_destroy_face_tracker2_fb;
+                break;
+            }
+        }
+    }
+    return next_fn ? next_fn(faceTracker) : XR_ERROR_HANDLE_INVALID;
 }
 
 XrResult XRAPI_CALL Hook_xrGetFaceExpressionWeights2FB(
@@ -759,10 +1029,24 @@ XrResult XRAPI_CALL Hook_xrGetFaceExpressionWeights2FB(
     if (!out) return XR_ERROR_VALIDATION_FAILURE;
     FaceEyeWirePacket pkt{};
     bool ok = false;
+    bool is_synthetic = false;
+    PFN_xrGetFaceExpressionWeights2FB next_fn = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lock);
-        if (g_face2_trackers.find(faceTracker) == g_face2_trackers.end()) return XR_ERROR_HANDLE_INVALID;
-        ok = TryReadSnapshotLocked(pkt) && ((pkt.flags & kFaceEyeFlagFace) != 0);
+        if (g_face2_trackers.find(faceTracker) != g_face2_trackers.end()) {
+            is_synthetic = true;
+            ok = TryReadSnapshotLocked(pkt) && ((pkt.flags & kFaceEyeFlagFace) != 0);
+        } else {
+            for (const auto& kv : g_instances) {
+                if (kv.second->next_get_face_weights2_fb) {
+                    next_fn = kv.second->next_get_face_weights2_fb;
+                    break;
+                }
+            }
+        }
+    }
+    if (!is_synthetic) {
+        return next_fn ? next_fn(faceTracker, info, out) : XR_ERROR_HANDLE_INVALID;
     }
     out->isValid = ok ? XR_TRUE : XR_FALSE;
     out->isEyeFollowingBlendshapesValid = (ok || (pkt.flags & (kFaceEyeFlagGaze | kFaceEyeFlagSocialEyes))) ? XR_TRUE : XR_FALSE;
@@ -780,19 +1064,40 @@ XrResult XRAPI_CALL Hook_xrGetFaceExpressionWeights2FB(
 }
 
 XrResult XRAPI_CALL Hook_xrCreateFaceTrackerFB(
-    XrSession session, const XrFaceTrackerCreateInfoFB*, XrFaceTrackerFB* faceTracker) {
+    XrSession session, const XrFaceTrackerCreateInfoFB* createInfo, XrFaceTrackerFB* faceTracker) {
     if (!faceTracker) return XR_ERROR_VALIDATION_FAILURE;
-    std::lock_guard<std::mutex> lk(g_lock);
-    auto sit = g_sessions.find(session);
-    if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
-    *faceTracker = AllocSyntheticHandle<XrFaceTrackerFB>();
-    g_face1_trackers[*faceTracker] = sit->second.get();
-    return XR_SUCCESS;
+    LayerSession* ls = nullptr;
+    PFN_xrCreateFaceTrackerFB next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto sit = g_sessions.find(session);
+        if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
+        ls = sit->second.get();
+        if (ls->inst && !ShouldPyrolinkHandleExtensionLocked(ls->inst->rt_ext_fb_face1, 0, true) &&
+            ls->inst->next_create_face_tracker1_fb) {
+            next_fn = ls->inst->next_create_face_tracker1_fb;
+        } else {
+            *faceTracker = AllocSyntheticHandle<XrFaceTrackerFB>();
+            g_face1_trackers[*faceTracker] = ls;
+            return XR_SUCCESS;
+        }
+    }
+    return next_fn(session, createInfo, faceTracker);
 }
 
 XrResult XRAPI_CALL Hook_xrDestroyFaceTrackerFB(XrFaceTrackerFB faceTracker) {
-    std::lock_guard<std::mutex> lk(g_lock);
-    return g_face1_trackers.erase(faceTracker) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
+    PFN_xrDestroyFaceTrackerFB next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (g_face1_trackers.erase(faceTracker)) return XR_SUCCESS;
+        for (const auto& kv : g_instances) {
+            if (kv.second->next_destroy_face_tracker1_fb) {
+                next_fn = kv.second->next_destroy_face_tracker1_fb;
+                break;
+            }
+        }
+    }
+    return next_fn ? next_fn(faceTracker) : XR_ERROR_HANDLE_INVALID;
 }
 
 XrResult XRAPI_CALL Hook_xrGetFaceExpressionWeightsFB(
@@ -800,10 +1105,24 @@ XrResult XRAPI_CALL Hook_xrGetFaceExpressionWeightsFB(
     if (!out) return XR_ERROR_VALIDATION_FAILURE;
     FaceEyeWirePacket pkt{};
     bool ok = false;
+    bool is_synthetic = false;
+    PFN_xrGetFaceExpressionWeightsFB next_fn = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lock);
-        if (g_face1_trackers.find(faceTracker) == g_face1_trackers.end()) return XR_ERROR_HANDLE_INVALID;
-        ok = TryReadSnapshotLocked(pkt) && ((pkt.flags & kFaceEyeFlagFace) != 0);
+        if (g_face1_trackers.find(faceTracker) != g_face1_trackers.end()) {
+            is_synthetic = true;
+            ok = TryReadSnapshotLocked(pkt) && ((pkt.flags & kFaceEyeFlagFace) != 0);
+        } else {
+            for (const auto& kv : g_instances) {
+                if (kv.second->next_get_face_weights1_fb) {
+                    next_fn = kv.second->next_get_face_weights1_fb;
+                    break;
+                }
+            }
+        }
+    }
+    if (!is_synthetic) {
+        return next_fn ? next_fn(faceTracker, info, out) : XR_ERROR_HANDLE_INVALID;
     }
     out->status.isValid = ok ? XR_TRUE : XR_FALSE;
     out->status.isEyeFollowingBlendshapesValid = (ok || (pkt.flags & (kFaceEyeFlagGaze | kFaceEyeFlagSocialEyes))) ? XR_TRUE : XR_FALSE;
@@ -824,17 +1143,38 @@ XrResult XRAPI_CALL Hook_xrGetFaceExpressionWeightsFB(
 XrResult XRAPI_CALL Hook_xrCreateFacialTrackerHTC(
     XrSession session, const XrFacialTrackerCreateInfoHTC* createInfo, XrFacialTrackerHTC* facialTracker) {
     if (!createInfo || !facialTracker) return XR_ERROR_VALIDATION_FAILURE;
-    std::lock_guard<std::mutex> lk(g_lock);
-    auto sit = g_sessions.find(session);
-    if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
-    *facialTracker = AllocSyntheticHandle<XrFacialTrackerHTC>();
-    g_htc_trackers[*facialTracker] = {sit->second.get(), createInfo->facialTrackingType};
-    return XR_SUCCESS;
+    LayerSession* ls = nullptr;
+    PFN_xrCreateFacialTrackerHTC next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        auto sit = g_sessions.find(session);
+        if (sit == g_sessions.end()) return XR_ERROR_HANDLE_INVALID;
+        ls = sit->second.get();
+        if (ls->inst && !ShouldPyrolinkHandleExtensionLocked(ls->inst->rt_ext_htc_facial, 0, true) &&
+            ls->inst->next_create_facial_tracker_htc) {
+            next_fn = ls->inst->next_create_facial_tracker_htc;
+        } else {
+            *facialTracker = AllocSyntheticHandle<XrFacialTrackerHTC>();
+            g_htc_trackers[*facialTracker] = {ls, createInfo->facialTrackingType};
+            return XR_SUCCESS;
+        }
+    }
+    return next_fn(session, createInfo, facialTracker);
 }
 
 XrResult XRAPI_CALL Hook_xrDestroyFacialTrackerHTC(XrFacialTrackerHTC facialTracker) {
-    std::lock_guard<std::mutex> lk(g_lock);
-    return g_htc_trackers.erase(facialTracker) ? XR_SUCCESS : XR_ERROR_HANDLE_INVALID;
+    PFN_xrDestroyFacialTrackerHTC next_fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (g_htc_trackers.erase(facialTracker)) return XR_SUCCESS;
+        for (const auto& kv : g_instances) {
+            if (kv.second->next_destroy_facial_tracker_htc) {
+                next_fn = kv.second->next_destroy_facial_tracker_htc;
+                break;
+            }
+        }
+    }
+    return next_fn ? next_fn(facialTracker) : XR_ERROR_HANDLE_INVALID;
 }
 
 XrResult XRAPI_CALL Hook_xrGetFacialExpressionsHTC(
@@ -843,12 +1183,26 @@ XrResult XRAPI_CALL Hook_xrGetFacialExpressionsHTC(
     XrFacialTrackingTypeHTC kind{};
     FaceEyeWirePacket pkt{};
     bool fresh = false;
+    bool is_synthetic = false;
+    PFN_xrGetFacialExpressionsHTC next_fn = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lock);
         auto it = g_htc_trackers.find(facialTracker);
-        if (it == g_htc_trackers.end()) return XR_ERROR_HANDLE_INVALID;
-        kind = it->second.second;
-        fresh = TryReadSnapshotLocked(pkt);
+        if (it != g_htc_trackers.end()) {
+            is_synthetic = true;
+            kind = it->second.second;
+            fresh = TryReadSnapshotLocked(pkt);
+        } else {
+            for (const auto& kv : g_instances) {
+                if (kv.second->next_get_facial_expressions_htc) {
+                    next_fn = kv.second->next_get_facial_expressions_htc;
+                    break;
+                }
+            }
+        }
+    }
+    if (!is_synthetic) {
+        return next_fn ? next_fn(facialTracker, out) : XR_ERROR_HANDLE_INVALID;
     }
 
     if (!fresh) {
@@ -924,11 +1278,26 @@ XrResult XRAPI_CALL Hook_xrGetFacialExpressionsHTC(
 // --- Diagnostic pass-through logging (LocateViews / EndFrame) ---
 
 std::mutex g_xr_log_lock;
+std::mutex g_xr_file_lock;
 std::string g_last_locate_sig;
 std::string g_last_endframe_sig;
-uint64_t g_endframe_count = 0;
+std::atomic<uint64_t> g_endframe_count{0};
+std::atomic<uint32_t> g_last_locate_fast_key{0};
+std::atomic<uint32_t> g_last_endframe_fast_key{0};
+constexpr uint32_t kMaxXrLogLines = 512;
+
+bool IsVerboseXrTraceEnabled() {
+    static const bool enabled = []() {
+        const char* v = std::getenv("PYROLINKVR_OPENXR_TRACE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return enabled;
+}
 
 void WriteXrLog(const std::string& line) {
+    std::lock_guard<std::mutex> flk(g_xr_file_lock);
+    static uint32_t lines_written = 0;
+    if (lines_written >= kMaxXrLogLines) return;
     const std::string dir = pyrolinkvr::bridge::state_directory_path();
     if (dir.empty()) return;
     pyrolinkvr::bridge::ensure_dir_exists(dir);
@@ -950,6 +1319,7 @@ void WriteXrLog(const std::string& line) {
     std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d.%03lld ",
                   tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, static_cast<long long>(ms));
     out << ts << line << "\n";
+    ++lines_written;
 }
 
 double QuatRelYawDeg(const XrQuaternionf& a, const XrQuaternionf& b) {
@@ -994,21 +1364,30 @@ XrResult XRAPI_CALL Hook_xrLocateViews(
     const XrResult r = ls->inst->next_locate_views(
         session, viewLocateInfo, viewState, viewCapacityInput, viewCountOutput, views);
     if (XR_SUCCEEDED(r) && viewLocateInfo && viewCountOutput && *viewCountOutput > 0 && views && viewCapacityInput > 0) {
-        std::ostringstream sig;
-        sig.setf(std::ios::fixed);
-        sig.precision(4);
-        sig << int(viewLocateInfo->viewConfigurationType) << ":" << *viewCountOutput;
-        for (uint32_t i = 0; i < *viewCountOutput && i < 4; ++i) {
-            sig << "|" << views[i].fov.angleLeft << "," << views[i].fov.angleRight
-                << "," << views[i].fov.angleUp << "," << views[i].fov.angleDown;
-        }
-        if (*viewCountOutput >= 2) {
-            const int dyaw10 = int(std::round(QuatRelYawDeg(views[0].pose.orientation, views[1].pose.orientation) * 10.0));
-            sig << "|dy10=" << dyaw10;
-        }
-        const std::string s = sig.str();
-        std::lock_guard<std::mutex> lk(g_xr_log_lock);
-        if (s != g_last_locate_sig) {
+        const bool verbose = IsVerboseXrTraceEnabled();
+        // Zero-allocation steady-state fast path when verbose trace is off: only inspect when
+        // view configuration or view count changes (avoids per-frame stringstream + disk I/O).
+        const uint32_t fast_key =
+            (static_cast<uint32_t>(viewLocateInfo->viewConfigurationType) << 8) | (*viewCountOutput & 0xFFu);
+        if (verbose || fast_key != g_last_locate_fast_key.load(std::memory_order_relaxed)) {
+            std::ostringstream sig;
+            sig.setf(std::ios::fixed);
+            sig.precision(verbose ? 4 : 2);
+            sig << int(viewLocateInfo->viewConfigurationType) << ":" << *viewCountOutput;
+            if (verbose) {
+                for (uint32_t i = 0; i < *viewCountOutput && i < 4; ++i) {
+                    sig << "|" << views[i].fov.angleLeft << "," << views[i].fov.angleRight
+                        << "," << views[i].fov.angleUp << "," << views[i].fov.angleDown;
+                }
+                if (*viewCountOutput >= 2) {
+                    const int dyaw10 = int(std::round(QuatRelYawDeg(views[0].pose.orientation, views[1].pose.orientation) * 10.0));
+                    sig << "|dy10=" << dyaw10;
+                }
+            }
+            const std::string s = sig.str();
+            std::lock_guard<std::mutex> lk(g_xr_log_lock);
+            g_last_locate_fast_key.store(fast_key, std::memory_order_relaxed);
+            if (s != g_last_locate_sig) {
             g_last_locate_sig = s;
             std::ostringstream msg;
             msg.setf(std::ios::fixed);
@@ -1027,6 +1406,7 @@ XrResult XRAPI_CALL Hook_xrLocateViews(
                 msg << " | v1-v0 dYaw=" << QuatRelYawDeg(views[0].pose.orientation, views[1].pose.orientation);
             }
             WriteXrLog(msg.str());
+            }
         }
     }
     return r;
@@ -1042,46 +1422,70 @@ XrResult XRAPI_CALL Hook_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
     }
     if (!ls->inst || !ls->inst->next_end_frame) return XR_ERROR_RUNTIME_FAILURE;
     if (frameEndInfo && frameEndInfo->layerCount > 0 && frameEndInfo->layers) {
-        std::ostringstream sig;
-        sig.setf(std::ios::fixed);
-        sig.precision(3);
-        sig << frameEndInfo->layerCount;
+        const uint64_t frame_num = g_endframe_count.fetch_add(1, std::memory_order_relaxed) + 1u;
+        const bool verbose = IsVerboseXrTraceEnabled();
+        // Structural hash (layer count, types, projection extents) without live poses/FOV
+        // so steady-state frames do zero heap allocations, zero locks, and zero disk I/O.
+        uint32_t fast_key = frameEndInfo->layerCount * 2654435761u;
         for (uint32_t i = 0; i < frameEndInfo->layerCount && i < 8; ++i) {
             const auto* hdr = frameEndInfo->layers[i];
-            if (!hdr) { sig << "|null"; continue; }
-            sig << "|" << int(hdr->type) << ":" << hdr->layerFlags << ":" << RefSpaceName(hdr->space);
+            if (!hdr) { fast_key ^= (i + 1u) * 0x9E3779B9u; continue; }
+            fast_key = (fast_key * 33u) ^ static_cast<uint32_t>(hdr->type);
             if (hdr->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
                 const auto* p = reinterpret_cast<const XrCompositionLayerProjection*>(hdr);
-                sig << ":vc=" << p->viewCount;
-                for (uint32_t v = 0; v < p->viewCount && v < 2; ++v) {
-                    const auto& pv = p->views[v];
-                    sig << ":fov(" << pv.fov.angleLeft << "," << pv.fov.angleRight << ","
-                        << pv.fov.angleUp << "," << pv.fov.angleDown << ")"
-                        << "rect(" << pv.subImage.imageRect.offset.x << "," << pv.subImage.imageRect.offset.y
-                        << "," << pv.subImage.imageRect.extent.width << "x" << pv.subImage.imageRect.extent.height << ")";
-                }
-                if (p->viewCount >= 2) {
-                    const int dy10 = int(std::round(QuatRelYawDeg(p->views[0].pose.orientation, p->views[1].pose.orientation) * 10.0));
-                    sig << ":dy10=" << dy10;
+                fast_key = (fast_key * 33u) ^ p->viewCount;
+                if (p->viewCount > 0) {
+                    fast_key = (fast_key * 33u) ^ static_cast<uint32_t>(p->views[0].subImage.imageRect.extent.width);
+                    fast_key = (fast_key * 33u) ^ static_cast<uint32_t>(p->views[0].subImage.imageRect.extent.height);
                 }
             } else if (hdr->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
                 const auto* q = reinterpret_cast<const XrCompositionLayerQuad*>(hdr);
-                sig << ":ev=" << int(q->eyeVisibility)
-                    << ":sz(" << q->size.width << "x" << q->size.height << ")"
-                    << ":pos(" << q->pose.position.x << "," << q->pose.position.y << "," << q->pose.position.z << ")"
-                    << ":rect(" << q->subImage.imageRect.offset.x << "," << q->subImage.imageRect.offset.y
-                    << "," << q->subImage.imageRect.extent.width << "x" << q->subImage.imageRect.extent.height << ")";
+                fast_key = (fast_key * 33u) ^ static_cast<uint32_t>(q->subImage.imageRect.extent.width);
+                fast_key = (fast_key * 33u) ^ static_cast<uint32_t>(q->subImage.imageRect.extent.height);
             }
         }
-        const std::string s = sig.str();
-        std::lock_guard<std::mutex> lk(g_xr_log_lock);
-        ++g_endframe_count;
-        if (s != g_last_endframe_sig) {
-            g_last_endframe_sig = s;
-            std::ostringstream msg;
-            msg.setf(std::ios::fixed);
-            msg.precision(4);
-            msg << "xrEndFrame #" << g_endframe_count << " layers=" << frameEndInfo->layerCount;
+        if (fast_key == 0u) fast_key = 1u;
+        if (verbose || fast_key != g_last_endframe_fast_key.load(std::memory_order_relaxed)) {
+            std::ostringstream sig;
+            sig.setf(std::ios::fixed);
+            sig.precision(verbose ? 3 : 2);
+            sig << frameEndInfo->layerCount;
+            for (uint32_t i = 0; i < frameEndInfo->layerCount && i < 8; ++i) {
+                const auto* hdr = frameEndInfo->layers[i];
+                if (!hdr) { sig << "|null"; continue; }
+                sig << "|" << int(hdr->type) << ":" << hdr->layerFlags << ":" << RefSpaceName(hdr->space);
+                if (hdr->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                    const auto* p = reinterpret_cast<const XrCompositionLayerProjection*>(hdr);
+                    sig << ":vc=" << p->viewCount;
+                    for (uint32_t v = 0; v < p->viewCount && v < 2; ++v) {
+                        const auto& pv = p->views[v];
+                        sig << ":rect(" << pv.subImage.imageRect.offset.x << "," << pv.subImage.imageRect.offset.y
+                            << "," << pv.subImage.imageRect.extent.width << "x" << pv.subImage.imageRect.extent.height << ")";
+                        if (verbose) {
+                            sig << "fov(" << pv.fov.angleLeft << "," << pv.fov.angleRight << ","
+                                << pv.fov.angleUp << "," << pv.fov.angleDown << ")";
+                        }
+                    }
+                } else if (hdr->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+                    const auto* q = reinterpret_cast<const XrCompositionLayerQuad*>(hdr);
+                    sig << ":ev=" << int(q->eyeVisibility)
+                        << ":rect(" << q->subImage.imageRect.offset.x << "," << q->subImage.imageRect.offset.y
+                        << "," << q->subImage.imageRect.extent.width << "x" << q->subImage.imageRect.extent.height << ")";
+                    if (verbose) {
+                        sig << ":sz(" << q->size.width << "x" << q->size.height << ")"
+                            << ":pos(" << q->pose.position.x << "," << q->pose.position.y << "," << q->pose.position.z << ")";
+                    }
+                }
+            }
+            const std::string s = sig.str();
+            std::lock_guard<std::mutex> lk(g_xr_log_lock);
+            g_last_endframe_fast_key.store(fast_key, std::memory_order_relaxed);
+            if (s != g_last_endframe_sig) {
+                g_last_endframe_sig = s;
+                std::ostringstream msg;
+                msg.setf(std::ios::fixed);
+                msg.precision(4);
+                msg << "xrEndFrame #" << frame_num << " layers=" << frameEndInfo->layerCount;
             for (uint32_t i = 0; i < frameEndInfo->layerCount && i < 8; ++i) {
                 const auto* hdr = frameEndInfo->layers[i];
                 if (!hdr) { msg << " | L" << i << "=null"; continue; }
@@ -1114,6 +1518,7 @@ XrResult XRAPI_CALL Hook_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
                 }
             }
             WriteXrLog(msg.str());
+            }
         }
     }
     return ls->inst->next_end_frame(session, frameEndInfo);
@@ -1302,6 +1707,7 @@ XrResult XRAPI_CALL PyrolinkXrGetInstanceProcAddr(
     if (std::strcmp(name, "xrDestroySession") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrDestroySession); return XR_SUCCESS; }
     if (std::strcmp(name, "xrDestroyAction") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrDestroyAction); return XR_SUCCESS; }
     if (std::strcmp(name, "xrSuggestInteractionProfileBindings") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrSuggestInteractionProfileBindings); return XR_SUCCESS; }
+    if (std::strcmp(name, "xrGetCurrentInteractionProfile") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrGetCurrentInteractionProfile); return XR_SUCCESS; }
     if (std::strcmp(name, "xrCreateActionSpace") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrCreateActionSpace); return XR_SUCCESS; }
     if (std::strcmp(name, "xrCreateReferenceSpace") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrCreateReferenceSpace); return XR_SUCCESS; }
     if (std::strcmp(name, "xrDestroySpace") == 0) { *function = reinterpret_cast<PFN_xrVoidFunction>(&Hook_xrDestroySpace); return XR_SUCCESS; }
@@ -1430,6 +1836,7 @@ XrResult XRAPI_CALL PyrolinkXrCreateApiLayerInstance(
     load("xrCreateAction", (void**)&inst->next_create_action);
     load("xrDestroyAction", (void**)&inst->next_destroy_action);
     load("xrSuggestInteractionProfileBindings", (void**)&inst->next_suggest_bindings);
+    load("xrGetCurrentInteractionProfile", (void**)&inst->next_get_current_interaction_profile);
     load("xrCreateActionSpace", (void**)&inst->next_create_action_space);
     load("xrDestroySpace", (void**)&inst->next_destroy_space);
     load("xrGetActionStatePose", (void**)&inst->next_get_action_state_pose);
@@ -1439,10 +1846,44 @@ XrResult XRAPI_CALL PyrolinkXrCreateApiLayerInstance(
     load("xrEndFrame", (void**)&inst->next_end_frame);
     load("xrStringToPath", (void**)&inst->next_string_to_path);
     load("xrPathToString", (void**)&inst->next_path_to_string);
+    if (rt_fb_eye) {
+        load("xrCreateEyeTrackerFB", (void**)&inst->next_create_eye_tracker_fb);
+        load("xrDestroyEyeTrackerFB", (void**)&inst->next_destroy_eye_tracker_fb);
+        load("xrGetEyeGazesFB", (void**)&inst->next_get_eye_gazes_fb);
+    }
+    if (rt_fb_face2) {
+        load("xrCreateFaceTracker2FB", (void**)&inst->next_create_face_tracker2_fb);
+        load("xrDestroyFaceTracker2FB", (void**)&inst->next_destroy_face_tracker2_fb);
+        load("xrGetFaceExpressionWeights2FB", (void**)&inst->next_get_face_weights2_fb);
+    }
+    if (rt_fb_face1) {
+        load("xrCreateFaceTrackerFB", (void**)&inst->next_create_face_tracker1_fb);
+        load("xrDestroyFaceTrackerFB", (void**)&inst->next_destroy_face_tracker1_fb);
+        load("xrGetFaceExpressionWeightsFB", (void**)&inst->next_get_face_weights1_fb);
+    }
+    if (rt_htc) {
+        load("xrCreateFacialTrackerHTC", (void**)&inst->next_create_facial_tracker_htc);
+        load("xrDestroyFacialTrackerHTC", (void**)&inst->next_destroy_facial_tracker_htc);
+        load("xrGetFacialExpressionsHTC", (void**)&inst->next_get_facial_expressions_htc);
+    }
     if (rt_hand) {
         load("xrCreateHandTrackerEXT", (void**)&inst->next_create_hand_tracker);
         load("xrDestroyHandTrackerEXT", (void**)&inst->next_destroy_hand_tracker);
         load("xrLocateHandJointsEXT", (void**)&inst->next_locate_hand_joints);
+    }
+
+    {
+        char init_msg[256];
+        std::snprintf(
+            init_msg, sizeof(init_msg),
+            "layer init: app(eye=%d fbEye=%d fbFace2=%d fbFace1=%d htc=%d hand=%d) "
+            "rt(eye=%d fbEye=%d fbFace2=%d fbFace1=%d htc=%d hand=%d)",
+            (int)inst->app_ext_eye_gaze, (int)inst->app_ext_fb_eye_social,
+            (int)inst->app_ext_fb_face2, (int)inst->app_ext_fb_face1,
+            (int)inst->app_ext_htc_facial, (int)inst->app_ext_hand_tracking,
+            (int)rt_eye_gaze, (int)rt_fb_eye, (int)rt_fb_face2,
+            (int)rt_fb_face1, (int)rt_htc, (int)rt_hand);
+        WriteXrLog(init_msg);
     }
 
     std::lock_guard<std::mutex> lk(g_lock);

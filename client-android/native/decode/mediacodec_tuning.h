@@ -385,4 +385,41 @@ struct HybridPeriphOrderGuard {
     }
 };
 
+// Bounded rate-limiter for automatic Android AMediaCodec async-error recovery.
+// Allows up to kMaxRecoveriesPerWindow full decoder tear-down + IDR re-arm cycles
+// per rolling 60 s window with a kCooldownMs minimum gap so a permanently broken
+// decoder never spin-loops while transient Qualcomm Venus errors self-heal.
+struct MediaCodecErrorRecoveryTracker {
+    static constexpr int kMaxRecoveriesPerWindow = 3;
+    static constexpr double kWindowMs = 60000.0;
+    static constexpr double kCooldownMs = 2000.0;
+
+    double window_start_ms = 0.0;
+    double last_recovery_ms = 0.0;
+    int recoveries_in_window = 0;
+
+    void Reset() {
+        window_start_ms = 0.0;
+        last_recovery_ms = 0.0;
+        recoveries_in_window = 0;
+    }
+
+    bool TryBeginRecovery(double now_ms) {
+        if (now_ms <= 0.0) now_ms = 1.0;
+        if (last_recovery_ms > 0.0 && (now_ms - last_recovery_ms) < kCooldownMs) {
+            return false;
+        }
+        if (window_start_ms <= 0.0 || (now_ms - window_start_ms) >= kWindowMs) {
+            window_start_ms = now_ms;
+            recoveries_in_window = 0;
+        }
+        if (recoveries_in_window >= kMaxRecoveriesPerWindow) {
+            return false;
+        }
+        recoveries_in_window++;
+        last_recovery_ms = now_ms;
+        return true;
+    }
+};
+
 } // namespace pyrolinkvr

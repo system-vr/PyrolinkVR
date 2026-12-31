@@ -83,7 +83,8 @@ public:
         // Priority -1 (lower than physical controllers at 0): loses to held controllers and
         // wins hand assignment automatically when controllers are put down.
         vr::VRProperties()->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32, -1);
-        vr::VRProperties()->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+        vr::VRProperties()->SetUint64Property(
+            c, vr::Prop_CurrentUniverseId_Uint64, ComputeHeadsetUniverseId(specs_.hmd_model_number));
 
         auto boolean = [&](const char* path, vr::VRInputComponentHandle_t& handle) {
             vr::VRDriverInput()->CreateBooleanComponent(c, path, &handle);

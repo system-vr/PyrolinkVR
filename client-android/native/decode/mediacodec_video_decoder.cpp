@@ -2,6 +2,7 @@
 #include "decode/mediacodec_video_decoder.h"
 #include "decode/mediacodec_tuning.h"
 
+#include "clock.h"
 #include "log.h"
 #include "presenter.h"
 
@@ -834,6 +835,7 @@ bool MediaCodecDecoderBackend::CreateViewDecoder(int view_idx, const VideoDecode
     ViewDecoder& vd = views_[view_idx];
     vd.owner = this;
     vd.view_idx = view_idx;
+    vd.last_cfg = cfg;
     vd.width = cfg.width;
     vd.height = cfg.height;
     vd.target_fps = (cfg.target_fps >= 30.0f && cfg.target_fps <= 144.0f) ? cfg.target_fps : 90.0f;
@@ -1077,6 +1079,28 @@ bool MediaCodecDecoderBackend::PushViewBitstream(int view_idx, const uint8_t* da
     if (!vd.configured && !vd.deferred_csd_config) {
         out_err_code = -1;
         return false;
+    }
+
+    if (vd.codec_error.load(std::memory_order_acquire) || (vd.configured && !vd.codec)) {
+        if (vd.last_cfg.width > 0 && vd.last_cfg.height > 0 &&
+            vd.recovery_tracker.TryBeginRecovery(SteadyNowMs())) {
+            const VideoDecoderViewConfig saved_cfg = vd.last_cfg;
+            const MediaCodecErrorRecoveryTracker saved_tracker = vd.recovery_tracker;
+            CLOG("mediacodec: view %d async codec error — resetting decoder for clean IDR recovery (%d/%d in 60s)",
+                 view_idx, saved_tracker.recoveries_in_window,
+                 MediaCodecErrorRecoveryTracker::kMaxRecoveriesPerWindow);
+            std::string rec_err;
+            if (CreateViewDecoder(view_idx, saved_cfg, rec_err)) {
+                vd.recovery_tracker = saved_tracker;
+            } else {
+                CLOG("mediacodec: view %d recovery re-arm failed: %s", view_idx, rec_err.c_str());
+                out_err_code = -12;
+                return false;
+            }
+        } else {
+            out_err_code = -12;
+            return false;
+        }
     }
 
     if (vd.awaiting_idr || !vd.configured) {

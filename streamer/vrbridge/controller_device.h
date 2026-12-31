@@ -131,7 +131,8 @@ public:
         // In Lighthouse + Camera Fingers mode (3), SetLighthouseSuppressed(true) drops this to -2.
         vr::VRProperties()->SetInt32Property(
             c, vr::Prop_ControllerHandSelectionPriority_Int32, lighthouse_suppressed_ ? -2 : 0);
-        vr::VRProperties()->SetUint64Property(c, vr::Prop_CurrentUniverseId_Uint64, kUniverseId);
+        vr::VRProperties()->SetUint64Property(
+            c, vr::Prop_CurrentUniverseId_Uint64, ComputeHeadsetUniverseId(specs_.hmd_model_number));
 
         auto boolean = [&](const char* path, vr::VRInputComponentHandle_t& handle) {
             vr::VRDriverInput()->CreateBooleanComponent(c, path, &handle);

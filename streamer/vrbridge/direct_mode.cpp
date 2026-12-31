@@ -273,8 +273,8 @@ void DirectMode::DestroySwapTextureSet(SharedTextureHandle_t handle) {
         sets_.erase(h);
         auto oh = opened_handles_.find(h);
         if (oh != opened_handles_.end()) {
-            if (blitter_) blitter_->evict_texture(oh->second);
-            if (oh->second) oh->second->Release();
+            if (blitter_) blitter_->evict_texture(oh->second.texture);
+            if (oh->second.texture) oh->second.texture->Release();
             opened_handles_.erase(oh);
         }
     }
@@ -312,8 +312,8 @@ void DirectMode::DestroyAllSwapTextureSets(uint32_t pid) {
         for (HANDLE h : set->handles) {
             auto oh = opened_handles_.find(h);
             if (oh != opened_handles_.end()) {
-                if (blitter_) blitter_->evict_texture(oh->second);
-                if (oh->second) oh->second->Release();
+                if (blitter_) blitter_->evict_texture(oh->second.texture);
+                if (oh->second.texture) oh->second.texture->Release();
                 opened_handles_.erase(oh);
             }
         }
@@ -646,6 +646,9 @@ void DirectMode::Present(SharedTextureHandle_t sync_texture) {
 
     compositor_presents_.fetch_add(1, std::memory_order_relaxed);
     const uint64_t pub_frame_idx = frames_.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (!opened_handles_.empty() && (pub_frame_idx % 60u) == 0u) {
+        prune_stale_opened_handles(pub_frame_idx);
+    }
 
     if (zero_copy_ && fval > 0 && !fallback_busy_.load(std::memory_order_acquire)) {
         const uint64_t pres_us = now_us();
@@ -745,8 +748,8 @@ void DirectMode::stop_publish_thread() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto& kv : opened_handles_) {
-            if (blitter_) blitter_->evict_texture(kv.second);
-            if (kv.second != nullptr) kv.second->Release();
+            if (blitter_) blitter_->evict_texture(kv.second.texture);
+            if (kv.second.texture != nullptr) kv.second.texture->Release();
         }
         opened_handles_.clear();
     }
@@ -786,18 +789,51 @@ void DirectMode::GetFrameTiming(DriverDirectMode_FrameTiming* timing) {
     timing->m_nReprojectionFlags = 0;
 }
 
+void DirectMode::prune_stale_opened_handles(uint64_t current_frame) {
+    for (auto it = opened_handles_.begin(); it != opened_handles_.end();) {
+        if (current_frame > it->second.last_used_frame &&
+            (current_frame - it->second.last_used_frame) > kOpenedHandleMaxIdleFrames) {
+            if (blitter_) blitter_->evict_texture(it->second.texture);
+            if (it->second.texture != nullptr) it->second.texture->Release();
+            it = opened_handles_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 ID3D11Texture2D* DirectMode::shared_texture(HANDLE handle) {
     if (handle == nullptr) return nullptr;
     auto found = sets_.find(handle);
     if (found != sets_.end()) return found->second.first->textures[found->second.second];
+    const uint64_t cur_frame = frames_.load(std::memory_order_relaxed);
     auto cached = opened_handles_.find(handle);
-    if (cached != opened_handles_.end()) return cached->second;
+    if (cached != opened_handles_.end()) {
+        cached->second.last_used_frame = cur_frame;
+        return cached->second.texture;
+    }
+    if (opened_handles_.size() >= kMaxOpenedHandles) {
+        prune_stale_opened_handles(cur_frame);
+        if (opened_handles_.size() >= kMaxOpenedHandles) {
+            auto oldest = opened_handles_.begin();
+            for (auto it = opened_handles_.begin(); it != opened_handles_.end(); ++it) {
+                if (it->second.last_used_frame < oldest->second.last_used_frame) {
+                    oldest = it;
+                }
+            }
+            if (oldest != opened_handles_.end()) {
+                if (blitter_) blitter_->evict_texture(oldest->second.texture);
+                if (oldest->second.texture != nullptr) oldest->second.texture->Release();
+                opened_handles_.erase(oldest);
+            }
+        }
+    }
     ID3D11Texture2D* texture = nullptr;
     if (FAILED(device_->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
                                            reinterpret_cast<void**>(&texture)))) {
         return nullptr;
     }
-    opened_handles_[handle] = texture;
+    opened_handles_[handle] = {texture, cur_frame};
     return texture;
 }
 

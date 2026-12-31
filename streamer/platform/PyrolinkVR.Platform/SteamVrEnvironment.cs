@@ -445,7 +445,9 @@ public static class SteamVrEnvironment
             }
         }
 
-        if (OperatingSystem.IsLinux())
+        if (OperatingSystem.IsWindows())
+            EnsureWindowsOpenXrLayerRegistered(driverDir);
+        else if (OperatingSystem.IsLinux())
             EnsureLinuxOpenXrLayerRegistered(driverDir, cfgDirs);
 
         if (newlyRegistered)
@@ -711,6 +713,61 @@ public static class SteamVrEnvironment
             return false;
         }
         return true;
+    }
+
+    /// <summary>
+    /// Identifies stale Windows HKCU OpenXR implicit layer value names pointing at older
+    /// <c>pyrolinkvr_openxr_layer.json</c> locations that differ from <paramref name="expectedLayerJsonPath"/>.
+    /// </summary>
+    internal static IReadOnlyList<string> FindStaleWindowsOpenXrLayerValues(
+        IEnumerable<string> existingValueNames,
+        string expectedLayerJsonPath)
+    {
+        var stale = new List<string>();
+        foreach (var name in existingValueNames)
+        {
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var isPyrolinkLayer =
+                name.Equals("pyrolinkvr_openxr_layer.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith("\\pyrolinkvr_openxr_layer.json", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith("/pyrolinkvr_openxr_layer.json", StringComparison.OrdinalIgnoreCase);
+            if (isPyrolinkLayer && !string.Equals(name, expectedLayerJsonPath, StringComparison.OrdinalIgnoreCase))
+            {
+                stale.Add(name);
+            }
+        }
+        return stale;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void EnsureWindowsOpenXrLayerRegistered(string driverDir)
+    {
+        try
+        {
+            var win64Dir = Path.Combine(driverDir, "bin", "win64");
+            var layerJson = Path.GetFullPath(Path.Combine(win64Dir, "pyrolinkvr_openxr_layer.json"));
+            var layerDll = Path.Combine(win64Dir, "pyrolinkvr_openxr_layer.dll");
+            if (!File.Exists(layerJson) || !File.Exists(layerDll)) return;
+
+            using var key = Registry.CurrentUser.CreateSubKey(OpenXrImplicitLayersKeyPath, writable: true);
+            if (key is null) return;
+
+            foreach (var stale in FindStaleWindowsOpenXrLayerValues(key.GetValueNames(), layerJson))
+            {
+                try { key.DeleteValue(stale, throwOnMissingValue: false); } catch { }
+            }
+
+            // Preserve an explicit user disable (non-zero DWORD) on the active path;
+            // otherwise register as enabled (DWORD 0) so portable ZIP builds work out of the box.
+            if (key.GetValue(layerJson) is null)
+            {
+                key.SetValue(layerJson, 0, RegistryValueKind.DWord);
+            }
+        }
+        catch
+        {
+            // Best-effort: never fail driver registration if HKCU OpenXR key is locked.
+        }
     }
 
     private static void EnsureLinuxOpenXrLayerRegistered(string driverDir, IReadOnlyList<string> openVrCfgDirs)

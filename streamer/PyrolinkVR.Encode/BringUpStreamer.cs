@@ -1482,6 +1482,16 @@ public sealed class BringUpStreamer : IDisposable
     }
 
     /// <summary>
+    /// Tells the headset to perform an automatic clean reconnect while the host recycles
+    /// capture/encoder (e.g. cold-boot zero-video startup recovery) without dropping to lobby.
+    /// </summary>
+    public void RequestClientReconnectForRecovery()
+    {
+        _suppressByeOnDispose = true;
+        SendReconnectNotice();
+    }
+
+    /// <summary>
     /// Forces an immediate IDR keyframe on all active encoders (used on client <c>KEYR</c>
     /// recovery requests and live codec switches).
     /// </summary>

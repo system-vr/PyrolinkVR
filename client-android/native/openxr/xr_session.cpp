@@ -1760,6 +1760,11 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
     if (perf_dirty) {
         UpdatePerformanceLevels(session_focused_);
     }
+    if (session_focused_ && !was_focused) {
+        // Re-try any supported eye/face tracker that failed before an Android runtime
+        // permission dialog (e.g. Quest Pro EYE_TRACKING) was approved.
+        trackers_.RetryPendingEyeFaceTrackers(/*force=*/true);
+    }
     if (!running_ || !session_ready_) {
         if (!logged_not_running_) {
             CLOG("WaitForFrame: not running yet (running=%d ready=%d)", (int)running_, (int)session_ready_);

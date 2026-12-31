@@ -36,6 +36,9 @@ class XrTrackerManager {
 public:
     void LoadProcs(XrInstance instance, const XrTrackerCaps& caps);
     void CreateTrackers(XrSession session, const XrTrackerCaps& caps);
+    // Retries creating any supported eye/face tracker that previously failed (e.g. while an
+    // Android runtime permission dialog on Quest Pro was still awaiting user approval).
+    void RetryPendingEyeFaceTrackers(bool force = false);
     void Sample(XrSpace view_space, XrTime display_time,
                 bool& have_gaze, XrPosef& gaze_pose, FaceEyeSample& sample);
     bool HasSocialEyeTracking() const { return eye_tracker_fb_ != XR_NULL_HANDLE && get_eye_gazes_fb_ != nullptr; }
@@ -115,6 +118,10 @@ private:
 
     void DestroyHandTrackers();
 
+    void CreatePendingEyeFaceTrackers(bool is_retry);
+    bool HasPendingEyeFaceTrackers() const;
+    double last_tracker_retry_ms_ = 0.0;
+    int tracker_retry_count_ = 0;
     bool logged_face_eye_ = false;
 };
 

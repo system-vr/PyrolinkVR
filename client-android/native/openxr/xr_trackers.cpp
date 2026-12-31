@@ -49,55 +49,116 @@ void XrTrackerManager::LoadProcs(XrInstance instance, const XrTrackerCaps& caps)
 #endif
 }
 
-void XrTrackerManager::CreateTrackers(XrSession session, const XrTrackerCaps& caps) {
-    session_ = session;
-    caps_ = caps;
-    if (caps.supports_fb_eye_social && create_eye_tracker_fb_) {
+bool XrTrackerManager::HasPendingEyeFaceTrackers() const {
+    if (session_ == XR_NULL_HANDLE) return false;
+    if (caps_.supports_fb_eye_social && create_eye_tracker_fb_ && eye_tracker_fb_ == XR_NULL_HANDLE) return true;
+    const bool has_any_face =
+        (face_tracker2_fb_ != XR_NULL_HANDLE) ||
+        (face_tracker1_fb_ != XR_NULL_HANDLE) ||
+        (face_tracker_android_ != XR_NULL_HANDLE) ||
+        (htc_eye_tracker_ != XR_NULL_HANDLE) ||
+        (htc_lip_tracker_ != XR_NULL_HANDLE);
+    if (!has_any_face) {
+        if (caps_.supports_fb_face2 && create_face_tracker2_fb_) return true;
+        if (caps_.supports_fb_face1 && create_face_tracker1_fb_) return true;
+        if (caps_.supports_android_face && create_face_tracker_android_) return true;
+        if ((caps_.supports_htc_eye || caps_.supports_htc_lip) && create_facial_tracker_htc_) return true;
+    }
+    return false;
+}
+
+void XrTrackerManager::CreatePendingEyeFaceTrackers(bool is_retry) {
+    if (session_ == XR_NULL_HANDLE) return;
+    if (caps_.supports_fb_eye_social && create_eye_tracker_fb_ && eye_tracker_fb_ == XR_NULL_HANDLE) {
         XrEyeTrackerCreateInfoFB eci{XR_TYPE_EYE_TRACKER_CREATE_INFO_FB};
-        if (create_eye_tracker_fb_(session, &eci, &eye_tracker_fb_) != XR_SUCCESS) {
+        const XrResult r = create_eye_tracker_fb_(session_, &eci, &eye_tracker_fb_);
+        if (r != XR_SUCCESS) {
             eye_tracker_fb_ = XR_NULL_HANDLE;
+            if (!is_retry) {
+                CLOG("eye/face: xrCreateEyeTrackerFB failed (res=%d; grant Eye Tracking permission if denied)", (int)r);
+            }
+        } else {
+            CLOG("eye/face: xrCreateEyeTrackerFB ok%s", is_retry ? " (after retry)" : "");
         }
     }
-    if (caps.supports_fb_face2 && create_face_tracker2_fb_) {
+    if (caps_.supports_fb_face2 && create_face_tracker2_fb_ && face_tracker2_fb_ == XR_NULL_HANDLE) {
         XrFaceTrackingDataSource2FB ds = XR_FACE_TRACKING_DATA_SOURCE2_VISUAL_FB;
         XrFaceTrackerCreateInfo2FB fci{XR_TYPE_FACE_TRACKER_CREATE_INFO2_FB};
         fci.faceExpressionSet = XR_FACE_EXPRESSION_SET2_DEFAULT_FB;
         fci.requestedDataSourceCount = 1;
         fci.requestedDataSources = &ds;
-        if (create_face_tracker2_fb_(session, &fci, &face_tracker2_fb_) != XR_SUCCESS) {
+        const XrResult r = create_face_tracker2_fb_(session_, &fci, &face_tracker2_fb_);
+        if (r != XR_SUCCESS) {
             face_tracker2_fb_ = XR_NULL_HANDLE;
+            if (!is_retry) {
+                CLOG("eye/face: xrCreateFaceTracker2FB failed (res=%d)", (int)r);
+            }
+        } else {
+            CLOG("eye/face: xrCreateFaceTracker2FB ok%s", is_retry ? " (after retry)" : "");
         }
-    } else if (caps.supports_fb_face1 && create_face_tracker1_fb_) {
+    } else if (caps_.supports_fb_face1 && create_face_tracker1_fb_ && face_tracker1_fb_ == XR_NULL_HANDLE) {
         XrFaceTrackerCreateInfoFB fci{XR_TYPE_FACE_TRACKER_CREATE_INFO_FB};
         fci.faceExpressionSet = XR_FACE_EXPRESSION_SET_DEFAULT_FB;
-        if (create_face_tracker1_fb_(session, &fci, &face_tracker1_fb_) != XR_SUCCESS) {
+        const XrResult r = create_face_tracker1_fb_(session_, &fci, &face_tracker1_fb_);
+        if (r != XR_SUCCESS) {
             face_tracker1_fb_ = XR_NULL_HANDLE;
+            if (!is_retry) {
+                CLOG("eye/face: xrCreateFaceTrackerFB failed (res=%d)", (int)r);
+            }
+        } else {
+            CLOG("eye/face: xrCreateFaceTrackerFB ok%s", is_retry ? " (after retry)" : "");
         }
     }
     if (face_tracker2_fb_ == XR_NULL_HANDLE && face_tracker1_fb_ == XR_NULL_HANDLE &&
-        caps.supports_android_face && create_face_tracker_android_) {
+        caps_.supports_android_face && create_face_tracker_android_ && face_tracker_android_ == XR_NULL_HANDLE) {
         XrFaceTrackerCreateInfoANDROID fci{XR_TYPE_FACE_TRACKER_CREATE_INFO_ANDROID};
-        if (create_face_tracker_android_(session, &fci, &face_tracker_android_) != XR_SUCCESS) {
+        const XrResult r = create_face_tracker_android_(session_, &fci, &face_tracker_android_);
+        if (r != XR_SUCCESS) {
             face_tracker_android_ = XR_NULL_HANDLE;
+            if (!is_retry) {
+                CLOG("eye/face: xrCreateFaceTrackerANDROID failed (res=%d)", (int)r);
+            }
+        } else {
+            CLOG("eye/face: xrCreateFaceTrackerANDROID ok%s", is_retry ? " (after retry)" : "");
         }
     }
     if (face_tracker2_fb_ == XR_NULL_HANDLE && face_tracker1_fb_ == XR_NULL_HANDLE &&
         face_tracker_android_ == XR_NULL_HANDLE && create_facial_tracker_htc_) {
-        if (caps.supports_htc_eye) {
+        if (caps_.supports_htc_eye && htc_eye_tracker_ == XR_NULL_HANDLE) {
             XrFacialTrackerCreateInfoHTC hci{XR_TYPE_FACIAL_TRACKER_CREATE_INFO_HTC};
             hci.facialTrackingType = XR_FACIAL_TRACKING_TYPE_EYE_DEFAULT_HTC;
-            if (create_facial_tracker_htc_(session, &hci, &htc_eye_tracker_) != XR_SUCCESS) {
+            if (create_facial_tracker_htc_(session_, &hci, &htc_eye_tracker_) != XR_SUCCESS) {
                 htc_eye_tracker_ = XR_NULL_HANDLE;
             }
         }
-        if (caps.supports_htc_lip) {
+        if (caps_.supports_htc_lip && htc_lip_tracker_ == XR_NULL_HANDLE) {
             XrFacialTrackerCreateInfoHTC hci{XR_TYPE_FACIAL_TRACKER_CREATE_INFO_HTC};
             hci.facialTrackingType = XR_FACIAL_TRACKING_TYPE_LIP_DEFAULT_HTC;
-            if (create_facial_tracker_htc_(session, &hci, &htc_lip_tracker_) != XR_SUCCESS) {
+            if (create_facial_tracker_htc_(session_, &hci, &htc_lip_tracker_) != XR_SUCCESS) {
                 htc_lip_tracker_ = XR_NULL_HANDLE;
             }
         }
     }
+}
+
+void XrTrackerManager::RetryPendingEyeFaceTrackers(bool force) {
+    if (!HasPendingEyeFaceTrackers()) return;
+    const double now_ms = SteadyNowMs();
+    if (!force) {
+        if (tracker_retry_count_ >= 8) return;
+        if (last_tracker_retry_ms_ > 0.0 && (now_ms - last_tracker_retry_ms_) < 3000.0) return;
+        tracker_retry_count_++;
+    }
+    last_tracker_retry_ms_ = now_ms;
+    CreatePendingEyeFaceTrackers(/*is_retry=*/true);
+}
+
+void XrTrackerManager::CreateTrackers(XrSession session, const XrTrackerCaps& caps) {
+    session_ = session;
+    caps_ = caps;
+    last_tracker_retry_ms_ = SteadyNowMs();
+    tracker_retry_count_ = 0;
+    CreatePendingEyeFaceTrackers(/*is_retry=*/false);
     if (hand_mode_ != HandTrackingMode::Off) {
         const HandTrackingMode desired = hand_mode_;
         hand_mode_ = HandTrackingMode::Off;
@@ -454,6 +515,9 @@ bool XrTrackerManager::SampleEyeGazeOnly(XrSpace view_space, XrTime display_time
 
 void XrTrackerManager::Sample(XrSpace view_space, XrTime display_time,
                               bool& have_gaze, XrPosef& gaze_pose, FaceEyeSample& face_eye) {
+    if (HasPendingEyeFaceTrackers()) {
+        RetryPendingEyeFaceTrackers(/*force=*/false);
+    }
     if (eye_tracker_fb_ != XR_NULL_HANDLE && get_eye_gazes_fb_ && view_space != XR_NULL_HANDLE) {
         XrEyeGazesInfoFB gi{XR_TYPE_EYE_GAZES_INFO_FB};
         gi.baseSpace = view_space;
@@ -619,6 +683,8 @@ void XrTrackerManager::Shutdown() {
     if (face_tracker_android_ != XR_NULL_HANDLE && destroy_face_tracker_android_) { destroy_face_tracker_android_(face_tracker_android_); face_tracker_android_ = XR_NULL_HANDLE; }
     if (htc_eye_tracker_ != XR_NULL_HANDLE && destroy_facial_tracker_htc_) { destroy_facial_tracker_htc_(htc_eye_tracker_); htc_eye_tracker_ = XR_NULL_HANDLE; }
     if (htc_lip_tracker_ != XR_NULL_HANDLE && destroy_facial_tracker_htc_) { destroy_facial_tracker_htc_(htc_lip_tracker_); htc_lip_tracker_ = XR_NULL_HANDLE; }
+    last_tracker_retry_ms_ = 0.0;
+    tracker_retry_count_ = 0;
     logged_face_eye_ = false;
 }
 
