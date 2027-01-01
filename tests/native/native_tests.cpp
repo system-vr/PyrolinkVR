@@ -1,4 +1,5 @@
 #define NOMINMAX
+#include "client_status.h"
 #include "device_traits.h"
 #include "linux_settings.h"
 #include "log.h"
@@ -2714,6 +2715,68 @@ int main() {
         CHECK(u_q3 != u_pfd && u_q3 != u_qp && u_pfd != u_qp);
         CHECK(ComputeHeadsetUniverseId("Meta Quest 3") == u_q3);
         CHECK(default_chaperone_json(u_q3).find(std::to_string(u_q3)) != std::string::npos);
+        ++g_passed;
+    }
+    // Headset status.json formatting, state normalization, JSON escaping, and atomic write
+    {
+        CHECK(pyrolinkvr::NormalizeClientStatusState("") == "idle");
+        CHECK(pyrolinkvr::NormalizeClientStatusState("awaiting pairing approval on PC") == "awaiting_pairing");
+        CHECK(pyrolinkvr::NormalizeClientStatusState("switching codec...") == "switching_codec");
+        CHECK(pyrolinkvr::NormalizeClientStatusState("reconnecting (1/3)...") == "reconnecting");
+        CHECK(pyrolinkvr::NormalizeClientStatusState("streaming") == "streaming");
+
+        const auto tmp_dir = std::filesystem::temp_directory_path();
+        const auto status_path = (tmp_dir / ("pyrolinkvr_status_test_" + std::to_string(pyrolinkvr::CurrentProcessId()) + ".json")).string();
+        const auto tmp_path = status_path + ".tmp";
+
+        pyrolinkvr::ClientStatusSnapshot s1{};
+        s1.pid = 4242;
+        s1.state = "awaiting pairing approval on PC";
+        s1.first_frame_presented = false;
+        s1.host = "192.168.1.50";
+        s1.transport = "wifi";
+        s1.frames_presented = 0;
+        s1.error = "quote \"test\"\\line\nend";
+        s1.updated_ms = 1767297000123LL;
+        CHECK(pyrolinkvr::WriteClientStatusFileAtomic(status_path, s1));
+        CHECK(!std::filesystem::exists(tmp_path));
+        {
+            std::ifstream in(status_path, std::ios::binary);
+            const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(body.find("\"schema\": 1") != std::string::npos);
+            CHECK(body.find("\"pid\": 4242") != std::string::npos);
+            CHECK(body.find("\"state\": \"awaiting_pairing\"") != std::string::npos);
+            CHECK(body.find("\"first_frame_presented\": false") != std::string::npos);
+            CHECK(body.find("\"transport\": \"wifi\"") != std::string::npos);
+            CHECK(body.find("quote \\\"test\\\"\\\\line\\nend") != std::string::npos);
+        }
+
+        // Overwrite atomically when first video frame is presented
+        s1.state = "streaming";
+        s1.first_frame_presented = true;
+        s1.frames_presented = 1;
+        s1.error.clear();
+        CHECK(pyrolinkvr::WriteClientStatusFileAtomic(status_path, s1));
+        CHECK(!std::filesystem::exists(tmp_path));
+        {
+            std::ifstream in(status_path, std::ios::binary);
+            const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(body.find("\"state\": \"streaming\"") != std::string::npos);
+            CHECK(body.find("\"first_frame_presented\": true") != std::string::npos);
+            CHECK(body.find("\"frames_presented\": 1") != std::string::npos);
+        }
+        std::error_code ec;
+        std::filesystem::remove(status_path, ec);
+
+        CHECK(pyrolinkvr::ClampStatusHeartbeatIntervalMs(0) == 0);
+        CHECK(pyrolinkvr::ClampStatusHeartbeatIntervalMs(-500) == 0);
+        CHECK(pyrolinkvr::ClampStatusHeartbeatIntervalMs(250) == 1000);
+        CHECK(pyrolinkvr::ClampStatusHeartbeatIntervalMs(5000) == 5000);
+        CHECK(pyrolinkvr::ClampStatusHeartbeatIntervalMs(120000) == 60000);
+        CHECK(!pyrolinkvr::ShouldEmitStatusHeartbeat(false, 5000, 10000.0, 0.0));
+        CHECK(!pyrolinkvr::ShouldEmitStatusHeartbeat(true, 0, 10000.0, 0.0));
+        CHECK(!pyrolinkvr::ShouldEmitStatusHeartbeat(true, 5000, 14999.0, 10000.0));
+        CHECK(pyrolinkvr::ShouldEmitStatusHeartbeat(true, 5000, 15000.0, 10000.0));
         ++g_passed;
     }
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";

@@ -38,6 +38,7 @@ class VrActivity : Activity() {
         const val EXTRA_REFRESH_HZ = "refresh_hz"
         const val EXTRA_FLOOR_CM = "floor_cm"
         const val EXTRA_AUTO_CONNECT = "auto_connect"
+        const val EXTRA_STATUS_HEARTBEAT_MS = "status_heartbeat_ms"
     }
 
     private data class LaunchConfig(
@@ -45,7 +46,8 @@ class VrActivity : Activity() {
         val resHeight: Int,
         val refreshHz: Int,
         val floorCm: Int,
-        val autoConnect: Boolean
+        val autoConnect: Boolean,
+        val statusHeartbeatMs: Int
     )
 
     private fun readLaunchConfig(): LaunchConfig {
@@ -76,7 +78,8 @@ class VrActivity : Activity() {
             prefs.getInt(KEY_FLOOR_CM, 0)
         }
         val autoConnect = intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) == true
-        return LaunchConfig(host, reqHeight, reqHz, floorCm, autoConnect)
+        val statusHeartbeatMs = intent?.getIntExtra(EXTRA_STATUS_HEARTBEAT_MS, 0) ?: 0
+        return LaunchConfig(host, reqHeight, reqHz, floorCm, autoConnect, statusHeartbeatMs)
     }
 
     /**
@@ -415,6 +418,7 @@ class VrActivity : Activity() {
         if (NativeBridge.ensureLoaded(this)) {
             NativeBridge.setTurnOffAnimation(turnOffAnimation)
             NativeBridge.setEthernetHint(isEthernetActive())
+            NativeBridge.setStatusHeartbeatMs(cfg.statusHeartbeatMs)
         }
         val isYvr = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".lowercase().let {
             it.contains("yvr") || it.contains("pfd") || it.contains("dream")
@@ -594,6 +598,7 @@ class VrActivity : Activity() {
 
     private fun restartSession(cfg: LaunchConfig) {
         activeConnectHost = cfg.host
+        NativeBridge.setStatusHeartbeatMs(cfg.statusHeartbeatMs)
         try {
             NativeBridge.stop()
         } catch (t: Throwable) {

@@ -135,6 +135,20 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeSetIdentityKeyPath(JNIEnv* env, jo
     g_engine->SetIdentityKeyPath(path);
 }
 
+JNIEXPORT void JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeSetStatusPath(JNIEnv* env, jobject, jstring jpath) {
+    const std::string path = JStringToStdString(env, jpath);
+    if (path.empty()) return;
+    if (!g_engine) g_engine = std::make_unique<pyrolinkvr::ClientEngine>();
+    g_engine->SetStatusPath(path);
+}
+
+JNIEXPORT void JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeSetStatusHeartbeatMs(JNIEnv*, jobject, jint intervalMs) {
+    if (!g_engine) g_engine = std::make_unique<pyrolinkvr::ClientEngine>();
+    g_engine->SetStatusHeartbeatIntervalMs(static_cast<int>(intervalMs));
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeSetTurnOffAnimation(JNIEnv*, jobject, jboolean off) {
     if (!g_engine) g_engine = std::make_unique<pyrolinkvr::ClientEngine>();

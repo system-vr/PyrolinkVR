@@ -734,6 +734,72 @@ public class HandshakeTests
     }
 
     [Fact]
+    public void HostStatusFile_FormatsValidJsonAndWritesAtomically()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "pyrolinkvr-host-status-" + Guid.NewGuid().ToString("N"));
+        var statusPath = Path.Combine(tempDir, HostStatusFile.FileName);
+        try
+        {
+            var waiting = new HostStatusFileSnapshot(
+                HostSessionState.WaitingForHeadset,
+                FirstFrameSent: false,
+                HeadsetModel: null,
+                ClientEndPoint: null,
+                Transport: string.Empty,
+                Fps: 0.0,
+                BitrateMbps: 0.0,
+                FramesSent: 0,
+                Summary: "Waiting for headset",
+                ProcessId: 4242,
+                UpdatedMs: 1767297000000L);
+
+            Assert.True(HostStatusFile.TryWriteAtomic(statusPath, waiting));
+            Assert.True(File.Exists(statusPath));
+            Assert.False(File.Exists(statusPath + ".tmp"));
+
+            using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(statusPath)))
+            {
+                var root = doc.RootElement;
+                Assert.Equal(1, root.GetProperty("schema").GetInt32());
+                Assert.Equal("host", root.GetProperty("role").GetString());
+                Assert.Equal(4242, root.GetProperty("pid").GetInt32());
+                Assert.Equal("waiting_for_headset", root.GetProperty("state").GetString());
+                Assert.False(root.GetProperty("first_frame_sent").GetBoolean());
+            }
+
+            var streaming = waiting with
+            {
+                State = HostSessionState.Streaming,
+                FirstFrameSent = true,
+                HeadsetModel = "Play For Dream PFDM MR",
+                ClientEndPoint = "192.168.1.50:40221",
+                Transport = HostStatusFile.ResolveTransport(isUsbTransport: false, isEthernetTransport: false, hasClient: true),
+                Fps = 80.04,
+                BitrateMbps = 398.76,
+                FramesSent = 120,
+                Summary = "Streaming",
+                UpdatedMs = 1767297002000L,
+            };
+            Assert.True(HostStatusFile.TryWriteAtomic(statusPath, streaming));
+            Assert.False(File.Exists(statusPath + ".tmp"));
+
+            using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(statusPath)))
+            {
+                var root = doc.RootElement;
+                Assert.Equal("streaming", root.GetProperty("state").GetString());
+                Assert.True(root.GetProperty("first_frame_sent").GetBoolean());
+                Assert.Equal("wifi", root.GetProperty("transport").GetString());
+                Assert.Equal(120, root.GetProperty("frames_sent").GetInt64());
+                Assert.Equal(398.8, root.GetProperty("bitrate_mbps").GetDouble());
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void FlatBuffers_Settings_StreamerVersion_RoundTripsAndIsOptional()
     {
         var fb = new Google.FlatBuffers.FlatBufferBuilder(128);

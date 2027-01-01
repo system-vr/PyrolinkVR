@@ -197,6 +197,13 @@ void ClientEngine::StartLobby(const std::string& host_ip, int port, void* applic
         stats_ = ClientStats{};
         stats_.state = auto_connect ? "connecting" : "lobby";
     }
+    {
+        std::lock_guard<std::mutex> slk(status_file_mutex_);
+        status_host_ = host_ip;
+    }
+    status_first_frame_published_.store(false, std::memory_order_release);
+    status_transport_kind_.store(0, std::memory_order_relaxed);
+    WriteStatusFile(auto_connect ? "connecting" : "lobby", false);
     rt_frames_decoded_ = 0;
     rt_frames_presented_ = 0;
     rt_frames_dropped_ = 0;
@@ -230,6 +237,12 @@ void ClientEngine::ConnectFromLobby(const std::string& host_ip, int port,
         stats_.last_error.clear();
         stats_.state = "connecting";
     }
+    {
+        std::lock_guard<std::mutex> slk(status_file_mutex_);
+        status_host_ = host_ip;
+    }
+    status_first_frame_published_.store(false, std::memory_order_release);
+    WriteStatusFile("connecting", false);
 }
 
 void ClientEngine::RecenterLobby() {
@@ -251,9 +264,16 @@ void ClientEngine::StartSpeedTest(const std::string& host_ip, int port, int dura
 
 void ClientEngine::StopSpeedTest(bool exit_ui_mode) {
     const bool exited_from_active = speed_test_.Stop(exit_ui_mode);
+    bool restored_lobby = false;
     if (exited_from_active && !stop_requested_.load()) {
         std::lock_guard<std::mutex> slk(stats_mutex_);
-        if (stats_.state == "speedtest") stats_.state = "lobby";
+        if (stats_.state == "speedtest") {
+            stats_.state = "lobby";
+            restored_lobby = true;
+        }
+    }
+    if (restored_lobby) {
+        WriteStatusFile("lobby", false);
     }
 }
 
@@ -261,16 +281,63 @@ ClientEngine::SpeedTestStats ClientEngine::GetSpeedTestStats() const {
     return speed_test_.GetStats();
 }
 
+void ClientEngine::WriteStatusFile(const std::string& raw_state, bool first_frame_presented,
+                                   const std::string& error_text) {
+    uint64_t frames_presented = 0;
+    std::string fallback_error;
+    {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        frames_presented = stats_.frames_presented;
+        fallback_error = stats_.last_error;
+    }
+    std::string path;
+    std::string host;
+    {
+        std::lock_guard<std::mutex> lk(status_file_mutex_);
+        if (status_file_path_.empty()) return;
+        path = status_file_path_;
+        host = status_host_;
+    }
+    ClientStatusSnapshot snap{};
+    snap.state = raw_state;
+    snap.first_frame_presented = first_frame_presented;
+    snap.host = host;
+    switch (status_transport_kind_.load(std::memory_order_relaxed)) {
+        case 2: snap.transport = "usb"; break;
+        case 3: snap.transport = "ethernet"; break;
+        case 1: snap.transport = "wifi"; break;
+        default: break;
+    }
+    snap.frames_presented = frames_presented;
+    snap.error = !error_text.empty() ? error_text : (raw_state == "error" ? fallback_error : std::string());
+    std::lock_guard<std::mutex> wlk(status_file_mutex_);
+    if (WriteClientStatusFileAtomic(path, snap)) {
+        last_status_write_ms_.store(NowMs(), std::memory_order_relaxed);
+    }
+}
+
 void ClientEngine::SetState(const std::string& state) {
-    std::lock_guard<std::mutex> lk(stats_mutex_);
-    stats_.state = state;
+    {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_.state = state;
+    }
+    const bool first_frame = (state == "streaming") &&
+                             status_first_frame_published_.load(std::memory_order_acquire);
+    if (state != "streaming") {
+        status_first_frame_published_.store(false, std::memory_order_release);
+    }
+    WriteStatusFile(state, first_frame);
 }
 
 void ClientEngine::SetError(const std::string& error) {
     CLOG("error: %s", error.c_str());
-    std::lock_guard<std::mutex> lk(stats_mutex_);
-    stats_.state = "error";
-    stats_.last_error = error;
+    {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_.state = "error";
+        stats_.last_error = error;
+    }
+    status_first_frame_published_.store(false, std::memory_order_release);
+    WriteStatusFile("error", false, error);
 }
 
 void ClientEngine::ReportSessionFailure(const std::string& reason) {
@@ -280,9 +347,13 @@ void ClientEngine::ReportSessionFailure(const std::string& reason) {
     }
     if (session_return_to_lobby_ && !stop_requested_.load() && !xr_.session_lost()) {
         CLOG("session ending, returning to lobby: %s", reason.c_str());
-        std::lock_guard<std::mutex> lk(stats_mutex_);
-        stats_.state = "returning";
-        stats_.last_error = reason;
+        {
+            std::lock_guard<std::mutex> lk(stats_mutex_);
+            stats_.state = "returning";
+            stats_.last_error = reason;
+        }
+        status_first_frame_published_.store(false, std::memory_order_release);
+        WriteStatusFile("returning", false, reason);
         return;
     }
     SetError(reason);
@@ -308,6 +379,8 @@ void ClientEngine::CleanupStreamSessionResources() {
     use_usb_tcp_ = false;
     is_wired_ethernet_ = false;
     eth_tcp_timed_out_ = false;
+    status_transport_kind_.store(0, std::memory_order_relaxed);
+    status_first_frame_published_.store(false, std::memory_order_release);
     keys_.ClearCryptoStates();
 }
 
@@ -344,7 +417,12 @@ void ClientEngine::Stop() {
     vortex_.Shutdown();
     xr_.Shutdown();
     session_active_.store(false);
-    SetState("idle");
+    {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_.state = "idle";
+    }
+    status_first_frame_published_.store(false, std::memory_order_release);
+    WriteStatusFile("stopped", false);
 }
 
 ClientStats ClientEngine::GetStats() const {
@@ -414,6 +492,8 @@ void ClientEngine::ResetStreamSessionState() {
         slot_warp_params_[s] = {};
     }
     have_decoded_frame_ = false;
+    status_first_frame_published_.store(false, std::memory_order_release);
+    last_status_write_ms_.store(0.0, std::memory_order_relaxed);
     last_video_ms_.store(0.0);
     last_frame_complete_ms_.store(0.0);
     stream_started_ms_.store(0.0);
@@ -897,6 +977,7 @@ bool ClientEngine::OpenSessionSocket(const std::string& host_ip, int port) {
     transition_phase_start_ms_ = vortex_start_ms_;
     last_vortex_audio_ms_ = 0.0;
     vortex_sfx_active_.store(!turn_off_animation_.load(std::memory_order_relaxed), std::memory_order_release);
+    status_transport_kind_.store(use_usb_tcp_ ? 2 : (is_wired_ethernet_ ? 3 : 1), std::memory_order_relaxed);
     SetState("connecting");
     PumpVortexAudio();
     return true;
@@ -1523,6 +1604,10 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     // Everything logged from here on belongs to this session, so the streamer can be sent
     // just this session's lines instead of the whole accumulated history.
     MarkSessionStart();
+    {
+        std::lock_guard<std::mutex> slk(status_file_mutex_);
+        status_host_ = host_ip;
+    }
     session_return_to_lobby_ = return_to_lobby;
     ResetStreamSessionState();
 
@@ -5860,6 +5945,14 @@ bool ClientEngine::SubmitAndPresentFrame(VkCommandBuffer cmd, bool new_frame,
         CLOG("presenting layer: %ux%u eye image %p, layerCount=1 (first successful endFrame)",
              xr_.eye_width(0), xr_.eye_height(0), (void*)xr_.eye_image(0, 0));
     }
+    if (have_decoded_frame_ && !status_first_frame_published_.load(std::memory_order_relaxed)) {
+        status_first_frame_published_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stats_mutex_);
+            if (stats_.frames_presented == 0) stats_.frames_presented = 1;
+        }
+        WriteStatusFile("streaming", true);
+    }
     return true;
 }
 
@@ -5957,6 +6050,14 @@ void ClientEngine::RecordFrameStatsAndLog(bool new_frame, bool should_render, do
         stats_.rejected = rejected;
         stats_.tracking_sent = tracking_sent;
         stats_.tracking_failed = tracking_failed;
+    }
+
+    if (ShouldEmitStatusHeartbeat(
+            status_first_frame_published_.load(std::memory_order_relaxed),
+            status_heartbeat_interval_ms_.load(std::memory_order_relaxed),
+            now,
+            last_status_write_ms_.load(std::memory_order_relaxed))) {
+        WriteStatusFile("streaming", true);
     }
 
     if (rt_frames_presented_ <= 10 || rt_frames_presented_ % 180 == 0) {

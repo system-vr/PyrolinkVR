@@ -167,26 +167,62 @@ public sealed class AdbReverseManager : IDisposable
         }
     }
 
-    private async Task<HashSet<string>> ListConnectedSerialsAsync(CancellationToken ct)
+    /// <summary>
+    /// Returns true only for physically USB-attached ADB device serials, skipping wireless ADB
+    /// endpoints (<c>IP:port</c>, mDNS <c>_adb-tls-connect</c>/<c>_adb-tls-pairing</c>, <c>.local</c>)
+    /// and Android emulators so Direct USB tunneling never opens over Wi-Fi.
+    /// </summary>
+    internal static bool IsUsbTransportSerial(string? serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial))
+            return false;
+
+        var s = serial.Trim();
+        // IP:port (IPv4/IPv6/hostname TCP ADB) or mDNS wireless debugging service endpoints.
+        if (s.Contains(':', StringComparison.Ordinal))
+            return false;
+        if (s.Contains("_adb-tls-connect", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("_adb-tls-pairing", StringComparison.OrdinalIgnoreCase) ||
+            s.EndsWith("._tcp", StringComparison.OrdinalIgnoreCase) ||
+            s.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (s.StartsWith("emulator-", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return true;
+    }
+
+    internal static HashSet<string> ParseUsbDeviceSerials(string? stdout)
     {
         var result = new HashSet<string>(StringComparer.Ordinal);
-        if (_adbPath is null) return result;
-
-        var (ok, stdout) = await RunAdbWithOutputAsync("devices", ct);
-        if (!ok || string.IsNullOrEmpty(stdout)) return result;
+        if (string.IsNullOrEmpty(stdout)) return result;
 
         foreach (var rawLine in stdout.Split('\n'))
         {
             var line = rawLine.Trim();
-            if (line.Length == 0 || line.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase))
+            if (line.Length == 0 ||
+                line.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase) ||
+                line.StartsWith('*'))
                 continue;
             var parts = line.Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2 && string.Equals(parts[1], "device", StringComparison.Ordinal))
+            if (parts.Length >= 2 &&
+                string.Equals(parts[1], "device", StringComparison.Ordinal) &&
+                IsUsbTransportSerial(parts[0]))
             {
                 result.Add(parts[0]);
             }
         }
         return result;
+    }
+
+    private async Task<HashSet<string>> ListConnectedSerialsAsync(CancellationToken ct)
+    {
+        if (_adbPath is null) return new HashSet<string>(StringComparer.Ordinal);
+
+        var (ok, stdout) = await RunAdbWithOutputAsync("devices", ct);
+        if (!ok || string.IsNullOrEmpty(stdout)) return new HashSet<string>(StringComparer.Ordinal);
+
+        return ParseUsbDeviceSerials(stdout);
     }
 
     private async Task<bool> RunAdbAsync(string arguments, CancellationToken ct)

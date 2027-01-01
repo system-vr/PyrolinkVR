@@ -4,6 +4,13 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.129
+
+Added live companion status reporting on both PC and headset, and prevented wireless ADB devices from accidentally triggering Direct USB tunneling.
+
+- **Companion Status Reporting:** Both the PC streamer and the Android headset app now write lightweight, live status files (`status.json`) so external launchers and companion tools can track connection state, transport type, frame/bitrate stats, and confirm when the first video frame is presented without scraping logs.
+- **USB-Only ADB Tunneling:** Filtered out wireless ADB connections (IP/port, mDNS wireless debugging) and emulators when setting up Direct USB port forwarding, ensuring USB tunneling only activates for physically attached headsets.
+
 ## 0.128
 
 Broad reliability, audio, capture, security, and installer improvements across Windows, Linux / Steam Frame, and Android headsets.

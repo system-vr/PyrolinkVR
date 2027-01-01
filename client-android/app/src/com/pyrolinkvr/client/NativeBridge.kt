@@ -72,10 +72,20 @@ object NativeBridge {
     external fun nativeGetLiveEyeHeightMeters(): Float
     external fun nativeGetAutoRefreshHz(): Int
     external fun nativeSetLogPath(path: String)
+    external fun nativeSetStatusPath(path: String)
+    external fun nativeSetStatusHeartbeatMs(intervalMs: Int)
     external fun nativeSetIdentityKeyPath(path: String)
     external fun nativeSetTurnOffAnimation(off: Boolean)
     external fun nativeSetEthernetHint(active: Boolean)
     external fun nativeUploadLogToHost(hostIp: String, port: Int, logPath: String): Boolean
+
+    fun setStatusHeartbeatMs(intervalMs: Int) {
+        if (!loaded) return
+        try {
+            nativeSetStatusHeartbeatMs(intervalMs)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
 
     fun setTurnOffAnimation(off: Boolean) {
         if (!loaded) return
@@ -122,6 +132,7 @@ object NativeBridge {
                 System.loadLibrary("pyrolinkvr-client")
                 loaded = true
                 logFile(context)?.let { nativeSetLogPath(it.absolutePath) }
+                statusFile(context)?.let { nativeSetStatusPath(it.absolutePath) }
                 nativeSetIdentityKeyPath(java.io.File(context.filesDir, "identity.ed25519").absolutePath)
                 true
             } catch (t: Throwable) {
@@ -279,6 +290,9 @@ object NativeBridge {
 
     private fun logFile(context: Context): File? =
         context.getExternalFilesDir(null)?.let { File(it, "client.log") }
+
+    private fun statusFile(context: Context): File? =
+        context.getExternalFilesDir(null)?.let { File(it, "status.json") }
 
     fun log(context: Context, text: String) {
         android.util.Log.i(TAG, text)

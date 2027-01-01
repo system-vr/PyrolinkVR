@@ -25,7 +25,8 @@ public sealed record HostSessionConfig(
     Func<ClientDeviceHint?, HostSessionConfig>? ResolveConfigForClient = null,
     string? ResolvedProfileKey = null,
     bool HasExplicitProfileVideoCodec = false,
-    bool HasExplicitProfileHardwareWarpMode = false);
+    bool HasExplicitProfileHardwareWarpMode = false,
+    bool WriteStatusFile = true);
 
 public enum HostSessionState
 {
@@ -107,6 +108,10 @@ public sealed class HostSessionService : IDisposable
 {
     private readonly object _stateLock = new();
     private readonly object _logLock = new();
+    private readonly object _statusFileLock = new();
+    private string? _statusFilePath;
+    private bool _statusFirstFrameSent;
+    private long _lastStatusHeartbeatTick;
     private CancellationTokenSource? _cts;
     private CancellationTokenSource? _activeClientCts;
     private Task<int>? _runTask;
@@ -796,9 +801,45 @@ public sealed class HostSessionService : IDisposable
         return previous is not null;
     }
 
+    private void WriteHostStatusMirror(HostSessionStatus status, bool firstFrameSent, double fps = 0.0, double bitrateMbps = 0.0, long framesSent = 0)
+    {
+        string? path;
+        lock (_statusFileLock)
+        {
+            path = _statusFilePath;
+            if (string.IsNullOrWhiteSpace(path)) return;
+            if (status.State != HostSessionState.Streaming)
+                _statusFirstFrameSent = false;
+            else if (firstFrameSent)
+                _statusFirstFrameSent = true;
+            firstFrameSent = status.State == HostSessionState.Streaming && _statusFirstFrameSent;
+            _lastStatusHeartbeatTick = Stopwatch.GetTimestamp();
+        }
+
+        var transport = HostStatusFile.ResolveTransport(
+            status.IsUsbTransport,
+            status.IsEthernetTransport,
+            !string.IsNullOrWhiteSpace(status.ClientEndPoint));
+        var snap = new HostStatusFileSnapshot(
+            State: status.State,
+            FirstFrameSent: firstFrameSent,
+            HeadsetModel: status.HeadsetModel,
+            ClientEndPoint: status.ClientEndPoint,
+            Transport: transport,
+            Fps: fps,
+            BitrateMbps: bitrateMbps,
+            FramesSent: framesSent,
+            Summary: status.Summary);
+        lock (_statusFileLock)
+        {
+            HostStatusFile.TryWriteAtomic(path!, snap);
+        }
+    }
+
     private void PublishStatus(HostSessionStatus status)
     {
         CurrentStatus = status;
+        WriteHostStatusMirror(status, firstFrameSent: false);
         StatusChanged?.Invoke(status);
     }
 
@@ -809,6 +850,12 @@ public sealed class HostSessionService : IDisposable
         var stateDir = string.IsNullOrWhiteSpace(config.StateDirectory)
             ? AppPaths.StateDirectory
             : config.StateDirectory;
+        lock (_statusFileLock)
+        {
+            _statusFilePath = config.WriteStatusFile ? Path.Combine(stateDir, HostStatusFile.FileName) : null;
+            _statusFirstFrameSent = false;
+            _lastStatusHeartbeatTick = 0;
+        }
 
         EmitLog("PyrolinkVR bring-up streamer (host mode)");
 
@@ -1684,6 +1731,10 @@ public sealed class HostSessionService : IDisposable
                 }
                 lastDeliveredTick = deliveredTick;
                 frames++;
+                if (frames == 1)
+                {
+                    WriteHostStatusMirror(CurrentStatus, firstFrameSent: true, framesSent: frames);
+                }
                 totalDatagrams += stats.Value.Datagrams;
                 totalWireBytes += stats.Value.WireBytes;
                 dupTotalDelivered++;
@@ -1941,6 +1992,11 @@ public sealed class HostSessionService : IDisposable
                     streamer.LatestFocusQualityStatus,
                     streamer.LatestPeripheralQualityStatus));
 
+                if ((now - _lastStatusHeartbeatTick) >= Stopwatch.Frequency * 2L)
+                {
+                    WriteHostStatusMirror(CurrentStatus, firstFrameSent: frames > 0, fps: fps, bitrateMbps: meanMbps, framesSent: frames);
+                }
+
                 var framePeriodMs = fps > 10.0 ? 1000.0 / fps : 11.1;
                 _health.OnTelemetryTick(new LiveHealthSample(
                     FramePeriodMs: framePeriodMs,
@@ -2103,6 +2159,10 @@ public sealed class HostSessionService : IDisposable
         if (_disposed) return;
         _disposed = true;
         Stop();
+        if (CurrentStatus.State != HostSessionState.Stopped)
+        {
+            WriteHostStatusMirror(new HostSessionStatus(HostSessionState.Stopped, "Stopped"), firstFrameSent: false);
+        }
         lock (_stateLock)
         {
             if (_runTask is null || _runTask.IsCompleted)

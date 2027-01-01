@@ -307,4 +307,39 @@ public sealed class AdbHeadsetInstallerTests
             if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
         }
     }
+
+    [Theory]
+    [InlineData("2G0YC1ZF8801S1", true)]
+    [InlineData("PFDM00123456", true)]
+    [InlineData("192.168.1.50:5555", false)]
+    [InlineData("[fe80::1]:5555", false)]
+    [InlineData("adb-2G0YC1ZF8801S1-abc123._adb-tls-connect._tcp", false)]
+    [InlineData("adb-2G0YC1ZF8801S1-abc123._adb-tls-connect._tcp.", false)]
+    [InlineData("adb-2G0YC1ZF8801S1-xyz._adb-tls-pairing._tcp", false)]
+    [InlineData("pfdmr.local", false)]
+    [InlineData("emulator-5554", false)]
+    [InlineData("", false)]
+    public void AdbReverseManager_IsUsbTransportSerial_SkipsWifiAndVirtualDevices(string serial, bool expected)
+    {
+        Assert.Equal(expected, AdbReverseManager.IsUsbTransportSerial(serial));
+    }
+
+    [Fact]
+    public void AdbReverseManager_ParseUsbDeviceSerials_KeepsOnlyReadyUsbDevices()
+    {
+        const string output = """
+        * daemon not running; starting now at tcp:5037
+        List of devices attached
+        192.168.1.42:5555	device
+        adb-PFDM1234-9f8e7d._adb-tls-connect._tcp	device
+        emulator-5554	device
+        2G0YC1ZF8801S1	device
+        UNAUTH999	unauthorized
+        OFFLINE888	offline
+        """;
+
+        var serials = AdbReverseManager.ParseUsbDeviceSerials(output);
+        var only = Assert.Single(serials);
+        Assert.Equal("2G0YC1ZF8801S1", only);
+    }
 }

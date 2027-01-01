@@ -8,6 +8,7 @@
 // period and mid-period so the PC driver extrapolates accurately for the target display time.
 #pragma once
 
+#include "client_status.h"
 #include "presenter.h"
 #include "vortex_renderer.h"
 #include "transport.h"
@@ -197,6 +198,8 @@ private:
                                 double acquire_ms, double rec_eye_ms, double submit_ms, double endframe_ms);
     void SetState(const std::string& state);
     void SetError(const std::string& error);
+    void WriteStatusFile(const std::string& raw_state, bool first_frame_presented,
+                         const std::string& error_text = std::string());
 
     // transport
     int sock_ = -1;
@@ -458,6 +461,14 @@ public:
     void SetIdentityKeyPath(const std::string& path) {
         has_identity_keypair_ = LoadOrCreateIdentityKeypair(
             path, identity_ed25519_pk_, identity_ed25519_sk_);
+    }
+    void SetStatusPath(const std::string& path) {
+        std::lock_guard<std::mutex> lk(status_file_mutex_);
+        status_file_path_ = path;
+    }
+    void SetStatusHeartbeatIntervalMs(int interval_ms) {
+        status_heartbeat_interval_ms_.store(
+            ClampStatusHeartbeatIntervalMs(interval_ms), std::memory_order_relaxed);
     }
     void SetTurnOffAnimation(bool off) { turn_off_animation_.store(off, std::memory_order_relaxed); }
     bool IsTurnOffAnimation() const { return turn_off_animation_.load(std::memory_order_relaxed); }
@@ -771,6 +782,13 @@ private:
     uint64_t acquire_failures_ = 0;
     mutable std::mutex stats_mutex_;
     ClientStats stats_;
+    mutable std::mutex status_file_mutex_;
+    std::string status_file_path_;
+    std::string status_host_;
+    std::atomic<bool> status_first_frame_published_{false};
+    std::atomic<int> status_transport_kind_{0}; // 0=none, 1=wifi, 2=usb, 3=ethernet
+    std::atomic<int> status_heartbeat_interval_ms_{0}; // 0=event-driven only; optional opt-in >=1000 ms
+    std::atomic<double> last_status_write_ms_{0.0};
     // Render-thread telemetry mirrors; published into stats_ under stats_mutex_ so
     // concurrent 60 Hz UI GetStats() snapshots never race render-thread mutations.
     uint64_t rt_frames_decoded_ = 0;
