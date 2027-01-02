@@ -904,6 +904,30 @@ public static class FoveatedGeometry
         WriteFoveatedHeader(buffer.AsSpan(0, FoveatedViewHeaderSize), offsetX, offsetY, width, height, codedWidth, codedHeight, chroma444, skip, cdf97, ycocg);
     }
 
+    /// <summary>
+    /// Advances a 1-based monotonic HEVC picture sequence counter for Hybrid View 0,
+    /// skipping 0 on 32-bit wrap so 0 remains reserved for skip frames and legacy hosts.
+    /// </summary>
+    public static uint NextHybridPeriphPicSeq(ref uint picSeq)
+    {
+        if (++picSeq == 0u) picSeq = 1u;
+        return picSeq;
+    }
+
+    /// <summary>
+    /// Stamps the 32-bit monotonic HEVC picture sequence into bytes 0..3 (unused off_x/off_y)
+    /// of Hybrid View 0's 12-byte foveated header for exact loss and reorder detection.
+    /// </summary>
+    public static void WriteHybridPeriphPicSeq(Span<byte> header, uint picSeq)
+    {
+        if (header.Length >= 4)
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), picSeq);
+    }
+
+    /// <summary>Reads the 32-bit Hybrid View 0 picture sequence stamped by <see cref="WriteHybridPeriphPicSeq"/>.</summary>
+    public static uint ReadHybridPeriphPicSeq(ReadOnlySpan<byte> header) =>
+        header.Length >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(0, 4)) : 0u;
+
     public static void EnsureFoveatedPayloadBuffer(
         ref byte[]? buffer,
         ushort offsetX,

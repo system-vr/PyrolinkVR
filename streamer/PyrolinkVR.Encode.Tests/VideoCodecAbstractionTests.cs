@@ -452,4 +452,23 @@ public sealed class VideoCodecAbstractionTests
         // Drops 144 -> 72 Hz while encoder was created at 144 Hz: double nominal bps so per-frame bytes match 72 Hz.
         Assert.Equal(160_000_000, BringUpStreamer.ScaleBitrateForHardwareEncoderFps(80_000_000, liveFps: 72, encoderConfiguredFps: 144));
     }
+
+    [Fact]
+    public void HybridPeriphPicSeq_RoundTripsAndSkipsZeroOnWrap()
+    {
+        uint seq = 0;
+        Assert.Equal(1u, FoveatedGeometry.NextHybridPeriphPicSeq(ref seq));
+        Assert.Equal(2u, FoveatedGeometry.NextHybridPeriphPicSeq(ref seq));
+        seq = uint.MaxValue;
+        Assert.Equal(1u, FoveatedGeometry.NextHybridPeriphPicSeq(ref seq));
+
+        byte[]? buf = null;
+        FoveatedGeometry.EnsureFoveatedPayloadCapacity(ref buf, 64, 0, 0, 3904, 1536, 3904, 1536);
+        Assert.Equal(0u, FoveatedGeometry.ReadHybridPeriphPicSeq(buf));
+        FoveatedGeometry.WriteHybridPeriphPicSeq(buf, 0x01020304u);
+        Assert.Equal(0x01020304u, FoveatedGeometry.ReadHybridPeriphPicSeq(buf));
+        // Bytes 4..11 (width, height, codedWidth, codedHeight) remain untouched.
+        Assert.Equal(3904, System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(4, 2)));
+        Assert.Equal(1536, System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(6, 2)));
+    }
 }

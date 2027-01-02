@@ -3540,7 +3540,9 @@ bool ClientEngine::PushPendingHybridPeriph(uint32_t& out_frame_index) {
         decoder_backend_->NotifyInterFrameLoss();
         SendKeyframeRequest(fidx);
     }
-    if (!hybrid_periph_guard_.CanPrePush(fseq)) {
+    const uint32_t pic_seq = ReadHybridPeriphPicSeq(raw, view_bytes);
+    const uint64_t eff_seq = hybrid_periph_guard_.ResolveOrderSeq(fseq, pic_seq);
+    if (!hybrid_periph_guard_.CanPrePush(eff_seq)) {
         // Defer non-sequential View 0 to full-frame PushAndRecordDecode so it can never
         // overtake an older in-flight frame or inject out-of-order P-frames into MediaCodec.
         return false;
@@ -3552,10 +3554,17 @@ bool ClientEngine::PushPendingHybridPeriph(uint32_t& out_frame_index) {
                                              partial_params, push_err)) {
         if (push_err == -10) {
             SendKeyframeRequest(fidx);
+        } else {
+            // Non--10 failure (e.g. -13 MediaCodec input timeout) dropped an inter-frame
+            // P-frame; flush to awaiting_idr + KEYR so DPB never drifts silently.
+            hybrid_periph_guard_.Reset();
+            hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+            decoder_backend_->NotifyInterFrameLoss();
+            SendKeyframeRequest(fidx);
         }
         return false;
     }
-    hybrid_periph_guard_.RecordPrePush(fseq, fidx);
+    hybrid_periph_guard_.RecordPrePush(eff_seq, fidx);
     hybrid_pre_pushed_frame_.store(fidx, std::memory_order_release);
     out_frame_index = fidx;
     return true;
@@ -3693,20 +3702,31 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
 
     bool hybrid_view0_already_pushed = false;
     bool hybrid_record_full_push = false;
+    uint64_t hybrid_eff_seq = decode_frame_seq_order_;
     if (is_hybrid && sv == 0) {
+        uint32_t pic_seq = 0u;
+        if (!use_focus_staging) {
+            const SharedViewBuf& p0_buf = use_periph0_staging ? periph0_decode_view_ : decode_views_[0];
+            const size_t p0_bytes = use_periph0_staging ? periph0_decode_view_bytes_ : decode_view_bytes_[0];
+            if (p0_buf && p0_bytes >= (size_t)kFoveatedViewHeaderSize) {
+                pic_seq = ReadHybridPeriphPicSeq(p0_buf->data(), p0_bytes);
+            }
+        }
+        hybrid_eff_seq = hybrid_periph_guard_.ResolveOrderSeq(decode_frame_seq_order_, pic_seq);
         const uint64_t prev_seq = hybrid_periph_guard_.last_pushed_seq;
         const uint64_t prev_pre = hybrid_periph_guard_.pre_pushed_seq;
         const HybridPeriphPushAction action =
-            hybrid_periph_guard_.EvaluateFullFrame(decode_frame_seq_order_, frame_index);
+            hybrid_periph_guard_.EvaluateFullFrame(hybrid_eff_seq, frame_index);
         if (action == HybridPeriphPushAction::SkipAlreadyPrePushed) {
             hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
             hybrid_view0_already_pushed = true;
         } else if (action == HybridPeriphPushAction::PushNormal) {
             hybrid_record_full_push = true;
         } else if (action == HybridPeriphPushAction::ResetAllowIfIdr) {
-            CLOG("hybrid: view 0 sequence gap (seq=%llu last=%llu frame=%u); resetting to IDR",
-                 (unsigned long long)decode_frame_seq_order_, (unsigned long long)prev_seq, frame_index);
+            CLOG("hybrid: view 0 sequence gap (seq=%llu last=%llu pic=%u frame=%u); resetting to IDR",
+                 (unsigned long long)hybrid_eff_seq, (unsigned long long)prev_seq, pic_seq, frame_index);
             hybrid_periph_guard_.Reset();
+            hybrid_eff_seq = hybrid_periph_guard_.ResolveOrderSeq(decode_frame_seq_order_, pic_seq);
             hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
             if (decoder_backend_) {
                 decoder_backend_->NotifyInterFrameLoss();
@@ -3714,9 +3734,9 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
             SendKeyframeRequest(frame_index);
             hybrid_record_full_push = true;
         } else {
-            CLOG("hybrid: view 0 out-of-order/duplicate blocked (seq=%llu last=%llu pre=%llu frame=%u); requesting IDR",
-                 (unsigned long long)decode_frame_seq_order_, (unsigned long long)prev_seq,
-                 (unsigned long long)prev_pre, frame_index);
+            CLOG("hybrid: view 0 out-of-order/duplicate blocked (seq=%llu last=%llu pre=%llu pic=%u frame=%u); requesting IDR",
+                 (unsigned long long)hybrid_eff_seq, (unsigned long long)prev_seq,
+                 (unsigned long long)prev_pre, pic_seq, frame_index);
             hybrid_periph_guard_.Reset();
             hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
             if (decoder_backend_) {
@@ -3843,7 +3863,7 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
             return false;
         }
         if (v == 0 && hybrid_record_full_push) {
-            hybrid_periph_guard_.RecordFullPush(decode_frame_seq_order_);
+            hybrid_periph_guard_.RecordFullPush(hybrid_eff_seq);
         }
     }
     out_push_ms = NowMs() - push_start;
@@ -4032,7 +4052,12 @@ void ClientEngine::SendKeyframeRequest(uint32_t frame_index) {
     payload[5] = static_cast<uint8_t>((frame_index >> 8) & 0xFFu);
     payload[6] = static_cast<uint8_t>((frame_index >> 16) & 0xFFu);
     payload[7] = static_cast<uint8_t>((frame_index >> 24) & 0xFFu);
-    SendControlPayload(payload, sizeof(payload));
+    // Send 2 redundant KEYR packets over UDP so a single uplink drop during a Wi-Fi burst
+    // cannot stall HEVC DPB recovery for 150 ms.
+    const int count = use_usb_tcp_ ? 1 : 2;
+    for (int i = 0; i < count; ++i) {
+        SendControlPayload(payload, sizeof(payload));
+    }
 }
 
 bool ClientEngine::ApplyPendingCodecSwitchOnCodecThread() {

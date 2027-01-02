@@ -323,15 +323,38 @@ enum class HybridPeriphPushAction : uint8_t {
 // Enforces strict monotonic View-0 HEVC bitstream ordering across Hybrid early pre-push
 // (PushPendingHybridPeriph) and full-frame decode (PushAndRecordDecode) so out-of-order
 // or duplicate P-frames can never poison MediaCodec/V4L2's ref=1 DPB.
+// Reads the 32-bit monotonic HEVC picture sequence stamped by the PC streamer into bytes 0..3
+// (unused off_x/off_y) of Hybrid View 0's 12-byte foveated header (0 for legacy hosts/skips).
+inline uint32_t ReadHybridPeriphPicSeq(const uint8_t* view0_header, size_t len) noexcept {
+    if (!view0_header || len < 4u) return 0u;
+    return static_cast<uint32_t>(view0_header[0]) |
+           (static_cast<uint32_t>(view0_header[1]) << 8) |
+           (static_cast<uint32_t>(view0_header[2]) << 16) |
+           (static_cast<uint32_t>(view0_header[3]) << 24);
+}
+
 struct HybridPeriphOrderGuard {
     uint64_t last_pushed_seq = 0;
     uint64_t pre_pushed_seq = 0;
     uint32_t pre_pushed_frame = UINT32_MAX;
+    bool using_host_pic_seq = false;
 
     void Reset() noexcept {
         last_pushed_seq = 0;
         pre_pushed_seq = 0;
         pre_pushed_frame = UINT32_MAX;
+        using_host_pic_seq = false;
+    }
+
+    // Selects the host-stamped HEVC picture sequence when present (detecting 100%-lost
+    // P-frames and cross-frame UDP reordering), falling back to local slot seq_order
+    // for older hosts that leave View 0 header bytes 0..3 at zero.
+    uint64_t ResolveOrderSeq(uint64_t local_seq_order, uint32_t host_pic_seq) noexcept {
+        if (host_pic_seq != 0u) {
+            using_host_pic_seq = true;
+            return static_cast<uint64_t>(host_pic_seq);
+        }
+        return local_seq_order;
     }
 
     bool HasPrePushInFlight() const noexcept {
@@ -359,6 +382,8 @@ struct HybridPeriphOrderGuard {
     // skip_all frame (where neither NVENC nor MediaCodec encoded/decoded a new P-frame),
     // without masking any real forward gap or disturbing an in-flight pre-push.
     void AdvanceOverSkippedFrame(uint64_t seq_order) noexcept {
+        // Host pic_seq does not increment on skipped frames, so the cursor stays exact.
+        if (using_host_pic_seq) return;
         if (pre_pushed_seq == 0 && last_pushed_seq != 0 && seq_order == last_pushed_seq + 1u) {
             last_pushed_seq = seq_order;
         }

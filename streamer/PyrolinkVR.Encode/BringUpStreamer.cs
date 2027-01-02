@@ -263,6 +263,7 @@ public sealed class BringUpStreamer : IDisposable
     private bool _vfFocusSaccadeSuppressed;
     private bool _vfHybridMode;
     private HardwareViewEncoder? _vfHybridHwPeriph;
+    private uint _hybridPeriphPicSeq;
     private int _vfHybridPeriphW, _vfHybridPeriphH, _vfHybridPeriphBps;
     private bool _vfHybridPeriphTenBit;
     private string? _vfHybridFaultMessage;
@@ -1743,6 +1744,7 @@ public sealed class BringUpStreamer : IDisposable
         DrainHwFinish();
         _vfHybridMode = false;
         _vfHybridHwPeriph = null;
+        _hybridPeriphPicSeq = 0;
         _vfHybridFaultMessage = null;
         _vfLastHybridOk = false;
 
@@ -5514,6 +5516,7 @@ public sealed class BringUpStreamer : IDisposable
             _lastHybridPeriphMask = null;
             _vfHybridMode = false;
             _vfHybridHwPeriph = null;
+            _hybridPeriphPicSeq = 0;
             _vfHybridFaultMessage = null;
             _vfLastHybridOk = false;
             _useLogQuantCompact1 = useLogQuantCompact1;
@@ -6220,6 +6223,8 @@ public sealed class BringUpStreamer : IDisposable
 
                     if (lenP0 <= 0 || lenF0 <= 0 || lenF1 <= 0)
                     {
+                        // Advance pic_seq so the client detects a gap if NVENC advanced its DPB.
+                        FoveatedGeometry.NextHybridPeriphPicSeq(ref _hybridPeriphPicSeq);
                         hwPeriph.RequestKeyframe();
                         _vfLastHybridOk = false;
                         _vfHybridFaultMessage =
@@ -6259,6 +6264,9 @@ public sealed class BringUpStreamer : IDisposable
                         var f0Total = FoveatedGeometry.FoveatedViewHeaderSize + lenF0;
                         var f1Total = FoveatedGeometry.FoveatedViewHeaderSize + lenF1;
                         var p0Total = FoveatedGeometry.FoveatedViewHeaderSize + lenP0;
+                        var picSeq = FoveatedGeometry.NextHybridPeriphPicSeq(ref _hybridPeriphPicSeq);
+                        FoveatedGeometry.WriteHybridPeriphPicSeq(
+                            slotBuffers[0]!.AsSpan(0, FoveatedGeometry.FoveatedViewHeaderSize), picSeq);
                         var sendT = Stopwatch.GetTimestamp();
                         var pDgrams = SendWithWireFrameIndex(
                             wireFrame, slotBuffers[0]!.AsSpan(0, p0Total), out var periphWireBytes,
@@ -7350,6 +7358,13 @@ public sealed class BringUpStreamer : IDisposable
             }
             oldPeriph.Dispose();
             hwPeriph = nextPeriph;
+            // Only reset pic_seq when dimensions changed (which triggers client NeedsFoveatedResize ->
+            // hybrid_periph_guard_.Reset()); on FPS-only recreates keeping pic_seq monotonic avoids
+            // dropping the new IDR as "out-of-order" and forcing an extra KEYR round-trip.
+            if (periphDimChanged)
+            {
+                _hybridPeriphPicSeq = 0;
+            }
             _lastHybridPeriphMask = null;
             periphW = hwPeriph.Width;
             periphH = hwPeriph.Height;
@@ -7618,7 +7633,25 @@ public sealed class BringUpStreamer : IDisposable
 
             // Drain Frame N-1's wire send while Frame N executes on NVENC + Vulkan GPU.
             DrainViewFinish(ref sendMs);
-            if (_vfLastHybridOk && _vfHybridFaultMessage is null)
+            if (_vfHybridFaultMessage is { } postDrainFault)
+            {
+                // Frame N-1 failed after Frame N was submitted to both NVENC and Vulkan AsyncCompute;
+                // drain both before recovery so HandleHwEncodeFailure never disposes live GPU resources
+                // in flight and no orphaned P-frame referencing N-1 is transmitted.
+                _vfHybridFaultMessage = null;
+                try { focusL.WaitAndPreparePacketize(_wire.PayloadSize); } catch { }
+                try { focusR.WaitAndPreparePacketize(_wire.PayloadSize); } catch { }
+                hwPeriph.FinishAsync(
+                    nextPayloadSlot, periphHevcBps, null, 0,
+                    nextSlotBuffers[0]!, FoveatedGeometry.FoveatedViewHeaderSize,
+                    out _, out _, out _, out _);
+                FoveatedGeometry.NextHybridPeriphPicSeq(ref _hybridPeriphPicSeq);
+                hwPeriph.RequestKeyframe();
+                _hasSentRealFoveatedFrame = false;
+                HandleHwEncodeFailure(postDrainFault);
+                return null;
+            }
+            if (_vfLastHybridOk)
             {
                 _consecutiveEncodeFaults = 0;
             }
@@ -7758,6 +7791,7 @@ public sealed class BringUpStreamer : IDisposable
         var encodeMs = Elapsed(encodeStart);
         if (lenP0 <= 0 || lenF0 <= 0 || lenF1 <= 0)
         {
+            FoveatedGeometry.NextHybridPeriphPicSeq(ref _hybridPeriphPicSeq);
             hwPeriph.RequestKeyframe();
             _hasSentRealFoveatedFrame = false;
             HandleHwEncodeFailure(
@@ -7814,6 +7848,9 @@ public sealed class BringUpStreamer : IDisposable
         }
         lock (_settingsLock) _lastPlannedPcPaceMs = syncPlannedPaceMs;
 
+        var syncPicSeq = FoveatedGeometry.NextHybridPeriphPicSeq(ref _hybridPeriphPicSeq);
+        FoveatedGeometry.WriteHybridPeriphPicSeq(
+            slotBuffers[0]!.AsSpan(0, FoveatedGeometry.FoveatedViewHeaderSize), syncPicSeq);
         var periphDatagrams = SendWithWireFrameIndex(
             wireFrameIndex, slotBuffers[0]!.AsSpan(0, p0Total), out var periphWireBytes,
             viewIndex: 0, overridePaceTicks: 0L, fecGroupSize: periphFec);

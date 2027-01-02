@@ -2781,6 +2781,25 @@ int main() {
         CHECK(g.last_pushed_seq == 11);
         CHECK(g.EvaluateFullFrame(15, 203) == pyrolinkvr::HybridPeriphPushAction::ResetAllowIfIdr);
         g.Reset();
+        // Host-stamped 32-bit pic_seq catches 100%-lost P-frames and UDP reordering even when local seq is contiguous.
+        const uint8_t hdr_seq[12] = {0x34, 0x12, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0};
+        CHECK(pyrolinkvr::ReadHybridPeriphPicSeq(hdr_seq, sizeof(hdr_seq)) == 0x1234u);
+        CHECK(pyrolinkvr::ReadHybridPeriphPicSeq(hdr_seq, 2u) == 0u);
+        const uint64_t ps1 = g.ResolveOrderSeq(/*local=*/1, /*host_pic_seq=*/50);
+        CHECK(ps1 == 50u && g.using_host_pic_seq);
+        CHECK(g.EvaluateFullFrame(ps1, 500) == pyrolinkvr::HybridPeriphPushAction::PushNormal);
+        g.RecordFullPush(ps1);
+        // Skip frames must not advance cursor when host pic_seq mode is active.
+        g.AdvanceOverSkippedFrame(51);
+        CHECK(g.last_pushed_seq == 50u);
+        // Frame 51 dropped 100% in flight -> Frame 52 arrives with local seq=2, host pic_seq=52 -> caught as gap!
+        const uint64_t ps3 = g.ResolveOrderSeq(/*local=*/2, /*host_pic_seq=*/52);
+        CHECK(g.EvaluateFullFrame(ps3, 502) == pyrolinkvr::HybridPeriphPushAction::ResetAllowIfIdr);
+        // Out-of-order Wi-Fi packet (host pic_seq=49 after 50) -> blocked as DropAndResetToIdr!
+        const uint64_t ps_old = g.ResolveOrderSeq(/*local=*/3, /*host_pic_seq=*/49);
+        CHECK(g.EvaluateFullFrame(ps_old, 499) == pyrolinkvr::HybridPeriphPushAction::DropAndResetToIdr);
+        g.Reset();
+        CHECK(!g.using_host_pic_seq);
         ++g_passed;
     }
     // MediaCodec async error recovery rate-limiter & per-headset chaperone universe ID

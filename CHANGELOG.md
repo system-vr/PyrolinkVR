@@ -4,6 +4,13 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.132
+
+Fixed Hybrid mode peripheral video corruption after severe Wi-Fi packet loss.
+
+- **Automatic Hybrid Peripheral Recovery:** Added exact frame sequence tracking for Hybrid peripheral video so that even if an entire frame is lost over Wi-Fi (or arrives out of order), the headset immediately detects the gap, flushes the decoder, and requests a fresh keyframe instead of showing corrupted artifacts until opening the menu.
+- **More Reliable Recovery Signaling:** Sent redundant keyframe requests over UDP during packet-loss bursts, ensured timed-out peripheral frames cleanly trigger keyframe recovery, avoided unnecessary extra keyframe resets on refresh-rate-only encoder updates, and safely drained in-flight GPU work when recovering from an async encode error.
+
 ## 0.131
 
 Dynamic headset refresh-rate discovery up to 240 Hz, instant clean disconnects, true fixed-bitrate mode, and CI/build warning cleanups.
