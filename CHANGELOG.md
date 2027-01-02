@@ -4,6 +4,12 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.133
+
+Fixed the focus region rectangle becoming visible when raising the headset's OS Contrast slider.
+
+- **Headset OS Contrast Compatibility:** Switched the high-resolution OpenXR focus layer (and matching single-layer Hybrid overlay blend) to straight (unpremultiplied) alpha so headset compositors apply their OS Contrast adjustment to full-strength colors before alpha blending, eliminating the visible focus rectangle while preserving full 2-layer focus resolution.
+
 ## 0.132
 
 Fixed Hybrid mode peripheral video corruption after severe Wi-Fi packet loss.

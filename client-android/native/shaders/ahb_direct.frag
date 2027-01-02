@@ -109,7 +109,7 @@ void main() {
         linear_rgb = apply_oled_dither(linear_rgb * region.dim_factor);
         vec2 p = v_eye_uv * 2.0 - 1.0;
         mediump float alpha = 1.0 - smoothstep(0.55, 1.0, length(p));
-        frag_color = vec4(linear_rgb * alpha, alpha);
+        frag_color = vec4(linear_rgb, alpha);
         return;
     }
 

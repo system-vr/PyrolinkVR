@@ -1516,8 +1516,8 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
             gpci.renderPass = render_pass_;
         }
         {
-            // Premultiplied-alpha PyroWave focus overlay onto Layer 0 (render_pass_) for
-            // single-layer Hybrid compositing (direct AHB HEVC periphery + PyroWave focus).
+            // Straight-alpha PyroWave focus overlay onto Layer 0 (render_pass_) for
+            // single-layer Hybrid compositing (matches unpremultiplied kPassMode == 3 output).
             LogSetStage("PresenterInit:GraphicsPipeline:focus_overlay");
             LogFlush();
             spec_vals[4] = 3;
@@ -1527,7 +1527,7 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
                                            VK_COLOR_COMPONENT_G_BIT |
                                            VK_COLOR_COMPONENT_B_BIT;
             overlay_blend.blendEnable = VK_TRUE;
-            overlay_blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            overlay_blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             overlay_blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             overlay_blend.colorBlendOp = VK_BLEND_OP_ADD;
             overlay_blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;

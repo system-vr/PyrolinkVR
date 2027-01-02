@@ -2624,9 +2624,11 @@ bool XrSessionManager::EndFrame(bool rendered) {
             }
             if (valid_sub_fov) {
                 layer_focus_.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION;
-                // Use OpenXR's native premultiplied alpha path (RGB premultiplied by alpha in
-                // yuv2rgb.frag / ahb_direct.frag) to avoid runtime unpremultiplied-alpha color/black lift.
-                layer_focus_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                // Use unpremultiplied alpha (unattenuated RGB in yuv2rgb.frag / ahb_direct.frag)
+                // so per-layer OS contrast curves transform full-strength RGB before alpha blending
+                // instead of distorting premultiplied feather/corner pixels into a visible rectangle.
+                layer_focus_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT |
+                                          XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
                 layer_focus_.space = reference_space_;
                 layer_focus_.viewCount = layer_views;
                 layer_focus_.views = focus_proj_views_;

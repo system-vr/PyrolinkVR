@@ -223,7 +223,7 @@ void main() {
             // eliminates straight rectangular box edges and 90-degree corners.
             vec2 p = v_eye_uv * 2.0 - 1.0;
             mediump float alpha = 1.0 - smoothstep(0.55, 1.0, length(p));
-            frag_color = vec4(out_col.rgb * alpha, alpha);
+            frag_color = vec4(out_col.rgb, alpha);
             return;
         }
         vec2 pad_scale = (region.basis_c.x > 0.5 && region.basis_c.y > 0.5) ? region.basis_c.xy : vec2(1.0);
@@ -281,7 +281,7 @@ void main() {
             vec2 p = v_eye_uv * 2.0 - 1.0;
             mediump float alpha = 1.0 - smoothstep(0.55, 1.0, length(p));
             mediump vec4 out_col = apply_white_fade(srgb_to_linear(focus_rgb));
-            frag_color = vec4(out_col.rgb * alpha, alpha);
+            frag_color = vec4(out_col.rgb, alpha);
             return;
         }
         vec2 edge_dist = min(v_focus_uv, 1.0 - v_focus_uv);
