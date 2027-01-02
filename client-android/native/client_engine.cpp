@@ -417,12 +417,19 @@ void ClientEngine::Stop() {
     vortex_.Shutdown();
     xr_.Shutdown();
     session_active_.store(false);
+    std::string prev_state;
+    std::string prev_error;
     {
         std::lock_guard<std::mutex> lk(stats_mutex_);
+        prev_state = stats_.state;
+        prev_error = stats_.last_error;
         stats_.state = "idle";
     }
     status_first_frame_published_.store(false, std::memory_order_release);
-    WriteStatusFile("stopped", false);
+    std::string stop_state;
+    std::string stop_error;
+    ResolveClientStopStatus(prev_state, prev_error, stop_state, stop_error);
+    WriteStatusFile(stop_state, false, stop_error);
 }
 
 ClientStats ClientEngine::GetStats() const {
@@ -432,18 +439,23 @@ ClientStats ClientEngine::GetStats() const {
 
 void ClientEngine::ResetStreamSessionState() {
     use_ycocg_ = false;
+    use_focus_ycocg_ = false;
     chroma444_.store(false, std::memory_order_relaxed);
     focus_cdf97_.store(false, std::memory_order_relaxed);
     active_codec_id_ = VideoCodecId::PyroWave;
     pending_codec_id_.store(0, std::memory_order_release);
     codec_switch_pending_.store(false, std::memory_order_release);
     active_codec_is_inter_frame_.store(false, std::memory_order_relaxed);
+    active_codec_is_hybrid_.store(false, std::memory_order_relaxed);
     inter_frame_loss_pending_.store(false, std::memory_order_release);
     last_codec_seq_ = 0;
     decode_frame_is_single_warped_ = false;
     single_warped_active_ = false;
     single_warped_w_ = 0;
     single_warped_h_ = 0;
+    hybrid_periph_active_ = false;
+    hybrid_periph_w_ = 0;
+    hybrid_periph_h_ = 0;
     PublishFoveatedGeometry(0, 0, 0, 0);
     for (auto& s : slots_) {
         s.frame_index = UINT32_MAX;
@@ -465,6 +477,7 @@ void ClientEngine::ResetStreamSessionState() {
         }
     }
     next_slot_seq_ = 0;
+    retired_frames_ = {};
     decoded_frame_ = UINT32_MAX;
     {
         std::lock_guard<std::mutex> lk(ready_mutex_);
@@ -492,6 +505,15 @@ void ClientEngine::ResetStreamSessionState() {
         slot_warp_params_[s] = {};
     }
     have_decoded_frame_ = false;
+    rt_frames_presented_ = 0;
+    rt_frames_dropped_ = 0;
+    rt_frames_repeated_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(stats_mutex_);
+        stats_.frames_presented = 0;
+        stats_.frames_dropped = 0;
+        stats_.frames_repeated = 0;
+    }
     status_first_frame_published_.store(false, std::memory_order_release);
     last_status_write_ms_.store(0.0, std::memory_order_relaxed);
     last_video_ms_.store(0.0);
@@ -1381,7 +1403,9 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                     active_codec_is_inter_frame_.store(negotiated_inter, std::memory_order_relaxed);
                     active_codec_is_hybrid_.store(negotiated_hybrid, std::memory_order_relaxed);
                     chroma444_ = negotiated_inter ? false : c444;
-                    use_ycocg_ = (negotiated_inter || negotiated_hybrid) ? false : ((extra_flags & kHostFlagYCoCg) != 0);
+                    const bool host_ycocg = (extra_flags & kHostFlagYCoCg) != 0;
+                    use_ycocg_ = (negotiated_inter || negotiated_hybrid) ? false : host_ycocg;
+                    use_focus_ycocg_ = negotiated_inter ? false : host_ycocg;
                     use_logquant_compact1_ = negotiated_inter ? false : ((extra_flags & kHostFlagLogQuantCompact1) != 0);
                     // Bit 4 (0x10) marks extended sharpness bits present; legacy hosts default to compositor filter on.
                     if ((extra_flags & 0x10u) != 0) {
@@ -1478,7 +1502,7 @@ bool ClientEngine::InitStreamingPipeline() {
     presenter_.set_chroma444(chroma444_);
     focus_cdf97_.store(false, std::memory_order_relaxed);
     presenter_.set_focus_cdf97(false);
-    presenter_.set_ycocg(use_ycocg_);
+    presenter_.set_color_spaces(use_ycocg_, use_focus_ycocg_);
     const float init_hz = xr_.refresh_hz();
     last_presenter_hz_ = (init_hz >= 50.0f && init_hz <= 240.0f) ? init_hz : 0.0f;
     presenter_.set_frame_period_ms(1000.0f / std::max(30.0f, init_hz));
@@ -1491,12 +1515,51 @@ bool ClientEngine::InitStreamingPipeline() {
     CLOG("sharpness: compositor_filter=%s client_luma_sharpen=%s color=%s bitstream=%s",
          compositor_filter_ ? "on" : "off",
          client_luma_sharpen_ ? "on" : "off",
-         use_ycocg_ ? "YCoCg" : "BT.709",
+         (use_ycocg_ == use_focus_ycocg_) ? (use_ycocg_ ? "YCoCg" : "BT.709") : "BT.709+FocusYCoCg",
          use_logquant_compact1_ ? "LogQuant+Compact1" : "standard");
     presenter_.set_foveation_fdm(xr_.has_foveation_fdm());
     presenter_.set_direct_fdm(xr_.has_nonsub_fdm());
     presenter_.set_optical_flow_enabled(xr_.IsSpaceWarpSupported() || xr_.device_traits().controller_family != "SteamFrame");
+    const bool init_hybrid = (layout_ == kLayoutFoveated && active_codec_id_ == VideoCodecId::HybridHevcPyroWave);
+    presenter_.set_initial_hybrid_periph(init_hybrid);
     if (layout_ == kLayoutFoveated) {
+        if (init_hybrid) {
+            // Mirror PC FoveatedGeometry.ComputeHybridPeriphStereoExtent so View 0 is created at
+            // the exact packed-stereo HEVC extent upfront (zero Frame-1 MediaCodec destroy/recreate).
+            const double p_scale = std::clamp(double(periph_pct_) / 100.0, 0.10, 1.00);
+            const double fps = std::clamp(double(init_hz > 1.0f ? init_hz : 90.0f), 60.0, 144.0);
+            const std::string& fam = xr_.device_traits().controller_family;
+            double base90 = 8'500'000.0;
+            uint32_t min_px = 5'800'000u, max_px = 9'500'000u, max_w = 4864u, max_h = 2176u;
+            if (fam == "Quest1" || fam == "Quest2" || fam == "Pico3" || fam == "Pico4") {
+                base90 = 4'800'000.0; min_px = 3'600'000u; max_px = 5'800'000u; max_w = 3840u; max_h = 1600u;
+            } else if (fam == "QuestPro" || fam == "ViveFocus") {
+                base90 = 5'800'000.0; min_px = 4'200'000u; max_px = 6'800'000u; max_w = 4096u; max_h = 1792u;
+            } else if (fam == "PlayForDreamMR") {
+                base90 = 9'600'000.0; min_px = 6'500'000u; max_px = 11'000'000u; max_w = 5120u; max_h = 2176u;
+            }
+            const uint32_t stereo_px = static_cast<uint32_t>(std::clamp(std::llround(base90 * (90.0 / fps)),
+                                                                        (long long)min_px, (long long)max_px));
+            const double safe_eye_w = double(std::max(64, (canvas_width_ / 2) & ~1));
+            const double safe_eye_h = double(std::max(64, canvas_height_ & ~1));
+            const double raw_w = safe_eye_w * p_scale * 2.0;
+            const double raw_h = safe_eye_h * p_scale;
+            const uint32_t ceil_w = std::max<uint32_t>(640u, max_w & ~63u);
+            const uint32_t ceil_h = std::max<uint32_t>(256u, max_h & ~63u);
+            double fit = 1.0;
+            if (raw_w > double(ceil_w)) fit = std::min(fit, double(ceil_w) / raw_w);
+            if (raw_h > double(ceil_h)) fit = std::min(fit, double(ceil_h) / raw_h);
+            const double scaled_px = raw_w * fit * raw_h * fit;
+            if (scaled_px > double(stereo_px)) fit *= std::sqrt(double(stereo_px) / scaled_px);
+            uint32_t sw = static_cast<uint32_t>(std::clamp(std::llround(raw_w * fit / 64.0) * 64LL, 640LL, (long long)ceil_w));
+            uint32_t sh = static_cast<uint32_t>(std::clamp(std::llround(raw_h * fit / 64.0) * 64LL, 256LL, (long long)ceil_h));
+            while (uint64_t(sw) * uint64_t(sh) > uint64_t(stereo_px) && sw > 640u && sh > 256u) {
+                if (sw >= sh * 2u) sw -= 64u;
+                else sh -= 64u;
+            }
+            periph_w_ = sw;
+            periph_h_ = sh;
+        }
         presenter_.set_foveated_extents(periph_w_, periph_h_, focus_w_, focus_h_);
     }
     // Run Presenter::Init, InitCodec, and WarmupDecoders asynchronously on the DecodeWorker
@@ -1735,19 +1798,17 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
     worker_ops.needs_foveated_resize = [this, required_views](uint16_t& pw, uint16_t& ph,
                                                               uint16_t& fw, uint16_t& fh,
                                                               bool& focus_444, bool& focus_cdf97,
-                                                              bool& ycocg) {
-        return NeedsFoveatedResize(required_views, pw, ph, fw, fh, focus_444, focus_cdf97, ycocg);
+                                                              bool& ycocg, bool& focus_ycocg) {
+        return NeedsFoveatedResize(required_views, pw, ph, fw, fh, focus_444, focus_cdf97, ycocg, focus_ycocg);
     };
     worker_ops.resize_foveated_views = [this](uint16_t pw, uint16_t ph, uint16_t fw, uint16_t fh,
-                                              bool focus_444, bool focus_cdf97, bool ycocg) {
+                                              bool focus_444, bool focus_cdf97, bool ycocg, bool focus_ycocg) {
         if (codec_switch_pending_.load(std::memory_order_acquire)) {
-            const bool was_single_warped = decode_frame_is_single_warped_;
             ApplyPendingCodecSwitchOnCodecThread();
-            if (was_single_warped && !active_codec_is_inter_frame_.load(std::memory_order_relaxed)) {
-                // Stale single-warped pw/ph came from the previous inter-frame codec;
-                // ApplyPendingCodecSwitchOnCodecThread already restored 4-view PyroWave.
-                return true;
-            }
+            // Stale pw/ph/ycocg came from the previous codec; ApplyPendingCodecSwitchOnCodecThread
+            // already initialized the target codec's decoders and presenter views, and bumped
+            // codec_switch_generation_ so DecodeWorker discards the pre-switch frame.
+            return true;
         }
         std::string resize_err;
         if (decode_frame_is_single_warped_) {
@@ -1770,9 +1831,10 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
                     single_warped_h_ = ph;
                 }
             }
-            if (ycocg != presenter_.ycocg()) {
-                if (!presenter_.SetYCoCgLive(ycocg)) return false;
+            if (ycocg != presenter_.ycocg() || ycocg != presenter_.focus_ycocg()) {
+                if (!presenter_.SetYCoCgLive(ycocg, ycocg)) return false;
                 use_ycocg_ = ycocg;
+                use_focus_ycocg_ = ycocg;
             }
             return true;
         }
@@ -1854,11 +1916,12 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
                 return false;
             }
         }
-        if (ycocg != presenter_.ycocg()) {
-            if (!presenter_.SetYCoCgLive(ycocg)) {
+        if (ycocg != presenter_.ycocg() || focus_ycocg != presenter_.focus_ycocg()) {
+            if (!presenter_.SetYCoCgLive(ycocg, focus_ycocg)) {
                 return false;
             }
             use_ycocg_ = ycocg;
+            use_focus_ycocg_ = focus_ycocg;
         }
         PublishFoveatedGeometry(static_cast<uint16_t>(focus_w_),
                                 static_cast<uint16_t>(focus_h_),
@@ -1984,16 +2047,43 @@ bool ClientEngine::InitCodec(std::string& error) {
         single_warped_w_ = sw;
         single_warped_h_ = sh;
     } else if (layout_ == kLayoutFoveated && active_codec_id_ == VideoCodecId::HybridHevcPyroWave) {
-        // Direct Hybrid init from handshake: View 0 = packed stereo HEVC periphery (3200x1216),
-        // Views 2 & 3 = PyroWave focus tiles; avoids Frame-1 MediaCodec destroy/recreate churn.
+        // Direct Hybrid init from handshake or live switch: mirror PC ComputeHybridPeriphStereoExtent
+        // so View 0 arms at the exact packed-stereo HEVC extent upfront (zero Frame-1 churn).
         if (focus_w_ == 0 || focus_h_ == 0) {
             ComputeInitialFoveatedExtents();
         }
-        uint32_t sw = 0, sh = 0;
-        ComputeSingleStreamWarpedStereoExtent(
-            static_cast<uint32_t>(std::max(2, (canvas_width_ / 2) & ~1)),
-            static_cast<uint32_t>(std::max(2, canvas_height_ & ~1)),
-            sw, sh, 4'200'000u, 3200u, 1280u);
+        const double p_scale = std::clamp(double(periph_pct_) / 100.0, 0.10, 1.00);
+        const float cur_hz = xr_.refresh_hz();
+        const double fps = std::clamp(double(cur_hz > 1.0f ? cur_hz : 90.0f), 60.0, 144.0);
+        const std::string& fam = xr_.device_traits().controller_family;
+        double base90 = 8'500'000.0;
+        uint32_t min_px = 5'800'000u, max_px = 9'500'000u, max_w = 4864u, max_h = 2176u;
+        if (fam == "Quest1" || fam == "Quest2" || fam == "Pico3" || fam == "Pico4") {
+            base90 = 4'800'000.0; min_px = 3'600'000u; max_px = 5'800'000u; max_w = 3840u; max_h = 1600u;
+        } else if (fam == "QuestPro" || fam == "ViveFocus") {
+            base90 = 5'800'000.0; min_px = 4'200'000u; max_px = 6'800'000u; max_w = 4096u; max_h = 1792u;
+        } else if (fam == "PlayForDreamMR") {
+            base90 = 9'600'000.0; min_px = 6'500'000u; max_px = 11'000'000u; max_w = 5120u; max_h = 2176u;
+        }
+        const uint32_t stereo_px = static_cast<uint32_t>(std::clamp(std::llround(base90 * (90.0 / fps)),
+                                                                    (long long)min_px, (long long)max_px));
+        const double safe_eye_w = double(std::max(64, (canvas_width_ / 2) & ~1));
+        const double safe_eye_h = double(std::max(64, canvas_height_ & ~1));
+        const double raw_w = safe_eye_w * p_scale * 2.0;
+        const double raw_h = safe_eye_h * p_scale;
+        const uint32_t ceil_w = std::max<uint32_t>(640u, max_w & ~63u);
+        const uint32_t ceil_h = std::max<uint32_t>(256u, max_h & ~63u);
+        double fit = 1.0;
+        if (raw_w > double(ceil_w)) fit = std::min(fit, double(ceil_w) / raw_w);
+        if (raw_h > double(ceil_h)) fit = std::min(fit, double(ceil_h) / raw_h);
+        const double scaled_px = raw_w * fit * raw_h * fit;
+        if (scaled_px > double(stereo_px)) fit *= std::sqrt(double(stereo_px) / scaled_px);
+        uint32_t sw = static_cast<uint32_t>(std::clamp(std::llround(raw_w * fit / 64.0) * 64LL, 640LL, (long long)ceil_w));
+        uint32_t sh = static_cast<uint32_t>(std::clamp(std::llround(raw_h * fit / 64.0) * 64LL, 256LL, (long long)ceil_h));
+        while (uint64_t(sw) * uint64_t(sh) > uint64_t(stereo_px) && sw > 640u && sh > 256u) {
+            if (sw >= sh * 2u) sw -= 64u;
+            else sh -= 64u;
+        }
         CLOG("hybrid decoder init: periph %ux%u HEVC (View 0) + focus %ux%u (x2) PyroWave (Views 2,3)",
              sw, sh, focus_w_, focus_h_);
         LogSetStage("InitCodec:Hybrid");
@@ -2287,8 +2377,9 @@ bool ClientEngine::TryFlushPartialFrameLocked(int required_views) {
             const uint16_t vw = raw_vw & kCodedWidthMask;
             const uint16_t raw_vh = read_u16(dst_vec.data() + 10);
             const uint16_t vh = raw_vh & kCodedHeightMask;
+            const bool expected_view_ycocg = (k >= 2) ? presenter_.focus_ycocg() : presenter_.ycocg();
             if ((raw_vw & kCodedWidthColorFlagPresent) != 0 &&
-                (((raw_vw & kCodedWidthYCoCgFlag) != 0) != presenter_.ycocg())) {
+                (((raw_vw & kCodedWidthYCoCgFlag) != 0) != expected_view_ycocg)) {
                 return false;
             }
             if (k < 2) {
@@ -2955,11 +3046,11 @@ void ClientEngine::ReceiveLoop() {
                 const bool fcdf97_3 = (raw_fh3 & kCodedHeightCdf97Flag) != 0;
                 const bool fskip_2 = (raw_fh2 & kCodedHeightSkipFlag) != 0;
                 const bool fskip_3 = (raw_fh3 & kCodedHeightSkipFlag) != 0;
-                const bool cur_ycocg = presenter_.ycocg();
+                const bool cur_focus_ycocg = presenter_.focus_ycocg();
                 const bool color_ok_2 = (raw_fw2 & kCodedWidthColorFlagPresent) == 0 ||
-                                        (((raw_fw2 & kCodedWidthYCoCgFlag) != 0) == cur_ycocg);
+                                        (((raw_fw2 & kCodedWidthYCoCgFlag) != 0) == cur_focus_ycocg);
                 const bool color_ok_3 = (raw_fw3 & kCodedWidthColorFlagPresent) == 0 ||
-                                        (((raw_fw3 & kCodedWidthYCoCgFlag) != 0) == cur_ycocg);
+                                        (((raw_fw3 & kCodedWidthYCoCgFlag) != 0) == cur_focus_ycocg);
                 const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
                 const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
                 const auto fov_geom = LoadFoveatedGeometry();
@@ -3058,10 +3149,11 @@ void ClientEngine::ReceiveLoop() {
                 rf.is_partial = false;
                 rf.focus_only = false;
                 rf.single_warped = slot.is_single_warped;
-                bool all_skip = (!rf.single_warped && !slot_hybrid && layout_ == kLayoutFoveated && required_views == 4);
+                bool all_skip = (!rf.single_warped && layout_ == kLayoutFoveated && required_views == 4);
                 if (all_skip) {
                     auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
                     for (int k = 0; k < required_views; k++) {
+                        if (slot_hybrid && k == 1) continue;
                         if (rf.view_bytes[k] != size_t(kFoveatedViewHeaderSize) ||
                             !rf.views[k] ||
                             (read_u16(rf.views[k]->data() + 10) & kCodedHeightSkipFlag) == 0) {
@@ -3261,6 +3353,9 @@ bool ClientEngine::PickReadyFrame(double wait_ms, int required_views, uint32_t s
     decode_frame_is_single_warped_ = front.single_warped;
     decode_view_is_partial_ = front.is_partial;
     if (front.skip_all) {
+        if (active_codec_is_hybrid_.load(std::memory_order_relaxed)) {
+            hybrid_periph_guard_.AdvanceOverSkippedFrame(front.seq_order);
+        }
         skip_frames_honored_.fetch_add(1, std::memory_order_relaxed);
         if (ready_pool_.size() < 4) ready_pool_.push_back(std::move(front));
         return true;
@@ -3298,7 +3393,7 @@ bool ClientEngine::PickPendingFocus(uint32_t& out_frame_index, double& out_focus
     auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
     const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
     const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
-    const bool cur_ycocg = presenter_.ycocg();
+    const bool cur_focus_ycocg = presenter_.focus_ycocg();
     for (int f = 0; f < 2; ++f) {
         if (!pending_focus_.views[f]) {
             pending_focus_.valid = false;
@@ -3312,7 +3407,7 @@ bool ClientEngine::PickPendingFocus(uint32_t& out_frame_index, double& out_focus
         const bool want_cdf97 = (raw_ch & kCodedHeightCdf97Flag) != 0;
         const bool want_skip = (raw_ch & kCodedHeightSkipFlag) != 0;
         const bool color_mismatch = (raw_cw & kCodedWidthColorFlagPresent) != 0 &&
-                                    (((raw_cw & kCodedWidthYCoCgFlag) != 0) != cur_ycocg);
+                                    (((raw_cw & kCodedWidthYCoCgFlag) != 0) != cur_focus_ycocg);
         if (want_skip || cw != focus_w_ || ch != focus_h_ ||
             want_444 != cur_444 || want_cdf97 != cur_cdf97 || color_mismatch) {
             pending_focus_.valid = false;
@@ -3417,14 +3512,16 @@ bool ClientEngine::PushPendingHybridPeriph(uint32_t& out_frame_index) {
 
 bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uint16_t& out_ph,
                                        uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444, bool& out_focus_cdf97,
-                                       bool& out_ycocg) const {
+                                       bool& out_ycocg, bool& out_focus_ycocg) const {
     out_pw = 0; out_ph = 0; out_fw = 0; out_fh = 0;
     const bool cur_444 = chroma444_.load(std::memory_order_relaxed);
     const bool cur_cdf97 = focus_cdf97_.load(std::memory_order_relaxed);
     const bool cur_ycocg = presenter_.ycocg();
+    const bool cur_focus_ycocg = presenter_.focus_ycocg();
     out_focus_444 = cur_444;
     out_focus_cdf97 = cur_cdf97;
     out_ycocg = cur_ycocg;
+    out_focus_ycocg = cur_focus_ycocg;
     const bool codec_pending = codec_switch_pending_.load(std::memory_order_acquire);
     if (decode_frame_is_single_warped_) {
         bool need = codec_pending || !single_warped_active_ || !presenter_.single_warped_stereo();
@@ -3436,7 +3533,7 @@ bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uin
                 out_pw = sw;
                 out_ph = sh;
                 if (sw != single_warped_w_ || sh != single_warped_h_) need = true;
-                if (has_c && want_yc != cur_ycocg) { out_ycocg = want_yc; need = true; }
+                if (has_c && (want_yc != cur_ycocg || want_yc != cur_focus_ycocg)) { out_ycocg = want_yc; out_focus_ycocg = want_yc; need = true; }
             }
         }
         return need;
@@ -3482,9 +3579,16 @@ bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uin
         if ((raw_cw0 & kCodedWidthColorFlagPresent) != 0 && (raw_cw1 & kCodedWidthColorFlagPresent) != 0) {
             const bool want_ycocg0 = (raw_cw0 & kCodedWidthYCoCgFlag) != 0;
             const bool want_ycocg1 = (raw_cw1 & kCodedWidthYCoCgFlag) != 0;
-            if (want_ycocg0 == want_ycocg1 && want_ycocg0 != cur_ycocg) {
-                out_ycocg = want_ycocg0;
-                need = true;
+            if (want_ycocg0 == want_ycocg1) {
+                if (start_v == 2) {
+                    if (want_ycocg0 != cur_focus_ycocg) {
+                        out_focus_ycocg = want_ycocg0;
+                        need = true;
+                    }
+                } else if (want_ycocg0 != cur_ycocg) {
+                    out_ycocg = want_ycocg0;
+                    need = true;
+                }
             }
         }
         const uint32_t cur_w = (start_v == 0) ? periph_w_ : focus_w_;
@@ -3646,8 +3750,11 @@ bool ClientEngine::PushAndRecordDecode(uint32_t frame_index, VkCommandBuffer cmd
                 const float periph_texel_v = 1.0f / std::max(float(periph_h_) * rect[3], 1.0f);
                 const float wg_pad_u = 32.0f / float(periph_w_);
                 const float wg_pad_v = 32.0f / float(periph_h_);
-                const float inset_u = rect[2] * std::max(0.06f, 4.0f * periph_texel_u) + wg_pad_u;
-                const float inset_v = rect[3] * std::max(0.06f, 4.0f * periph_texel_v) + wg_pad_v;
+                // Inset strictly inside the inscribed square (margin >= 0.31) of Layer 1's
+                // elliptical alpha==1.0 core (r <= 0.55) so skipped IDWT workgroups never
+                // leave stale previous-frame pixels visible in the corners or radial feather ring.
+                const float inset_u = rect[2] * std::max(0.31f, 4.0f * periph_texel_u) + wg_pad_u;
+                const float inset_v = rect[3] * std::max(0.31f, 4.0f * periph_texel_v) + wg_pad_v;
                 const float core_u0 = rect[0] + inset_u;
                 const float core_u1 = rect[0] + rect[2] - inset_u;
                 const float core_v0 = rect[1] + inset_v;
@@ -3894,24 +4001,20 @@ bool ClientEngine::ApplyPendingCodecSwitchOnCodecThread() {
     }
     const VideoCodecId prev_codec = active_codec_id_;
     const bool target_is_inter = next_backend->caps().is_inter_frame;
-    if (target_is_inter) {
-        // Inter-frame codecs (H.264 / HEVC / AV1) always decode as NV12 4:2:0 BT.709.
-        // Update these flags before InitCodec so resize_foveated_views does not immediately
-        // tear down and recreate views 2 & 3 a second time.
-        if (chroma444_.load(std::memory_order_relaxed)) {
-            chroma444_.store(false, std::memory_order_relaxed);
-            presenter_.set_chroma444(false);
-        }
-        if (focus_cdf97_.load(std::memory_order_relaxed)) {
-            focus_cdf97_.store(false, std::memory_order_relaxed);
-            presenter_.set_focus_cdf97(false);
-        }
-    }
+    // Do NOT clear chroma444_ / focus_cdf97_ on Presenter when switching to inter-frame
+    // single-warped codecs: single-warped only uses View 0, and mutating those booleans
+    // without recreating Views 2 & 3 planes/pipelines would desync Presenter state if the
+    // user later switches back to 4:2:0 PyroWave/Hybrid.
     ShutdownCodec();
     if (!target_is_inter) {
         decode_frame_is_single_warped_ = false;
         if (presenter_.single_warped_stereo()) {
-            // Restore 4-view peripheral plane extents BEFORE InitCodec creates 4-view PyroWave decoders.
+            // Restore true per-eye peripheral extents BEFORE disabling single-warped stereo view
+            // (e.g. Hybrid -> HEVC -> PyroWave) so 4-view PyroWave planes size cleanly on first try.
+            if (layout_ == kLayoutFoveated && !IsHybridCodec(target)) {
+                ComputeInitialFoveatedExtents();
+                presenter_.set_foveated_extents(periph_w_, periph_h_, focus_w_, focus_h_);
+            }
             presenter_.DisableSingleWarpedView();
         }
         single_warped_active_ = false;
@@ -3919,6 +4022,12 @@ bool ClientEngine::ApplyPendingCodecSwitchOnCodecThread() {
         single_warped_h_ = 0;
     }
     if (!IsHybridCodec(target) && (hybrid_periph_active_ || presenter_.hybrid_periph_stereo())) {
+        // Restore true per-eye peripheral extents BEFORE disabling Hybrid stereo view so
+        // DisableHybridPeriphStereoView() and InitCodec() don't allocate double-width stereo planes.
+        if (layout_ == kLayoutFoveated) {
+            ComputeInitialFoveatedExtents();
+            presenter_.set_foveated_extents(periph_w_, periph_h_, focus_w_, focus_h_);
+        }
         presenter_.DisableHybridPeriphStereoView();
         hybrid_periph_active_ = false;
         hybrid_periph_w_ = 0;
@@ -3943,16 +4052,6 @@ bool ClientEngine::ApplyPendingCodecSwitchOnCodecThread() {
     }
     const bool is_inter = decoder_backend_->caps().is_inter_frame;
     const bool is_hybrid = IsHybridCodec(target);
-    if (is_inter) {
-        single_warped_active_ = false;
-        single_warped_w_ = 0;
-        single_warped_h_ = 0;
-    }
-    if (is_hybrid) {
-        hybrid_periph_active_ = false;
-        hybrid_periph_w_ = 0;
-        hybrid_periph_h_ = 0;
-    }
     // Flush any queued pre-switch frames assembled under the previous codec.
     {
         std::lock_guard<std::mutex> rlk(ready_mutex_);
@@ -3968,9 +4067,17 @@ bool ClientEngine::ApplyPendingCodecSwitchOnCodecThread() {
     inter_frame_loss_pending_.store(false, std::memory_order_release);
     active_codec_is_inter_frame_.store(is_inter, std::memory_order_relaxed);
     active_codec_is_hybrid_.store(is_hybrid, std::memory_order_relaxed);
-    if (is_inter || is_hybrid) {
+    if (is_inter) {
+        if (presenter_.ycocg() || presenter_.focus_ycocg()) {
+            presenter_.SetYCoCgLive(false, false);
+            use_ycocg_ = false;
+            use_focus_ycocg_ = false;
+        }
+        last_keyr_sent_ms_.store(0.0, std::memory_order_relaxed);
+        SendKeyframeRequest(0);
+    } else if (is_hybrid) {
         if (presenter_.ycocg()) {
-            presenter_.SetYCoCgLive(false);
+            presenter_.SetYCoCgLive(false, presenter_.focus_ycocg());
             use_ycocg_ = false;
         }
         last_keyr_sent_ms_.store(0.0, std::memory_order_relaxed);
@@ -5598,7 +5705,8 @@ bool ClientEngine::TryAcquireOrDecodeFrame(int required_views, bool& out_new_fra
             : 0.0;
         last_decode_lead_ms_ = has_lead ? signed_lead_ms : 0.0;
         jitter_ctrl_.OnNewFrame(picked_pkt_gap_max_ms, period_ms, last_decode_lead_ms_,
-                                active_codec_is_inter_frame_.load(std::memory_order_relaxed));
+                                active_codec_is_inter_frame_.load(std::memory_order_relaxed) ||
+                                active_codec_is_hybrid_.load(std::memory_order_relaxed));
         audio_.NotifyPacketGapMs(picked_pkt_gap_max_ms);
         const bool j_en = jitter_ctrl_.ConsumeJustEnabled();
         const bool j_dis = jitter_ctrl_.ConsumeJustDisabled();

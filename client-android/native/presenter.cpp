@@ -389,8 +389,15 @@ bool Presenter::CreatePlanes(std::string& error) {
         uint32_t vw = canvas_width_;
         uint32_t vh = canvas_height_;
         if (layout_ == Layout::Foveated) {
-            vw = (v < 2) ? periph_w_ : focus_w_;
-            vh = (v < 2) ? periph_h_ : focus_h_;
+            if (init_hybrid_periph_ && v == 1) {
+                // Hybrid mode never uses View 1 (View 0 carries packed stereo HEVC); keep a tiny
+                // placeholder so descriptor bindings stay valid without wasting ~18 MB of VRAM.
+                vw = 64u;
+                vh = 64u;
+            } else {
+                vw = (v < 2) ? periph_w_ : focus_w_;
+                vh = (v < 2) ? periph_h_ : focus_h_;
+            }
         }
         for (int s = 0; s < kPlaneSlots; s++) {
             if (!CreateViewPlanes(s, v, vw, vh, usage, error)) return false;
@@ -403,6 +410,11 @@ bool Presenter::CreatePlanes(std::string& error) {
         CLOG("presenter: view %d planes %ux%u + %s (%ux%u x%d slots), decode layout %d",
              v, vw, vh, dual ? "RG8 dual" : "2xR8", cw, ch,
              kPlaneSlots, (int)DecodeLayout(fragment_path_));
+    }
+    if (layout_ == Layout::Foveated && init_hybrid_periph_) {
+        hybrid_periph_stereo_ = true;
+        hybrid_periph_w_ = periph_w_;
+        hybrid_periph_h_ = periph_h_;
     }
     return true;
 }
@@ -1056,10 +1068,14 @@ void Presenter::BindDirectAhbSlot(int plane_slot, VkImageView ahb_view,
     direct_ahb_slots_[s].foreign_transfer = (foreign_image != VK_NULL_HANDLE);
 }
 
-bool Presenter::SetYCoCgLive(bool ycocg) {
-    if (ycocg_.load(std::memory_order_acquire) == ycocg) return true;
+bool Presenter::SetYCoCgLive(bool periph_ycocg, bool focus_ycocg) {
+    if (ycocg_.load(std::memory_order_acquire) == periph_ycocg &&
+        focus_ycocg_.load(std::memory_order_acquire) == focus_ycocg) {
+        return true;
+    }
     if (device_ == VK_NULL_HANDLE) {
-        ycocg_.store(ycocg, std::memory_order_release);
+        ycocg_.store(periph_ycocg, std::memory_order_release);
+        focus_ycocg_.store(focus_ycocg, std::memory_order_release);
         return true;
     }
     WaitForDecodePending();
@@ -1067,15 +1083,20 @@ bool Presenter::SetYCoCgLive(bool ycocg) {
         std::lock_guard<std::mutex> qlk(queue_mutex_);
         vkQueueWaitIdle(queue_);
     }
-    const bool prev = ycocg_.load(std::memory_order_acquire);
-    ycocg_.store(ycocg, std::memory_order_release);
+    const bool prev_p = ycocg_.load(std::memory_order_acquire);
+    const bool prev_f = focus_ycocg_.load(std::memory_order_acquire);
+    ycocg_.store(periph_ycocg, std::memory_order_release);
+    focus_ycocg_.store(focus_ycocg, std::memory_order_release);
     std::string err;
     if (!RebuildGraphicsPipelines(err)) {
-        ycocg_.store(prev, std::memory_order_release);
-        CLOG("presenter: SetYCoCgLive(%s) rebuild failed: %s", ycocg ? "YCoCg" : "BT.709", err.c_str());
+        ycocg_.store(prev_p, std::memory_order_release);
+        focus_ycocg_.store(prev_f, std::memory_order_release);
+        CLOG("presenter: SetYCoCgLive(periph=%s, focus=%s) rebuild failed: %s",
+             periph_ycocg ? "YCoCg" : "BT.709", focus_ycocg ? "YCoCg" : "BT.709", err.c_str());
         return false;
     }
-    CLOG("presenter: switched color space -> %s (self-healed from frame header)", ycocg ? "YCoCg" : "BT.709");
+    CLOG("presenter: switched color space -> periph=%s focus=%s (self-healed from frame header)",
+         periph_ycocg ? "YCoCg" : "BT.709", focus_ycocg ? "YCoCg" : "BT.709");
     return true;
 }
 
@@ -1383,13 +1404,15 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
     const int periph_view = 0;
     const int focus_view = (layout_ == Layout::Foveated) ? 2 : 0;
     const bool focus_dual = view_uses_dual_chroma(focus_view);
+    const VkBool32 periph_ycocg_spec = ycocg_.load(std::memory_order_acquire) ? VK_TRUE : VK_FALSE;
+    const VkBool32 focus_ycocg_spec = focus_ycocg_.load(std::memory_order_acquire) ? VK_TRUE : VK_FALSE;
     VkBool32 spec_vals[7] = {
         view_uses_dual_chroma(periph_view) ? VK_TRUE : VK_FALSE,
         focus_dual ? VK_TRUE : VK_FALSE,
         (layout_ == Layout::Mono) ? VK_TRUE : VK_FALSE,
         (layout_ == Layout::Foveated) ? VK_TRUE : VK_FALSE,
         0, // kPassMode: 0 = full/blend, 1 = periph only, 2 = focus only, 3 = dedicated focus layer
-        ycocg_.load(std::memory_order_acquire) ? VK_TRUE : VK_FALSE,
+        periph_ycocg_spec,
         VK_FALSE, // kIsSingleWarped
     };
     const VkSpecializationMapEntry spec_entries[7] = {
@@ -1477,6 +1500,7 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
         LogSetStage("PresenterInit:GraphicsPipeline:focus");
         LogFlush();
         spec_vals[4] = 2;
+        spec_vals[5] = focus_ycocg_spec;
         if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_focus_) != VK_SUCCESS) {
             pipeline_focus_ = VK_NULL_HANDLE;
         }
@@ -1484,6 +1508,7 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
             LogSetStage("PresenterInit:GraphicsPipeline:focus_layer");
             LogFlush();
             spec_vals[4] = 3;
+            spec_vals[5] = focus_ycocg_spec;
             gpci.renderPass = focus_render_pass_;
             if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_focus_layer_) != VK_SUCCESS) {
                 pipeline_focus_layer_ = VK_NULL_HANDLE;
@@ -1496,6 +1521,7 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
             LogSetStage("PresenterInit:GraphicsPipeline:focus_overlay");
             LogFlush();
             spec_vals[4] = 3;
+            spec_vals[5] = focus_ycocg_spec;
             VkPipelineColorBlendAttachmentState overlay_blend{};
             overlay_blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
                                            VK_COLOR_COMPONENT_G_BIT |
@@ -1518,6 +1544,7 @@ bool Presenter::RebuildGraphicsPipelines(std::string& error) {
             gpci.pColorBlendState = &cbci;
         }
         spec_vals[4] = 0;
+        spec_vals[5] = periph_ycocg_spec;
         spec_vals[6] = VK_TRUE;
         if (vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &gpci, nullptr, &pipeline_single_warped_) != VK_SUCCESS) {
             pipeline_single_warped_ = VK_NULL_HANDLE;
@@ -2060,7 +2087,6 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
     region.basis_c[3] = k_periph;
     region.basis_rx[3] = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
     region.basis_ry[3] = use_single_warped ? active_warp_params_.effective_fovea_x() : (use_hybrid_direct_ahb ? 0.5f : 0.0f);
-    region.dim_factor = dim_factor_;
     region.mono_inv_half[0] = use_single_warped ? active_warp_params_.effective_fovea_x() : (use_hybrid_direct_ahb ? 0.5f : (1.0f / mono_w));
     region.mono_inv_half[1] = use_single_warped ? active_warp_params_.effective_fovea_y() : (use_hybrid_direct_ahb ? 0.5f : (1.0f / mono_h));
     region.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
@@ -2107,46 +2133,138 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         vkCmdPushConstants(cmd, direct_ahb_pipe_layout_,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(region), &region);
-        VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
 
-        // Single-layer Hybrid compositing: blend PyroWave focus views (2, 3) directly onto
-        // Layer 0 in the same render pass with premultiplied linear alpha (no Layer 1 needed).
-        if (use_hybrid_direct_ahb && !periph_only && layout_ == Layout::Foveated &&
-            pipeline_focus_overlay_ != VK_NULL_HANDLE &&
-            focus[2] > 0.01f && focus[3] > 0.01f && render_w >= 2 && render_h >= 2) {
+        // Single-layer Hybrid compositing (e.g. Steam Frame or single-layer fallback): split into
+        // 3 non-overlapping zones so the opaque inner Focus core is shaded once without blending
+        // (2-layer periph_only still draws continuous full-eye for LOAD_OP_DONT_CARE safety).
+        const bool single_layer_hybrid = (use_hybrid_direct_ahb && !periph_only && layout_ == Layout::Foveated &&
+                                          pipeline_focus_overlay_ != VK_NULL_HANDLE &&
+                                          focus[2] > 0.01f && focus[3] > 0.01f && render_w >= 2 && render_h >= 2);
+        bool used_three_zone = false;
+        if (single_layer_hybrid) {
             const float fx_px = focus[0] * float(render_w);
             const float fy_px = focus[1] * float(render_h);
             const float fw_px = focus[2] * float(render_w);
             const float fh_px = focus[3] * float(render_h);
-            const int32_t sx0 = std::clamp(static_cast<int32_t>(std::floor(fx_px)), 0, static_cast<int32_t>(render_w));
-            const int32_t sy0 = std::clamp(static_cast<int32_t>(std::floor(fy_px)), 0, static_cast<int32_t>(render_h));
-            const int32_t sx1 = std::clamp(static_cast<int32_t>(std::ceil(fx_px + fw_px)), sx0, static_cast<int32_t>(render_w));
-            const int32_t sy1 = std::clamp(static_cast<int32_t>(std::ceil(fy_px + fh_px)), sy0, static_cast<int32_t>(render_h));
-            if (sx1 > sx0 && sy1 > sy0) {
-                RegionPush focus_reg{};
-                focus_reg.periph_scale[0] = 1.0f;
-                focus_reg.periph_scale[1] = 1.0f;
-                focus_reg.focus_offset[0] = focus[0];
-                focus_reg.focus_offset[1] = focus[1];
-                focus_reg.focus_scale[0]  = focus[2];
-                focus_reg.focus_scale[1]  = focus[3];
-                focus_reg.basis_rx[3]     = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
-                focus_reg.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
-                focus_reg.mono_inv_half[3] = k_base;
-                focus_reg.dim_factor       = dim_factor_;
-                VkViewport focus_vp{fx_px, fy_px, fw_px, fh_px, 0.0f, 1.0f};
-                VkRect2D focus_sc{{sx0, sy0}, {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)}};
-                vkCmdSetViewport(cmd, 0, 1, &focus_vp);
-                vkCmdSetScissor(cmd, 0, 1, &focus_sc);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_overlay_);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
-                                        &eye_descriptor_sets_[recording_plane_slot_][eye & 1], 0, nullptr);
-                vkCmdPushConstants(cmd, pipeline_layout_,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, sizeof(focus_reg), &focus_reg);
+            const int32_t W = static_cast<int32_t>(render_w);
+            const int32_t H = static_cast<int32_t>(render_h);
+            const int32_t PW = static_cast<int32_t>(pad_w);
+            const int32_t PH = static_cast<int32_t>(pad_h);
+            const int32_t sx0 = std::clamp(static_cast<int32_t>(std::floor(fx_px)), 0, W);
+            const int32_t sy0 = std::clamp(static_cast<int32_t>(std::floor(fy_px)), 0, H);
+            const int32_t sx1 = std::clamp(static_cast<int32_t>(std::ceil(fx_px + fw_px)), sx0, W);
+            const int32_t sy1 = std::clamp(static_cast<int32_t>(std::ceil(fy_px + fh_px)), sy0, H);
+
+            auto draw_sc = [&](int32_t x, int32_t y, int32_t w, int32_t h) {
+                if (w <= 0 || h <= 0) return;
+                VkRect2D sc{{x, y}, {static_cast<uint32_t>(w), static_cast<uint32_t>(h)}};
+                vkCmdSetScissor(cmd, 0, 1, &sc);
                 vkCmdDraw(cmd, 3, 1, 0, 0);
+            };
+
+            if (sx1 > sx0 && sy1 > sy0) {
+                // Inset strictly inside the elliptical alpha==1.0 core (r <= 0.55 => inscribed square
+                // |u - 0.5| <= 0.55 / (2*sqrt(2)) = 0.1944 => margin >= 0.31) so no semi-transparent pixel is skipped.
+                const float eye_pw = std::max(1.0f, float(periph_w_) * 0.5f);
+                const float eye_ph = std::max(1.0f, float(periph_h_));
+                const float margin_u = std::max(0.31f, 3.0f / std::max(eye_pw * focus[2], 1.0f));
+                const float margin_v = std::max(0.31f, 3.0f / std::max(eye_ph * focus[3], 1.0f));
+                const int32_t cx0 = std::clamp(static_cast<int32_t>(std::ceil(fx_px + margin_u * fw_px)), sx0, sx1);
+                const int32_t cy0 = std::clamp(static_cast<int32_t>(std::ceil(fy_px + margin_v * fh_px)), sy0, sy1);
+                const int32_t cx1 = std::clamp(static_cast<int32_t>(std::floor(fx_px + (1.0f - margin_u) * fw_px)), cx0, sx1);
+                const int32_t cy1 = std::clamp(static_cast<int32_t>(std::floor(fy_px + (1.0f - margin_v) * fh_px)), cy0, sy1);
+
+                if (pipeline_focus_ != VK_NULL_HANDLE && cx1 > cx0 && cy1 > cy0) {
+                    used_three_zone = true;
+                    // Zone 1: Periphery AHB outside opaque Focus core (still covers the 4 thin feather strips).
+                    draw_sc(0, 0, PW, cy0);
+                    draw_sc(0, cy1, PW, PH - cy1);
+                    draw_sc(0, cy0, cx0, cy1 - cy0);
+                    draw_sc(cx1, cy0, PW - cx1, cy1 - cy0);
+
+                    VkViewport focus_vp{fx_px, fy_px, fw_px, fh_px, 0.0f, 1.0f};
+                    vkCmdSetViewport(cmd, 0, 1, &focus_vp);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
+                                            &eye_descriptor_sets_[recording_plane_slot_][eye & 1], 0, nullptr);
+
+                    // Zone 2: Opaque inner Focus core (kPassMode == 2, blend disabled, exact 1:1 UV in focus_vp).
+                    RegionPush opaque_focus_reg{};
+                    opaque_focus_reg.periph_scale[0] = 1.0f;
+                    opaque_focus_reg.periph_scale[1] = 1.0f;
+                    opaque_focus_reg.focus_offset[0] = 0.0f;
+                    opaque_focus_reg.focus_offset[1] = 0.0f;
+                    opaque_focus_reg.focus_scale[0]  = 1.0f;
+                    opaque_focus_reg.focus_scale[1]  = 1.0f;
+                    opaque_focus_reg.basis_rx[3]     = 0.0f; // Never pixel-warp high-res focus
+                    opaque_focus_reg.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
+                    opaque_focus_reg.mono_inv_half[3] = k_base;
+                    opaque_focus_reg.dim_factor       = dim_factor_;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_);
+                    vkCmdPushConstants(cmd, pipeline_layout_,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(opaque_focus_reg), &opaque_focus_reg);
+                    draw_sc(cx0, cy0, cx1 - cx0, cy1 - cy0);
+
+                    // Zone 3: Alpha-blended feather border strictly on the 4 thin edge strips.
+                    RegionPush focus_reg{};
+                    focus_reg.periph_scale[0] = 1.0f;
+                    focus_reg.periph_scale[1] = 1.0f;
+                    focus_reg.focus_offset[0] = focus[0];
+                    focus_reg.focus_offset[1] = focus[1];
+                    focus_reg.focus_scale[0]  = focus[2];
+                    focus_reg.focus_scale[1]  = focus[3];
+                    focus_reg.basis_rx[3]     = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
+                    focus_reg.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
+                    focus_reg.mono_inv_half[3] = k_base;
+                    focus_reg.dim_factor       = dim_factor_;
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_overlay_);
+                    vkCmdPushConstants(cmd, pipeline_layout_,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(focus_reg), &focus_reg);
+                    draw_sc(sx0, sy0, sx1 - sx0, cy0 - sy0);
+                    draw_sc(sx0, cy1, sx1 - sx0, sy1 - cy1);
+                    draw_sc(sx0, cy0, cx0 - sx0, cy1 - cy0);
+                    draw_sc(cx1, cy0, sx1 - cx1, cy1 - cy0);
+                }
+            }
+        }
+        if (!used_three_zone) {
+            VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            if (single_layer_hybrid) {
+                const float fx_px = focus[0] * float(render_w);
+                const float fy_px = focus[1] * float(render_h);
+                const float fw_px = focus[2] * float(render_w);
+                const float fh_px = focus[3] * float(render_h);
+                const int32_t sx0 = std::clamp(static_cast<int32_t>(std::floor(fx_px)), 0, static_cast<int32_t>(render_w));
+                const int32_t sy0 = std::clamp(static_cast<int32_t>(std::floor(fy_px)), 0, static_cast<int32_t>(render_h));
+                const int32_t sx1 = std::clamp(static_cast<int32_t>(std::ceil(fx_px + fw_px)), sx0, static_cast<int32_t>(render_w));
+                const int32_t sy1 = std::clamp(static_cast<int32_t>(std::ceil(fy_px + fh_px)), sy0, static_cast<int32_t>(render_h));
+                if (sx1 > sx0 && sy1 > sy0) {
+                    RegionPush focus_reg{};
+                    focus_reg.periph_scale[0] = 1.0f;
+                    focus_reg.periph_scale[1] = 1.0f;
+                    focus_reg.focus_offset[0] = focus[0];
+                    focus_reg.focus_offset[1] = focus[1];
+                    focus_reg.focus_scale[0]  = focus[2];
+                    focus_reg.focus_scale[1]  = focus[3];
+                    focus_reg.basis_rx[3]     = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
+                    focus_reg.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
+                    focus_reg.mono_inv_half[3] = k_base;
+                    focus_reg.dim_factor       = dim_factor_;
+                    VkViewport focus_vp{fx_px, fy_px, fw_px, fh_px, 0.0f, 1.0f};
+                    VkRect2D focus_sc{{sx0, sy0}, {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)}};
+                    vkCmdSetViewport(cmd, 0, 1, &focus_vp);
+                    vkCmdSetScissor(cmd, 0, 1, &focus_sc);
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_overlay_);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_, 0, 1,
+                                            &eye_descriptor_sets_[recording_plane_slot_][eye & 1], 0, nullptr);
+                    vkCmdPushConstants(cmd, pipeline_layout_,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(focus_reg), &focus_reg);
+                    vkCmdDraw(cmd, 3, 1, 0, 0);
+                }
             }
         }
     } else if (use_single_warped) {
@@ -2175,11 +2293,11 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         // in-eye HUD blending (without Layer 2), or the HUD blends over stale swapchain tiles.
         const bool in_eye_hud = hud_visible_.load(std::memory_order_relaxed) && !hud_quad_mode_;
         if (!in_eye_hud && focus[2] > 0.12f && focus[3] > 0.12f && periph_w_ > 0 && periph_h_ > 0) {
-            // Scissor out the opaque interior strictly inside Layer 1's alpha-blend border
-            // (inset by max(0.05, 3.0 * periph_texel_in_tile) > Layer 1's 0.04 / 2.5 texel feather).
+            // Scissor out only the inscribed square strictly inside Layer 1's elliptical alpha==1.0 core
+            // (r <= 0.55 => margin >= 0.31) so Layer 0 remains continuous beneath the entire radial feather.
             const float eye_pw = hybrid_periph_stereo_ ? (float(periph_w_) * 0.5f) : float(periph_w_);
-            const float margin_u = std::max(0.05f, 3.0f / std::max(eye_pw * focus[2], 1.0f));
-            const float margin_v = std::max(0.05f, 3.0f / std::max(float(periph_h_) * focus[3], 1.0f));
+            const float margin_u = std::max(0.31f, 3.0f / std::max(eye_pw * focus[2], 1.0f));
+            const float margin_v = std::max(0.31f, 3.0f / std::max(float(periph_h_) * focus[3], 1.0f));
             const int32_t cx0 = std::clamp((int32_t)std::ceil((focus[0] + margin_u * focus[2]) * float(W)), 0, W);
             const int32_t cy0 = std::clamp((int32_t)std::ceil((focus[1] + margin_v * focus[3]) * float(H)), 0, H);
             const int32_t cx1 = std::clamp((int32_t)std::floor((focus[0] + (1.0f - margin_u) * focus[2]) * float(W)), cx0, W);
@@ -2216,10 +2334,10 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
         const int32_t px1 = std::clamp((int32_t)std::ceil((focus[0] + focus[2]) * float(W)), px0, W);
         const int32_t py1 = std::clamp((int32_t)std::ceil((focus[1] + focus[3]) * float(H)), py0, H);
 
-        const int32_t cx0 = std::clamp((int32_t)std::ceil((focus[0] + 0.03f * focus[2]) * float(W)), px0, px1);
-        const int32_t cy0 = std::clamp((int32_t)std::ceil((focus[1] + 0.03f * focus[3]) * float(H)), py0, py1);
-        const int32_t cx1 = std::clamp((int32_t)std::floor((focus[0] + 0.97f * focus[2]) * float(W)), cx0, px1);
-        const int32_t cy1 = std::clamp((int32_t)std::floor((focus[1] + 0.97f * focus[3]) * float(H)), cy0, py1);
+        const int32_t cx0 = std::clamp((int32_t)std::ceil((focus[0] + 0.31f * focus[2]) * float(W)), px0, px1);
+        const int32_t cy0 = std::clamp((int32_t)std::ceil((focus[1] + 0.31f * focus[3]) * float(H)), py0, py1);
+        const int32_t cx1 = std::clamp((int32_t)std::floor((focus[0] + 0.69f * focus[2]) * float(W)), cx0, px1);
+        const int32_t cy1 = std::clamp((int32_t)std::floor((focus[1] + 0.69f * focus[3]) * float(H)), cy0, py1);
 
         auto draw_scissor = [&](int32_t x, int32_t y, int32_t w, int32_t h) {
             if (w <= 0 || h <= 0) return;
@@ -2228,24 +2346,83 @@ bool Presenter::RecordEye(VkCommandBuffer cmd, VkImage eye_image, uint32_t width
             vkCmdDraw(cmd, 3, 1, 0, 0);
         };
 
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_periph_);
-        draw_scissor(0, 0, PW, py0);
-        draw_scissor(0, py1, PW, PH - py1);
-        draw_scissor(0, py0, px0, py1 - py0);
-        draw_scissor(px1, py0, PW - px1, py1 - py0);
-
-        if (cx1 > cx0 && cy1 > cy0) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_);
-            draw_scissor(cx0, cy0, cx1 - cx0, cy1 - cy0);
-
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-            draw_scissor(px0, py0, px1 - px0, cy0 - py0);
-            draw_scissor(px0, cy1, px1 - px0, py1 - cy1);
-            draw_scissor(px0, cy0, cx0 - px0, cy1 - cy0);
-            draw_scissor(cx1, cy0, px1 - cx1, cy1 - cy0);
+        const bool split_color_space = (focus_ycocg_.load(std::memory_order_acquire) != ycocg_.load(std::memory_order_acquire)) &&
+                                       (pipeline_focus_overlay_ != VK_NULL_HANDLE);
+        if (split_color_space) {
+            // Mixed periph BT.709 + focus YCoCg-R (non-AHB Hybrid fallback): draw periphery across
+            // outer + feather strips, opaque focus in core, and alpha-blended focus_overlay on strips.
+            const float fx_px = focus[0] * float(render_w);
+            const float fy_px = focus[1] * float(render_h);
+            const float fw_px = focus[2] * float(render_w);
+            const float fh_px = focus[3] * float(render_h);
+            const float eye_pw = std::max(1.0f, hybrid_periph_stereo_ ? (float(periph_w_) * 0.5f) : float(periph_w_));
+            const float margin_u = std::max(0.31f, 3.0f / std::max(eye_pw * focus[2], 1.0f));
+            const float margin_v = std::max(0.31f, 3.0f / std::max(std::max(1.0f, float(periph_h_)) * focus[3], 1.0f));
+            const int32_t fcx0 = std::clamp(static_cast<int32_t>(std::ceil(fx_px + margin_u * fw_px)), px0, px1);
+            const int32_t fcy0 = std::clamp(static_cast<int32_t>(std::ceil(fy_px + margin_v * fh_px)), py0, py1);
+            const int32_t fcx1 = std::clamp(static_cast<int32_t>(std::floor(fx_px + (1.0f - margin_u) * fw_px)), fcx0, px1);
+            const int32_t fcy1 = std::clamp(static_cast<int32_t>(std::floor(fy_px + (1.0f - margin_v) * fh_px)), fcy0, py1);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_periph_);
+            if (fcx1 > fcx0 && fcy1 > fcy0) {
+                draw_scissor(0, 0, PW, fcy0);
+                draw_scissor(0, fcy1, PW, PH - fcy1);
+                draw_scissor(0, fcy0, fcx0, fcy1 - fcy0);
+                draw_scissor(fcx1, fcy0, PW - fcx1, fcy1 - fcy0);
+                RegionPush opaque_focus_reg = region;
+                opaque_focus_reg.basis_rx[3] = 0.0f;
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_);
+                vkCmdPushConstants(cmd, pipeline_layout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof(opaque_focus_reg), &opaque_focus_reg);
+                draw_scissor(fcx0, fcy0, fcx1 - fcx0, fcy1 - fcy0);
+            } else {
+                draw_scissor(0, 0, PW, PH);
+            }
+            RegionPush focus_reg{};
+            focus_reg.periph_scale[0] = 1.0f;
+            focus_reg.periph_scale[1] = 1.0f;
+            focus_reg.focus_offset[0] = focus[0];
+            focus_reg.focus_offset[1] = focus[1];
+            focus_reg.focus_scale[0]  = focus[2];
+            focus_reg.focus_scale[1]  = focus[3];
+            focus_reg.basis_rx[3]     = (mv_view_[recording_plane_slot_ & 1][eye & 1] != VK_NULL_HANDLE) ? reproj_warp_factor_ : 0.0f;
+            focus_reg.mono_inv_half[2] = std::clamp(white_fade_, 0.0f, 1.0f);
+            focus_reg.mono_inv_half[3] = k_base;
+            focus_reg.dim_factor       = dim_factor_;
+            VkViewport focus_vp{fx_px, fy_px, fw_px, fh_px, 0.0f, 1.0f};
+            vkCmdSetViewport(cmd, 0, 1, &focus_vp);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_overlay_);
+            vkCmdPushConstants(cmd, pipeline_layout_,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(focus_reg), &focus_reg);
+            if (fcx1 > fcx0 && fcy1 > fcy0) {
+                draw_scissor(px0, py0, px1 - px0, fcy0 - py0);
+                draw_scissor(px0, fcy1, px1 - px0, py1 - fcy1);
+                draw_scissor(px0, fcy0, fcx0 - px0, fcy1 - fcy0);
+                draw_scissor(fcx1, fcy0, px1 - fcx1, fcy1 - fcy0);
+            } else {
+                draw_scissor(px0, py0, px1 - px0, py1 - py0);
+            }
         } else {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-            draw_scissor(px0, py0, px1 - px0, py1 - py0);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_periph_);
+            draw_scissor(0, 0, PW, py0);
+            draw_scissor(0, py1, PW, PH - py1);
+            draw_scissor(0, py0, px0, py1 - py0);
+            draw_scissor(px1, py0, PW - px1, py1 - py0);
+
+            if (cx1 > cx0 && cy1 > cy0) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_focus_);
+                draw_scissor(cx0, cy0, cx1 - cx0, cy1 - cy0);
+
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+                draw_scissor(px0, py0, px1 - px0, cy0 - py0);
+                draw_scissor(px0, cy1, px1 - px0, py1 - cy1);
+                draw_scissor(px0, cy0, cx0 - px0, cy1 - cy0);
+                draw_scissor(cx1, cy0, px1 - cx1, cy1 - cy0);
+            } else {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+                draw_scissor(px0, py0, px1 - px0, py1 - py0);
+            }
         }
         } else {
             VkRect2D scissor{{0, 0}, {pad_w, pad_h}};
@@ -3642,6 +3819,13 @@ void Presenter::Shutdown() {
     active_periph_slot_ = 0;
     recording_plane_slot_ = 0;
     recording_periph_slot_ = 0;
+    init_hybrid_periph_ = false;
+    hybrid_periph_stereo_ = false;
+    hybrid_periph_w_ = 0;
+    hybrid_periph_h_ = 0;
+    single_warped_stereo_ = false;
+    single_warped_w_ = 0;
+    single_warped_h_ = 0;
     if (hud_quad_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, hud_quad_pipeline_, nullptr); hud_quad_pipeline_ = VK_NULL_HANDLE; }
     if (focus_hud_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, focus_hud_pipeline_, nullptr); focus_hud_pipeline_ = VK_NULL_HANDLE; }
     if (hud_pipeline_ != VK_NULL_HANDLE) { vkDestroyPipeline(device_, hud_pipeline_, nullptr); hud_pipeline_ = VK_NULL_HANDLE; }
@@ -3667,6 +3851,7 @@ void Presenter::Shutdown() {
     chroma444_ = false;
     focus_cdf97_ = false;
     ycocg_.store(false, std::memory_order_release);
+    focus_ycocg_.store(false, std::memory_order_release);
     pipeline_focus_dual_chroma_ = false;
     device_ = VK_NULL_HANDLE;
 }

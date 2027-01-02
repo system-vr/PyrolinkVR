@@ -31,16 +31,21 @@ layout(push_constant) uniform Region {
 
 const mediump vec3 kLumaW = vec3(0.2126, 0.7152, 0.0722);
 
-// Snap 0..1 LSB codec black-level noise cleanly to exact OLED 0.0 so Hybrid Layer 0 (HEVC)
-// and Layer 1 (PyroWave) match identically on dark loading screens and SteamVR black voids.
+// Snap sub-1-LSB codec black-level noise cleanly to exact OLED 0.0 strictly below code
+// 1/255 (0.00392) so faint 1..2/255 downscaled peripheral grid lines are never crushed.
 mediump vec3 crush_black_floor(mediump vec3 c) {
     mediump float peak = max(c.r, max(c.g, c.b));
-    return c * smoothstep(0.004, 0.012, peak);
+    return c * smoothstep(0.001, 0.003, peak);
 }
 
+// Exact IEC 61966-2-1 piecewise sRGB->linear EOTF (matching PC D3D11YuvShaderConverter's
+// linear-light peripheral downscaler and the hardware _SRGB swapchain OETF) so diluted
+// thin lines in 0.30x periphery conserve total linear light across the Focus boundary.
 mediump vec3 srgb_to_linear(mediump vec3 c) {
-    c = crush_black_floor(c);
-    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+    vec3 x = max(vec3(crush_black_floor(c)), vec3(0.0));
+    vec3 lo = x * (1.0 / 12.92);
+    vec3 hi = pow((x + 0.055) * (1.0 / 1.055), vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), x));
 }
 
 // Match yuv2rgb.frag's zero-DC-bias triangular-PDF IGN OLED dither (amplitude <= linear_rgb)
@@ -102,9 +107,8 @@ void main() {
             linear_rgb = mix(linear_rgb, vec3(1.0), clamp(wf, 0.0, 1.0));
         }
         linear_rgb = apply_oled_dither(linear_rgb * region.dim_factor);
-        vec2 edge_dist = min(v_eye_uv, vec2(1.0) - v_eye_uv);
-        vec2 fade_xy = smoothstep(vec2(0.0), vec2(0.04), edge_dist);
-        mediump float alpha = fade_xy.x * fade_xy.y;
+        vec2 p = v_eye_uv * 2.0 - 1.0;
+        mediump float alpha = 1.0 - smoothstep(0.55, 1.0, length(p));
         frag_color = vec4(linear_rgb * alpha, alpha);
         return;
     }

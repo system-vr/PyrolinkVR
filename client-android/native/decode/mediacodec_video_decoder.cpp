@@ -490,12 +490,14 @@ bool MediaCodecDecoderBackend::ConfigureAndStartCodec(ViewDecoder& vd,
 bool MediaCodecDecoderBackend::EnsureAhbPipeline(
     ViewDecoder& vd,
     const VkAndroidHardwareBufferFormatPropertiesANDROID& fmt_props) {
-    // Default to full-range BT.709 (matching NVENC/AMF/MFT VUI), but honor explicit
-    // MediaCodec COLOR_RANGE_LIMITED (2) output so black levels never lift to grey.
+    // PyrolinkVR's PC D3D11YuvShaderConverter and VideoProcessor always output full-range
+    // BT.709 (0..255 / 0..1023). Always sample with ITU_FULL (matching v4l2_video_decoder.cpp)
+    // because AMD/Intel MFT encoders frequently omit VUI video_full_range_flag=1, causing
+    // MediaCodec to report COLOR_RANGE_LIMITED (2); switching to ITU_NARROW would crush
+    // Layer 0 darks (sRGB 1..16) to 0.0 while Layer 1 PyroWave stays full-range, making the
+    // eye-tracked Focus rectangle visibly glow in dark scenes on micro-OLED headsets.
     const int32_t rep_range = vd.reported_color_range.load(std::memory_order_acquire);
-    const VkSamplerYcbcrRange desired_range = (rep_range == 2)
-        ? VK_SAMPLER_YCBCR_RANGE_ITU_NARROW
-        : VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+    const VkSamplerYcbcrRange desired_range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
     if (vd.pipeline != VK_NULL_HANDLE && vd.ycbcr_ext_format == fmt_props.externalFormat &&
         vd.ycbcr_range == desired_range) {
         return true;

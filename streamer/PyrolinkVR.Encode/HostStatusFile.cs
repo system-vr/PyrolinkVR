@@ -31,6 +31,7 @@ public static class HostStatusFile
     {
         HostSessionState.Idle => "idle",
         HostSessionState.WaitingForHeadset => "waiting_for_headset",
+        HostSessionState.AwaitingPairing => "awaiting_pairing",
         HostSessionState.PreparingSteamVr => "preparing_steamvr",
         HostSessionState.Streaming => "streaming",
         HostSessionState.Recovering => "recovering",

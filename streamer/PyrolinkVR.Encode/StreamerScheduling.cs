@@ -233,6 +233,32 @@ public static class StreamerScheduling
     }
 
     /// <summary>
+    /// XOR FEC group size for Hybrid View 0 (inter-frame HEVC periphery) on Wi-Fi UDP.
+    /// Losing even 1 packet in an inter-frame P-frame forces a 25-60 ms PLI/IDR stall,
+    /// so Wi-Fi keeps a lightweight proactive 10:1 baseline (~4-5 packets, &lt;1.2% of
+    /// total Hybrid frame bytes) and escalates to 5:1 under burst loss; wired links use 0.
+    /// </summary>
+    public static int ComputeHybridPeriphFecGroupSize(int baseGroupSize, bool isWiredTransport)
+    {
+        if (isWiredTransport) return 0;
+        if (baseGroupSize > 0 && baseGroupSize <= DatagramCodec.BurstFecGroupSize)
+            return DatagramCodec.BurstFecGroupSize;
+        return DatagramCodec.DefaultFecGroupSize;
+    }
+
+    /// <summary>
+    /// Adaptive XOR FEC group size for single-stream inter-frame hardware streams (H.264/HEVC/AV1)
+    /// on Wi-Fi UDP: disabled when clean or wired, 10:1 on isolated loss, 5:1 on burst loss.
+    /// </summary>
+    public static int ComputeHardwareSingleStreamFecGroupSize(int baseGroupSize, bool isWiredTransport)
+    {
+        if (isWiredTransport || baseGroupSize <= 0) return 0;
+        return baseGroupSize <= DatagramCodec.BurstFecGroupSize
+            ? DatagramCodec.BurstFecGroupSize
+            : DatagramCodec.DefaultFecGroupSize;
+    }
+
+    /// <summary>
     /// Wire-to-payload headroom factor accounting for 64 B per-datagram headers (4.4%) and
     /// active ULP FEC parity (0% off, ~4% focus-only 5:1, ~12.5% burst mixed 5:1/10:1).
     /// </summary>

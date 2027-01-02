@@ -119,8 +119,8 @@ public sealed record GlobalStreamerSettings
     public bool ShowInSteamVrDashboard { get; init; } = true;
 
     /// <summary>
-    /// Opt-in weekly check against GitHub Releases for newer stable PyrolinkVR versions.
-    /// Off by default so the streamer makes zero outbound internet requests unless enabled.
+    /// Weekly check against GitHub Releases for newer stable PyrolinkVR versions.
+    /// The streamer makes zero outbound internet requests unless enabled.
     /// </summary>
     public bool CheckForUpdates { get; init; } = false;
 

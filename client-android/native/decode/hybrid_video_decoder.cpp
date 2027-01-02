@@ -114,17 +114,19 @@ bool HybridVideoDecoderBackend::RecordDecodeViews(VkCommandBuffer cmd, Presenter
                                                   bool log_first, int& out_err_code) {
     out_err_code = 0;
     const int end_view = start_view + view_count;
-    if (start_view <= 0 && end_view > 0) {
-        if (!hevc_periph_ ||
-            !hevc_periph_->RecordDecodeViews(cmd, presenter, plane_slot, 0, 1, log_first, out_err_code)) {
-            return false;
-        }
-    }
+    // Record PyroWave Focus (Views 2..3) Vulkan compute commands BEFORE acquiring HEVC View 0
+    // so Qualcomm Venus / Iris finishes retiring View 0's AHB/DMA-BUF fence in parallel with CPU recording.
     const int pw_start = (start_view < 2) ? 2 : start_view;
     const int pw_end = (end_view > 4) ? 4 : end_view;
     if (pw_start < pw_end) {
         if (!pw_focus_ ||
             !pw_focus_->RecordDecodeViews(cmd, presenter, plane_slot, pw_start, pw_end - pw_start, log_first, out_err_code)) {
+            return false;
+        }
+    }
+    if (start_view <= 0 && end_view > 0) {
+        if (!hevc_periph_ ||
+            !hevc_periph_->RecordDecodeViews(cmd, presenter, plane_slot, 0, 1, log_first, out_err_code)) {
             return false;
         }
     }

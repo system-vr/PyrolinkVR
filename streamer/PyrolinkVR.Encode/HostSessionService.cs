@@ -32,6 +32,7 @@ public enum HostSessionState
 {
     Idle,
     WaitingForHeadset,
+    AwaitingPairing,
     PreparingSteamVr,
     Streaming,
     Recovering,
@@ -662,7 +663,7 @@ public sealed class HostSessionService : IDisposable
         Task? t;
         lock (_stateLock)
         {
-            if (CurrentStatus.State is HostSessionState.WaitingForHeadset or HostSessionState.PreparingSteamVr or HostSessionState.Streaming)
+            if (CurrentStatus.State is HostSessionState.WaitingForHeadset or HostSessionState.AwaitingPairing or HostSessionState.PreparingSteamVr or HostSessionState.Streaming)
                 PublishStatus(CurrentStatus with { State = HostSessionState.Stopping, Summary = "Stopping..." });
             _cts?.Cancel();
             t = _runTask;
@@ -745,12 +746,35 @@ public sealed class HostSessionService : IDisposable
         string DeviceName,
         string FingerprintHex,
         byte[] Ed25519PublicKey,
-        long LastPromptTicks);
+        long LastPromptTicks,
+        long LastSeenTicks);
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, PendingIdn1Request> _pendingIdn1Requests = new(StringComparer.Ordinal);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<IPAddress, DateTimeOffset> _authorizedSpeedTestPeers = new();
     private static readonly TimeSpan Idn1PromptCooldown = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan Idn1PendingTimeout = TimeSpan.FromSeconds(60);
     private PairingStore? _activePairingStore;
+
+    private void ExpirePendingIdn1Requests()
+    {
+        if (_pendingIdn1Requests.IsEmpty) return;
+        var nowTicks = Stopwatch.GetTimestamp();
+        var removedAny = false;
+        foreach (var kv in _pendingIdn1Requests)
+        {
+            if (Stopwatch.GetElapsedTime(kv.Value.LastSeenTicks, nowTicks) >= Idn1PendingTimeout)
+            {
+                if (_pendingIdn1Requests.TryRemove(kv.Key, out _))
+                    removedAny = true;
+            }
+        }
+        if (removedAny && _pendingIdn1Requests.IsEmpty &&
+            _activeDiscovery?.HasPendingRequests != true &&
+            CurrentStatus.State == HostSessionState.AwaitingPairing)
+        {
+            PublishStatus(new HostSessionStatus(HostSessionState.WaitingForHeadset, "Broadcasting // Waiting for headset..."));
+        }
+    }
 
     public void ApprovePairing(byte[] deviceId, string name)
     {
@@ -760,11 +784,19 @@ public sealed class HostSessionService : IDisposable
         {
             _activePairingStore?.Approve(pending.DeviceIdBase64, pending.DeviceName, pending.Ed25519PublicKey);
         }
+        if (_pendingIdn1Requests.IsEmpty && _activeDiscovery?.HasPendingRequests != true && CurrentStatus.State == HostSessionState.AwaitingPairing)
+        {
+            PublishStatus(new HostSessionStatus(HostSessionState.WaitingForHeadset, "Broadcasting // Waiting for headset..."));
+        }
     }
     public void DeclinePairing(byte[] deviceId)
     {
         _activeDiscovery?.DeclineDevice(deviceId);
         _pendingIdn1Requests.TryRemove(Convert.ToBase64String(deviceId), out _);
+        if (_pendingIdn1Requests.IsEmpty && _activeDiscovery?.HasPendingRequests != true && CurrentStatus.State == HostSessionState.AwaitingPairing)
+        {
+            PublishStatus(new HostSessionStatus(HostSessionState.WaitingForHeadset, "Broadcasting // Waiting for headset..."));
+        }
     }
 
     private static bool SyncHandTrackingConfig(string stateDir, HandTrackingMode mode, Action<string>? log)
@@ -861,6 +893,7 @@ public sealed class HostSessionService : IDisposable
 
         try
         {
+            _pendingIdn1Requests.Clear();
             var pairingStore = new PairingStore(Path.Combine(stateDir, "approved_devices.json"));
             _activePairingStore = pairingStore;
             using var adbReverse = new AdbReverseManager(config.HandshakePort, EmitLog);
@@ -869,7 +902,25 @@ public sealed class HostSessionService : IDisposable
                 autoApproveNewDevices: config.AutoApprovePairing);
             if (discovery is not null)
             {
-                discovery.PairRequested += payload => PairRequested?.Invoke(payload);
+                discovery.PairRequested += payload =>
+                {
+                    if (CurrentStatus.State == HostSessionState.WaitingForHeadset)
+                    {
+                        PublishStatus(new HostSessionStatus(
+                            HostSessionState.AwaitingPairing,
+                            $"Awaiting pairing approval for {payload.Name} ({PairingStore.FormatFingerprintHex(payload.DeviceId)})..."));
+                    }
+                    PairRequested?.Invoke(payload);
+                };
+                discovery.PendingRequestsCleared += () =>
+                {
+                    if (_pendingIdn1Requests.IsEmpty && CurrentStatus.State == HostSessionState.AwaitingPairing)
+                    {
+                        PublishStatus(new HostSessionStatus(
+                            HostSessionState.WaitingForHeadset,
+                            "Broadcasting // Waiting for headset..."));
+                    }
+                };
                 lock (_stateLock) _activeDiscovery = discovery;
                 EmitLog($"  discovery   listening on UDP {DiscoveryMessage.DefaultPort} (auto-broadcast ready)");
             }
@@ -1123,7 +1174,9 @@ public sealed class HostSessionService : IDisposable
                     if (vrProbe is not null && (syncResult.OpticsWritten || syncResult.DeviceWritten || syncResult.RequestWritten || handModeChanged))
                     {
                         var reason = $"SteamVR is running with a stale optics/display cache ({syncResult.Summary}).";
-                        var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;
+                        // Default to false when no UI confirmation handler is attached so headless/tray
+                        // sessions never silently kill a running SteamVR app without asking.
+                        var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? false;
                         if (confirmed)
                         {
                             EmitLog($"  {reason} Restarting SteamVR...");
@@ -1151,7 +1204,7 @@ public sealed class HostSessionService : IDisposable
                         if (vrProbe is null && SteamVrProcesses.IsRunning() && !ct.IsCancellationRequested)
                         {
                             var reason = "SteamVR is already running without the PyrolinkVR driver loaded.";
-                            var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? true;
+                            var confirmed = ConfirmSteamVrRestart?.Invoke(reason) ?? false;
                             if (confirmed)
                             {
                                 EmitLog($"  {reason} Restarting SteamVR...");
@@ -1264,9 +1317,13 @@ public sealed class HostSessionService : IDisposable
                 {
                     var isPureInterFrame = VideoCodecCatalog.GetCapabilities(options.VideoCodec).IsInterFrame;
                     var isPurePyroWave = options.VideoCodec == PyrolinkVR.Video.VideoCodecId.PyroWave;
-                    var ycocgAllowed = isPurePyroWave && !string.Equals(
+                    var isHybridCodec = options.VideoCodec == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave;
+                    var ycocgEnvEnabled = !string.Equals(
                         Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
-                    var useYCoCg = ycocgAllowed && clientDevice?.SupportsYCoCg == true;
+                    var clientSupportsHybridFocusYCoCg = clientDevice?.SupportsHybridFocusYCoCg == true;
+                    var clientSupportsHybridSkipFrames = clientDevice?.SupportsHybridSkipFrames == true;
+                    var useYCoCg = ycocgEnvEnabled && clientDevice?.SupportsYCoCg == true &&
+                        (isPurePyroWave || (isHybridCodec && clientSupportsHybridFocusYCoCg));
                     var logQuantCompact1Allowed = !isPureInterFrame && !string.Equals(
                         Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal)
                         && CodecDevice.DefaultDeviceSupportsLogQuantCompact1();
@@ -1296,18 +1353,19 @@ public sealed class HostSessionService : IDisposable
                     var clientSupportsSkipFrames = clientDevice?.SupportsSkipFrames == true;
                     var clientWiredEthernet = clientDevice?.SupportsWiredEthernet == true;
                     var clientSupportsHeaderYCoCg = clientDevice?.SupportsHeaderYCoCg == true;
+                    var colorLabel = !useYCoCg ? "BT.709" : (isHybridCodec ? "BT.709+FocusYCoCg" : "YCoCg");
                     if (usbTcp is not null)
                     {
                         var tcpLabel = usbTcp.IsLoopbackPeer ? "Direct USB 3" : "Ethernet";
-                        EmitLog($"  transport   {tcpLabel} (framed TCP 48 KB, FEC off, ctrl {(usbCtrlTcp is not null ? "40222" : "shared")}, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
+                        EmitLog($"  transport   {tcpLabel} (framed TCP 48 KB, FEC off, ctrl {(usbCtrlTcp is not null ? "40222" : "shared")}, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {colorLabel}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
                     }
                     else if (clientWiredEthernet)
                     {
-                        EmitLog($"  transport   Ethernet (Wired UDP {videoPayloadSize} B, FEC off, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
+                        EmitLog($"  transport   Ethernet (Wired UDP {videoPayloadSize} B, FEC off, skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {colorLabel}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
                     }
                     else
                     {
-                        EmitLog($"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {(useYCoCg ? "YCoCg" : "BT.709")}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")}");
+                        EmitLog($"  mtu         video payload {videoPayloadSize} B ({(handshake.LastClientSupportsMaxPayload ? "1500 MTU probe ok" : "safe default")}), skip-frame {(clientSupportsSkipFrames ? "on" : "off")}, color {colorLabel}, bitstream {(useLogQuantCompact1 ? "LogQuant+Compact1" : "standard")}");
                     }
                     streamer = BringUpStreamer.Create(
                         options, client, clientKey, handshake.OwnKeys.PrivateKey, handshake.OwnKeys.PublicKey,
@@ -1315,7 +1373,11 @@ public sealed class HostSessionService : IDisposable
                         clientDevice?.MaxImageRectWidth ?? 0, clientDevice?.MaxImageRectHeight ?? 0, useLogQuantCompact1,
                         isWiredEthernet: clientWiredEthernet,
                         clientSupportsHeaderYCoCg: clientSupportsHeaderYCoCg,
-                        clientFamily: clientDevice?.Family ?? ControllerFamily.Generic);
+                        clientFamily: clientDevice?.Family ?? ControllerFamily.Generic,
+                        clientSupportsHybridFocusYCoCg: clientSupportsHybridFocusYCoCg,
+                        clientSupportsHybridSkipFrames: clientSupportsHybridSkipFrames,
+                        clientSupportsYCoCg: clientDevice?.SupportsYCoCg == true,
+                        clientSupportsLogQuantCompact1: clientDevice?.SupportsLogQuantCompact1 == true);
                     if (usbCtrlTcp is not null)
                     {
                         streamer.AttachControlTcpChannel(usbCtrlTcp);
@@ -1458,6 +1520,7 @@ public sealed class HostSessionService : IDisposable
         }
         finally
         {
+            _pendingIdn1Requests.Clear();
             lock (_stateLock)
             {
                 _activeStreamer = null;
@@ -1509,7 +1572,14 @@ public sealed class HostSessionService : IDisposable
                             name,
                             identity.Value.FingerprintHex,
                             identity.Value.Ed25519PublicKey,
-                            shouldPrompt ? nowTicks : existing?.LastPromptTicks ?? nowTicks);
+                            shouldPrompt ? nowTicks : existing?.LastPromptTicks ?? nowTicks,
+                            nowTicks);
+                        if (CurrentStatus.State != HostSessionState.AwaitingPairing)
+                        {
+                            PublishStatus(new HostSessionStatus(
+                                HostSessionState.AwaitingPairing,
+                                $"Awaiting pairing approval for {name} ({identity.Value.FingerprintHex})..."));
+                        }
                         if (shouldPrompt)
                         {
                             EmitLog($"  handshake   rejected unapproved headset '{name}' ({client}, fp={identity.Value.FingerprintHex}); prompting user for approval");
@@ -1526,6 +1596,11 @@ public sealed class HostSessionService : IDisposable
                     }
                 }
                 return true;
+            }
+            ExpirePendingIdn1Requests();
+            if ((Stopwatch.GetTimestamp() - _lastStatusHeartbeatTick) >= Stopwatch.Frequency * 2L)
+            {
+                WriteHostStatusMirror(CurrentStatus, firstFrameSent: false);
             }
             Thread.Sleep(25);
         }
@@ -1659,9 +1734,13 @@ public sealed class HostSessionService : IDisposable
                 {
                     var resumedPureInter = VideoCodecCatalog.GetCapabilities(streamer.ActiveVideoCodec).IsInterFrame;
                     var resumedPurePyroWave = streamer.ActiveVideoCodec == PyrolinkVR.Video.VideoCodecId.PyroWave;
-                    var ycocgAllowed = resumedPurePyroWave && !string.Equals(
+                    var resumedHybrid = streamer.ActiveVideoCodec == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave;
+                    var ycocgEnvEnabled = !string.Equals(
                         Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
-                    var resumedYCoCg = ycocgAllowed && nextDev?.SupportsYCoCg == true;
+                    var resumedHybridFocusYCoCg = nextDev?.SupportsHybridFocusYCoCg == true;
+                    var resumedHybridSkipFrames = nextDev?.SupportsHybridSkipFrames == true;
+                    var resumedYCoCg = ycocgEnvEnabled && nextDev?.SupportsYCoCg == true &&
+                        (resumedPurePyroWave || (resumedHybrid && resumedHybridFocusYCoCg));
                     var logQuantCompact1Allowed = !resumedPureInter && !string.Equals(
                         Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal)
                         && CodecDevice.DefaultDeviceSupportsLogQuantCompact1();
@@ -1686,7 +1765,9 @@ public sealed class HostSessionService : IDisposable
                         resumedPayloadSize, resumedSkipFrames, resumedYCoCg,
                         nextDev?.MaxImageRectWidth ?? 0, nextDev?.MaxImageRectHeight ?? 0, resumedLogQuantCompact1,
                         isWiredEthernet: resumedWiredEthernet, newTcpChannel: resumedTcp, newControlTcpChannel: resumedCtrlTcp,
-                        clientSupportsHeaderYCoCg: resumedHeaderYCoCg);
+                        clientSupportsHeaderYCoCg: resumedHeaderYCoCg,
+                        clientSupportsHybridFocusYCoCg: resumedHybridFocusYCoCg,
+                        clientSupportsHybridSkipFrames: resumedHybridSkipFrames);
                     activeClientKey = nextKey;
                     lastPeerSwitchTick = Stopwatch.GetTimestamp();
                     loggedNoPoseHint = false;
@@ -1697,7 +1778,8 @@ public sealed class HostSessionService : IDisposable
                         IsUsbTransport = streamer.IsUsbTcp,
                         IsEthernetTransport = streamer.IsEthernetTransport,
                     });
-                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B, skip-frame {(resumedSkipFrames ? "on" : "off")}, color {(resumedYCoCg ? "YCoCg" : "BT.709")}, bitstream {(resumedLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
+                    var resumedColorLabel = !resumedYCoCg ? "BT.709" : (resumedHybrid ? "BT.709+FocusYCoCg" : "YCoCg");
+                    EmitLog($"  resumed     viewer switched to {streamer.ClientEndPoint} (payload {resumedPayloadSize} B, skip-frame {(resumedSkipFrames ? "on" : "off")}, color {resumedColorLabel}, bitstream {(resumedLogQuantCompact1 ? "LogQuant+Compact1" : "standard")})");
                 }
             }
 

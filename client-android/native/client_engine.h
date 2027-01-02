@@ -153,7 +153,7 @@ private:
     bool CreateFoveatedDecoder(int v, uint32_t w, uint32_t h, std::string& error);
     bool NeedsFoveatedResize(int required_views, uint16_t& out_pw, uint16_t& out_ph,
                              uint16_t& out_fw, uint16_t& out_fh, bool& out_focus_444, bool& out_focus_cdf97,
-                             bool& out_ycocg) const;
+                             bool& out_ycocg, bool& out_focus_ycocg) const;
     bool ResizeFoveatedPair(int start_view, uint32_t new_w, uint32_t new_h, std::string& error,
                             bool force_recreate = false);
     bool HasReadyFrame();
@@ -226,6 +226,7 @@ private:
     std::atomic<bool> chroma444_{false};
     std::atomic<bool> focus_cdf97_{false};
     bool use_ycocg_ = false;
+    bool use_focus_ycocg_ = false;
     bool use_logquant_compact1_ = false;
     static constexpr uint16_t kCodedWidthColorFlagPresent = 0x8000u;
     static constexpr uint16_t kCodedWidthYCoCgFlag = 0x4000u;

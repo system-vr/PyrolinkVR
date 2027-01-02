@@ -206,6 +206,12 @@ struct HwEncoderInstance {
     int pending_need_input = 0;
     std::atomic<bool> force_keyframe{true};
     std::atomic<float> pre_encode_cas_strength{0.0f};
+    std::atomic<bool> hybrid_mask_ham{false};
+    std::atomic<bool> hybrid_mask_core{false};
+    std::atomic<float> hybrid_core_x0{0.0f};
+    std::atomic<float> hybrid_core_y0{0.0f};
+    std::atomic<float> hybrid_core_x1{0.0f};
+    std::atomic<float> hybrid_core_y1{0.0f};
     int64_t frame_index = 0;
 
     ComPtr<IMFTransform> mft;
@@ -336,11 +342,8 @@ static bool EnsureVideoProcessor(HwEncoderInstance* enc, uint32_t src_w, uint32_
     return true;
 }
 
-static uint32_t ComputeNvEncVbvBits(uint32_t bps, int32_t fps) {
-    // 2x per-frame VBV budget absorbs IDR keyframes and rapid head-turn motion residuals without
-    // crushing QP into macroblocks while keeping worst-case buffer fullness within 1 extra frame.
-    const uint64_t f = static_cast<uint64_t>(std::max(1, fps));
-    return static_cast<uint32_t>(std::clamp<uint64_t>((uint64_t(bps) * 2ULL) / f, 131072ULL, 64'000'000ULL));
+static uint32_t ComputeNvEncVbvBits(uint32_t bps, int32_t fps, bool is_focus = true) {
+    return pyrolinkvr::hwcodec::ComputeNvEncVbvBits(bps, fps, is_focus);
 }
 
 static bool ShouldReconfigureBitrate(int32_t current_bps,
@@ -381,7 +384,7 @@ static int32_t RunNvEncEncode(
         enc->bitrate_bps = std::clamp(target_bitrate_bps, 2'000'000, 1'000'000'000);
         enc->last_reconfig_ms = now_ms;
         const uint32_t bps = static_cast<uint32_t>(enc->bitrate_bps);
-        const uint32_t vbv = ComputeNvEncVbvBits(bps, enc->fps);
+        const uint32_t vbv = ComputeNvEncVbvBits(bps, enc->fps, enc->is_focus);
         enc->nvenc_config.rcParams.averageBitRate = bps;
         enc->nvenc_config.rcParams.maxBitRate = bps;
         enc->nvenc_config.rcParams.vbvBufferSize = vbv;
@@ -1186,13 +1189,16 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
         active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        false,               false,                false, 1u,           0u,         "P1 ULL 1pass"});
     } else {
         // Peripheral NVENC candidates (used by Hybrid View 0 packed stereo periphery):
-        // P1 ULL 1pass + multi-engine split-frame with no Spatial AQ compute pre-pass and
-        // no 4-slice overhead, keeping peripheral HEVC encode minimal alongside the VR game
-        // and Vulkan PyroWave Focus. When PYROLINKVR_HWENC_IR=1 is opted in, try IR+split
-        // first and fall back to IR=false+split before ever disabling multi-engine split.
+        // Default to pure fixed-function P1 ULL 1-pass + multi-engine split-frame with
+        // AQ=0 (zero CUDA SM pre-pass, zero 2-pass overhead) so heavy VR titles and
+        // PyroWave Focus never suffer GPU SM contention, while retaining 4x VBV,
+        // lowDelayKeyFrameScale=4, and infinite GOP for blur-free peripheral stability.
+        // P2 ULL 1-pass (AQ=0) remains available via PYROLINKVR_HWENC_PRESET_P2=1.
         if (opt_in_ir) {
+            active_candidates.push_back({NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, true,  false, opt_in_qpmap, allow_split_default, false, true,  1u, 0u, "P2 ULL 1pass"});
             active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, true,  false, opt_in_qpmap, allow_split_default, false, false, 1u, 0u, "P1 ULL 1pass"});
         }
+        active_candidates.push_back({NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, false, true,  1u, 0u, "P2 ULL 1pass"});
         active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, opt_in_qpmap, allow_split_default, false, false, 1u, 0u, "P1 ULL 1pass"});
         active_candidates.push_back({NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_MULTI_PASS_DISABLED, false, false, false,        false,               false, false, 1u, 0u, "P1 ULL 1pass"});
     }
@@ -1221,7 +1227,9 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
 
         const int engines = QueryNvEncCap(fn, enc->nvenc_session, encode_guid, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
         if (cand.require_multi_engine_or_opt_in &&
-            !pyrolinkvr::hwcodec::ShouldPreferNvEncPresetP2(enc->is_focus, engines, opt_in_p2)) {
+            !(enc->is_focus
+                ? pyrolinkvr::hwcodec::ShouldPreferNvEncPresetP2(true, engines, opt_in_p2)
+                : pyrolinkvr::hwcodec::ShouldPreferHybridPeriphQualityPreset(engines, opt_in_p2))) {
             continue;
         }
 
@@ -1264,7 +1272,7 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
         enc->nvenc_config.frameIntervalP = 1; // IPPP, zero B-frames
 
         const uint32_t bps = static_cast<uint32_t>(enc->bitrate_bps);
-        const uint32_t vbv = ComputeNvEncVbvBits(bps, enc->fps);
+        const uint32_t vbv = ComputeNvEncVbvBits(bps, enc->fps, enc->is_focus);
         enc->nvenc_config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         enc->nvenc_config.rcParams.averageBitRate = bps;
         enc->nvenc_config.rcParams.maxBitRate = bps;
@@ -1280,7 +1288,7 @@ static bool InitNvEncEncoder(HwEncoderInstance* enc, char* err_buf, int32_t err_
         enc->nvenc_config.rcParams.lookaheadDepth = 0;
         enc->nvenc_config.rcParams.zeroReorderDelay = 1;
         enc->nvenc_config.rcParams.enableNonRefP = cand.allow_non_ref_p ? 1 : 0;
-        enc->nvenc_config.rcParams.lowDelayKeyFrameScale = 2;
+        enc->nvenc_config.rcParams.lowDelayKeyFrameScale = enc->is_focus ? 2 : 4;
         enc->nvenc_config.rcParams.multiPass = cand.multi_pass;
         enc->nvenc_config.rcParams.qpMapMode = cand.allow_qp_map ? NV_ENC_QP_MAP_DELTA : NV_ENC_QP_MAP_DISABLED;
 
@@ -2010,7 +2018,7 @@ HWCODEC_API void hwenc_set_bitrate(HwEncoderInstance* enc, int32_t bitrate_bps) 
     enc->last_reconfig_ms = GetTickCount64();
     if (enc->use_nvenc && enc->dev && enc->dev->nvenc_ok && enc->nvenc_session) {
         const uint32_t bps = static_cast<uint32_t>(enc->bitrate_bps);
-        const uint32_t vbv = ComputeNvEncVbvBits(bps, enc->fps);
+        const uint32_t vbv = ComputeNvEncVbvBits(bps, enc->fps, enc->is_focus);
         enc->nvenc_config.rcParams.averageBitRate = bps;
         enc->nvenc_config.rcParams.maxBitRate = bps;
         enc->nvenc_config.rcParams.vbvBufferSize = vbv;
@@ -2040,6 +2048,27 @@ HWCODEC_API void hwenc_set_pre_encode_sharpen(HwEncoderInstance* enc, float stre
     if (!enc) return;
     const float clamped = std::isfinite(strength) ? std::clamp(strength, 0.0f, 0.40f) : 0.0f;
     enc->pre_encode_cas_strength.store(clamped, std::memory_order_relaxed);
+}
+
+HWCODEC_API void hwenc_set_hybrid_periph_mask(
+    HwEncoderInstance* enc,
+    int32_t enable_ham,
+    int32_t enable_core,
+    float core_x0,
+    float core_y0,
+    float core_x1,
+    float core_y1) {
+    if (!enc) return;
+    const bool valid_rect = enable_core != 0 &&
+                            std::isfinite(core_x0) && std::isfinite(core_y0) &&
+                            std::isfinite(core_x1) && std::isfinite(core_y1) &&
+                            (core_x1 > core_x0 + 0.04f) && (core_y1 > core_y0 + 0.04f);
+    enc->hybrid_core_x0.store(valid_rect ? std::clamp(core_x0, 0.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
+    enc->hybrid_core_y0.store(valid_rect ? std::clamp(core_y0, 0.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
+    enc->hybrid_core_x1.store(valid_rect ? std::clamp(core_x1, 0.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
+    enc->hybrid_core_y1.store(valid_rect ? std::clamp(core_y1, 0.0f, 1.0f) : 0.0f, std::memory_order_relaxed);
+    enc->hybrid_mask_core.store(valid_rect, std::memory_order_release);
+    enc->hybrid_mask_ham.store(enable_ham != 0, std::memory_order_release);
 }
 
 HWCODEC_API int32_t hwenc_get_encoder_info(HwEncoderInstance* enc, char* out_buf, int32_t out_cap) {
@@ -2589,7 +2618,13 @@ HWCODEC_API int32_t hwenc_prepare_d3d11_foveated_stereo_slot(
         enc->yuv_rtv_y_slots[s].Get(), enc->yuv_rtv_uv_slots[s].Get(),
         static_cast<uint32_t>(enc->width), static_cast<uint32_t>(enc->height),
         enc->pre_encode_cas_strength.load(std::memory_order_relaxed),
-        fovea_frac_y);
+        fovea_frac_y,
+        enc->hybrid_mask_ham.load(std::memory_order_acquire),
+        enc->hybrid_mask_core.load(std::memory_order_acquire),
+        enc->hybrid_core_x0.load(std::memory_order_relaxed),
+        enc->hybrid_core_y0.load(std::memory_order_relaxed),
+        enc->hybrid_core_x1.load(std::memory_order_relaxed),
+        enc->hybrid_core_y1.load(std::memory_order_relaxed));
     if (locked_km) st.km->ReleaseSync(0);
     if (!ok) {
         dev->shared_cache.erase(it);
@@ -2643,7 +2678,7 @@ HWCODEC_API int32_t hwenc_submit_prepared_async(
         enc->bitrate_bps = std::clamp(target_bitrate_bps, 2'000'000, 1'000'000'000);
         enc->last_reconfig_ms = now_ms;
         const uint32_t bps = static_cast<uint32_t>(enc->bitrate_bps);
-        const uint32_t vbv = ComputeNvEncVbvBits(bps, enc->fps);
+        const uint32_t vbv = ComputeNvEncVbvBits(bps, enc->fps, enc->is_focus);
         enc->nvenc_config.rcParams.averageBitRate = bps;
         enc->nvenc_config.rcParams.maxBitRate = bps;
         enc->nvenc_config.rcParams.vbvBufferSize = vbv;
@@ -2777,8 +2812,13 @@ HWCODEC_API int32_t hwenc_finish_async(
     if (!enc->use_nvenc || !enc->nvenc_async_mode || !enc->nvenc_slot_in_flight[s]) {
         // Non-async backend (AMF/MFT/sync NVENC): encode on this background worker thread.
         std::lock_guard<std::mutex> elk(enc->encode_mutex);
+        auto prev_tex = enc->nv12_tex;
+        void* prev_reg = enc->nvenc_reg;
         if (enc->nv12_tex_slots[s]) enc->nv12_tex = enc->nv12_tex_slots[s];
+        if (enc->nvenc_reg_slots[s]) enc->nvenc_reg = enc->nvenc_reg_slots[s];
         const int32_t n = RunMftEncode(enc, target_bitrate_bps, out_buf, out_cap, out_is_keyframe);
+        enc->nv12_tex = prev_tex;
+        enc->nvenc_reg = prev_reg;
         QueryPerformanceCounter(&t_done);
         if (out_encode_ms && freq.QuadPart > 0) {
             *out_encode_ms = std::max(0.0, double(t_done.QuadPart - t_after_warp.QuadPart) * 1000.0 / double(freq.QuadPart));
@@ -2884,7 +2924,13 @@ HWCODEC_API int32_t hwenc_encode_bgra_foveated_stereo(
                 enc->yuv_rtv_y.Get(), enc->yuv_rtv_uv.Get(),
                 static_cast<uint32_t>(enc->width), static_cast<uint32_t>(enc->height),
                 enc->pre_encode_cas_strength.load(std::memory_order_relaxed),
-                fovea_frac_y)) {
+                fovea_frac_y,
+                enc->hybrid_mask_ham.load(std::memory_order_acquire),
+                enc->hybrid_mask_core.load(std::memory_order_acquire),
+                enc->hybrid_core_x0.load(std::memory_order_relaxed),
+                enc->hybrid_core_y0.load(std::memory_order_relaxed),
+                enc->hybrid_core_x1.load(std::memory_order_relaxed),
+                enc->hybrid_core_y1.load(std::memory_order_relaxed))) {
             return -22;
         }
         enc->dev->ctx->Flush();

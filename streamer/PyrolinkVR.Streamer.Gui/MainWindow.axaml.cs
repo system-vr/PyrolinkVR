@@ -131,7 +131,7 @@ public sealed partial class MainWindow : Window
         _session.LiveStateChanged += OnSessionLiveStateChanged;
         _session.LogMessage += OnSessionLogMessage;
         _session.PairRequested += OnSessionPairRequested;
-        _session.ConfirmSteamVrRestart = ConfirmSteamVrRestart;
+        _session.ConfirmSteamVrRestart ??= ConfirmSteamVrRestart;
 
         var micMeterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
         micMeterTimer.Tick += (_, _) => UpdateMicLevelMeter();
@@ -325,6 +325,8 @@ public sealed partial class MainWindow : Window
         });
         return tcs.Task.GetAwaiter().GetResult();
     }
+
+    internal Task<bool> ConfirmSteamVrRestartAsync(string reason) => AskUserAsync(reason);
 
     private async Task<bool> AskUserAsync(string reason)
     {
@@ -2091,6 +2093,12 @@ public sealed partial class MainWindow : Window
             HeadsetInfoText.Text = $"{status.HeadsetModel}{ctrl}{ip}";
         }
 
+        if (status.State != HostSessionState.AwaitingPairing && PairingBanner.IsVisible)
+        {
+            _pendingPairRequest = null;
+            PairingBanner.IsVisible = false;
+        }
+
         switch (status.State)
         {
             case HostSessionState.WaitingForHeadset:
@@ -2107,6 +2115,10 @@ public sealed partial class MainWindow : Window
                 }
                 SetRunningState(true, "Broadcasting // Waiting for headset...", streamingActive: false);
                 StatusDot.Fill = Brush.Parse("#4CAF50");
+                break;
+            case HostSessionState.AwaitingPairing:
+                SetRunningState(true, status.Summary, streamingActive: false);
+                StatusDot.Fill = Brush.Parse("#F59E0B");
                 break;
             case HostSessionState.PreparingSteamVr:
                 EnsureProfileHydratedForSession(status.ResolvedProfileKey);
@@ -2234,7 +2246,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void ShowPairingRequest(DiscoveryPayload req)
+    internal void ShowPairingRequest(DiscoveryPayload req)
     {
         _pendingPairRequest = req;
         var fp = PairingStore.FormatFingerprintHex(req.DeviceId);
@@ -2923,12 +2935,16 @@ public sealed partial class MainWindow : Window
         var editableSettings = (!running || !streamingActive) && !autoWaiting;
         var canLiveTune = !autoWaiting && (editableSettings || (running && streamingActive));
 
-        var isVrFoveated = FoveatedStreamingToggle.IsChecked == true;
         var isPyroWave = _session.VideoCodec == PyrolinkVR.Video.VideoCodecId.PyroWave;
-        var hasPyroWaveFocus = isPyroWave || _session.VideoCodec == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave;
+        var isHybrid = _session.VideoCodec == PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave;
+        var hasPyroWaveFocus = isPyroWave || isHybrid;
+        var isVrFoveated = isHybrid || FoveatedStreamingToggle.IsChecked == true;
         VrModeRow.IsVisible = false;
         VrModeRow.IsEnabled = false;
-        FoveatedStreamingRow.IsEnabled = editableSettings;
+        FoveatedStreamingRow.IsEnabled = editableSettings && !isHybrid;
+        ToolTip.SetTip(FoveatedStreamingRow, isHybrid
+            ? "Hybrid mode always uses foveated streaming (HEVC periphery + PyroWave focus)."
+            : null);
         Chroma444Row.IsEnabled = hasPyroWaveFocus && !autoWaiting && (editableSettings || isVrFoveated);
         FocusCdf97Row.IsEnabled = hasPyroWaveFocus && !autoWaiting && (editableSettings || isVrFoveated);
         CompositorFilterRow.IsEnabled = !autoWaiting;

@@ -563,7 +563,7 @@ void WriteDeviceBlock(uint8_t* dst, const HandshakeDeviceProfile& p) {
     dst[6] = static_cast<uint8_t>(0x01 | kClientCapYCoCg | kClientCapHostVersion | kClientCapHeaderYCoCg | kClientCapLogQuantCompact1 |
                                   (p.is_wired_ethernet ? kClientCapWiredEthernet : 0) |
                                   (p.supports_hybrid_hevc ? kClientCapHybridHevc : 0));
-    dst[7] = 0;
+    dst[7] = static_cast<uint8_t>(kClientCap2HybridFocusYCoCg | kClientCap2HybridSkipFrames);
     WriteFixedCString(dst + 8, 32, p.manufacturer);
     WriteFixedCString(dst + 40, 48, p.model);
     WriteFixedCString(dst + 88, 32, p.device);

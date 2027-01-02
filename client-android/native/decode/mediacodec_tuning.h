@@ -355,6 +355,15 @@ struct HybridPeriphOrderGuard {
         pre_pushed_frame = UINT32_MAX;
     }
 
+    // Advances the contiguous monotonic sequence cursor across an honored Hybrid Tier-1
+    // skip_all frame (where neither NVENC nor MediaCodec encoded/decoded a new P-frame),
+    // without masking any real forward gap or disturbing an in-flight pre-push.
+    void AdvanceOverSkippedFrame(uint64_t seq_order) noexcept {
+        if (pre_pushed_seq == 0 && last_pushed_seq != 0 && seq_order == last_pushed_seq + 1u) {
+            last_pushed_seq = seq_order;
+        }
+    }
+
     // Evaluates a full-frame View-0 push for (seq_order, frame_index):
     //  - SkipAlreadyPrePushed: matches the in-flight pre-push (consumes it).
     //  - PushNormal: strictly sequential next frame with no dangling pre-push.

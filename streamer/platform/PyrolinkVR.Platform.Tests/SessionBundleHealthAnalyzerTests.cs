@@ -319,4 +319,26 @@ public class SessionBundleHealthAnalyzerTests
         Assert.Equal("ENV_STEAMVR_RESOLUTION_CLAMPED", clamped!.Code);
         Assert.Equal("restart_steamvr", clamped.ActionId);
     }
+
+    [Fact]
+    public void AnalyzeDirectory_ParsesHybridSplitColorSpaceLabel()
+    {
+        var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "pyrolinkvr-health-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(dir);
+        try
+        {
+            System.IO.File.WriteAllLines(System.IO.Path.Combine(dir, SessionLogCollector.StreamerLogFileName), new[]
+            {
+                "[23:31:41.106]   mtu         video payload 1434 B (1500 MTU probe ok), skip-frame on, color BT.709+FocusYCoCg, bitstream LogQuant+Compact1",
+            });
+
+            var report = SessionBundleHealthAnalyzer.AnalyzeDirectory(dir);
+            Assert.Equal("BT.709+FocusYCoCg", report.Summary.ColorSpace);
+            Assert.Equal("LogQuant+Compact1", report.Summary.Bitstream);
+        }
+        finally
+        {
+            try { System.IO.Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

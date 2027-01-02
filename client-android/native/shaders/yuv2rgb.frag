@@ -57,19 +57,21 @@ mediump vec3 decode_color(mediump float y, mediump float u, mediump float v) {
     return clamp(kYuvToRgb * vec3(y, u, v) + kYuvBias, 0.0, 1.0);
 }
 
-// Fast branchless sRGB->linear cubic (~gamma 2.2 power law without the IEC 1/12.92 toe):
-// 3 FMAs vs pow(2.4) SFU ops across 27M px/frame, and avoids lifting near-black 8-bit
-// quantization steps into visible dark-blue banding on infinite-contrast micro-OLED panels.
-// Snap 0..1 LSB codec black-level noise cleanly to exact OLED 0.0 (matching ahb_direct.frag)
-// so Hybrid Layer 0 (HEVC) and Layer 1 (PyroWave) match identically on black loading voids.
+// Snap sub-1-LSB codec black-level noise cleanly to exact OLED 0.0 (matching ahb_direct.frag)
+// strictly below code 1/255 (0.00392) so faint 1..2/255 downscaled peripheral lines are never crushed.
 mediump vec3 crush_black_floor(mediump vec3 c) {
     mediump float peak = max(c.r, max(c.g, c.b));
-    return c * smoothstep(0.004, 0.012, peak);
+    return c * smoothstep(0.001, 0.003, peak);
 }
 
+// Exact IEC 61966-2-1 piecewise sRGB->linear EOTF (matching PC D3D11YuvShaderConverter's
+// linear-light peripheral downscaler and the hardware _SRGB swapchain OETF) so diluted
+// thin lines in 0.30x periphery conserve total linear light across the Focus boundary.
 mediump vec3 srgb_to_linear(mediump vec3 c) {
-    c = crush_black_floor(c);
-    return c * (c * (c * 0.305306011 + 0.682171111) + 0.012522878);
+    vec3 x = max(vec3(crush_black_floor(c)), vec3(0.0));
+    vec3 lo = x * (1.0 / 12.92);
+    vec3 hi = pow((x + 0.055) * (1.0 / 1.055), vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), x));
 }
 
 layout(push_constant) uniform Region {
@@ -95,9 +97,12 @@ mediump float sample_sharpened_y(mediump sampler2D tex, vec2 uv, mediump float k
     mediump float w = texture(tex, uv + vec2(-step_uv.x, 0.0)).r;
     mediump float lo = min(c, min(min(n, s), min(e, w)));
     mediump float hi = max(c, max(max(n, s), max(e, w)));
+    // Low-contrast noise deadzone (matching ahb_direct.frag) prevents sharpening 1-2 LSB
+    // wavelet grain on dark scenes and flat gradients while keeping full sharpening on real edges.
+    mediump float edge_gate = smoothstep(0.010, 0.030, hi - lo);
     // 2-ALU polynomial approximation of sqrt(ring_amp) avoids SFU sqrt across every sharpened pixel.
     mediump float ring_amp = clamp(min(lo, 1.0 - hi) / max(hi, 1e-4), 0.0, 1.0);
-    mediump float k_eff = k * (ring_amp * (1.5 - 0.5 * ring_amp));
+    mediump float k_eff = k * edge_gate * (ring_amp * (1.5 - 0.5 * ring_amp));
     mediump float detail = 4.0 * c - (n + s + e + w);
     return clamp(c + k_eff * detail, lo, hi);
 }
@@ -214,9 +219,10 @@ void main() {
                 rgb = decode_color(y, texture(u_plane_cb, stereo_uv).r, texture(u_plane_cr, stereo_uv).r);
             }
             mediump vec4 out_col = apply_white_fade(srgb_to_linear(rgb));
-            vec2 edge_dist = min(v_eye_uv, vec2(1.0) - v_eye_uv);
-            vec2 fade_xy = smoothstep(vec2(0.0), vec2(0.04), edge_dist);
-            mediump float alpha = fade_xy.x * fade_xy.y;
+            // Wide elliptical radial falloff (alpha=1 inside r<=0.55, smooth fade to 0 at r=1.0)
+            // eliminates straight rectangular box edges and 90-degree corners.
+            vec2 p = v_eye_uv * 2.0 - 1.0;
+            mediump float alpha = 1.0 - smoothstep(0.55, 1.0, length(p));
             frag_color = vec4(out_col.rgb * alpha, alpha);
             return;
         }
@@ -269,30 +275,30 @@ void main() {
         }
         if (kPassMode == 3) {
             // Never pixel-warp the high-res focus layer (prevents melting cockpit gauges & UI text).
+            // Wide elliptical radial falloff (alpha=1 inside r<=0.55, smooth fade to 0 at r=1.0)
+            // eliminates straight rectangular box edges and 90-degree corners on dark grids.
             mediump vec3 focus_rgb = sample_yuv_focus(v_eye_uv);
-            vec2 periph_texel_in_tile = vec2(1.0) / max(vec2(textureSize(u_plane_y, 0)) * focus_scale_safe, vec2(1.0));
-            vec2 blend_uv = max(vec2(0.04), 2.5 * periph_texel_in_tile);
-            vec2 edge_dist = min(v_eye_uv, 1.0 - v_eye_uv);
-            vec2 fade_xy = smoothstep(vec2(0.0), blend_uv, edge_dist);
-            mediump float alpha = fade_xy.x * fade_xy.y;
+            vec2 p = v_eye_uv * 2.0 - 1.0;
+            mediump float alpha = 1.0 - smoothstep(0.55, 1.0, length(p));
             mediump vec4 out_col = apply_white_fade(srgb_to_linear(focus_rgb));
             frag_color = vec4(out_col.rgb * alpha, alpha);
             return;
         }
         vec2 edge_dist = min(v_focus_uv, 1.0 - v_focus_uv);
         if (edge_dist.x >= 0.0 && edge_dist.y >= 0.0) {
-            mediump vec3 focus_rgb = sample_yuv_focus(clamp(w_focus_uv, vec2(0.001), vec2(0.999)));
-            vec2 periph_texel_in_tile = vec2(1.0) / max(vec2(textureSize(u_plane_y, 0)) * focus_scale_safe, vec2(1.0));
-            vec2 blend_uv = max(vec2(0.03), 2.5 * periph_texel_in_tile);
-            if (edge_dist.x >= blend_uv.x && edge_dist.y >= blend_uv.y) {
-                frag_color = apply_white_fade(srgb_to_linear(focus_rgb));
+            vec2 p = v_focus_uv * 2.0 - 1.0;
+            float r = length(p);
+            if (r < 1.0) {
+                mediump vec3 focus_rgb = sample_yuv_focus(clamp(w_focus_uv, vec2(0.001), vec2(0.999)));
+                if (r <= 0.55) {
+                    frag_color = apply_white_fade(srgb_to_linear(focus_rgb));
+                    return;
+                }
+                mediump vec3 periph_rgb = sample_yuv_periph(w_periph_uv);
+                mediump float alpha = 1.0 - smoothstep(0.55, 1.0, r);
+                frag_color = apply_white_fade(mix(srgb_to_linear(periph_rgb), srgb_to_linear(focus_rgb), alpha));
                 return;
             }
-            mediump vec3 periph_rgb = sample_yuv_periph(w_periph_uv);
-            vec2 fade_xy = smoothstep(vec2(0.0), blend_uv, edge_dist);
-            mediump float alpha = fade_xy.x * fade_xy.y;
-            frag_color = apply_white_fade(mix(srgb_to_linear(periph_rgb), srgb_to_linear(focus_rgb), alpha));
-            return;
         }
         mediump vec3 rgb = sample_yuv_periph(w_periph_uv);
         frag_color = apply_white_fade(srgb_to_linear(rgb));

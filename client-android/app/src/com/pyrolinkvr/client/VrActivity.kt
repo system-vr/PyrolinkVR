@@ -39,6 +39,43 @@ class VrActivity : Activity() {
         const val EXTRA_FLOOR_CM = "floor_cm"
         const val EXTRA_AUTO_CONNECT = "auto_connect"
         const val EXTRA_STATUS_HEARTBEAT_MS = "status_heartbeat_ms"
+        const val EXTRA_DISCONNECT = "disconnect"
+        const val ACTION_DISCONNECT = "com.pyrolinkvr.client.ACTION_DISCONNECT"
+    }
+
+    private fun isDisconnectIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        if (intent.action == ACTION_DISCONNECT) return true
+        if (intent.getBooleanExtra(EXTRA_DISCONNECT, false)) return true
+        val raw = intent.getStringExtra(EXTRA_DISCONNECT)?.trim()?.lowercase()
+        return raw == "true" || raw == "1"
+    }
+
+    private fun performCleanDisconnect(source: String) {
+        NativeBridge.log(this, "VrActivity $source: clean disconnect requested; stopping engine and exiting")
+        handler.removeCallbacks(pollLoop)
+        stopDiscovery()
+        releaseWifiLock()
+        if (started) {
+            started = false
+            try {
+                NativeBridge.stop()
+            } catch (t: Throwable) {
+                NativeBridge.log(this, "VrActivity: stop during disconnect failed: $t")
+            }
+        } else {
+            // Cold-start disconnect intent: NativeBridge.stop() is a no-op when g_engine is null,
+            // so overwrite any stale status.json directly with "stopped".
+            try {
+                java.io.File(filesDir, "status.json").writeText("{\"state\":\"stopped\"}\n")
+            } catch (t: Throwable) {
+                NativeBridge.log(this, "VrActivity: failed to write stopped status.json: $t")
+            }
+            if (NativeBridge.ensureLoaded(this)) {
+                NativeBridge.stop()
+            }
+        }
+        finish()
     }
 
     private data class LaunchConfig(
@@ -384,6 +421,10 @@ class VrActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (isDisconnectIntent(intent)) {
+            performCleanDisconnect("onCreate")
+            return
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         requestHeadsetRuntimePermissions()
@@ -589,6 +630,10 @@ class VrActivity : Activity() {
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         if (intent != null) setIntent(intent)
+        if (isDisconnectIntent(intent)) {
+            performCleanDisconnect("onNewIntent")
+            return
+        }
         val cfg = readLaunchConfig()
         activeConnectHost = cfg.host
         autoConnectMode = cfg.autoConnect

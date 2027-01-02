@@ -582,6 +582,24 @@ public class HandshakeTests
             out _, out _, out _, out _, out _, out _, out var hybDev));
         Assert.True(hybDev!.Value.SupportsHybridHevc);
         Assert.False(hybDev!.Value.SupportsWiredEthernet);
+        Assert.False(hybDev!.Value.SupportsHybridFocusYCoCg);
+
+        // Hybrid Focus YCoCg-R (DEV1 +7 bit 0 = 0x01) & Hybrid Skip-Frames (bit 1 = 0x02) round-trip cleanly.
+        raw[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + 7] =
+            BringUpHandshake.ClientCap2HybridFocusYCoCg;
+        Assert.True(BringUpHandshake.TryRead(
+            raw, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out var hybYcDev));
+        Assert.True(hybYcDev!.Value.SupportsHybridFocusYCoCg);
+        Assert.False(hybYcDev!.Value.SupportsHybridSkipFrames);
+
+        raw[BringUpHandshake.Size + BringUpHandshake.ClientOpticsExtraSize + 7] =
+            (byte)(BringUpHandshake.ClientCap2HybridFocusYCoCg | BringUpHandshake.ClientCap2HybridSkipFrames);
+        Assert.True(BringUpHandshake.TryRead(
+            raw, out _, out _, out _, out _, out _,
+            out _, out _, out _, out _, out _, out _, out var hybSkipDev));
+        Assert.True(hybSkipDev!.Value.SupportsHybridFocusYCoCg);
+        Assert.True(hybSkipDev!.Value.SupportsHybridSkipFrames);
         var hostReplyV2 = new byte[BringUpHandshake.Size + BringUpHandshake.FoveatedStreamingExtraSize];
         BringUpHandshake.Write(hostReplyV2, BringUpHandshake.RoleHostReply, own.PublicKey,
             3840, 2160, BringUpHandshake.LayoutFoveated, ycocg: true, logQuantCompact1: true);
@@ -765,6 +783,13 @@ public class HandshakeTests
                 Assert.Equal(4242, root.GetProperty("pid").GetInt32());
                 Assert.Equal("waiting_for_headset", root.GetProperty("state").GetString());
                 Assert.False(root.GetProperty("first_frame_sent").GetBoolean());
+            }
+
+            var pairing = waiting with { State = HostSessionState.AwaitingPairing, Summary = "Awaiting pairing approval" };
+            Assert.True(HostStatusFile.TryWriteAtomic(statusPath, pairing));
+            using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(statusPath)))
+            {
+                Assert.Equal("awaiting_pairing", doc.RootElement.GetProperty("state").GetString());
             }
 
             var streaming = waiting with

@@ -1358,6 +1358,8 @@ void test_version_normalization_and_ver1_handshake() {
     CHECK((hello[kHandshakeSize + 6] & kClientCapHeaderYCoCg) != 0);
     CHECK((hello[kHandshakeSize + 6] & kClientCapLogQuantCompact1) != 0);
     CHECK((hello[kHandshakeSize + 6] & kClientCapWiredEthernet) == 0);
+    CHECK((hello[kHandshakeSize + 7] & kClientCap2HybridFocusYCoCg) != 0);
+    CHECK((hello[kHandshakeSize + 7] & kClientCap2HybridSkipFrames) != 0);
 
     dev.is_wired_ethernet = true;
     WriteHandshakeWithDevice(hello.data(), pk, 90, 2000, dev);
@@ -2295,6 +2297,13 @@ static void test_amf_encoder_policy_and_fallback_ladder() {
     CHECK(ShouldPreferNvEncPresetP2(true, 2, false));
     CHECK(ShouldPreferNvEncPresetP2(true, 1, true));
     CHECK(!ShouldPreferNvEncPresetP2(false, 2, true));
+    CHECK(!ShouldPreferHybridPeriphQualityPreset(1, false));
+    CHECK(!ShouldPreferHybridPeriphQualityPreset(2, false));
+    CHECK(ShouldPreferHybridPeriphQualityPreset(1, true));
+    CHECK(ShouldPreferHybridPeriphQualityPreset(2, true));
+    // Hybrid View 0 periphery gets 4x frame VBV (vs 2x on focus/single-stream) to absorb IDRs & turns.
+    CHECK(ComputeNvEncVbvBits(80'000'000u, 80, /*is_focus=*/true) == 2'000'000u);
+    CHECK(ComputeNvEncVbvBits(80'000'000u, 80, /*is_focus=*/false) == 4'000'000u);
 
     // 1c. Automatic GPU + headset + refresh-rate stereo pixel budget & warmup calibration
     CHECK(ComputeHardwareAutoStereoPixelBudget(2, true, true, false, 2, 90, 3) == 8'000'000u);  // Multi-NVENC + Quest 3
@@ -2529,13 +2538,14 @@ static void test_single_stream_foveation_warp_roundtrip_and_qpmap() {
         CHECK(std::fabs(InverseFoveationWarpAxis(u, 0.25f, 0.50f, 1.00f) - u) < 1e-5f);
     }
 
-    // 6. Hybrid peripheral periodic IDR defense-in-depth policy
+    // 6. Hybrid peripheral periodic IDR policy (infinite GOP by default; explicit env override still honored)
     CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/true, 80, -1) == 0u);
     CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/true, 90, 5) == 0u);
-    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, -1) == 800u);
-    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 90, -1) == 900u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, -1) == 0u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 90, -1) == 0u);
     CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 0) == 0u);
     CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 1) == 160u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 10) == 800u);
     CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 300) == 9600u);
     CHECK(!pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(799u, 0u, 800u));
     CHECK(pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(800u, 0u, 800u));
@@ -2686,6 +2696,18 @@ int main() {
         CHECK(g.EvaluateFullFrame(5, 999) == pyrolinkvr::HybridPeriphPushAction::DropAndResetToIdr);
         g.Reset();
         CHECK(!g.HasPrePushInFlight() && g.last_pushed_seq == 0);
+        // Tier-1 Hybrid skip_all frame advances contiguous seq without falsely tripping gap IDR.
+        g.AdvanceOverSkippedFrame(1); // Idle guard (last_pushed_seq == 0) must not advance.
+        CHECK(g.last_pushed_seq == 0);
+        g.RecordFullPush(10);
+        g.AdvanceOverSkippedFrame(11); // Contiguous skip advances cursor 10 -> 11.
+        CHECK(g.last_pushed_seq == 11);
+        CHECK(g.CanPrePush(12));
+        CHECK(g.EvaluateFullFrame(12, 200) == pyrolinkvr::HybridPeriphPushAction::PushNormal);
+        g.AdvanceOverSkippedFrame(14); // Non-contiguous skip after lost frames must NOT mask gap.
+        CHECK(g.last_pushed_seq == 11);
+        CHECK(g.EvaluateFullFrame(15, 203) == pyrolinkvr::HybridPeriphPushAction::ResetAllowIfIdr);
+        g.Reset();
         ++g_passed;
     }
     // MediaCodec async error recovery rate-limiter & per-headset chaperone universe ID
@@ -2777,6 +2799,13 @@ int main() {
         CHECK(!pyrolinkvr::ShouldEmitStatusHeartbeat(true, 0, 10000.0, 0.0));
         CHECK(!pyrolinkvr::ShouldEmitStatusHeartbeat(true, 5000, 14999.0, 10000.0));
         CHECK(pyrolinkvr::ShouldEmitStatusHeartbeat(true, 5000, 15000.0, 10000.0));
+        std::string stop_st, stop_err;
+        pyrolinkvr::ResolveClientStopStatus("error", "no reply from host", stop_st, stop_err);
+        CHECK(stop_st == "error" && stop_err == "no reply from host");
+        pyrolinkvr::ResolveClientStopStatus("error", "", stop_st, stop_err);
+        CHECK(stop_st == "stopped" && stop_err.empty());
+        pyrolinkvr::ResolveClientStopStatus("streaming", "old warning", stop_st, stop_err);
+        CHECK(stop_st == "stopped" && stop_err.empty());
         ++g_passed;
     }
     std::cout << "native_tests: " << g_passed << " suites PASSED\n";

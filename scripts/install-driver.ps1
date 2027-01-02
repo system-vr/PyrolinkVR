@@ -121,7 +121,9 @@ if (-not (Test-Path $dll)) {
 
 $layerJson = Join-Path $driver 'bin\win64\pyrolinkvr_openxr_layer.json'
 if (Test-Path $layerJson) {
-    New-Item -Path $oxrImplicitKey -Force | Out-Null
+    if (-not (Test-Path $oxrImplicitKey)) {
+        New-Item -Path $oxrImplicitKey -Force | Out-Null
+    }
     # Remove stale entries from other workspace/bundle paths before registering the current one.
     foreach ($p in (Get-Item $oxrImplicitKey).Property) {
         if ($p -like '*\pyrolinkvr_openxr_layer.json' -and $p -ne $layerJson) {

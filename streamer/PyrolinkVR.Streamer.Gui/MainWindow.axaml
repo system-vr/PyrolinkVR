@@ -826,7 +826,7 @@
 
                 <Grid x:Name="CheckUpdatesRow" Classes="SettingRow" ColumnDefinitions="*,Auto,Auto"
                       ToolTip.ShowOnDisabled="True"
-                      ToolTip.Tip="Opt-in weekly check against GitHub Releases (system-vr/PyrolinkVR) to notify you when a newer stable version is published. Off by default; never downloads or installs files automatically.">
+                      ToolTip.Tip="Opt-in weekly check against GitHub Releases (system-vr/PyrolinkVR) to notify you when a newer stable version is published. Never downloads or installs files automatically.">
                   <StackPanel Spacing="1" VerticalAlignment="Center" Margin="0,0,10,0">
                     <TextBlock Text="Release Update Notifications" FontSize="12" Foreground="#DCE2EC" />
                     <TextBlock x:Name="CheckUpdatesHintText" Classes="FieldHint" FontSize="10.5"

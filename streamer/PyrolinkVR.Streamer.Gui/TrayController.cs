@@ -5,6 +5,7 @@ using Avalonia.Threading;
 using PyrolinkVR.Codec;
 using PyrolinkVR.Encode;
 using PyrolinkVR.Platform;
+using PyrolinkVR.Transport;
 
 namespace PyrolinkVR.Streamer.Gui;
 
@@ -124,6 +125,8 @@ internal sealed class TrayController : IDisposable
         _icon.Clicked += (_, _) => ShowWindow();
 
         _session.StatusChanged += OnStatusChanged;
+        _session.PairRequested += OnPairRequested;
+        _session.ConfirmSteamVrRestart = ConfirmSteamVrRestartFromTray;
         if (_updateMonitor is not null)
         {
             _updateMonitor.AvailableReleaseChanged += OnAvailableReleaseChanged;
@@ -181,6 +184,45 @@ internal sealed class TrayController : IDisposable
     private void OnStatusChanged(HostSessionStatus status) =>
         Dispatcher.UIThread.Post(() => ApplyStatus(status));
 
+    private void OnPairRequested(DiscoveryPayload req) =>
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_disposed) return;
+            var hadWindow = _window is not null;
+            ShowWindow();
+            if (!hadWindow)
+                _window?.ShowPairingRequest(req);
+        });
+
+    private bool ConfirmSteamVrRestartFromTray(string reason)
+    {
+        if (_disposed) return false;
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Dispatcher.UIThread.Post(async () =>
+        {
+            try
+            {
+                if (_disposed)
+                {
+                    tcs.TrySetResult(false);
+                    return;
+                }
+                ShowWindow();
+                if (_window is null)
+                {
+                    tcs.TrySetResult(false);
+                    return;
+                }
+                tcs.TrySetResult(await _window.ConfirmSteamVrRestartAsync(reason));
+            }
+            catch
+            {
+                tcs.TrySetResult(false);
+            }
+        });
+        return tcs.Task.GetAwaiter().GetResult();
+    }
+
     private void ApplyStatus(HostSessionStatus status)
     {
         if (_disposed)
@@ -189,6 +231,7 @@ internal sealed class TrayController : IDisposable
         var (summary, tooltip) = status.State switch
         {
             HostSessionState.WaitingForHeadset => ("Waiting for headset", "PyrolinkVR - waiting for headset"),
+            HostSessionState.AwaitingPairing => ("Awaiting pairing approval", "PyrolinkVR - awaiting pairing approval"),
             HostSessionState.PreparingSteamVr => ("Preparing SteamVR...", "PyrolinkVR - preparing SteamVR"),
             HostSessionState.Streaming => (
                 string.IsNullOrEmpty(status.HeadsetModel) ? "Streaming" : $"Streaming to {status.HeadsetModel}",
@@ -425,6 +468,9 @@ internal sealed class TrayController : IDisposable
             return;
         _disposed = true;
         _session.StatusChanged -= OnStatusChanged;
+        _session.PairRequested -= OnPairRequested;
+        if (_session.ConfirmSteamVrRestart == ConfirmSteamVrRestartFromTray)
+            _session.ConfirmSteamVrRestart = null;
         if (_updateMonitor is not null)
             _updateMonitor.AvailableReleaseChanged -= OnAvailableReleaseChanged;
         _icon.IsVisible = false;

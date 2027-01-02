@@ -20,9 +20,13 @@ public sealed class DiscoveryResponder : IDisposable
     private readonly ConcurrentQueue<(byte[] DeviceId, bool Approved, string Name)> _pendingActions = new();
     private readonly Thread _thread;
     private volatile bool _stop;
+    private volatile bool _hasPendingRequests;
     private bool _disposed;
 
     public event Action<DiscoveryPayload>? PairRequested;
+    public event Action? PendingRequestsCleared;
+
+    public bool HasPendingRequests => _hasPendingRequests;
 
     public PairingStore Store => _pairingStore;
 
@@ -132,6 +136,13 @@ public sealed class DiscoveryResponder : IDisposable
                 }
                 _listener.Poll();
                 _listener.ExpirePending();
+                var hadPending = _hasPendingRequests;
+                var hasPending = _listener.PendingCount > 0;
+                _hasPendingRequests = hasPending;
+                if (hadPending && !hasPending)
+                {
+                    PendingRequestsCleared?.Invoke();
+                }
             }
             catch
             {

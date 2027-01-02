@@ -757,7 +757,10 @@ public sealed class CodecEncoder : IDisposable
             // in codec/patches/encoder/batch-and-ring-pipeline.patch) so downscaled peripheral
             // views do not alias; callers may set forceLinearFiltering under GPU saturation.
             ForceLinearFiltering = forceLinearFiltering ? (byte)1 : (byte)0,
-            SkipDither = 0,
+            // Skip Granite scaler.comp's ungated 4x4 Bayer dither on 1:1 native crops from
+            // 8-bit BGRA8: resampling is identity, and ungated Bayer dither lifts pure (0,0,0)
+            // black to Y=1 / Cb=Cr=129 (visible as a faint Focus-box glow on micro-OLED).
+            SkipDither = (sampleWidth == encoder.Width && sampleHeight == encoder.Height) ? (byte)1 : (byte)0,
             CropRect = (nint)cropSlot,
         };
         rateControl = new NativeRateControl { MaximumBitstreamSize = (nuint)maximumBitstreamBytes };

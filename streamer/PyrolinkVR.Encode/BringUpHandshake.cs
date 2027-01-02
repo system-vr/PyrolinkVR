@@ -38,7 +38,9 @@ public readonly record struct ClientDeviceHint(
     bool SupportsLogQuantCompact1 = false,
     bool SupportsWiredEthernet = false,
     bool SupportsHeaderYCoCg = false,
-    bool SupportsHybridHevc = false);
+    bool SupportsHybridHevc = false,
+    bool SupportsHybridFocusYCoCg = false,
+    bool SupportsHybridSkipFrames = false);
 
 /// <summary>
 /// A deliberately minimal key exchange so the streamer and viewer can find each other
@@ -115,6 +117,10 @@ public static class BringUpHandshake
     public const byte ClientCapWiredEthernet = 0x40;
     /// <summary>Client DEV1 capability bit 7: client supports Hybrid HEVC + PyroWave decode (Android MediaCodec or Linux V4L2 DMA-BUF).</summary>
     public const byte ClientCapHybridHevc = 0x80;
+    /// <summary>Bit 0 of <c>DEV1</c> capability byte 2 (+7): client supports independent YCoCg-R color space on Hybrid PyroWave Focus views (Views 2 &amp; 3) while View 0 stays BT.709.</summary>
+    public const byte ClientCap2HybridFocusYCoCg = 0x01;
+    /// <summary>Bit 1 of <c>DEV1</c> capability byte 2 (+7): client supports 3-view Tier-1 duplicate skip frames in Hybrid mode (Views 0, 2, 3).</summary>
+    public const byte ClientCap2HybridSkipFrames = 0x02;
     /// <summary>Magic marker (<c>'VER1'</c> LE) for optional streamer version trailer on <see cref="RoleHostReply"/>: 4B magic + 1B len + UTF-8.</summary>
     public const int HostVersionMagic = 0x31524556;
     /// <summary>Maximum UTF-8 byte length of the streamer version string in a <c>'VER1'</c> trailer.</summary>
@@ -607,7 +613,9 @@ public static class BringUpHandshake
                         SupportsLogQuantCompact1: (dev[6] & ClientCapLogQuantCompact1) != 0,
                         SupportsWiredEthernet: (dev[6] & ClientCapWiredEthernet) != 0,
                         SupportsHeaderYCoCg: (dev[6] & ClientCapHeaderYCoCg) != 0,
-                        SupportsHybridHevc: (dev[6] & ClientCapHybridHevc) != 0);
+                        SupportsHybridHevc: (dev[6] & ClientCapHybridHevc) != 0,
+                        SupportsHybridFocusYCoCg: (dev[7] & ClientCap2HybridFocusYCoCg) != 0,
+                        SupportsHybridSkipFrames: (dev[7] & ClientCap2HybridSkipFrames) != 0);
                 }
                 if (cursor + Idn1TrailerSize <= datagram.Length &&
                     datagram.Slice(cursor, 4).SequenceEqual(Idn1Magic))

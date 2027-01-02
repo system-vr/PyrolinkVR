@@ -261,6 +261,14 @@ public sealed class BringUpStreamer : IDisposable
     private long _vfFocusPaceTicks, _vfRemPaceTicks, _vfSubmitStart;
     private ulong _vfZeroCopyFenceVal;
     private bool _vfFocusSaccadeSuppressed;
+    private bool _vfHybridMode;
+    private HardwareViewEncoder? _vfHybridHwPeriph;
+    private int _vfHybridPeriphW, _vfHybridPeriphH, _vfHybridPeriphBps;
+    private bool _vfHybridPeriphTenBit;
+    private string? _vfHybridFaultMessage;
+    private bool _vfLastHybridOk;
+    private long _vfLastHybridWireBytes;
+    private int _vfLastHybridFocusDgrams, _vfLastHybridPeriphDgrams;
     private double _vfFocusEncMs, _vfTotalEncMs, _vfFenceWaitMs, _vfSendMs;
     private double _lastFenceWaitMs;
     private IVideoViewEncoder? _eyePktEncoder;
@@ -458,7 +466,13 @@ public sealed class BringUpStreamer : IDisposable
     private const int MaxConsecutiveSkipFrames = 30;
     private bool _clientSupportsSkipFrames;
     private bool _clientSupportsHeaderYCoCg;
+    private bool _clientSupportsYCoCg;
+    private bool _clientSupportsLogQuantCompact1;
+    private bool _clientSupportsHybridFocusYCoCg;
+    private bool _clientSupportsHybridSkipFrames;
     private bool _useYCoCg;
+    private bool _hasEverSeenLiveGaze;
+    private (bool Ham, bool Core, float X0, float Y0, float X1, float Y1)? _lastHybridPeriphMask;
     private bool _useLogQuantCompact1;
     public bool UsesYCoCg => _useYCoCg;
     public bool UsesLogQuantCompact1 => _useLogQuantCompact1;
@@ -490,11 +504,16 @@ public sealed class BringUpStreamer : IDisposable
     private uint _hwJobWireFrame;
     private string? _hwJobFenceName;
     private ulong _hwJobFenceVal;
+    private int _hwJobFecGroupSize;
+    private readonly Action<ReadOnlySpan<byte>> _onTrackingPing;
+    private readonly Action<uint, ReadOnlySpan<byte>> _onTrackingAudio;
+    private readonly Action<ReadOnlySpan<byte>> _onTrackingClientLog;
     private double _lastHwWarpMs;
     private double _lastHwEncMs;
     private double _lastHwFenceWaitMs;
     private double _lastHwSendMs;
     private long _lastHwTotalBytes;
+    private long _lastHwWireBytes;
     private int _lastHwDatagrams;
     private int _hwLowLoadSlowFrames;
     private bool _hwPstateHintLogged;
@@ -1675,6 +1694,10 @@ public sealed class BringUpStreamer : IDisposable
         double ignoredSendMs = 0.0;
         DrainViewFinish(ref ignoredSendMs);
         DrainHwFinish();
+        _vfHybridMode = false;
+        _vfHybridHwPeriph = null;
+        _vfHybridFaultMessage = null;
+        _vfLastHybridOk = false;
 
         var prevCodec = _backend.CodecId;
         var wasFoveated = _sessionWantsFoveated || _foveatedEncoders is not null;
@@ -1707,7 +1730,7 @@ public sealed class BringUpStreamer : IDisposable
         }
         _backend.Dispose();
 
-        (IVideoEncoderBackend Backend, IVideoViewEncoder[]? Foveated, IVideoViewEncoder Single) BuildCodecPipeline(VideoCodecId codec)
+        (IVideoEncoderBackend Backend, IVideoViewEncoder[]? Foveated, IVideoViewEncoder Single, bool UseYCoCg, bool UseLogQuantCompact1, PyrowaveChromaSubsampling FocusChroma, PyrowaveWavelet FocusWavelet, bool FocusCr, uint FocusBucket) BuildCodecPipeline(VideoCodecId codec)
         {
             IVideoEncoderBackend? b = null;
             IVideoViewEncoder[]? fov = null;
@@ -1719,7 +1742,19 @@ public sealed class BringUpStreamer : IDisposable
                 var eyeWidth = Math.Max(2, (_canvasWidth / 2) & ~1);
                 var eyeHeight = Math.Max(2, _canvasHeight & ~1);
                 var split = _liveViewSplit.Clamped();
-                if (b is HybridFoveatedEncoderBackend hybridB && _options.Source == FrameSource.Vr && wasFoveated)
+                var ycocgEnvEnabled = !string.Equals(
+                    Environment.GetEnvironmentVariable("PYROWAVE_YCOCG"), "0", StringComparison.Ordinal);
+                var logQuantEnvEnabled = !string.Equals(
+                    Environment.GetEnvironmentVariable("PYROWAVE_LOGQUANT_COMPACT1"), "0", StringComparison.Ordinal);
+                var pipelineUseYCoCg = ycocgEnvEnabled && _clientSupportsYCoCg &&
+                    (codec == VideoCodecId.PyroWave || (codec == VideoCodecId.HybridHevcPyroWave && _clientSupportsHybridFocusYCoCg));
+                var pipelineUseLogQuant = logQuantEnvEnabled && _clientSupportsLogQuantCompact1 &&
+                    !b.Capabilities.IsInterFrame && b.SupportsLogQuantCompact1;
+                var activeFocusChroma = _activeFocusEncoderChroma;
+                var activeFocusWavelet = _activeFocusEncoderWavelet;
+                var activeFocusCr = _activeConditionalReplenishment;
+                var activeFocusBucket = _activeFocusMinRdoBucket;
+                if (b is HybridFoveatedEncoderBackend hybridB && _options.Source == FrameSource.Vr && b.SupportsGpuEncoding)
                 {
                     var (stereoW, stereoH) = FoveatedGeometry.ComputeHybridPeriphStereoExtent(eyeWidth, eyeHeight, split.PeripheralScale, _clientFamily, _targetFps);
                     var (focusW, focusH) = FoveatedGeometry.ComputeFocusCodedExtent(eyeWidth, eyeHeight, split);
@@ -1734,8 +1769,9 @@ public sealed class BringUpStreamer : IDisposable
                         focusQualDb = _focusQualityCeilingDb;
                         initMbps = _configuredBitrateMbps;
                     }
-                    var initTotalBps = (int)Math.Clamp((long)(initMbps * 1_000_000.0), 40_000_000L, 600_000_000L);
+                    var initTotalBps = Math.Clamp((long)(initMbps * 1_000_000.0), 40_000_000L, 4_000_000_000L);
                     var (initPeriphBps, _) = FoveatedGeometry.SplitHybridBitrateBps(initTotalBps, stereoW, stereoH, _targetFps, focusW, focusH);
+                    var initFocusBps = (int)Math.Min(initTotalBps, 2_000_000_000L);
                     var useTenBit = ShouldUseTenBitHybridPeriph(hybridB.HevcPeriph);
                     // Use IsFocus: false for Hybrid View 0 so NVENC selects P1 ULL 1pass + multi-engine
                     // split-frame (no Spatial AQ compute pre-pass, no 4-slice overhead).
@@ -1745,8 +1781,8 @@ public sealed class BringUpStreamer : IDisposable
                         TargetFps: _targetFps, TenBit: useTenBit, InitialBitrateBps: initPeriphBps, IsFocus: false);
                     var focusCfg = new VideoViewEncoderConfig(
                         focusW, focusH, Chroma444: use444, UseCdf97Wavelet: useCdf97,
-                        UseLogQuantCompact1: _useLogQuantCompact1 && hybridB.SupportsLogQuantCompact1,
-                        UseConditionalReplenishment: useCr, TargetFps: _targetFps, TenBit: false, InitialBitrateBps: initTotalBps, IsFocus: true);
+                        UseLogQuantCompact1: pipelineUseLogQuant,
+                        UseConditionalReplenishment: useCr, TargetFps: _targetFps, TenBit: false, InitialBitrateBps: initFocusBps, IsFocus: true);
                     var periphEnc = hybridB.HevcPeriph.CreateViewEncoder(periphCfg);
                     var focusL = hybridB.CreateViewEncoder(focusCfg);
                     var focusR = hybridB.CreateViewEncoder(focusCfg);
@@ -1754,8 +1790,14 @@ public sealed class BringUpStreamer : IDisposable
                     var initBucket = FoveatedGeometry.ComputeBaseFocusMinRdoBucket(focusQualDb);
                     ApplyVrEfficiencyTuning(focusL, isFocus: true, initBucket);
                     ApplyVrEfficiencyTuning(focusR, isFocus: true, initBucket);
-                    if (focusL is IPyroWaveViewTuning pwL) pwL.SetYCoCg(false);
-                    if (focusR is IPyroWaveViewTuning pwR) pwR.SetYCoCg(false);
+                    var hybridFocusYCoCg = pipelineUseYCoCg && _clientSupportsHybridFocusYCoCg;
+                    if (focusL is IPyroWaveViewTuning pwL) pwL.SetYCoCg(hybridFocusYCoCg);
+                    if (focusR is IPyroWaveViewTuning pwR) pwR.SetYCoCg(hybridFocusYCoCg);
+                    activeFocusChroma = use444 ? PyrowaveChromaSubsampling.Chroma444 : PyrowaveChromaSubsampling.Chroma420;
+                    activeFocusWavelet = useCdf97 ? PyrowaveWavelet.Cdf97 : PyrowaveWavelet.Cdf53;
+                    activeFocusCr = useCr;
+                    activeFocusBucket = initBucket;
+                    _lastHybridPeriphMask = null;
                     periphEnc.Warmup();
                     periphEnc.RequestKeyframe();
                     focusL.Warmup();
@@ -1813,11 +1855,11 @@ public sealed class BringUpStreamer : IDisposable
                     var liveTenBit = ShouldUseTenBitHardwareEncode(b);
                     var periphCfg = new VideoViewEncoderConfig(
                         periphW, periphH, Chroma444: false, UseCdf97Wavelet: false,
-                        UseLogQuantCompact1: _useLogQuantCompact1 && b.SupportsLogQuantCompact1,
+                        UseLogQuantCompact1: pipelineUseLogQuant,
                         UseConditionalReplenishment: useCr, TargetFps: _targetFps, TenBit: liveTenBit, InitialBitrateBps: initPeriphEyeBps, IsFocus: false);
                     var focusCfg = new VideoViewEncoderConfig(
                         focusW, focusH, Chroma444: use444, UseCdf97Wavelet: useCdf97,
-                        UseLogQuantCompact1: _useLogQuantCompact1 && b.SupportsLogQuantCompact1,
+                        UseLogQuantCompact1: pipelineUseLogQuant,
                         UseConditionalReplenishment: useCr, TargetFps: _targetFps, TenBit: liveTenBit, InitialBitrateBps: initFocusEyeBps, IsFocus: true);
                     fov =
                     [
@@ -1834,7 +1876,7 @@ public sealed class BringUpStreamer : IDisposable
                     for (int vi = 0; vi < fov.Length; vi++)
                     {
                         var fe = fov[vi];
-                        if (fe is IPyroWaveViewTuning pw) pw.SetYCoCg(_useYCoCg);
+                        if (fe is IPyroWaveViewTuning pw) pw.SetYCoCg(pipelineUseYCoCg);
                         if (fe is HardwareViewEncoder hwView)
                         {
                             // Peripheral views spend fewer bits at the outer FOV rim; focus views keep tight center sharpness.
@@ -1843,6 +1885,10 @@ public sealed class BringUpStreamer : IDisposable
                         fe.Warmup();
                         fe.RequestKeyframe();
                     }
+                    activeFocusChroma = use444 ? PyrowaveChromaSubsampling.Chroma444 : PyrowaveChromaSubsampling.Chroma420;
+                    activeFocusWavelet = useCdf97 ? PyrowaveWavelet.Cdf97 : PyrowaveWavelet.Cdf53;
+                    activeFocusCr = useCr;
+                    activeFocusBucket = initBucket;
                     sgl = fov[0];
                 }
                 else
@@ -1850,14 +1896,14 @@ public sealed class BringUpStreamer : IDisposable
                     var initSingleBps = ClampHardwareInterFrameBitrateBps(codec, _configuredBitrateMbps);
                     var cfg = new VideoViewEncoderConfig(
                         prevSingleW, prevSingleH,
-                        UseLogQuantCompact1: _useLogQuantCompact1 && b.SupportsLogQuantCompact1,
+                        UseLogQuantCompact1: pipelineUseLogQuant,
                         TargetFps: _targetFps, TenBit: ShouldUseTenBitHardwareEncode(b), InitialBitrateBps: initSingleBps);
                     sgl = b.CreateViewEncoder(cfg);
-                    if (sgl is IPyroWaveViewTuning pw) pw.SetYCoCg(_useYCoCg);
+                    if (sgl is IPyroWaveViewTuning pw) pw.SetYCoCg(pipelineUseYCoCg);
                     sgl.Warmup();
                     sgl.RequestKeyframe();
                 }
-                return (b, fov, sgl);
+                return (b, fov, sgl, pipelineUseYCoCg, pipelineUseLogQuant, activeFocusChroma, activeFocusWavelet, activeFocusCr, activeFocusBucket);
             }
             catch
             {
@@ -1875,7 +1921,7 @@ public sealed class BringUpStreamer : IDisposable
         }
 
         VideoCodecId activeCodec = targetCodec;
-        (IVideoEncoderBackend Backend, IVideoViewEncoder[]? Foveated, IVideoViewEncoder Single) created;
+        (IVideoEncoderBackend Backend, IVideoViewEncoder[]? Foveated, IVideoViewEncoder Single, bool UseYCoCg, bool UseLogQuantCompact1, PyrowaveChromaSubsampling FocusChroma, PyrowaveWavelet FocusWavelet, bool FocusCr, uint FocusBucket) created;
         try
         {
             created = BuildCodecPipeline(targetCodec);
@@ -1901,6 +1947,12 @@ public sealed class BringUpStreamer : IDisposable
             ?? (created.Backend as HybridFoveatedEncoderBackend)?.Device;
         _foveatedEncoders = created.Foveated;
         _encoder = created.Single;
+        _useYCoCg = created.UseYCoCg;
+        _useLogQuantCompact1 = created.UseLogQuantCompact1;
+        _activeFocusEncoderChroma = created.FocusChroma;
+        _activeFocusEncoderWavelet = created.FocusWavelet;
+        _activeConditionalReplenishment = created.FocusCr;
+        _activeFocusMinRdoBucket = created.FocusBucket;
         _singleStreamHwWarpActive = _options.Source == FrameSource.Vr && _backend.Capabilities.IsInterFrame && _foveatedEncoders is null;
         _lastWarpQpLeftAx = -1f;
         _lastWarpQpFoveaX = -1f;
@@ -2057,9 +2109,9 @@ public sealed class BringUpStreamer : IDisposable
         if (_tracking.ReceiveClassified(
                 _trackingBuffer.AsSpan(0, received),
                 NowUs(),
-                onPing: EchoPing,
-                onAudio: HandleClientAudio,
-                onClientLog: p => HandleClientLogChunk(p)) == TrackingReceiveResult.Rejected)
+                onPing: _onTrackingPing,
+                onAudio: _onTrackingAudio,
+                onClientLog: _onTrackingClientLog) == TrackingReceiveResult.Rejected)
         {
             TrackingDatagramsRejected++;
         }
@@ -2678,9 +2730,9 @@ public sealed class BringUpStreamer : IDisposable
                         if (_tracking.ReceiveClassified(
                                 _trackingLoopBuffer.AsSpan(0, received),
                                 NowUs(),
-                                onPing: EchoPing,
-                                onAudio: HandleClientAudio,
-                                onClientLog: p => HandleClientLogChunk(p)) == TrackingReceiveResult.Rejected)
+                                onPing: _onTrackingPing,
+                                onAudio: _onTrackingAudio,
+                                onClientLog: _onTrackingClientLog) == TrackingReceiveResult.Rejected)
                         {
                             TrackingDatagramsRejected++;
                         }
@@ -2852,12 +2904,23 @@ public sealed class BringUpStreamer : IDisposable
                 bool useLogQuantCompact1 = false,
                 bool isWiredEthernet = false,
                 bool clientSupportsHeaderYCoCg = false,
-                ControllerFamily clientFamily = ControllerFamily.Generic)
+                ControllerFamily clientFamily = ControllerFamily.Generic,
+                bool clientSupportsHybridFocusYCoCg = false,
+                bool clientSupportsHybridSkipFrames = false,
+                bool? clientSupportsYCoCg = null,
+                bool? clientSupportsLogQuantCompact1 = null)
     {
-                _targetFps = targetFps;
+                _onTrackingPing = EchoPing;
+        _onTrackingAudio = HandleClientAudio;
+        _onTrackingClientLog = HandleClientLogChunk;
+        _targetFps = targetFps;
         _clientFamily = clientFamily;
         _clientSupportsSkipFrames = clientSupportsSkipFrames;
         _clientSupportsHeaderYCoCg = clientSupportsHeaderYCoCg;
+        _clientSupportsYCoCg = clientSupportsYCoCg ?? useYCoCg;
+        _clientSupportsLogQuantCompact1 = clientSupportsLogQuantCompact1 ?? useLogQuantCompact1;
+        _clientSupportsHybridFocusYCoCg = clientSupportsHybridFocusYCoCg;
+        _clientSupportsHybridSkipFrames = clientSupportsHybridSkipFrames;
         _useYCoCg = useYCoCg;
         _useLogQuantCompact1 = useLogQuantCompact1;
         _clientMaxImageRectWidth = clientMaxImageRectWidth;
@@ -3100,7 +3163,11 @@ public sealed class BringUpStreamer : IDisposable
             bool useLogQuantCompact1 = false,
             bool isWiredEthernet = false,
             bool clientSupportsHeaderYCoCg = false,
-            ControllerFamily clientFamily = ControllerFamily.Generic)
+            ControllerFamily clientFamily = ControllerFamily.Generic,
+            bool clientSupportsHybridFocusYCoCg = false,
+            bool clientSupportsHybridSkipFrames = false,
+            bool? clientSupportsYCoCg = null,
+            bool? clientSupportsLogQuantCompact1 = null)
         {
         ArgumentNullException.ThrowIfNull(client);
                                 if (options.BitrateMbps <= 0) throw new ArgumentOutOfRangeException(nameof(options), "bitrate must be positive");
@@ -3165,18 +3232,19 @@ public sealed class BringUpStreamer : IDisposable
             var chroma = (backend.SupportsGpuEncoding && useFocus444)
                 ? PyrowaveChromaSubsampling.Chroma444
                 : PyrowaveChromaSubsampling.Chroma420;
-            if (backend is HybridFoveatedEncoderBackend initHybrid && options.FoveatedStreaming && options.Source == FrameSource.Vr && backend.SupportsGpuEncoding)
+            if (backend is HybridFoveatedEncoderBackend initHybrid && options.Source == FrameSource.Vr && backend.SupportsGpuEncoding)
             {
                 var split = options.EffectiveViewSplit;
                 var eyeWidth = (canvasWidth / 2) & ~1;
                 var eyeHeight = canvasHeight & ~1;
                 var (stereoW, stereoH) = FoveatedGeometry.ComputeHybridPeriphStereoExtent(eyeWidth, eyeHeight, split.PeripheralScale, clientFamily, targetFps);
                 var (focusW, focusH) = FoveatedGeometry.ComputeFocusCodedExtent(eyeWidth, eyeHeight, split);
-                var initTotalBps = (int)Math.Clamp((long)(options.BitrateMbps * 1_000_000.0), 40_000_000L, 600_000_000L);
+                var initTotalBps = Math.Clamp((long)(options.BitrateMbps * 1_000_000.0), 40_000_000L, 4_000_000_000L);
                 var (initPeriphBps, _) = FoveatedGeometry.SplitHybridBitrateBps(initTotalBps, stereoW, stereoH, targetFps, focusW, focusH);
+                var initFocusBps = (int)Math.Min(initTotalBps, 2_000_000_000L);
                 var initTenBit = ShouldUseTenBitHybridPeriph(initHybrid.HevcPeriph);
                 var periphCfg = new VideoViewEncoderConfig(stereoW, stereoH, Chroma444: false, UseCdf97Wavelet: false, UseLogQuantCompact1: false, UseConditionalReplenishment: false, TargetFps: targetFps, TenBit: initTenBit, InitialBitrateBps: initPeriphBps, IsFocus: false);
-                var focusCfg = new VideoViewEncoderConfig(focusW, focusH, Chroma444: chroma == PyrowaveChromaSubsampling.Chroma444, UseCdf97Wavelet: options.FocusCdf97, UseLogQuantCompact1: useLogQuantCompact1, UseConditionalReplenishment: options.ConditionalReplenishment, TargetFps: targetFps, TenBit: false, InitialBitrateBps: initTotalBps, IsFocus: true);
+                var focusCfg = new VideoViewEncoderConfig(focusW, focusH, Chroma444: chroma == PyrowaveChromaSubsampling.Chroma444, UseCdf97Wavelet: options.FocusCdf97, UseLogQuantCompact1: useLogQuantCompact1, UseConditionalReplenishment: options.ConditionalReplenishment, TargetFps: targetFps, TenBit: false, InitialBitrateBps: initFocusBps, IsFocus: true);
                 var periphEnc = initHybrid.HevcPeriph.CreateViewEncoder(periphCfg);
                 var focusL = initHybrid.CreateViewEncoder(focusCfg);
                 var focusR = initHybrid.CreateViewEncoder(focusCfg);
@@ -3184,8 +3252,9 @@ public sealed class BringUpStreamer : IDisposable
                 var initFocusBucket = FoveatedGeometry.ComputeBaseFocusMinRdoBucket(options.FocusQualityCeilingDb);
                 ApplyVrEfficiencyTuning(focusL, isFocus: true, initFocusBucket);
                 ApplyVrEfficiencyTuning(focusR, isFocus: true, initFocusBucket);
-                if (focusL is IPyroWaveViewTuning pwL) pwL.SetYCoCg(false);
-                if (focusR is IPyroWaveViewTuning pwR) pwR.SetYCoCg(false);
+                var initHybridFocusYCoCg = useYCoCg && clientSupportsHybridFocusYCoCg;
+                if (focusL is IPyroWaveViewTuning pwL) pwL.SetYCoCg(initHybridFocusYCoCg);
+                if (focusR is IPyroWaveViewTuning pwR) pwR.SetYCoCg(initHybridFocusYCoCg);
                 periphEnc.Warmup();
                 periphEnc.RequestKeyframe();
                 focusL.Warmup();
@@ -3319,7 +3388,7 @@ public sealed class BringUpStreamer : IDisposable
                             new DatagramCodec(session, effectivePayloadSize, allowLargeFramedPayload: usbTcpChannel is not null),
                             socket, canvasWidth, canvasHeight, targetFps, foveatedEncoders,
                             clientSupportsSkipFrames, usbTcpChannel, useYCoCg,
-                            clientMaxImageRectWidth, clientMaxImageRectHeight, useLogQuantCompact1, isWiredEthernet, clientSupportsHeaderYCoCg, clientFamily);
+                            clientMaxImageRectWidth, clientMaxImageRectHeight, useLogQuantCompact1, isWiredEthernet, clientSupportsHeaderYCoCg, clientFamily, clientSupportsHybridFocusYCoCg, clientSupportsHybridSkipFrames, clientSupportsYCoCg, clientSupportsLogQuantCompact1);
 
             backend = null!;
             encoder = null;
@@ -3834,7 +3903,7 @@ public sealed class BringUpStreamer : IDisposable
                 return SendHybridFoveatedFrame(
                     hybridBackend, hwHybridPeriph, _foveatedEncoders[2], _foveatedEncoders[3],
                     frame, sourceWidth, sourceHeight, zeroCopySlot, zeroCopyFenceVal,
-                    activeGpuCanvas, cap, activeMbps, frameFecGroupSize,
+                    activeGpuCanvas, cap, activeMbps, frameFecGroupSize, isDriverDuplicate,
                     captureMs, convertMs, gameMs, driverMs, handoffMs, poseAgeCapMs, poseToSubMs);
             }
             if (_foveatedEncoders is not null && activeGpuCanvas is not null)
@@ -4075,70 +4144,8 @@ public sealed class BringUpStreamer : IDisposable
                     tileSafeFraction: halfRateLocked ? 0.45 : 0.38,
                     gazeTimestampUs: gazeRecvTimeUs);
 
-                if (hasLiveGaze && gazeXL.HasValue && gazeYL.HasValue)
-                {
-                    _diagGazeLiveFrames++;
-                    if (usedPerEyeGaze) _diagGazePerEyeFrames++;
-                    if (_focusStabilizer.LastFrameSnapped) _diagGazeSnaps++;
-                    if (_focusStabilizer.IsHoldingPostBlinkSettle) _diagGazeSettleHeldFrames++;
-                    if (_focusStabilizer.StartedPostBlinkSettleThisFrame) _diagGazeSettleEvents++;
-                    if (_focusStabilizer.LastLeadNdc > 0.0)
-                    {
-                        _diagGazeLeadFrames++;
-                        _diagGazeLeadSumNdc += _focusStabilizer.LastLeadNdc;
-                        if (_focusStabilizer.LastLeadNdc > _diagGazeLeadMaxNdc)
-                            _diagGazeLeadMaxNdc = _focusStabilizer.LastLeadNdc;
-                    }
-                    if (gazeRecvTimeUs > 0)
-                    {
-                        var ageMs = Math.Clamp((NowUs() - gazeRecvTimeUs) / 1000.0, 0.0, 200.0);
-                        _diagGazeAgeSumMs += ageMs;
-                        if (ageMs > _diagGazeAgeMaxMs) _diagGazeAgeMaxMs = ageMs;
-                    }
-                    var lagX = gazeXL.Value - layout.FocusLeft.CenterX;
-                    var lagY = gazeYL.Value - layout.FocusLeft.CenterY;
-                    var lagNdc = Math.Sqrt(lagX * lagX + lagY * lagY);
-                    _diagGazeLagSumNdc += lagNdc;
-                    if (lagNdc > _diagGazeLagMaxNdc) _diagGazeLagMaxNdc = lagNdc;
-                }
-                else if (_focusStabilizer.IsHoldingBlink)
-                {
-                    _diagGazeBlinkHolds++;
-                }
-                else
-                {
-                    _diagGazeFallbacks++;
-                }
-
+                RecordAndMaybeLogGazePerf(hasLiveGaze, usedPerEyeGaze, gazeXL, gazeYL, gazeRecvTimeUs, layout);
                 var nowPerfTick = Stopwatch.GetTimestamp();
-                // Emit gaze tracking health at Info (every 10 s) and Debug (every 5 s) when eye tracking is active.
-                var gazeLogIntervalMs = _logLevel == StreamerLogLevel.Debug ? 5000.0 : 10000.0;
-                if (_lastGazePerfTick == 0)
-                {
-                    _lastGazePerfTick = nowPerfTick;
-                }
-                else if ((nowPerfTick - _lastGazePerfTick) * 1000.0 / Stopwatch.Frequency >= gazeLogIntervalMs)
-                {
-                    _lastGazePerfTick = nowPerfTick;
-                    if (_diagGazeLiveFrames > 0 || _diagGazeBlinkHolds > 0)
-                    {
-                        var meanAge = _diagGazeLiveFrames > 0 ? _diagGazeAgeSumMs / _diagGazeLiveFrames : 0.0;
-                        var meanLag = _diagGazeLiveFrames > 0 ? _diagGazeLagSumNdc / _diagGazeLiveFrames : 0.0;
-                        var meanLead = _diagGazeLeadFrames > 0 ? _diagGazeLeadSumNdc / _diagGazeLeadFrames : 0.0;
-                        Console.WriteLine(
-                            $"  gaze perf   live={_diagGazeLiveFrames} perEye={_diagGazePerEyeFrames} " +
-                            $"age={meanAge:0.0}ms(max {_diagGazeAgeMaxMs:0.0}) " +
-                            $"lag={meanLag:0.000}(max {_diagGazeLagMaxNdc:0.000}) " +
-                            $"lead={meanLead:0.000}(max {_diagGazeLeadMaxNdc:0.000},n={_diagGazeLeadFrames}) " +
-                            $"snaps={_diagGazeSnaps} blinks={_diagGazeBlinkHolds} settle={_diagGazeSettleHeldFrames}(n={_diagGazeSettleEvents}) static={_diagGazeFallbacks}");
-                    }
-                    _diagGazeAgeSumMs = 0; _diagGazeAgeMaxMs = 0;
-                    _diagGazeLagSumNdc = 0; _diagGazeLagMaxNdc = 0;
-                    _diagGazeLeadSumNdc = 0; _diagGazeLeadMaxNdc = 0; _diagGazeLeadFrames = 0;
-                    _diagGazeLiveFrames = 0; _diagGazeSnaps = 0;
-                    _diagGazeBlinkHolds = 0; _diagGazeFallbacks = 0; _diagGazePerEyeFrames = 0;
-                    _diagGazeSettleHeldFrames = 0; _diagGazeSettleEvents = 0;
-                }
 
                 // Periodically log per-stage GPU timestamps in Debug mode.
                 if (_logLevel == StreamerLogLevel.Debug)
@@ -4250,7 +4257,8 @@ public sealed class BringUpStreamer : IDisposable
                 {
                     var isUncapped = FoveatedGeometry.IsUncappedFocusQuality(_focusQualityCeilingDb);
                     var baseBucket = FoveatedGeometry.ComputeBaseFocusMinRdoBucket(_focusQualityCeilingDb);
-                    var saccadeOffset = hasLiveGaze
+                    // Include IsHoldingBlink even when hasLiveGaze is false (eyelids closed during blink).
+                    var saccadeOffset = (hasLiveGaze || _focusStabilizer.IsHoldingBlink)
                         ? FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(
                             _focusStabilizer.IsInSaccadeFlight,
                             _focusStabilizer.IsHoldingBlink,
@@ -4390,44 +4398,22 @@ public sealed class BringUpStreamer : IDisposable
                 {
                     if (encoder is not IPyroWaveViewTuning pw) return;
                     // 3-zone peripheral RDO distribution:
-                    // 1) Focus-covered core: hard-zeroed by 0017 (coreWeight 0.02f)
+                    // 1) Focus-covered core: hard-zeroed by 0017 (coreWeight 0.02f), inset to the
+                    //    inscribed square (margin 0.31) of Layer 1's elliptical alpha==1.0 core (r<=0.55)
+                    //    so the outer radial feather ring and focus corners keep full borderWeight (1.00f).
                     // 2) Border directly around focus: highest (1.00f)
                     // 3) Outer edge: smooth gradual taper to 0.22f across outerSpan 0.30f to soften mid-periphery
                     // RDO cliffs and suppress fine-grid tile shimmer while Zone 2 still leads the budget.
+                    const float coreInset = 0.31f;
                     pw.SetPeripheralDonutRoi(
-                        focusOffX / (float)ew,
-                        focusOffY / (float)eh,
-                        (focusOffX + cw) / (float)ew,
-                        (focusOffY + ch) / (float)eh,
+                        (focusOffX + coreInset * cw) / ew,
+                        (focusOffY + coreInset * ch) / eh,
+                        (focusOffX + (1.0f - coreInset) * cw) / ew,
+                        (focusOffY + (1.0f - coreInset) * ch) / eh,
                         coreWeight: 0.02f,
                         borderWeight: 1.00f,
                         outerWeight: 0.22f,
                         outerSpan: 0.30f);
-                }
-
-                static void ConfigureFocusRoi(
-                    IVideoViewEncoder encoder, bool liveGaze, double targetNdcX, double targetNdcY,
-                    int focusOffX, int focusOffY, int cw, int ch, int ew, int eh,
-                    double focusSectionX, double focusSectionY)
-                {
-                    if (encoder is not IPyroWaveViewTuning pw) return;
-                    var (dynRadius, dynEdgeWeight) = FoveatedGeometry.ComputeDynamicFocusRoi(
-                        focusSectionX, focusSectionY, liveGaze);
-                    if (liveGaze)
-                    {
-                        // Center the 1.00 RDO peak on the stabilized/led focus target (rather than raw gaze)
-                        // and taper radius/edgeWeight as FocusSection widens so the foveal peak keeps
-                        // a consistent angular footprint.
-                        var imgX = (targetNdcX + 1.0) * 0.5;
-                        var imgY = (1.0 - targetNdcY) * 0.5;
-                        var u = Math.Clamp((float)((imgX * ew - focusOffX) / cw), 0.0f, 1.0f);
-                        var v = Math.Clamp((float)((imgY * eh - focusOffY) / ch), 0.0f, 1.0f);
-                        pw.SetFocusRoi(u, v, radiusX: dynRadius, radiusY: dynRadius, centerWeight: 1.00f, edgeWeight: dynEdgeWeight);
-                    }
-                    else
-                    {
-                        pw.SetFocusRoi(0.5f, 0.5f, radiusX: dynRadius, radiusY: dynRadius, centerWeight: 1.00f, edgeWeight: dynEdgeWeight);
-                    }
                 }
 
                 ConfigurePeripheralRoi(_foveatedEncoders[0], focusOffLX, focusOffLY, cropW, cropH, eyeW, eyeH);
@@ -4608,6 +4594,8 @@ public sealed class BringUpStreamer : IDisposable
                 // onto dedicated AboveNormal worker threads (zero ThreadPool wakeup jitter or closure allocs)
                 // so the frame loop returns immediately to capture frame N+1.
                 EnsureViewFinishWorkersStarted();
+                _vfHybridMode = false;
+                _vfHybridHwPeriph = null;
                 _activePayloadSlot = nextPayloadSlot;
                 _vfPayloadSlot = nextPayloadSlot;
                 _vfFocusCap = focusCap;
@@ -4751,20 +4739,69 @@ public sealed class BringUpStreamer : IDisposable
         return SendWithWireFrameIndex(wireFrameIndex, payload, viewIndex);
     }
 
-    private int SendWithWireFrameIndex(uint wireFrameIndex, ReadOnlySpan<byte> payload, byte viewIndex = 0, long? overridePaceTicks = null)
+    private static void ConfigureFocusRoi(
+        IVideoViewEncoder encoder, bool liveGaze, double targetNdcX, double targetNdcY,
+        int focusOffX, int focusOffY, int cw, int ch, int ew, int eh,
+        double focusSectionX, double focusSectionY)
     {
-        var needed = _wire.FragmentedSize(payload.Length);
-        var count = _wire.FragmentCount(payload.Length);
+        if (encoder is not IPyroWaveViewTuning pw) return;
+        var (dynRadius, dynEdgeWeight) = FoveatedGeometry.ComputeDynamicFocusRoi(
+            focusSectionX, focusSectionY, liveGaze);
+        if (liveGaze && cw > 0 && ch > 0)
+        {
+            // Center the 1.00 RDO peak on the stabilized/led focus target (rather than raw gaze)
+            // and taper radius/edgeWeight as FocusSection widens so the foveal peak keeps
+            // a consistent angular footprint.
+            var imgX = (targetNdcX + 1.0) * 0.5;
+            var imgY = (1.0 - targetNdcY) * 0.5;
+            var u = Math.Clamp((float)((imgX * ew - focusOffX) / cw), 0.0f, 1.0f);
+            var v = Math.Clamp((float)((imgY * eh - focusOffY) / ch), 0.0f, 1.0f);
+            pw.SetFocusRoi(u, v, radiusX: dynRadius, radiusY: dynRadius, centerWeight: 1.00f, edgeWeight: dynEdgeWeight);
+        }
+        else
+        {
+            pw.SetFocusRoi(0.5f, 0.5f, radiusX: dynRadius, radiusY: dynRadius, centerWeight: 1.00f, edgeWeight: dynEdgeWeight);
+        }
+    }
+
+    private int SendWithWireFrameIndex(uint wireFrameIndex, ReadOnlySpan<byte> payload, byte viewIndex = 0, long? overridePaceTicks = null, int fecGroupSize = 0) =>
+        SendWithWireFrameIndex(wireFrameIndex, payload, out _, viewIndex, overridePaceTicks, fecGroupSize);
+
+    private int SendWithWireFrameIndex(uint wireFrameIndex, ReadOnlySpan<byte> payload, out long wireBytes, byte viewIndex = 0, long? overridePaceTicks = null, int fecGroupSize = 0)
+    {
+        var useFec = fecGroupSize >= 2 && _wire.FragmentCount(payload.Length) >= 2;
+        var needed = useFec
+            ? _wire.FragmentedSizeWithFec(payload.Length, fecGroupSize)
+            : _wire.FragmentedSize(payload.Length);
+        var count = useFec
+            ? _wire.FragmentCountWithFec(payload.Length, fecGroupSize)
+            : _wire.FragmentCount(payload.Length);
         var slot = _pacedSender.AcquireSlot(needed, count);
         int written;
-        lock (_wireSendLock)
+        if (useFec)
         {
-            written = _wire.Fragments(payload, PyrolinkVR.Protocol.Channel.Video, wireFrameIndex, viewIndex, slot.Buffer);
+            lock (_wireSendLock)
+            {
+                written = _wire.FragmentsWithFec(
+                    payload, PyrolinkVR.Protocol.Channel.Video, wireFrameIndex, viewIndex,
+                    slot.Buffer, slot.PacketLengths, 0, fecGroupSize);
+            }
         }
+        else
+        {
+            lock (_wireSendLock)
+            {
+                written = _wire.Fragments(payload, PyrolinkVR.Protocol.Channel.Video, wireFrameIndex, viewIndex, slot.Buffer);
+            }
+            for (var i = 0; i < written; i++)
+            {
+                slot.PacketLengths[i] = _wire.FragmentLength(payload.Length, i) + DatagramHeader.Size + SessionCrypto.TagSize;
+            }
+        }
+        long totalWireBytes = 0;
         for (var i = 0; i < written; i++)
-        {
-            slot.PacketLengths[i] = _wire.FragmentLength(payload.Length, i) + DatagramHeader.Size + SessionCrypto.TagSize;
-        }
+            totalWireBytes += slot.PacketLengths[i];
+        wireBytes = totalWireBytes;
         long paceTicks;
         if (overridePaceTicks.HasValue)
         {
@@ -4842,7 +4879,9 @@ public sealed class BringUpStreamer : IDisposable
         IVideoViewEncoder? nextR = null;
         try
         {
-            var effectiveYCoCg = _useYCoCg && _backend is not HybridFoveatedEncoderBackend;
+            var effectiveYCoCg = _backend is HybridFoveatedEncoderBackend
+                ? (isFocus && _useYCoCg && _clientSupportsHybridFocusYCoCg)
+                : _useYCoCg;
             ApplyVrEfficiencyTuning(nextL, isFocus, focusBucket);
             if (nextL is IPyroWaveViewTuning pwL) pwL.SetYCoCg(effectiveYCoCg);
             if (needWarmup) nextL.Warmup();
@@ -5065,30 +5104,52 @@ public sealed class BringUpStreamer : IDisposable
         ushort focusCropW, ushort focusCropH,
         ushort focusW, ushort focusH,
         bool focusChroma444,
-        bool focusCdf97 = false)
+        bool focusCdf97 = false) =>
+        SendFoveatedSkipFrame(
+            wireFrameIndex, periphW, periphH, focusOffLX, focusOffLY, focusOffRX, focusOffRY,
+            focusCropW, focusCropH, focusW, focusH, focusChroma444, focusCdf97,
+            isHybrid: false, periphHeaderYCoCg: _clientSupportsHeaderYCoCg ? _useYCoCg : null,
+            focusHeaderYCoCg: _clientSupportsHeaderYCoCg ? _useYCoCg : null, out _);
+
+    private int SendFoveatedSkipFrame(
+        uint wireFrameIndex,
+        ushort periphW, ushort periphH,
+        ushort focusOffLX, ushort focusOffLY,
+        ushort focusOffRX, ushort focusOffRY,
+        ushort focusCropW, ushort focusCropH,
+        ushort focusW, ushort focusH,
+        bool focusChroma444,
+        bool focusCdf97,
+        bool isHybrid,
+        bool? periphHeaderYCoCg,
+        bool? focusHeaderYCoCg,
+        out long wireBytes)
     {
         Span<byte> hdr = stackalloc byte[FoveatedGeometry.FoveatedViewHeaderSize];
         var dOff = 0;
         var dIdx = 0;
-        var slot = _pacedSender.AcquireSlot(_skipScratchBuf.Length, 4);
+        var viewCount = isHybrid ? 3 : 4;
+        var slot = _pacedSender.AcquireSlot(_skipScratchBuf.Length, viewCount);
         lock (_wireSendLock)
         {
-            // View order: focus L (2), focus R (3), periph L (0), periph R (1).
-            for (var step = 0; step < 4; step++)
+            // Pure PyroWave: focus L (2), focus R (3), periph L (0), periph R (1).
+            // Hybrid: periph (0), focus L (2), focus R (3) — View 1 is unused.
+            for (var step = 0; step < viewCount; step++)
             {
-                byte viewIdx = step switch { 0 => 2, 1 => 3, 2 => 0, _ => 1 };
-                bool? headerYCoCg = _clientSupportsHeaderYCoCg ? _useYCoCg : null;
+                byte viewIdx = isHybrid
+                    ? step switch { 0 => (byte)0, 1 => (byte)2, _ => (byte)3 }
+                    : step switch { 0 => (byte)2, 1 => (byte)3, 2 => (byte)0, _ => (byte)1 };
                 if (viewIdx < 2)
                 {
                     FoveatedGeometry.WriteFoveatedHeader(
-                        hdr, 0, 0, periphW, periphH, periphW, periphH, chroma444: false, skip: true, ycocg: headerYCoCg);
+                        hdr, 0, 0, periphW, periphH, periphW, periphH, chroma444: false, skip: true, ycocg: periphHeaderYCoCg);
                 }
                 else
                 {
                     var ox = viewIdx == 2 ? focusOffLX : focusOffRX;
                     var oy = viewIdx == 2 ? focusOffLY : focusOffRY;
                     FoveatedGeometry.WriteFoveatedHeader(
-                        hdr, ox, oy, focusCropW, focusCropH, focusW, focusH, chroma444: focusChroma444, skip: true, cdf97: focusCdf97, ycocg: headerYCoCg);
+                        hdr, ox, oy, focusCropW, focusCropH, focusW, focusH, chroma444: focusChroma444, skip: true, cdf97: focusCdf97, ycocg: focusHeaderYCoCg);
                 }
                 var cnt = _wire.FragmentsWithFec(
                     hdr,
@@ -5104,6 +5165,7 @@ public sealed class BringUpStreamer : IDisposable
                 }
             }
         }
+        wireBytes = dOff;
         _pacedSender.Submit(slot, dIdx, 0L, 0);
         _fragmentsSent = _pacedSender.SentCount;
         _fragmentsRejected = _pacedSender.RejectedCount;
@@ -5164,7 +5226,16 @@ public sealed class BringUpStreamer : IDisposable
         byte[] leftPayload, int leftPayloadLength,
         byte[] rightPayload, int rightPayloadLength,
         int fecGroupSize,
-        long focusTailPaceTicks)
+        long focusTailPaceTicks) =>
+        SendFoveatedFocusPair(wireFrameIndex, leftPayload, leftPayloadLength, rightPayload, rightPayloadLength, fecGroupSize, focusTailPaceTicks, out _);
+
+    private int SendFoveatedFocusPair(
+        uint wireFrameIndex,
+        byte[] leftPayload, int leftPayloadLength,
+        byte[] rightPayload, int rightPayloadLength,
+        int fecGroupSize,
+        long focusTailPaceTicks,
+        out long wireBytes)
     {
         var wire = Volatile.Read(ref _wire);
         var maxFragsL = wire.FragmentCountWithFec(leftPayloadLength, fecGroupSize);
@@ -5206,6 +5277,10 @@ public sealed class BringUpStreamer : IDisposable
             focusPaceTicks = focusTailPaceTicks;
         }
 
+        long focusWireSum = 0;
+        for (var i = 0; i < dIdx; i++)
+            focusWireSum += slot.PacketLengths[i];
+        wireBytes = focusWireSum;
         _pacedSender.Submit(slot, dIdx, focusPaceTicks, unpacedPrefixCount);
         _fragmentsSent = _pacedSender.SentCount;
         _fragmentsRejected = _pacedSender.RejectedCount;
@@ -5323,7 +5398,9 @@ public sealed class BringUpStreamer : IDisposable
         bool isWiredEthernet = false,
         FramedTcpDatagramChannel? newTcpChannel = null,
         FramedTcpDatagramChannel? newControlTcpChannel = null,
-        bool clientSupportsHeaderYCoCg = false)
+        bool clientSupportsHeaderYCoCg = false,
+        bool clientSupportsHybridFocusYCoCg = false,
+        bool clientSupportsHybridSkipFrames = false)
     {
         ArgumentNullException.ThrowIfNull(newClient);
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -5376,7 +5453,15 @@ public sealed class BringUpStreamer : IDisposable
             _dupIndex = 0;
             _clientSupportsSkipFrames = clientSupportsSkipFrames;
             _clientSupportsHeaderYCoCg = clientSupportsHeaderYCoCg;
+            _clientSupportsHybridFocusYCoCg = clientSupportsHybridFocusYCoCg;
+            _clientSupportsHybridSkipFrames = clientSupportsHybridSkipFrames;
             _useYCoCg = useYCoCg;
+            _hasEverSeenLiveGaze = false;
+            _lastHybridPeriphMask = null;
+            _vfHybridMode = false;
+            _vfHybridHwPeriph = null;
+            _vfHybridFaultMessage = null;
+            _vfLastHybridOk = false;
             _useLogQuantCompact1 = useLogQuantCompact1;
             _clientMaxImageRectWidth = clientMaxImageRectWidth;
             _clientMaxImageRectHeight = clientMaxImageRectHeight;
@@ -5384,7 +5469,9 @@ public sealed class BringUpStreamer : IDisposable
             {
                 bool crOnReconnect;
                 lock (_settingsLock) crOnReconnect = _conditionalReplenishmentEnabled;
-                var reconnectYCoCg = useYCoCg && _backend is not HybridFoveatedEncoderBackend;
+                var reconnectYCoCg = _backend is HybridFoveatedEncoderBackend
+                    ? (useYCoCg && clientSupportsHybridFocusYCoCg)
+                    : useYCoCg;
                 foreach (var fe in _foveatedEncoders)
                 {
                     if (fe is IPyroWaveViewTuning pw)
@@ -5393,7 +5480,7 @@ public sealed class BringUpStreamer : IDisposable
                         pw.SetLogQuantCompact1(useLogQuantCompact1);
                         pw.SetConditionalReplenishment(crOnReconnect);
                     }
-                    fe.RequestKeyframe();
+                    fe?.RequestKeyframe();
                 }
                 _activeConditionalReplenishment = crOnReconnect;
             }
@@ -6025,6 +6112,125 @@ public sealed class BringUpStreamer : IDisposable
                 }
                 _vfFenceWaitMs = Math.Max(0.0, (encClockStart - submitStart) * 1000.0 / Stopwatch.Frequency);
 
+                if (_vfHybridMode)
+                {
+                    var hwPeriph = _vfHybridHwPeriph!;
+                    var focusCap = _vfFocusCap;
+                    var focusFec = _vfFocusFec;
+                    var periphFec = _vfPeriphFec;
+                    var periphBps = _vfHybridPeriphBps;
+                    var periphW = _vfHybridPeriphW;
+                    var periphH = _vfHybridPeriphH;
+                    var periphTenBit = _vfHybridPeriphTenBit;
+                    var payloadSlot = _vfPayloadSlot;
+                    var wirePayload = _wire.PayloadSize;
+
+                    // 1. Wait & parallel-packetize PyroWave Focus L+R while NVENC View 0 finishes in parallel.
+                    var nLeft = encoders[2].WaitAndPreparePacketize(wirePayload);
+                    var nRight = encoders[3].WaitAndPreparePacketize(wirePayload);
+                    int lenF0 = 0, lenF1 = 0;
+                    if (nRight > 0)
+                    {
+                        _eyeWorkerEncryptMode = false;
+                        _eyePktEncoder = encoders[3];
+                        _eyePktNumPackets = nRight;
+                        _eyePktCapBytes = focusCap;
+                        _eyePktDest = slotBuffers[3]!;
+                        _eyePktDone.Reset();
+                        _eyePktStart.Set();
+                    }
+                    if (nLeft > 0)
+                    {
+                        lenF0 = encoders[2].PacketizePreparedInto(
+                            nLeft, focusCap, wirePayload,
+                            slotBuffers[2]!, FoveatedGeometry.FoveatedViewHeaderSize);
+                    }
+                    if (nRight > 0)
+                    {
+                        _eyePktDone.Wait();
+                        if (_eyePktException is { } rex)
+                        {
+                            _eyePktException = null;
+                            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rex).Throw();
+                        }
+                        lenF1 = _eyePktResultBytes;
+                    }
+                    _vfFocusEncMs = Elapsed(encClockStart);
+
+                    // 2. Collect View 0 HEVC bitstream from ping-pong NVENC slot (fence already waited above).
+                    var lenP0 = hwPeriph.FinishAsync(
+                        payloadSlot, periphBps, null, 0,
+                        slotBuffers[0]!, FoveatedGeometry.FoveatedViewHeaderSize,
+                        out _, out _, out _, out var hwEncMs);
+                    _vfTotalEncMs = Elapsed(encClockStart);
+
+                    if (lenP0 <= 0 || lenF0 <= 0 || lenF1 <= 0)
+                    {
+                        hwPeriph.RequestKeyframe();
+                        _vfLastHybridOk = false;
+                        _vfHybridFaultMessage =
+                            $"hybrid async encode non-positive (p0={lenP0}, f0={lenF0}, f1={lenF1}, " +
+                            $"hwEnc={hwEncMs:0.0}ms, focus={_vfFocusEncMs:0.0}ms, wall={_vfTotalEncMs:0.0}ms)";
+                        _vfSendMs = 0.0;
+                        // Publish fault state BEFORE releasing capture thread so Frame N handles recovery
+                        // prior to submitting new GPU work against zero-copy canvases/fences.
+                        _encodersFree.Set();
+                    }
+                    else
+                    {
+                        _vfLastHybridOk = true;
+                        // Both Focus encoders and NVENC slot are now idle: release capture thread for Frame N+1.
+                        _encodersFree.Set();
+                        Volatile.Write(ref _focusCapUtilEma, FoveatedGeometry.UpdateFocusCapUtilEma(
+                            Volatile.Read(ref _focusCapUtilEma), lenF0, lenF1, focusCap, focusCap));
+                        if (!_vfFocusSaccadeSuppressed)
+                            SampleFocusQualityControl(lenF0, slotBuffers[2]);
+                        SampleCodecAccounting(2, 3, lenF0, lenF1, slotBuffers);
+                        var periphNominalBytes = Math.Max(4096.0, periphBps / 8.0 / Math.Max(1, _targetFps));
+                        var periphUtilSample = (float)Math.Clamp(lenP0 / periphNominalBytes, 0.0, 1.05);
+                        var prevPeriphUtil = Volatile.Read(ref _periphCapUtilEma);
+                        Volatile.Write(ref _periphCapUtilEma, prevPeriphUtil <= 0.0f ? periphUtilSample : prevPeriphUtil + 0.20f * (periphUtilSample - prevPeriphUtil));
+                        var hevcPeriphPsnrDb = FoveatedGeometry.EstimateHevcPeripheralPsnrDb(
+                            lenP0, periphW, periphH, tenBit: periphTenBit);
+                        if (hevcPeriphPsnrDb > 0.0)
+                        {
+                            lock (_settingsLock)
+                            {
+                                _periphEstPsnrEma = _periphEstPsnrEma <= 0.0
+                                    ? hevcPeriphPsnrDb
+                                    : _periphEstPsnrEma + 0.15 * (hevcPeriphPsnrDb - _periphEstPsnrEma);
+                            }
+                        }
+
+                        var f0Total = FoveatedGeometry.FoveatedViewHeaderSize + lenF0;
+                        var f1Total = FoveatedGeometry.FoveatedViewHeaderSize + lenF1;
+                        var p0Total = FoveatedGeometry.FoveatedViewHeaderSize + lenP0;
+                        var sendT = Stopwatch.GetTimestamp();
+                        var pDgrams = SendWithWireFrameIndex(
+                            wireFrame, slotBuffers[0]!.AsSpan(0, p0Total), out var periphWireBytes,
+                            viewIndex: 0, overridePaceTicks: 0L, fecGroupSize: periphFec);
+                        var fDgrams = SendFoveatedFocusPair(
+                            wireFrame, slotBuffers[2]!, f0Total, slotBuffers[3]!, f1Total,
+                            focusFec, focusPace, out var focusWireBytes);
+                        tSendMs = Elapsed(sendT);
+
+                        var totalWire = periphWireBytes + focusWireBytes;
+                        lock (_settingsLock)
+                        {
+                            _abrWireBytesSum += totalWire;
+                            _abrWireFrameCount++;
+                        }
+                        Volatile.Write(ref _vfLastEncodedBytes, (long)f0Total + f1Total + p0Total);
+                        Volatile.Write(ref _vfLastHybridWireBytes, totalWire);
+                        Volatile.Write(ref _vfLastHybridFocusDgrams, fDgrams);
+                        Volatile.Write(ref _vfLastHybridPeriphDgrams, pDgrams);
+                        _vfLastHybridOk = true;
+                        _vfHybridFaultMessage = null;
+                        _vfSendMs = tSendMs;
+                    }
+                }
+                else
+                {
                 long frameEncodedBytes = 0;
                 void finishPair(byte leftIdx, byte rightIdx, int capBytes, int nominalCapBytes, int fecGroup)
                 {
@@ -6113,6 +6319,7 @@ public sealed class BringUpStreamer : IDisposable
                 Volatile.Write(ref _vfLastEncodedBytes, frameEncodedBytes);
                 _vfTotalEncMs = Math.Max(0.0, Elapsed(encClockStart) - tSendMs);
                 _vfSendMs = tSendMs;
+                }
             }
             catch (Exception ex)
             {
@@ -6162,6 +6369,7 @@ public sealed class BringUpStreamer : IDisposable
                 var wireFrame = _hwJobWireFrame;
                 var fenceName = _hwJobFenceName;
                 var fenceVal = _hwJobFenceVal;
+                var hwFecGroup = _hwJobFecGroupSize;
                 var buf = _hwWarpPayloadBufs[slot];
                 if (enc is not null && buf is not null)
                 {
@@ -6174,13 +6382,16 @@ public sealed class BringUpStreamer : IDisposable
                         var totalBytes = FoveatedGeometry.SingleStreamWarpHeaderSize + encBytes;
                         var sendStart = Stopwatch.GetTimestamp();
                         var dgrams = SendWithWireFrameIndex(
-                            wireFrame, buf.AsSpan(0, totalBytes), FoveatedGeometry.SingleStreamWarpViewIndex);
+                            wireFrame, buf.AsSpan(0, totalBytes), out var hwWireBytes,
+                            FoveatedGeometry.SingleStreamWarpViewIndex,
+                            fecGroupSize: hwFecGroup);
                         var sendElapsed = Elapsed(sendStart);
                         _lastHwFenceWaitMs = fenceWaitMs;
                         _lastHwWarpMs = trueWarpMs;
                         _lastHwEncMs = trueEncMs;
                         _lastHwSendMs = sendElapsed;
                         Volatile.Write(ref _lastHwTotalBytes, totalBytes);
+                        Volatile.Write(ref _lastHwWireBytes, hwWireBytes);
                         Volatile.Write(ref _lastHwDatagrams, dgrams);
                         Interlocked.Exchange(ref _consecutiveHwFinishFaults, 0);
                     }
@@ -6277,7 +6488,10 @@ public sealed class BringUpStreamer : IDisposable
             || (faceEyeGaze is { HasSocialEyes: true } feS && PoseClose(head.PoseId, feS.PoseId));
     }
 
-    private ViewLayout ResolveHardwareGazeLayout(ViewSplitSettings split)
+    private ViewLayout ResolveHardwareGazeLayout(ViewSplitSettings split) =>
+        ResolveHardwareGazeLayout(split, out _);
+
+    private ViewLayout ResolveHardwareGazeLayout(ViewSplitSettings split, out bool hasLiveGaze)
     {
         // Track live eye-tracking gaze (with optical-axis static fallback) via _focusStabilizer
         // so eye-tracked headsets (e.g. Play For Dream MR) steer the focus region on H.264/HEVC/AV1 too.
@@ -6313,7 +6527,8 @@ public sealed class BringUpStreamer : IDisposable
         }
         double? gazeXL = null, gazeYL = null, gazeXR = null, gazeYR = null;
         double staticXL = 0.0, staticYL = 0.0, staticXR = 0.0, staticYR = 0.0;
-        bool hasLiveGaze = false;
+        hasLiveGaze = false;
+        bool usedPerEyeGaze = false;
         long gazeRecvTimeUs = 0;
         var latestHead = _tracking.LatestHead;
         if (latestHead is { } head)
@@ -6342,14 +6557,13 @@ public sealed class BringUpStreamer : IDisposable
 
             double? lqx = null, lqy = null, lqz = null, lqw = null;
             double? rqx = null, rqy = null, rqz = null, rqw = null;
-            bool usedPerEye = false;
             if (haveSocial && (!haveSample || faceEyeGaze!.Value.PoseId >= sampleGaze!.Value.PoseId))
             {
                 var fev = faceEyeGaze!.Value;
                 lqx = fev.LeftEyeX; lqy = fev.LeftEyeY; lqz = fev.LeftEyeZ; lqw = fev.LeftEyeW;
                 rqx = fev.RightEyeX; rqy = fev.RightEyeY; rqz = fev.RightEyeZ; rqw = fev.RightEyeW;
                 gazeRecvTimeUs = fev.PcRecvTimeUs;
-                usedPerEye = true;
+                usedPerEyeGaze = true;
             }
             else if (haveSample && (!haveFace || sampleGaze!.Value.PoseId >= faceEyeGaze!.Value.PoseId))
             {
@@ -6368,7 +6582,7 @@ public sealed class BringUpStreamer : IDisposable
                         fev.RightEyeX, fev.RightEyeY, fev.RightEyeZ, fev.RightEyeW);
                     lqx = ql.X; lqy = ql.Y; lqz = ql.Z; lqw = ql.W;
                     rqx = qr.X; rqy = qr.Y; rqz = qr.Z; rqw = qr.W;
-                    usedPerEye = true;
+                    usedPerEyeGaze = true;
                 }
                 else
                 {
@@ -6388,7 +6602,7 @@ public sealed class BringUpStreamer : IDisposable
                 rqx is { } rx && rqy is { } ry && rqz is { } rz && rqw is { } rw)
             {
                 var dirL = QuatForwardHw(lx, ly, lz, lw);
-                var dirR = usedPerEye ? QuatForwardHw(rx, ry, rz, rw) : dirL;
+                var dirR = usedPerEyeGaze ? QuatForwardHw(rx, ry, rz, rw) : dirL;
                 if (dirL.Z < -0.05 && dirR.Z < -0.05)
                 {
                     hasLiveGaze = true;
@@ -6406,7 +6620,7 @@ public sealed class BringUpStreamer : IDisposable
                 }
             }
         }
-        return _focusStabilizer.UpdateLayoutAdaptive(
+        var layout = _focusStabilizer.UpdateLayoutAdaptive(
             hasLiveGaze, gazeXL, gazeYL, gazeXR, gazeYR,
             staticXL, staticYL, staticXR, staticYR, split, dtSec,
             deadbandNdc: 0.018,
@@ -6416,6 +6630,83 @@ public sealed class BringUpStreamer : IDisposable
             maxLeadNdc: 0.16,
             tileSafeFraction: 0.38,
             gazeTimestampUs: gazeRecvTimeUs);
+        RecordAndMaybeLogGazePerf(hasLiveGaze, usedPerEyeGaze, gazeXL, gazeYL, gazeRecvTimeUs, layout);
+        return layout;
+    }
+
+    private void RecordAndMaybeLogGazePerf(
+        bool hasLiveGaze,
+        bool usedPerEyeGaze,
+        double? gazeXL,
+        double? gazeYL,
+        long gazeRecvTimeUs,
+        ViewLayout layout)
+    {
+        if (hasLiveGaze && gazeXL.HasValue && gazeYL.HasValue)
+        {
+            _hasEverSeenLiveGaze = true;
+            _diagGazeLiveFrames++;
+            if (usedPerEyeGaze) _diagGazePerEyeFrames++;
+            if (_focusStabilizer.LastFrameSnapped) _diagGazeSnaps++;
+            if (_focusStabilizer.IsHoldingPostBlinkSettle) _diagGazeSettleHeldFrames++;
+            if (_focusStabilizer.StartedPostBlinkSettleThisFrame) _diagGazeSettleEvents++;
+            if (_focusStabilizer.LastLeadNdc > 0.0)
+            {
+                _diagGazeLeadFrames++;
+                _diagGazeLeadSumNdc += _focusStabilizer.LastLeadNdc;
+                if (_focusStabilizer.LastLeadNdc > _diagGazeLeadMaxNdc)
+                    _diagGazeLeadMaxNdc = _focusStabilizer.LastLeadNdc;
+            }
+            if (gazeRecvTimeUs > 0)
+            {
+                var ageMs = Math.Clamp((NowUs() - gazeRecvTimeUs) / 1000.0, 0.0, 200.0);
+                _diagGazeAgeSumMs += ageMs;
+                if (ageMs > _diagGazeAgeMaxMs) _diagGazeAgeMaxMs = ageMs;
+            }
+            var lagX = gazeXL.Value - layout.FocusLeft.CenterX;
+            var lagY = gazeYL.Value - layout.FocusLeft.CenterY;
+            var lagNdc = Math.Sqrt(lagX * lagX + lagY * lagY);
+            _diagGazeLagSumNdc += lagNdc;
+            if (lagNdc > _diagGazeLagMaxNdc) _diagGazeLagMaxNdc = lagNdc;
+        }
+        else if (_focusStabilizer.IsHoldingBlink)
+        {
+            _diagGazeBlinkHolds++;
+        }
+        else
+        {
+            _diagGazeFallbacks++;
+        }
+
+        var nowPerfTick = Stopwatch.GetTimestamp();
+        // Emit gaze tracking health at Info (every 10 s) and Debug (every 5 s) when eye tracking is active.
+        var gazeLogIntervalMs = _logLevel == StreamerLogLevel.Debug ? 5000.0 : 10000.0;
+        if (_lastGazePerfTick == 0)
+        {
+            _lastGazePerfTick = nowPerfTick;
+        }
+        else if ((nowPerfTick - _lastGazePerfTick) * 1000.0 / Stopwatch.Frequency >= gazeLogIntervalMs)
+        {
+            _lastGazePerfTick = nowPerfTick;
+            if (_diagGazeLiveFrames > 0 || _diagGazeBlinkHolds > 0)
+            {
+                var meanAge = _diagGazeLiveFrames > 0 ? _diagGazeAgeSumMs / _diagGazeLiveFrames : 0.0;
+                var meanLag = _diagGazeLiveFrames > 0 ? _diagGazeLagSumNdc / _diagGazeLiveFrames : 0.0;
+                var meanLead = _diagGazeLeadFrames > 0 ? _diagGazeLeadSumNdc / _diagGazeLeadFrames : 0.0;
+                Console.WriteLine(
+                    $"  gaze perf   live={_diagGazeLiveFrames} perEye={_diagGazePerEyeFrames} " +
+                    $"age={meanAge:0.0}ms(max {_diagGazeAgeMaxMs:0.0}) " +
+                    $"lag={meanLag:0.000}(max {_diagGazeLagMaxNdc:0.000}) " +
+                    $"lead={meanLead:0.000}(max {_diagGazeLeadMaxNdc:0.000},n={_diagGazeLeadFrames}) " +
+                    $"snaps={_diagGazeSnaps} blinks={_diagGazeBlinkHolds} settle={_diagGazeSettleHeldFrames}(n={_diagGazeSettleEvents}) static={_diagGazeFallbacks}");
+            }
+            _diagGazeAgeSumMs = 0; _diagGazeAgeMaxMs = 0;
+            _diagGazeLagSumNdc = 0; _diagGazeLagMaxNdc = 0;
+            _diagGazeLeadSumNdc = 0; _diagGazeLeadMaxNdc = 0; _diagGazeLeadFrames = 0;
+            _diagGazeLiveFrames = 0; _diagGazeSnaps = 0;
+            _diagGazeBlinkHolds = 0; _diagGazeFallbacks = 0; _diagGazePerEyeFrames = 0;
+            _diagGazeSettleHeldFrames = 0; _diagGazeSettleEvents = 0;
+        }
     }
 
     private Stats? SendHardwareEncodedFrame(
@@ -6451,6 +6742,7 @@ public sealed class BringUpStreamer : IDisposable
         double encodeMs;
         double sendMs;
         long totalEncodedBytes;
+        long measuredWireBytes = 0;
         int datagrams;
         int focusDatagrams = 0;
         int periphDatagrams = 0;
@@ -6653,6 +6945,25 @@ public sealed class BringUpStreamer : IDisposable
             var bps = ClampHardwareInterFrameBitrateBps(_backend.CodecId, activeMbps);
             if (useZeroCopy)
             {
+                // Recover from any Frame N-1 async finish fault BEFORE submitting Frame N to NVENC
+                // so ResetZeroCopyResourcesForRecovery() never disposes live GPU resources in flight.
+                var prevAsyncFaults = Volatile.Read(ref _consecutiveHwFinishFaults);
+                if (ShouldResetSharedHandlesForRecovery(prevAsyncFaults) ||
+                    ShouldFaultAfterConsecutiveErrors(prevAsyncFaults, MaxConsecutiveHwEncodeFaults))
+                {
+                    DrainHwFinish();
+                    prevAsyncFaults = Volatile.Read(ref _consecutiveHwFinishFaults);
+                    if (ShouldResetSharedHandlesForRecovery(prevAsyncFaults))
+                    {
+                        ResetZeroCopyResourcesForRecovery();
+                        hwWarp.RequestKeyframe();
+                    }
+                    if (ShouldFaultAfterConsecutiveErrors(prevAsyncFaults, MaxConsecutiveHwEncodeFaults))
+                    {
+                        throw new InvalidOperationException(
+                            $"Hardware async encoder produced {prevAsyncFaults} consecutive non-positive frames (codec={_backend.CodecId}).");
+                    }
+                }
                 // Decoupled 2-slot async pipeline: prepare & submit frame N on ping-pong slot
                 // while frame N-1 finishes & transmits concurrently, then hand off finish/send
                 // to _hwFinishThread so the capture thread returns immediately to TryCapture().
@@ -6694,17 +7005,6 @@ public sealed class BringUpStreamer : IDisposable
                 // Drain frame N-1's finish/send right before handing off frame N so P-frames
                 // always hit the wire in strict presentation order while GPU/NVENC overlapped.
                 DrainHwFinish();
-                var asyncFinishFaults = Volatile.Read(ref _consecutiveHwFinishFaults);
-                if (ShouldResetSharedHandlesForRecovery(asyncFinishFaults))
-                {
-                    ResetZeroCopyResourcesForRecovery();
-                    hwWarp.RequestKeyframe();
-                }
-                if (ShouldFaultAfterConsecutiveErrors(asyncFinishFaults, MaxConsecutiveHwEncodeFaults))
-                {
-                    throw new InvalidOperationException(
-                        $"Hardware async encoder produced {asyncFinishFaults} consecutive non-positive frames (codec={_backend.CodecId}).");
-                }
                 EnsureHwFinishWorkerStarted();
                 _hwWarpNextSlot = slot ^ 1;
                 _hwJobEnc = hwWarp;
@@ -6713,6 +7013,7 @@ public sealed class BringUpStreamer : IDisposable
                 _hwJobWireFrame = wireFrameIndex;
                 _hwJobFenceName = fenceHandleName;
                 _hwJobFenceVal = zeroCopyFenceVal;
+                _hwJobFecGroupSize = StreamerScheduling.ComputeHardwareSingleStreamFecGroupSize(frameFecGroupSize, IsWiredTransport);
                 _hwFinishPending = true;
                 _hwFinishDone.Reset();
                 _hwFinishStart.Set();
@@ -6724,6 +7025,7 @@ public sealed class BringUpStreamer : IDisposable
                 totalEncodedBytes = prevBytes > 0 ? prevBytes : cap;
                 var prevDgrams = Volatile.Read(ref _lastHwDatagrams);
                 datagrams = prevDgrams > 0 ? prevDgrams : Math.Max(1, (int)(totalEncodedBytes / Math.Max(1, _wire.PayloadSize)));
+                measuredWireBytes = Volatile.Read(ref _lastHwWireBytes);
             }
             else
             {
@@ -6745,8 +7047,12 @@ public sealed class BringUpStreamer : IDisposable
                 }
                 _consecutiveEncodeFaults = 0;
                 totalEncodedBytes = FoveatedGeometry.SingleStreamWarpHeaderSize + encBytes;
+                var hwSingleFec = StreamerScheduling.ComputeHardwareSingleStreamFecGroupSize(frameFecGroupSize, IsWiredTransport);
                 var sendStart = Stopwatch.GetTimestamp();
-                datagrams = SendWithWireFrameIndex(wireFrameIndex, _singleViewPayloadBuffer.AsSpan(0, (int)totalEncodedBytes), FoveatedGeometry.SingleStreamWarpViewIndex);
+                datagrams = SendWithWireFrameIndex(
+                    wireFrameIndex, _singleViewPayloadBuffer.AsSpan(0, (int)totalEncodedBytes),
+                    out measuredWireBytes,
+                    FoveatedGeometry.SingleStreamWarpViewIndex, fecGroupSize: hwSingleFec);
                 sendMs = Elapsed(sendStart);
             }
         }
@@ -6767,8 +7073,11 @@ public sealed class BringUpStreamer : IDisposable
             }
             _consecutiveEncodeFaults = 0;
             totalEncodedBytes = encBytes;
+            var hwSingleFec = StreamerScheduling.ComputeHardwareSingleStreamFecGroupSize(frameFecGroupSize, IsWiredTransport);
             var sendStart = Stopwatch.GetTimestamp();
-            datagrams = Send(_singleViewPayloadBuffer.AsSpan(0, encBytes));
+            datagrams = SendWithWireFrameIndex(
+                wireFrameIndex, _singleViewPayloadBuffer.AsSpan(0, encBytes),
+                out measuredWireBytes, viewIndex: 0, fecGroupSize: hwSingleFec);
             sendMs = Elapsed(sendStart);
         }
         else
@@ -6776,7 +7085,9 @@ public sealed class BringUpStreamer : IDisposable
             return null;
         }
 
-        var frameWireBytes = totalEncodedBytes + (long)datagrams * (DatagramHeader.Size + SessionCrypto.TagSize);
+        var frameWireBytes = measuredWireBytes > 0
+            ? measuredWireBytes
+            : totalEncodedBytes + (long)datagrams * (DatagramHeader.Size + SessionCrypto.TagSize);
         lock (_settingsLock)
         {
             _abrWireBytesSum += frameWireBytes;
@@ -6844,6 +7155,7 @@ public sealed class BringUpStreamer : IDisposable
         int cap,
         double activeMbps,
         int frameFecGroupSize,
+        bool isDriverDuplicate,
         double captureMs,
         double convertMs,
         double gameMs,
@@ -6853,6 +7165,23 @@ public sealed class BringUpStreamer : IDisposable
         double poseToSubMs)
     {
         var encodeStart = Stopwatch.GetTimestamp();
+        double sendMs = 0.0;
+        // Wait only until Frame N-1's GPU readbacks have released Focus + NVENC slot;
+        // Frame N-1's FEC/AES-GCM/UDP send continues in parallel on _viewFinishThread.
+        WaitEncodersFree();
+        // Handle any Frame N-1 async encode fault BEFORE submitting Frame N so recovery
+        // (ResetZeroCopyResourcesForRecovery) never disposes live Vulkan canvases/fences in flight.
+        if (_vfHybridFaultMessage is { } preSubmitFault)
+        {
+            DrainViewFinish(ref sendMs);
+            _vfHybridFaultMessage = null;
+            _hasSentRealFoveatedFrame = false;
+            HandleHwEncodeFailure(preSubmitFault);
+        }
+        else if (_vfLastHybridOk)
+        {
+            _consecutiveEncodeFaults = 0;
+        }
         var useZeroCopy = zeroCopySlot >= 0
             && zeroCopySlot < VrZeroCopy.TargetHandleNames.Length
             && OperatingSystem.IsWindows();
@@ -6869,39 +7198,30 @@ public sealed class BringUpStreamer : IDisposable
         var focusH = focusL.Height;
 
         var split = _liveViewSplit.Clamped();
-        var cropW = Math.Clamp((int)Math.Round(eyeW * split.FocusSectionX) & ~1, 64, eyeW);
-        var cropH = Math.Clamp((int)Math.Round(eyeH * split.FocusSectionY) & ~1, 64, eyeH);
-        var layout = ResolveHardwareGazeLayout(split);
-        var focusOffLX = Math.Clamp((int)Math.Round((layout.FocusLeft.Left + 1.0) * 0.5 * eyeW), 0, Math.Max(0, eyeW - cropW)) & ~1;
-        var focusOffLY = Math.Clamp((int)Math.Round((1.0 - layout.FocusLeft.Top) * 0.5 * eyeH), 0, Math.Max(0, eyeH - cropH)) & ~1;
-        var focusOffRX = Math.Clamp((int)Math.Round((layout.FocusRight.Left + 1.0) * 0.5 * eyeW), 0, Math.Max(0, eyeW - cropW)) & ~1;
-        var focusOffRY = Math.Clamp((int)Math.Round((1.0 - layout.FocusRight.Top) * 0.5 * eyeH), 0, Math.Max(0, eyeH - cropH)) & ~1;
-
         var hdrEyeW = Math.Max(2, (_canvasWidth / 2) & ~1);
         var hdrEyeH = Math.Max(2, _canvasHeight & ~1);
-        var hdrOffLX = eyeW == hdrEyeW ? focusOffLX : (int)Math.Round(focusOffLX * (double)hdrEyeW / eyeW);
-        var hdrOffLY = eyeH == hdrEyeH ? focusOffLY : (int)Math.Round(focusOffLY * (double)hdrEyeH / eyeH);
-        var hdrOffRX = eyeW == hdrEyeW ? focusOffRX : (int)Math.Round(focusOffRX * (double)hdrEyeW / eyeW);
-        var hdrOffRY = eyeH == hdrEyeH ? focusOffRY : (int)Math.Round(focusOffRY * (double)hdrEyeH / eyeH);
-        var hdrCropW = eyeW == hdrEyeW ? cropW : Math.Max(2, (int)Math.Round(cropW * (double)hdrEyeW / eyeW));
-        var hdrCropH = eyeH == hdrEyeH ? cropH : Math.Max(2, (int)Math.Round(cropH * (double)hdrEyeH / eyeH));
+        var layout = ResolveHardwareGazeLayout(split, out var hasLiveGaze);
 
         PyrowaveChromaSubsampling requestedFocusChroma;
         PyrowaveWavelet requestedFocusWavelet;
-        double focusQualDb;
+        double govFocusMultCap;
         lock (_settingsLock)
         {
             requestedFocusChroma = _focusChroma;
             requestedFocusWavelet = _focusWavelet;
-            focusQualDb = _focusQualityCeilingDb;
+            govFocusMultCap = _clientGpuGovernor.FocusMultiplierCap;
         }
+        var desiredFocusChroma = (requestedFocusChroma == PyrowaveChromaSubsampling.Chroma444 && !_pcGpuOverloaded && !_clientGpuOverloaded)
+            ? PyrowaveChromaSubsampling.Chroma444
+            : PyrowaveChromaSubsampling.Chroma420;
+        var desiredFocusWavelet = (requestedFocusWavelet == PyrowaveWavelet.Cdf97 && !_clientGpuCdf97Overloaded)
+            ? PyrowaveWavelet.Cdf97
+            : PyrowaveWavelet.Cdf53;
         var totalBps = Math.Clamp((long)(activeMbps * 1_000_000.0), 40_000_000L, 4_000_000_000L);
         var resizeDebounceReady = Volatile.Read(ref _pendingResizeApplyTick) == 0 ||
                                   Stopwatch.GetTimestamp() >= Volatile.Read(ref _pendingResizeApplyTick);
         var (desiredPeriphW, desiredPeriphH) = FoveatedGeometry.ComputeHybridPeriphStereoExtent(hdrEyeW, hdrEyeH, split.PeripheralScale, _clientFamily, _targetFps);
         var periphDimChanged = Math.Abs(desiredPeriphW - periphW) >= 64 || Math.Abs(desiredPeriphH - periphH) >= 64;
-        double govFocusMultCap;
-        lock (_settingsLock) govFocusMultCap = _clientGpuGovernor.FocusMultiplierCap;
         var nowFocusSec = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         var (focusSrcEyeW, focusSrcEyeH) = _gameEyeFilter.Resolve(
             hdrEyeW, hdrEyeH, _latestReportedGameEyeW, _latestReportedGameEyeH, nowFocusSec);
@@ -6923,14 +7243,34 @@ public sealed class BringUpStreamer : IDisposable
         lock (_settingsLock) _latestFocusStatus = updatedFocusStatus;
         var desiredFocusW = updatedFocusStatus.EffectiveFocusW;
         var desiredFocusH = updatedFocusStatus.EffectiveFocusH;
-        var focusChromaChanged = requestedFocusChroma != _activeFocusEncoderChroma;
-        var focusWaveletChanged = requestedFocusWavelet != _activeFocusEncoderWavelet;
+        var cropW = Math.Clamp((int)Math.Round(eyeW * split.FocusSectionX) & ~1, 64, eyeW);
+        var cropH = Math.Clamp((int)Math.Round(eyeH * split.FocusSectionY) & ~1, 64, eyeH);
+        // Snap fractional <=64 px crops to the 32-px aligned encoder extent for true 1:1 texel sampling
+        // (eliminates subtle 1.003x bilinear blur & moire energy on 1-pixel text, matching pure PyroWave).
+        if (cropW > desiredFocusW && (cropW - desiredFocusW) <= 64)
+            cropW = desiredFocusW;
+        if (cropH > desiredFocusH && (cropH - desiredFocusH) <= 64)
+            cropH = desiredFocusH;
+        var focusOffLX = Math.Clamp((int)Math.Round((layout.FocusLeft.Left + 1.0) * 0.5 * eyeW), 0, Math.Max(0, eyeW - cropW)) & ~1;
+        var focusOffLY = Math.Clamp((int)Math.Round((1.0 - layout.FocusLeft.Top) * 0.5 * eyeH), 0, Math.Max(0, eyeH - cropH)) & ~1;
+        var focusOffRX = Math.Clamp((int)Math.Round((layout.FocusRight.Left + 1.0) * 0.5 * eyeW), 0, Math.Max(0, eyeW - cropW)) & ~1;
+        var focusOffRY = Math.Clamp((int)Math.Round((1.0 - layout.FocusRight.Top) * 0.5 * eyeH), 0, Math.Max(0, eyeH - cropH)) & ~1;
+        var hdrOffLX = eyeW == hdrEyeW ? focusOffLX : (int)Math.Round(focusOffLX * (double)hdrEyeW / eyeW);
+        var hdrOffLY = eyeH == hdrEyeH ? focusOffLY : (int)Math.Round(focusOffLY * (double)hdrEyeH / eyeH);
+        var hdrOffRX = eyeW == hdrEyeW ? focusOffRX : (int)Math.Round(focusOffRX * (double)hdrEyeW / eyeW);
+        var hdrOffRY = eyeH == hdrEyeH ? focusOffRY : (int)Math.Round(focusOffRY * (double)hdrEyeH / eyeH);
+        var hdrCropW = eyeW == hdrEyeW ? cropW : Math.Max(2, (int)Math.Round(cropW * (double)hdrEyeW / eyeW));
+        var hdrCropH = eyeH == hdrEyeH ? cropH : Math.Max(2, (int)Math.Round(cropH * (double)hdrEyeH / eyeH));
+
+        var focusChromaChanged = desiredFocusChroma != _activeFocusEncoderChroma;
+        var focusWaveletChanged = desiredFocusWavelet != _activeFocusEncoderWavelet;
         var focusDimChanged = Math.Abs(desiredFocusW - focusW) > 4 || Math.Abs(desiredFocusH - focusH) > 4;
         if (resizeDebounceReady && (periphDimChanged || focusDimChanged))
             Volatile.Write(ref _pendingResizeApplyTick, 0L);
 
         if (periphDimChanged && resizeDebounceReady)
         {
+            DrainViewFinish(ref sendMs);
             var (nextPeriphInitBps, _) = FoveatedGeometry.SplitHybridBitrateBps(
                 totalBps, desiredPeriphW, desiredPeriphH, _targetFps, desiredFocusW, desiredFocusH);
             var periphTenBit = ShouldUseTenBitHybridPeriph(hybridBackend.HevcPeriph);
@@ -6953,22 +7293,25 @@ public sealed class BringUpStreamer : IDisposable
             }
             oldPeriph.Dispose();
             hwPeriph = nextPeriph;
+            _lastHybridPeriphMask = null;
             periphW = hwPeriph.Width;
             periphH = hwPeriph.Height;
             Console.WriteLine($"  hybrid      periph resized -> {periphW}x{periphH} HEVC (View 0, {split.PeripheralScale:0.00}x) [{FormatHardwareViewSummary(null, hwPeriph)}]");
         }
 
-        if (focusChromaChanged || focusWaveletChanged || (focusDimChanged && resizeDebounceReady))
+        var focusRecreated = focusChromaChanged || focusWaveletChanged || (focusDimChanged && resizeDebounceReady);
+        if (focusRecreated)
         {
-            var chromaLabel = requestedFocusChroma == PyrowaveChromaSubsampling.Chroma444 ? "4:4:4" : "4:2:0";
-            var waveletLabel = requestedFocusWavelet == PyrowaveWavelet.Cdf97 ? "CDF9/7" : "CDF5/3";
+            DrainViewFinish(ref sendMs);
+            var chromaLabel = desiredFocusChroma == PyrowaveChromaSubsampling.Chroma444 ? "4:4:4" : "4:2:0";
+            var waveletLabel = desiredFocusWavelet == PyrowaveWavelet.Cdf97 ? "CDF9/7" : "CDF5/3";
             ResizeFoveatedEncoders(
-                2, desiredFocusW, desiredFocusH, requestedFocusChroma,
+                2, desiredFocusW, desiredFocusH, desiredFocusChroma,
                 $"hybrid focus resized -> {desiredFocusW}x{desiredFocusH} (x2, {chromaLabel}, {waveletLabel})",
                 forceRecreate: focusChromaChanged || focusWaveletChanged,
-                wavelet: requestedFocusWavelet);
-            _activeFocusEncoderChroma = requestedFocusChroma;
-            _activeFocusEncoderWavelet = requestedFocusWavelet;
+                wavelet: desiredFocusWavelet);
+            _activeFocusEncoderChroma = desiredFocusChroma;
+            _activeFocusEncoderWavelet = desiredFocusWavelet;
             focusL = _foveatedEncoders![2];
             focusR = _foveatedEncoders![3];
             focusW = focusL.Width;
@@ -6985,18 +7328,57 @@ public sealed class BringUpStreamer : IDisposable
         var focus444 = _activeFocusEncoderChroma == PyrowaveChromaSubsampling.Chroma444;
         var focusCdf97 = _activeFocusEncoderWavelet == PyrowaveWavelet.Cdf97;
         uint desiredFocusBucket;
+        bool focusSaccadeSuppressed = false;
         lock (_settingsLock)
         {
             var isUncapped = FoveatedGeometry.IsUncappedFocusQuality(_focusQualityCeilingDb);
             var baseBucket = FoveatedGeometry.ComputeBaseFocusMinRdoBucket(_focusQualityCeilingDb);
-            var rawBucket = isUncapped ? 20 : (int)baseBucket + _focusQualityBucketTrim;
+            // Include IsHoldingBlink even when hasLiveGaze is false (eyelids closed during blink).
+            var saccadeOffset = (hasLiveGaze || _focusStabilizer.IsHoldingBlink)
+                ? FoveatedGeometry.ComputeSaccadeSuppressionBucketOffset(
+                    _focusStabilizer.IsInSaccadeFlight,
+                    _focusStabilizer.IsHoldingBlink,
+                    _focusStabilizer.IsHoldingPostBlinkSettle,
+                    isUncapped)
+                : 0;
+            focusSaccadeSuppressed = saccadeOffset > 0;
+            var rawBucket = (isUncapped ? 20 : (int)baseBucket + _focusQualityBucketTrim) + saccadeOffset;
             desiredFocusBucket = (uint)Math.Clamp(rawBucket, 20, 68);
         }
-        if (desiredFocusBucket != _activeFocusMinRdoBucket || focusChromaChanged || focusWaveletChanged || (focusDimChanged && resizeDebounceReady))
+        if (desiredFocusBucket != _activeFocusMinRdoBucket || focusRecreated)
         {
             ApplyVrEfficiencyTuning(focusL, isFocus: true, desiredFocusBucket);
             ApplyVrEfficiencyTuning(focusR, isFocus: true, desiredFocusBucket);
             _activeFocusMinRdoBucket = desiredFocusBucket;
+        }
+        bool desiredCr;
+        lock (_settingsLock) desiredCr = _conditionalReplenishmentEnabled;
+        if (desiredCr != _activeConditionalReplenishment || focusRecreated)
+        {
+            if (focusL is IPyroWaveViewTuning pwL) pwL.SetConditionalReplenishment(desiredCr);
+            if (focusR is IPyroWaveViewTuning pwR) pwR.SetConditionalReplenishment(desiredCr);
+            _activeConditionalReplenishment = desiredCr;
+        }
+        ConfigureFocusRoi(focusL, hasLiveGaze, layout.FocusLeft.CenterX, layout.FocusLeft.CenterY, focusOffLX, focusOffLY, cropW, cropH, eyeW, eyeH, split.FocusSectionX, split.FocusSectionY);
+        ConfigureFocusRoi(focusR, hasLiveGaze, layout.FocusRight.CenterX, layout.FocusRight.CenterY, focusOffRX, focusOffRY, cropW, cropH, eyeW, eyeH, split.FocusSectionX, split.FocusSectionY);
+        var desiredPeriphMask = FoveatedGeometry.ComputeHybridPeriphMask(
+            _clientFamily, _hasEverSeenLiveGaze || hasLiveGaze,
+            focusOffLX, focusOffLY, focusOffRX, focusOffRY, cropW, cropH, eyeW, eyeH);
+        if (_lastHybridPeriphMask is not { } prevMask ||
+            prevMask.Ham != desiredPeriphMask.EnableHam ||
+            prevMask.Core != desiredPeriphMask.EnableCore ||
+            MathF.Abs(prevMask.X0 - desiredPeriphMask.CoreX0) > 0.002f ||
+            MathF.Abs(prevMask.Y0 - desiredPeriphMask.CoreY0) > 0.002f ||
+            MathF.Abs(prevMask.X1 - desiredPeriphMask.CoreX1) > 0.002f ||
+            MathF.Abs(prevMask.Y1 - desiredPeriphMask.CoreY1) > 0.002f)
+        {
+            hwPeriph.SetHybridPeriphMask(
+                desiredPeriphMask.EnableHam, desiredPeriphMask.EnableCore,
+                desiredPeriphMask.CoreX0, desiredPeriphMask.CoreY0,
+                desiredPeriphMask.CoreX1, desiredPeriphMask.CoreY1);
+            _lastHybridPeriphMask = (desiredPeriphMask.EnableHam, desiredPeriphMask.EnableCore,
+                desiredPeriphMask.CoreX0, desiredPeriphMask.CoreY0,
+                desiredPeriphMask.CoreX1, desiredPeriphMask.CoreY1);
         }
         var (periphHevcBps, focusPyroWaveBps) = FoveatedGeometry.SplitHybridBitrateBps(
             totalBps, periphW, periphH, _targetFps, focusW, focusH);
@@ -7005,13 +7387,261 @@ public sealed class BringUpStreamer : IDisposable
             8192,
             Math.Max(16384, cap));
 
+        var hybridFocusYCoCg = _useYCoCg && _clientSupportsHybridFocusYCoCg;
+        bool? periphHeaderYCoCg = _clientSupportsHeaderYCoCg ? false : null;
+        bool? focusHeaderYCoCg = _clientSupportsHeaderYCoCg ? hybridFocusYCoCg : null;
+
+        // Hybrid Tier-1 duplicate skip (capability-gated via DEV1 +7 bit 1): when the driver
+        // confirms a deterministic re-publish with unchanged extents/chroma/focus-crop, skip
+        // both NVENC and PyroWave encode and emit 3 tiny header-only skip datagrams (~144 B).
+        // Neither NVENC nor MediaCodec advances its DPB on a skipped duplicate.
+        var canHybridTier1Skip =
+            _clientSupportsSkipFrames &&
+            _clientSupportsHybridSkipFrames &&
+            _hasSentRealFoveatedFrame &&
+            isDriverDuplicate &&
+            _consecSkipFrames < MaxConsecutiveSkipFrames &&
+            periphW == _lastRealPeriphW && periphH == _lastRealPeriphH &&
+            focusW == _lastRealFocusW && focusH == _lastRealFocusH &&
+            focus444 == _lastRealFocusChroma444 &&
+            focusCdf97 == _lastRealFocusCdf97 &&
+            hdrOffLX == _lastRealHdrOffLX && hdrOffLY == _lastRealHdrOffLY &&
+            hdrOffRX == _lastRealHdrOffRX && hdrOffRY == _lastRealHdrOffRY &&
+            hdrCropW == _lastRealHdrCropW && hdrCropH == _lastRealHdrCropH;
+        if (canHybridTier1Skip)
+        {
+            DrainViewFinish(ref sendMs);
+            if (_vfHybridFaultMessage is { } prevFault)
+            {
+                _vfHybridFaultMessage = null;
+                _hasSentRealFoveatedFrame = false;
+                HandleHwEncodeFailure(prevFault);
+            }
+            else
+            {
+                if (_vfLastHybridOk) _consecutiveEncodeFaults = 0;
+                var skipWireFrame = WireFrameIndex.NextWireFrameIndex(_framePoseId, _frameIndex, ref _lastWirePoseId, ref _dupIndex);
+                _lastWireFrameIndex = skipWireFrame;
+                var skipSendStart = Stopwatch.GetTimestamp();
+                var skipDatagrams = SendFoveatedSkipFrame(
+                    skipWireFrame,
+                    (ushort)periphW, (ushort)periphH,
+                    (ushort)hdrOffLX, (ushort)hdrOffLY,
+                    (ushort)hdrOffRX, (ushort)hdrOffRY,
+                    (ushort)hdrCropW, (ushort)hdrCropH,
+                    (ushort)focusW, (ushort)focusH,
+                    focus444,
+                    focusCdf97,
+                    isHybrid: true,
+                    periphHeaderYCoCg: periphHeaderYCoCg,
+                    focusHeaderYCoCg: focusHeaderYCoCg,
+                    out var skipWireBytes);
+                sendMs += Elapsed(skipSendStart);
+                _consecSkipFrames++;
+                const int skipPayloadBytes = 3 * FoveatedGeometry.FoveatedViewHeaderSize;
+                MaybeSendTelemetryStat(gameMs, 0.0, activeMbps,
+                    poseAgeCapMs > 0.0 ? poseAgeCapMs : (gameMs + driverMs + handoffMs),
+                    skipWireBytes);
+                _frameIndex++;
+                return new Stats(
+                    Frames: 1,
+                    Datagrams: skipDatagrams,
+                    WireBytes: skipWireBytes,
+                    CaptureMs: captureMs,
+                    BlitMs: _capture.BlitMs,
+                    GetDIBitsMs: _capture.ReadbackMs,
+                    ConvertMs: convertMs,
+                    EncodeMs: 0.0,
+                    SendMs: sendMs,
+                    EncodedBytes: skipPayloadBytes,
+                    GameMs: gameMs,
+                    DriverMs: driverMs,
+                    HandoffMs: handoffMs,
+                    PoseAgeCapMs: poseAgeCapMs,
+                    PoseToSubMs: poseToSubMs,
+                    EncFocusMs: 0.0,
+                    FocusDatagrams: 2,
+                    PeriphDatagrams: 1,
+                    WireFrameIndex: skipWireFrame,
+                    PoseId: _framePoseId,
+                    Skipped: true);
+            }
+        }
+
         // Keep a 2 MB floor (matching single-stream hardware HEVC) so large 4288x1728 10-bit
         // IDR/scene-cut frames never overflow with rc=-7 and desynchronize NVENC's DPB.
         var maxPeriphPayload = Math.Max(2_097_152, (int)((periphHevcBps / 8.0 / Math.Max(1, _targetFps)) * 4.0));
         var maxFocusPayload = Math.Max(focusCapPerEye + 4096, 262_144);
+        var effectiveFec = IsWiredTransport ? 0 : frameFecGroupSize;
+        var periphFec = StreamerScheduling.ComputeHybridPeriphFecGroupSize(frameFecGroupSize, IsWiredTransport);
+        var focusFec = StreamerScheduling.ComputeViewFecGroupSize(effectiveFec, isFocusView: true);
+        var wireFrameIndex = WireFrameIndex.NextWireFrameIndex(_framePoseId, _frameIndex, ref _lastWirePoseId, ref _dupIndex);
+        _lastWireFrameIndex = wireFrameIndex;
+
+        if (useZeroCopy)
+        {
+            // Pipelined async Hybrid zero-copy path: submit Frame N to both D3D11/NVENC (slot)
+            // and Vulkan AsyncCompute Focus, drain Frame N-1's wire send (guaranteeing strict
+            // HEVC P-frame wire order), then hand Frame N finish/packetize/crypto/UDP off to
+            // _viewFinishThread so the capture thread returns immediately to TryCapture().
+            var nextPayloadSlot = _activePayloadSlot ^ 1;
+            var nextSlotBuffers = _foveatedPayloadBuffers[nextPayloadSlot];
+            FoveatedGeometry.EnsureFoveatedPayloadCapacity(
+                ref nextSlotBuffers[0], FoveatedGeometry.FoveatedViewHeaderSize + maxPeriphPayload,
+                0, 0, (ushort)periphW, (ushort)periphH, (ushort)periphW, (ushort)periphH,
+                chroma444: false, cdf97: false, ycocg: periphHeaderYCoCg);
+            FoveatedGeometry.EnsureFoveatedPayloadCapacity(
+                ref nextSlotBuffers[2], FoveatedGeometry.FoveatedViewHeaderSize + maxFocusPayload,
+                (ushort)hdrOffLX, (ushort)hdrOffLY, (ushort)hdrCropW, (ushort)hdrCropH,
+                (ushort)focusW, (ushort)focusH,
+                chroma444: focus444, cdf97: focusCdf97, ycocg: focusHeaderYCoCg);
+            FoveatedGeometry.EnsureFoveatedPayloadCapacity(
+                ref nextSlotBuffers[3], FoveatedGeometry.FoveatedViewHeaderSize + maxFocusPayload,
+                (ushort)hdrOffRX, (ushort)hdrOffRY, (ushort)hdrCropW, (ushort)hdrCropH,
+                (ushort)focusW, (ushort)focusH,
+                chroma444: focus444, cdf97: focusCdf97, ycocg: focusHeaderYCoCg);
+
+            var prepRc = hwPeriph.PrepareD3D11FoveatedStereoSlot(
+                nextPayloadSlot, sharedHandleName!, fenceHandleName, zeroCopyFenceVal,
+                0.0f, 0.0f, 0.0f, 0.0f,
+                foveaFrac: 1.0f, densityX: 1.0f, densityY: 1.0f, foveaFracY: 1.0f);
+            if (!_hwFenceDiagLogged && fenceHandleName is not null)
+            {
+                var fenceDiag = hybridBackend.HevcPeriph.GetSharedFenceDiagnostic();
+                if (!string.IsNullOrEmpty(fenceDiag))
+                {
+                    _hwFenceDiagLogged = true;
+                    Console.WriteLine($"  hwcodec     shared fence: {fenceDiag}");
+                }
+            }
+            var subRc = prepRc == 0 ? hwPeriph.SubmitPreparedAsync(nextPayloadSlot, periphHevcBps) : prepRc;
+            if (prepRc != 0 || subRc < 0)
+            {
+                DrainViewFinish(ref sendMs);
+                hwPeriph.RequestKeyframe();
+                _hasSentRealFoveatedFrame = false;
+                HandleHwEncodeFailure($"hybrid async prepare/submit failed (prep={prepRc}, sub={subRc})");
+                return null;
+            }
+            ReadOnlySpan<VideoGpuViewBatchItem> focusBatch =
+            [
+                new(focusL, focusOffLX, focusOffLY, focusCapPerEye, cropW, cropH),
+                new(focusR, eyeW + focusOffRX, focusOffRY, focusCapPerEye, cropW, cropH),
+            ];
+            hybridBackend.StartEncodeGpuViewBatch(
+                activeGpuCanvas, focusBatch,
+                acquireFence: _zeroCopyFence, acquireFenceValue: zeroCopyFenceVal);
+
+            // Compute unified pacing from current Focus + Periph bitrate budgets.
+            long focusTailPaceTicks = 0L;
+            long periphPaceTicks = 0L;
+            double plannedPaceMs = 0.0;
+            if (_tcpChannel is null)
+            {
+                double paceScaleSnapshot, qDelaySnapshot, excessSpanSnapshot;
+                lock (_settingsLock)
+                {
+                    paceScaleSnapshot = _paceScale;
+                    qDelaySnapshot = _latestFeedbackQDelayMs;
+                    excessSpanSnapshot = _emaExcessSpanMs;
+                }
+                var framePeriodMs = 1000.0 / Math.Max(30, _targetFps);
+                var focusUtil = Math.Clamp(Volatile.Read(ref _focusCapUtilEma), 0.15f, 1.0f);
+                var periphUtil = Math.Clamp(Volatile.Read(ref _periphCapUtilEma), 0.15f, 1.0f);
+                var estFocusTailBytes = (int)(focusCapPerEye * 2.0 * focusUtil * 0.85);
+                var estPeriphBytes = (int)Math.Max(4096.0, (periphHevcBps / 8.0 / Math.Max(1, _targetFps)) * periphUtil);
+                (focusTailPaceTicks, periphPaceTicks, plannedPaceMs) =
+                    StreamerScheduling.ComputeUnifiedFramePaceTicks(
+                        estFocusTailBytes, estPeriphBytes, framePeriodMs,
+                        paceScaleSnapshot, excessSpanSnapshot, qDelaySnapshot);
+            }
+            lock (_settingsLock) _lastPlannedPcPaceMs = plannedPaceMs;
+
+            // Drain Frame N-1's wire send while Frame N executes on NVENC + Vulkan GPU.
+            DrainViewFinish(ref sendMs);
+            if (_vfLastHybridOk && _vfHybridFaultMessage is null)
+            {
+                _consecutiveEncodeFaults = 0;
+            }
+
+            _hasSentRealFoveatedFrame = true;
+            _consecSkipFrames = 0;
+            _lastRealPeriphW = periphW;
+            _lastRealPeriphH = periphH;
+            _lastRealFocusW = focusW;
+            _lastRealFocusH = focusH;
+            _lastRealFocusChroma444 = focus444;
+            _lastRealFocusCdf97 = focusCdf97;
+            _lastRealHdrOffLX = hdrOffLX;
+            _lastRealHdrOffLY = hdrOffLY;
+            _lastRealHdrOffRX = hdrOffRX;
+            _lastRealHdrOffRY = hdrOffRY;
+            _lastRealHdrCropW = hdrCropW;
+            _lastRealHdrCropH = hdrCropH;
+
+            EnsureViewFinishWorkersStarted();
+            _activePayloadSlot = nextPayloadSlot;
+            _vfPayloadSlot = nextPayloadSlot;
+            _vfHybridMode = true;
+            _vfHybridHwPeriph = hwPeriph;
+            _vfHybridPeriphW = periphW;
+            _vfHybridPeriphH = periphH;
+            _vfHybridPeriphBps = periphHevcBps;
+            _vfHybridPeriphTenBit = ShouldUseTenBitHybridPeriph(hybridBackend.HevcPeriph);
+            _vfFocusCap = focusCapPerEye;
+            _vfWireFrame = wireFrameIndex;
+            _vfFocusFec = focusFec;
+            _vfPeriphFec = periphFec;
+            _vfFocusPaceTicks = focusTailPaceTicks + periphPaceTicks;
+            _vfSubmitStart = encodeStart;
+            _vfZeroCopyFenceVal = zeroCopyFenceVal;
+            _vfFocusSaccadeSuppressed = focusSaccadeSuppressed;
+            _viewFinishPending = true;
+            _encodersFree.Reset();
+            _viewFinishDone.Reset();
+            _viewFinishStart.Set();
+
+            var prevEncBytes = Volatile.Read(ref _vfLastEncodedBytes);
+            var asyncTotalEncoded = prevEncBytes > 0 ? prevEncBytes : ((long)focusCapPerEye * 2 + (long)(periphHevcBps / 8 / Math.Max(1, _targetFps)));
+            var prevWire = Volatile.Read(ref _vfLastHybridWireBytes);
+            var asyncWireBytes = prevWire > 0 ? prevWire : asyncTotalEncoded;
+            var asyncFocusDgrams = Volatile.Read(ref _vfLastHybridFocusDgrams);
+            var asyncPeriphDgrams = Volatile.Read(ref _vfLastHybridPeriphDgrams);
+            if (asyncFocusDgrams <= 0) asyncFocusDgrams = Math.Max(2, (int)((focusCapPerEye * 2L) / Math.Max(1, _wire.PayloadSize)));
+            if (asyncPeriphDgrams <= 0) asyncPeriphDgrams = Math.Max(1, (int)((periphHevcBps / 8 / Math.Max(1, _targetFps)) / Math.Max(1, _wire.PayloadSize)));
+            var asyncFocusEncMs = _lastFocusEncMs > 0.0 ? _lastFocusEncMs : Elapsed(encodeStart);
+            var asyncEncodeMs = _lastTotalEncMs > 0.0 ? _lastTotalEncMs : Elapsed(encodeStart);
+            var asyncTotalHostEncMs = driverMs + handoffMs + asyncEncodeMs;
+            MaybeSendTelemetryStat(gameMs, asyncTotalHostEncMs, activeMbps,
+                poseAgeCapMs > 0.0 ? (poseAgeCapMs + _lastFenceWaitMs + asyncTotalHostEncMs) : (gameMs + asyncTotalHostEncMs),
+                asyncWireBytes);
+            _frameIndex++;
+            return new Stats(
+                Frames: 1,
+                Datagrams: asyncFocusDgrams + asyncPeriphDgrams,
+                WireBytes: asyncWireBytes,
+                CaptureMs: captureMs,
+                BlitMs: _capture.BlitMs,
+                GetDIBitsMs: _capture.ReadbackMs,
+                ConvertMs: convertMs,
+                EncodeMs: asyncEncodeMs,
+                SendMs: sendMs,
+                EncodedBytes: (int)asyncTotalEncoded,
+                GameMs: gameMs,
+                DriverMs: driverMs,
+                HandoffMs: handoffMs,
+                PoseAgeCapMs: poseAgeCapMs,
+                PoseToSubMs: poseToSubMs,
+                EncFocusMs: asyncFocusEncMs,
+                FocusDatagrams: asyncFocusDgrams,
+                PeriphDatagrams: asyncPeriphDgrams,
+                WireFrameIndex: wireFrameIndex,
+                PoseId: _framePoseId);
+        }
+
+        // Non-zero-copy CPU BGRA fallback: drain any prior async work and run synchronously.
+        DrainViewFinish(ref sendMs);
         var slotBuffers = _foveatedPayloadBuffers[0];
-        bool? periphHeaderYCoCg = _clientSupportsHeaderYCoCg ? false : null;
-        bool? focusHeaderYCoCg = _clientSupportsHeaderYCoCg ? false : null;
         FoveatedGeometry.EnsureFoveatedPayloadCapacity(
             ref slotBuffers[0], FoveatedGeometry.FoveatedViewHeaderSize + maxPeriphPayload,
             0, 0, (ushort)periphW, (ushort)periphH, (ushort)periphW, (ushort)periphH,
@@ -7030,33 +7660,17 @@ public sealed class BringUpStreamer : IDisposable
         int lenP0 = 0, lenF0 = 0, lenF1 = 0;
         double encFocusMs = 0.0;
         double encPeriphMs = 0.0;
-        var encClockStart = encodeStart;
         var packetSize = _wire.PayloadSize;
-        var wireFrameIndex = WireFrameIndex.NextWireFrameIndex(_framePoseId, _frameIndex, ref _lastWirePoseId, ref _dupIndex);
-        _lastWireFrameIndex = wireFrameIndex;
 
         Parallel.Invoke(
             () =>
             {
                 var pStart = Stopwatch.GetTimestamp();
-                if (useZeroCopy)
-                {
-                    var prepRc = hwPeriph.PrepareD3D11FoveatedStereo(
-                        sharedHandleName!, fenceHandleName, zeroCopyFenceVal,
-                        0.0f, 0.0f, 0.0f, 0.0f,
-                        foveaFrac: 1.0f, densityX: 1.0f, densityY: 1.0f, foveaFracY: 1.0f);
-                    lenP0 = prepRc == 0
-                        ? hwPeriph.EncodePrepared(periphHevcBps, slotBuffers[0]!, FoveatedGeometry.FoveatedViewHeaderSize, out _)
-                        : prepRc;
-                }
-                else
-                {
-                    lenP0 = hwPeriph.EncodeBgraFoveatedStereo(
-                        frame.Codec!, sourceWidth, sourceHeight, sourceWidth * 4,
-                        0.0f, 0.0f, 0.0f, 0.0f,
-                        foveaFrac: 1.0f, densityX: 1.0f, densityY: 1.0f,
-                        periphHevcBps, slotBuffers[0]!, FoveatedGeometry.FoveatedViewHeaderSize, out _, foveaFracY: 1.0f);
-                }
+                lenP0 = hwPeriph.EncodeBgraFoveatedStereo(
+                    frame.Codec!, sourceWidth, sourceHeight, sourceWidth * 4,
+                    0.0f, 0.0f, 0.0f, 0.0f,
+                    foveaFrac: 1.0f, densityX: 1.0f, densityY: 1.0f,
+                    periphHevcBps, slotBuffers[0]!, FoveatedGeometry.FoveatedViewHeaderSize, out _, foveaFracY: 1.0f);
                 encPeriphMs = Elapsed(pStart);
             },
             () =>
@@ -7070,16 +7684,6 @@ public sealed class BringUpStreamer : IDisposable
                 hybridBackend.StartEncodeGpuViewBatch(
                     activeGpuCanvas, focusBatch,
                     acquireFence: _zeroCopyFence, acquireFenceValue: zeroCopyFenceVal);
-                // Wait concurrently on the zero-copy acquire fence (0 added GPU latency)
-                // so encode timing starts when the game's GPU render actually finishes
-                // instead of billing unfinished game render time to HUD `enc`.
-                var focusClockStart = fStart;
-                if (useZeroCopy && _zeroCopyFence is not null && zeroCopyFenceVal != 0 &&
-                    _zeroCopyFence.Wait(zeroCopyFenceVal, 50_000_000))
-                {
-                    focusClockStart = Stopwatch.GetTimestamp();
-                    Volatile.Write(ref encClockStart, focusClockStart);
-                }
                 var pktsL = focusL.WaitAndPreparePacketize(packetSize);
                 var pktsR = focusR.WaitAndPreparePacketize(packetSize);
                 lenF0 = pktsL > 0
@@ -7088,26 +7692,15 @@ public sealed class BringUpStreamer : IDisposable
                 lenF1 = pktsR > 0
                     ? focusR.PacketizePreparedInto(pktsR, focusCapPerEye, packetSize, slotBuffers[3]!, FoveatedGeometry.FoveatedViewHeaderSize)
                     : 0;
-                encFocusMs = Elapsed(focusClockStart);
+                encFocusMs = Elapsed(fStart);
             });
 
-        var postFenceStart = Volatile.Read(ref encClockStart);
-        var fenceWaitMs = Math.Max(0.0, (postFenceStart - encodeStart) * 1000.0 / Stopwatch.Frequency);
-        _lastFenceWaitMs = fenceWaitMs;
-        if (!_hasSentRealFoveatedFrame && useZeroCopy)
-        {
-            var fenceDiag = hybridBackend.HevcPeriph.GetSharedFenceDiagnostic();
-            if (!string.IsNullOrEmpty(fenceDiag))
-                Console.WriteLine($"  hwcodec     shared fence: {fenceDiag}");
-        }
-
-        var encodeMs = Elapsed(postFenceStart);
+        _lastFenceWaitMs = 0.0;
+        var encodeMs = Elapsed(encodeStart);
         if (lenP0 <= 0 || lenF0 <= 0 || lenF1 <= 0)
         {
-            // NVENC may have already encoded and advanced its DPB (e.g. rc=-7 buffer too small
-            // or Focus fault after View 0 succeeded); force an immediate IDR on the next frame
-            // so MediaCodec never receives a P-frame referencing an unsent frame.
             hwPeriph.RequestKeyframe();
+            _hasSentRealFoveatedFrame = false;
             HandleHwEncodeFailure(
                 $"hybrid encode non-positive (p0={lenP0}, f0={lenF0}, f1={lenF1}, " +
                 $"periph={encPeriphMs:0.0}ms, focus={encFocusMs:0.0}ms, wall={encodeMs:0.0}ms)");
@@ -7115,11 +7708,10 @@ public sealed class BringUpStreamer : IDisposable
         }
         _consecutiveEncodeFaults = 0;
 
-        // Feed live Focus (PyroWave) and Peripheral (HEVC) quality dB telemetry & closed-loop
-        // Focus bucket trim so UI Quality dB badges and card stay active in Hybrid mode.
         Volatile.Write(ref _focusCapUtilEma, FoveatedGeometry.UpdateFocusCapUtilEma(
             Volatile.Read(ref _focusCapUtilEma), lenF0, lenF1, focusCapPerEye, focusCapPerEye));
-        SampleFocusQualityControl(lenF0, slotBuffers[2]);
+        if (!focusSaccadeSuppressed)
+            SampleFocusQualityControl(lenF0, slotBuffers[2]);
         SampleCodecAccounting(2, 3, lenF0, lenF1, slotBuffers);
         var periphNominalBytes = Math.Max(4096.0, periphHevcBps / 8.0 / Math.Max(1, _targetFps));
         var periphUtilSample = (float)Math.Clamp(lenP0 / periphNominalBytes, 0.0, 1.05);
@@ -7138,17 +7730,13 @@ public sealed class BringUpStreamer : IDisposable
         }
 
         var sendStart = Stopwatch.GetTimestamp();
-        var effectiveFec = IsWiredTransport ? 0 : frameFecGroupSize;
-        var focusFec = StreamerScheduling.ComputeViewFecGroupSize(effectiveFec, isFocusView: true);
         var f0Total = FoveatedGeometry.FoveatedViewHeaderSize + lenF0;
         var f1Total = FoveatedGeometry.FoveatedViewHeaderSize + lenF1;
         var p0Total = FoveatedGeometry.FoveatedViewHeaderSize + lenP0;
 
-        // Apply unified frame pacing across Focus tail (Views 2 & 3) + HEVC Periphery (View 0)
-        // over Wi-Fi UDP so 300-450 Mbps Focus bursts do not queue in the AP and trigger jitter-buf.
-        long focusTailPaceTicks = 0L;
-        long periphPaceTicks = 0L;
-        double plannedPaceMs = 0.0;
+        long syncFocusTailPaceTicks = 0L;
+        long syncPeriphPaceTicks = 0L;
+        double syncPlannedPaceMs = 0.0;
         if (_tcpChannel is null)
         {
             double paceScaleSnapshot, qDelaySnapshot, excessSpanSnapshot;
@@ -7160,27 +7748,39 @@ public sealed class BringUpStreamer : IDisposable
             }
             var framePeriodMs = 1000.0 / Math.Max(30, _targetFps);
             var estFocusTailBytes = (int)((f0Total + f1Total) * 0.85);
-            (focusTailPaceTicks, periphPaceTicks, plannedPaceMs) =
+            (syncFocusTailPaceTicks, syncPeriphPaceTicks, syncPlannedPaceMs) =
                 StreamerScheduling.ComputeUnifiedFramePaceTicks(
                     estFocusTailBytes, p0Total, framePeriodMs,
                     paceScaleSnapshot, excessSpanSnapshot, qDelaySnapshot);
         }
-        lock (_settingsLock) _lastPlannedPcPaceMs = plannedPaceMs;
+        lock (_settingsLock) _lastPlannedPcPaceMs = syncPlannedPaceMs;
 
-        // Send packed stereo HEVC Periphery (View 0, ~45-55 pkts, ~0.45 ms on 6 GHz) FIRST and
-        // unpaced so Android pushes View 0 into Qualcomm Venus immediately while the larger
-        // PyroWave Focus payload (Views 2 & 3, ~380 pkts) streams over Wi-Fi concurrently.
         var periphDatagrams = SendWithWireFrameIndex(
-            wireFrameIndex, slotBuffers[0]!.AsSpan(0, p0Total), viewIndex: 0, overridePaceTicks: 0L);
+            wireFrameIndex, slotBuffers[0]!.AsSpan(0, p0Total), out var periphWireBytes,
+            viewIndex: 0, overridePaceTicks: 0L, fecGroupSize: periphFec);
         var focusDatagrams = SendFoveatedFocusPair(
-            wireFrameIndex, slotBuffers[2]!, f0Total, slotBuffers[3]!, f1Total, focusFec, focusTailPaceTicks + periphPaceTicks);
-        var sendMs = Elapsed(sendStart);
+            wireFrameIndex, slotBuffers[2]!, f0Total, slotBuffers[3]!, f1Total,
+            focusFec, syncFocusTailPaceTicks + syncPeriphPaceTicks, out var focusWireBytes);
+        sendMs += Elapsed(sendStart);
 
         var datagrams = focusDatagrams + periphDatagrams;
         var totalEncodedBytes = (long)f0Total + f1Total + p0Total;
         _hasSentRealFoveatedFrame = true;
+        _consecSkipFrames = 0;
+        _lastRealPeriphW = periphW;
+        _lastRealPeriphH = periphH;
+        _lastRealFocusW = focusW;
+        _lastRealFocusH = focusH;
+        _lastRealFocusChroma444 = focus444;
+        _lastRealFocusCdf97 = focusCdf97;
+        _lastRealHdrOffLX = hdrOffLX;
+        _lastRealHdrOffLY = hdrOffLY;
+        _lastRealHdrOffRX = hdrOffRX;
+        _lastRealHdrOffRY = hdrOffRY;
+        _lastRealHdrCropW = hdrCropW;
+        _lastRealHdrCropH = hdrCropH;
 
-        var frameWireBytes = totalEncodedBytes + (long)datagrams * (DatagramHeader.Size + SessionCrypto.TagSize);
+        var frameWireBytes = periphWireBytes + focusWireBytes;
         lock (_settingsLock)
         {
             _abrWireBytesSum += frameWireBytes;
@@ -7188,7 +7788,7 @@ public sealed class BringUpStreamer : IDisposable
         }
         var totalHostEncMs = driverMs + handoffMs + encodeMs;
         MaybeSendTelemetryStat(gameMs, totalHostEncMs, activeMbps,
-            poseAgeCapMs > 0.0 ? (poseAgeCapMs + fenceWaitMs + totalHostEncMs) : (gameMs + totalHostEncMs),
+            poseAgeCapMs > 0.0 ? (poseAgeCapMs + totalHostEncMs) : (gameMs + totalHostEncMs),
             frameWireBytes);
         _frameIndex++;
         return new Stats(

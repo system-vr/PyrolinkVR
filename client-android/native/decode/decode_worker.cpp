@@ -383,9 +383,9 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
         // incoming frames pause briefly while the PC streamer reconfigures its encoder.
         auto service_idle_resize_or_codec_switch = [&]() -> bool {
             uint16_t pw = 0, ph = 0, fw = 0, fh = 0;
-            bool focus_444 = false, focus_cdf97 = false, ycocg = false;
+            bool focus_444 = false, focus_cdf97 = false, ycocg = false, focus_ycocg = false;
             if (!ops_.needs_foveated_resize ||
-                !ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg)) {
+                !ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg, focus_ycocg)) {
                 return true;
             }
             bool need_render_sync = false;
@@ -400,7 +400,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
                 if (!RequestResizeAndWait()) return false;
             }
             const bool ok = ops_.resize_foveated_views &&
-                            ops_.resize_foveated_views(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg);
+                            ops_.resize_foveated_views(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg, focus_ycocg);
             if (need_render_sync) {
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -674,7 +674,8 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
         bool focus_444 = false;
         bool focus_cdf97 = false;
         bool ycocg = false;
-        if (ops_.needs_foveated_resize && ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg)) {
+        bool focus_ycocg = false;
+        if (ops_.needs_foveated_resize && ops_.needs_foveated_resize(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg, focus_ycocg)) {
             bool need_render_sync = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -688,7 +689,7 @@ void DecodeWorker::RunWorker(std::promise<bool> start_promise) {
                 resize_guard.Arm(mu_, cv_, resize_requested_, resize_acked_);
             }
             const uint64_t codec_gen_before = ops_.codec_generation ? ops_.codec_generation() : 0u;
-            const bool ok = ops_.resize_foveated_views && ops_.resize_foveated_views(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg);
+            const bool ok = ops_.resize_foveated_views && ops_.resize_foveated_views(pw, ph, fw, fh, focus_444, focus_cdf97, ycocg, focus_ycocg);
             const uint64_t codec_gen_after = ops_.codec_generation ? ops_.codec_generation() : 0u;
             if (!need_render_sync) {
                 {

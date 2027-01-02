@@ -644,14 +644,25 @@ begin
   if not FileExists(AdbPath) then
     Exit;
 
-  { Graceful shutdown of the adb daemon first. }
+  { Check whether an adb.exe process from THIS install directory is actually running.
+    Calling `adb kill-server` unconditionally stops port 5037 even when owned by an
+    external Android SDK / companion tool's adb.exe, breaking other tools. }
+  SafePath := AdbPath;
+  StringChangeEx(SafePath, '''', '''''', True);
+  PsCmd := '-NoProfile -ExecutionPolicy Bypass -Command "' +
+    '$p = ''' + SafePath + '''; ' +
+    '$m = Get-Process adb -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.Path -and [string]::Equals($_.Path, $p, [System.StringComparison]::OrdinalIgnoreCase) }; ' +
+    'if ($m) { exit 0 } else { exit 1 }"';
+  if (not Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+    Exit;
+
+  { Graceful shutdown of the bundled adb daemon first. }
   Exec(AdbPath, 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(300);
 
   { Force-stop only any remaining adb.exe process launched from this install directory
     (leaves any separate Android SDK / developer adb.exe untouched). }
-  SafePath := AdbPath;
-  StringChangeEx(SafePath, '''', '''''', True);
   PsCmd := '-NoProfile -ExecutionPolicy Bypass -Command "' +
     '$p = ''' + SafePath + '''; ' +
     'Get-Process adb -ErrorAction SilentlyContinue | ' +

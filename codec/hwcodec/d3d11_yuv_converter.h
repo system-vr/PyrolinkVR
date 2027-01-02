@@ -29,7 +29,8 @@ cbuffer BlitParams : register(b0) {
     float4 uv_rect;    // (u0, v0, u_span, v_span) in normalized source texture coordinates
     float4 tap_offset; // (dx_u, dy_v, clamp_u_min, clamp_u_max)
     float4 clamp_v;    // (clamp_v_min, clamp_v_max, use_4tap, 0)
-    float4 extra_v;    // (fovea_y, 0, 0, 0) for rectangular stereo foveation warp
+    float4 extra_v;    // (fovea_y, mask_ham_enable, mask_core_enable, 0)
+    float4 mask_rect;  // (core_x0, core_y0, core_x1, core_y1) static fixed-foveated core in [0,1] eye UV
 };
 
 Texture2D<float4> src_tex : register(t0);
@@ -99,11 +100,12 @@ float2 PS_Chroma(VsOut i) : SV_TARGET {
 }
 
 // Piecewise-linear stereo foveation warp (packed stereo UV -> source side-by-side stereo UV)
-// Reuses the 4-float4 cbuffer layout:
+// Reuses the 5-float4 cbuffer layout:
 //   uv_rect    = (left_ax, left_ay, right_ax, right_ay)
 //   tap_offset = (fovea_x, density_x, density_y, pc_cas_strength)
 //   clamp_v    = (1.0 / src_stereo_w, 1.0 / src_stereo_h, 1.0 / dst_w, 1.0 / dst_h)
-//   extra_v    = (fovea_y, 0, 0, 0)
+//   extra_v    = (fovea_y, mask_ham_enable, mask_core_enable, 0)
+//   mask_rect  = (core_x0, core_y0, core_x1, core_y1) in per-eye [0,1] UV
 float InverseWarpAxis(float e, float a, float f, float s) {
     float span = f + (1.0 - f) * s;
     float p = e * span;
@@ -184,24 +186,57 @@ float3 SampleWarpedStereoRgb(float2 out_uv, bool is_chroma) {
         // periphery and Unwarped HW mode). At > 2.2x luma (or > 1.5x chroma) reduction,
         // a 3x3 (9-tap) bilinear box pre-filter eliminates sampling gaps and edge shimmer
         // across 3x-6x downscale ratios while clamping strictly within the active eye half.
+        // Static-only DC-preserving low-pass (0 extra taps) strips AC energy in invisible
+        // circular HAM corners (all headsets) and static fixed-foveated inner cores (never
+        // on eye-tracked headsets, so saccades never disturb inter-frame HEVC references).
+        float lowpass_w = 0.0;
+        if (extra_v.y > 0.5) {
+            float r_ham = length((float2(ex, ey) - float2(0.5, 0.5)) * 2.0);
+            lowpass_w = max(lowpass_w, smoothstep(1.03, 1.12, r_ham));
+        }
+        if (extra_v.z > 0.5) {
+            float dx_in = min(ex - mask_rect.x, mask_rect.z - ex);
+            float dy_in = min(ey - mask_rect.y, mask_rect.w - ey);
+            lowpass_w = max(lowpass_w, smoothstep(0.0, 0.03, min(dx_in, dy_in)));
+        }
         float ratio_x = step_x / max(tx, 1e-6);
         float ratio_y = step_y / max(ty, 1e-6);
         float max_ratio = max(ratio_x, ratio_y);
         bool need_box9 = is_chroma ? (max_ratio > 1.5) : (max_ratio > 2.2);
-        if (need_box9) {
+        if (need_box9 || lowpass_w > 0.001) {
             float cell_scale = is_chroma ? (2.0 / 3.0) : (1.0 / 3.0);
-            float dx = max(tx, step_x * cell_scale);
-            float dy = max(ty, step_y * cell_scale);
+            float lp_scale = lerp(cell_scale, 4.0, lowpass_w);
+            float dx = max(tx, step_x * lp_scale);
+            float dy = max(ty, step_y * lp_scale);
             float2 lo9 = float2(lo_x, lo_y);
             float2 hi9 = float2(hi_x, hi_y);
             float3 acc = float3(0.0, 0.0, 0.0);
+            float3 peak_lin = float3(0.0, 0.0, 0.0);
+            float3 min_lin = float3(1.0, 1.0, 1.0);
             [unroll] for (int iy = -1; iy <= 1; ++iy) {
                 [unroll] for (int ix = -1; ix <= 1; ++ix) {
                     float2 p = clamp(src_uv + float2(float(ix) * dx, float(iy) * dy), lo9, hi9);
-                    acc += SrgbToLinear(src_tex.SampleLevel(lin_clamp, p, 0.0).rgb);
+                    float3 lin = SrgbToLinear(src_tex.SampleLevel(lin_clamp, p, 0.0).rgb);
+                    acc += lin;
+                    peak_lin = max(peak_lin, lin);
+                    min_lin = min(min_lin, lin);
                 }
             }
-            return LinearToSrgb(acc * (1.0 / 9.0));
+            float3 mean_lin = acc * (1.0 / 9.0);
+            // Piper's-Law dark-void peak preservation (luma pass only, outside static HAM/core lowpass):
+            // when thin bright lines/stars sit on a near-black surround (min_lin ~ 0, peak >> mean),
+            // blend gently toward sqrt(mean * peak) so perceived brightness matches 1:1 Focus while
+            // leaving flat dark surfaces (peak == mean), lit scenes (min_y > 0.008), and sub-pixel
+            // bilinear smoothness completely untouched.
+            if (!is_chroma && lowpass_w <= 0.001) {
+                float min_y = dot(min_lin, kRowY);
+                float dark_bg = 1.0 - smoothstep(0.0008, 0.008, min_y);
+                if (dark_bg > 0.001) {
+                    float3 geo_lin = sqrt(max(mean_lin * peak_lin, float3(0.0, 0.0, 0.0)));
+                    mean_lin = lerp(mean_lin, geo_lin, 0.32 * dark_bg);
+                }
+            }
+            return LinearToSrgb(mean_lin);
         }
         bool need_box = (max_ratio > 1.35);
         if (!need_box) {
@@ -318,7 +353,7 @@ float2 PS_ChromaWarp(VsOut i) : SV_TARGET {
         }
 
         D3D11_BUFFER_DESC cbd{};
-        cbd.ByteWidth = 64; // 4 x float4
+        cbd.ByteWidth = 80; // 5 x float4
         cbd.Usage = D3D11_USAGE_DYNAMIC;
         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -412,10 +447,11 @@ float2 PS_ChromaWarp(VsOut i) : SV_TARGET {
             // without blurring 1:1 native Focus crops.
             const float dx_u = use_4tap ? (0.25f * scale_x * inv_sw) : 0.0f;
             const float dy_v = use_4tap ? (0.25f * scale_y * inv_sh) : 0.0f;
-            float data[16] = {
+            float data[20] = {
                 u0, v0, us, vs,
                 dx_u, dy_v, clamp_u_min, clamp_u_max,
                 clamp_v_min, clamp_v_max, use_4tap ? 1.0f : 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 0.0f,
                 0.0f, 0.0f, 0.0f, 0.0f
             };
             std::memcpy(mapped.pData, data, sizeof(data));
@@ -475,7 +511,13 @@ float2 PS_ChromaWarp(VsOut i) : SV_TARGET {
                                    uint32_t dst_w,
                                    uint32_t dst_h,
                                    float pre_encode_cas_strength = 0.0f,
-                                   float fovea_frac_y = 0.0f) {
+                                   float fovea_frac_y = 0.0f,
+                                   bool enable_ham_mask = false,
+                                   bool enable_core_mask = false,
+                                   float core_x0 = 0.0f,
+                                   float core_y0 = 0.0f,
+                                   float core_x1 = 0.0f,
+                                   float core_y1 = 0.0f) {
         if (!ready_ || !ctx || !src_srv || !dst_y || !dst_uv ||
             src_stereo_w < 4 || src_stereo_h < 2 || dst_w < 4 || dst_h < 2) {
             return false;
@@ -492,12 +534,15 @@ float2 PS_ChromaWarp(VsOut i) : SV_TARGET {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(ctx->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
         const float cas = std::clamp(pre_encode_cas_strength, 0.0f, 0.40f);
-        float data[16] = {
+        const bool valid_core = enable_core_mask && (core_x1 > core_x0 + 0.04f) && (core_y1 > core_y0 + 0.04f);
+        float data[20] = {
             lax, lay, rax, ray,
             fx, sx, sy, cas,
             1.0f / static_cast<float>(src_stereo_w), 1.0f / static_cast<float>(src_stereo_h),
             1.0f / static_cast<float>(dst_w), 1.0f / static_cast<float>(dst_h),
-            fy, 0.0f, 0.0f, 0.0f
+            fy, enable_ham_mask ? 1.0f : 0.0f, valid_core ? 1.0f : 0.0f, 0.0f,
+            std::clamp(core_x0, 0.0f, 1.0f), std::clamp(core_y0, 0.0f, 1.0f),
+            std::clamp(core_x1, 0.0f, 1.0f), std::clamp(core_y1, 0.0f, 1.0f)
         };
         std::memcpy(mapped.pData, data, sizeof(data));
         ctx->Unmap(cb_.Get(), 0);

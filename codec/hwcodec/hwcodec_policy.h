@@ -140,6 +140,24 @@ inline bool ShouldPreferNvEncPresetP2(bool is_focus, int encoder_engines, bool f
     return (encoder_engines > 1) || force_p2_env;
 }
 
+// Quality preset gate for Hybrid View 0 (HEVC periphery): keep pure fixed-function P1 1-pass
+// by default so Hybrid View 0 stays at ~1.7 ms without contending with the VR game or
+// PyroWave Focus Vulkan compute queue; allow explicit P2 1-pass opt-in via
+// PYROLINKVR_HWENC_PRESET_P2=1.
+inline bool ShouldPreferHybridPeriphQualityPreset(int /*encoder_engines*/, bool force_p2_env) {
+    return force_p2_env;
+}
+
+// NVENC CBR VBV buffer size in bits:
+// - Focus / single-stream: 2x per-frame budget for tight single-stream wire pacing.
+// - Hybrid View 0 periphery (is_focus == false): 4x per-frame budget so startup/PLI IDRs
+//   and rapid head-turn motion residuals never starve VBV and crush QP into blurry blocks.
+inline uint32_t ComputeNvEncVbvBits(uint32_t bps, int32_t fps, bool is_focus = true) {
+    const uint64_t f = static_cast<uint64_t>(std::max(1, fps));
+    const uint64_t mult = is_focus ? 2ULL : 4ULL;
+    return static_cast<uint32_t>(std::clamp<uint64_t>((uint64_t(bps) * mult) / f, 131072ULL, 64'000'000ULL));
+}
+
 // Multi-engine split-frame NVENC policy: enable automatic 2/3-strip split encoding on GPUs
 // with >1 NVENC engine (e.g. RTX 4090 / 5090) for large HEVC/AV1 surfaces at >= 30 Mbps.
 inline bool ShouldUseSplitFrameNvEnc(int32_t codec_id,
@@ -306,17 +324,17 @@ inline void ComputeHybridPeriphStereoExtent(uint32_t eye_w,
     out_stereo_h = std::max<uint32_t>(64u, static_cast<uint32_t>(std::floor(src_h * scale)) & ~63u);
 }
 
-// Defense-in-depth periodic IDR interval (in frames) for Hybrid peripheral HEVC (is_focus == false).
-// Focus / single-stream keeps infinite GOP (returns 0) to avoid unexpected keyframe spikes.
-// For peripheral HEVC (~50 Mbps), a 10-second periodic IDR (~150-190 KB, <0.8 ms on 6 GHz) guarantees
-// any unforeseen decoder firmware DPB glitch self-heals automatically without toggling the headset menu.
-// override_seconds: <0 = default (10 s), 0 = disabled, >0 = clamped to [2, 120] seconds.
+// Optional periodic IDR interval (in frames) for Hybrid peripheral HEVC (is_focus == false).
+// With proactive 10:1/5:1 XOR FEC, HybridPeriphPushGuard, and on-demand KEYR PLI recovery,
+// Hybrid View 0 defaults to infinite GOP (returns 0) so forced 10-second intra-only IDRs
+// never drain VBV and pulse blurry peripheral macroblocks on clean links.
+// override_seconds: <=0 = disabled (default), >0 = opt-in clamped to [2, 120] seconds.
 inline uint32_t ComputePeriodicIdrIntervalFrames(bool is_focus,
                                                  int32_t fps,
                                                  int32_t override_seconds = -1) noexcept {
     if (is_focus) return 0u;
-    if (override_seconds == 0) return 0u;
-    const int32_t sec = (override_seconds < 0) ? 10 : std::clamp(override_seconds, 2, 120);
+    if (override_seconds <= 0) return 0u;
+    const int32_t sec = std::clamp(override_seconds, 2, 120);
     const uint32_t clamped_fps = static_cast<uint32_t>(std::clamp(fps, 30, 144));
     return clamped_fps * static_cast<uint32_t>(sec);
 }

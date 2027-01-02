@@ -95,9 +95,18 @@ public:
     void set_layout(Layout layout) { layout_ = layout; }
     void set_chroma444(bool chroma444) { chroma444_ = chroma444; }
     void set_focus_cdf97(bool cdf97) { focus_cdf97_ = cdf97; }
-    void set_ycocg(bool ycocg) { ycocg_.store(ycocg, std::memory_order_release); }
+    void set_ycocg(bool ycocg) {
+        ycocg_.store(ycocg, std::memory_order_release);
+        focus_ycocg_.store(ycocg, std::memory_order_release);
+    }
+    void set_color_spaces(bool periph_ycocg, bool focus_ycocg) {
+        ycocg_.store(periph_ycocg, std::memory_order_release);
+        focus_ycocg_.store(focus_ycocg, std::memory_order_release);
+    }
     bool ycocg() const { return ycocg_.load(std::memory_order_acquire); }
-    bool SetYCoCgLive(bool ycocg);
+    bool focus_ycocg() const { return focus_ycocg_.load(std::memory_order_acquire); }
+    bool SetYCoCgLive(bool ycocg) { return SetYCoCgLive(ycocg, ycocg); }
+    bool SetYCoCgLive(bool periph_ycocg, bool focus_ycocg);
     void set_frame_period_ms(float period_ms) { if (period_ms > 1.0f && period_ms < 100.0f) frame_period_ms_ = period_ms; }
     void SetLumaSharpen(bool enabled) { luma_sharpen_.store(enabled, std::memory_order_relaxed); }
     bool luma_sharpen() const { return luma_sharpen_.load(std::memory_order_relaxed); }
@@ -108,6 +117,7 @@ public:
     void set_foveated_extents(uint32_t periph_w, uint32_t periph_h, uint32_t focus_w, uint32_t focus_h) {
         periph_w_ = periph_w; periph_h_ = periph_h; focus_w_ = focus_w; focus_h_ = focus_h;
     }
+    void set_initial_hybrid_periph(bool enabled) { init_hybrid_periph_ = enabled; }
     uint32_t focus_w() const { return focus_w_; }
     uint32_t focus_h() const { return focus_h_; }
     const float* focus_region(uint32_t eye) const { return focus_regions_[eye & 1]; }
@@ -391,6 +401,7 @@ private:
     bool chroma444_ = false;
     bool focus_cdf97_ = false;
     std::atomic<bool> ycocg_{false};
+    std::atomic<bool> focus_ycocg_{false};
     float frame_period_ms_ = 12.5f;
     bool foveation_fdm_ = false;
     bool direct_fdm_ = false;
@@ -443,6 +454,7 @@ private:
     bool single_warped_stereo_ = false;
     uint32_t single_warped_w_ = 0;
     uint32_t single_warped_h_ = 0;
+    bool init_hybrid_periph_ = false;
     bool hybrid_periph_stereo_ = false;
     uint32_t hybrid_periph_w_ = 0;
     uint32_t hybrid_periph_h_ = 0;

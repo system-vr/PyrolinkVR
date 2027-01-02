@@ -71,6 +71,14 @@ HWCODEC_API void hwenc_set_stereo_warped_qp_map(
     int32_t max_delta);
 HWCODEC_API void hwenc_set_bitrate(HwEncoderInstance* enc, int32_t bitrate_bps);
 HWCODEC_API void hwenc_set_pre_encode_sharpen(HwEncoderInstance* enc, float strength);
+HWCODEC_API void hwenc_set_hybrid_periph_mask(
+    HwEncoderInstance* enc,
+    int32_t enable_ham,
+    int32_t enable_core,
+    float core_x0,
+    float core_y0,
+    float core_x1,
+    float core_y1);
 HWCODEC_API int32_t hwenc_get_encoder_info(HwEncoderInstance* enc, char* out_buf, int32_t out_cap);
 HWCODEC_API int32_t hwenc_is_async(HwEncoderInstance* enc);
 

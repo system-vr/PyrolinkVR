@@ -1379,6 +1379,55 @@ public static class FoveatedGeometry
         BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(18, 2), F2U16(densityY));
     }
 
+    /// <summary>
+    /// Computes static-only D3D11 low-pass mask parameters for Hybrid View 0 (inter-frame HEVC
+    /// periphery). Circular HAM corner low-pass is enabled on all VR headsets; inner-core
+    /// low-pass is enabled strictly on fixed-foveated headsets (never on eye-tracked headsets,
+    /// where a moving focus hole would force inter-frame HEVC residual spikes on every saccade)
+    /// using the safe intersection of Left and Right eyes inset by 0.07 UV past the 0.04 feather.
+    /// </summary>
+    public static (bool EnableHam, bool EnableCore, float CoreX0, float CoreY0, float CoreX1, float CoreY1)
+        ComputeHybridPeriphMask(
+            ControllerFamily clientFamily,
+            bool hasEverSeenLiveGaze,
+            int focusOffLX, int focusOffLY,
+            int focusOffRX, int focusOffRY,
+            int cropW, int cropH,
+            int eyeW, int eyeH)
+    {
+        const bool enableHam = true;
+        var isEyeTrackedFamily = clientFamily is ControllerFamily.PlayForDreamMR
+            or ControllerFamily.QuestPro
+            or ControllerFamily.SteamFrame;
+        if (hasEverSeenLiveGaze || isEyeTrackedFamily || eyeW <= 0 || eyeH <= 0 || cropW <= 0 || cropH <= 0)
+            return (enableHam, false, 0f, 0f, 0f, 0f);
+
+        // Inset strictly inside the inscribed square (margin >= 0.32 of focus tile) of Layer 1's
+        // elliptical alpha==1.0 core (r <= 0.55) so the 4x low-pass mask never bleeds into the
+        // semi-transparent radial feather ring or focus corners on fixed-foveated headsets.
+        var safeInsetX = MathF.Max(0.32f * (cropW / (float)eyeW), 0.07f);
+        var safeInsetY = MathF.Max(0.32f * (cropH / (float)eyeH), 0.07f);
+        var lx0 = focusOffLX / (float)eyeW + safeInsetX;
+        var ly0 = focusOffLY / (float)eyeH + safeInsetY;
+        var lx1 = (focusOffLX + cropW) / (float)eyeW - safeInsetX;
+        var ly1 = (focusOffLY + cropH) / (float)eyeH - safeInsetY;
+
+        var rx0 = focusOffRX / (float)eyeW + safeInsetX;
+        var ry0 = focusOffRY / (float)eyeH + safeInsetY;
+        var rx1 = (focusOffRX + cropW) / (float)eyeW - safeInsetX;
+        var ry1 = (focusOffRY + cropH) / (float)eyeH - safeInsetY;
+
+        // Intersect Left and Right safe cores so a single per-eye mask rect is guaranteed
+        // to lie strictly inside BOTH eyes' opaque focus tiles even with asymmetric optics.
+        var x0 = Math.Clamp(MathF.Max(lx0, rx0), 0f, 1f);
+        var y0 = Math.Clamp(MathF.Max(ly0, ry0), 0f, 1f);
+        var x1 = Math.Clamp(MathF.Min(lx1, rx1), 0f, 1f);
+        var y1 = Math.Clamp(MathF.Min(ly1, ry1), 0f, 1f);
+        if (x1 - x0 < 0.08f || y1 - y0 < 0.08f)
+            return (enableHam, false, 0f, 0f, 0f, 0f);
+        return (enableHam, true, x0, y0, x1, y1);
+    }
+
     public static byte[] BuildFoveatedPayload(
         ushort offsetX,
         ushort offsetY,

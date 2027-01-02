@@ -59,7 +59,7 @@ public static partial class SessionBundleHealthAnalyzer
     [GeneratedRegex(@"foveated\s{2,}(?:hybrid\s+)?focus\s+resized\s*->\s*(?<focus>\d+x\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex StreamerFocusResizedRegex();
 
-    [GeneratedRegex(@"\bcolor\s+(?<color>[A-Za-z0-9._-]+),\s*bitstream\s+(?<bitstream>[A-Za-z0-9+._-]+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\bcolor\s+(?<color>[A-Za-z0-9+._-]+),\s*bitstream\s+(?<bitstream>[A-Za-z0-9+._-]+)", RegexOptions.IgnoreCase)]
     private static partial Regex StreamerColorBitstreamRegex();
 
     [GeneratedRegex(@"sharpness:\s*compositor_filter=(?<comp>on|off)\s+client_luma_sharpen=(?<luma>on|off)", RegexOptions.IgnoreCase)]

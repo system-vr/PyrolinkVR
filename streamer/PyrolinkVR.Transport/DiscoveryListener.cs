@@ -152,11 +152,12 @@ public sealed class DiscoveryListener : IDisposable
         }
 
         var key = Convert.ToBase64String(request.DeviceId);
-        if (_pending.TryGetValue(key, out var pending))
+        if (_pending.ContainsKey(key))
         {
-            // A repeated request is a retry, not a second dialog; refresh the
-            // expiry so a patient user can still approve it.
-            _pending[key] = (pending.Sender, _utcNow());
+            // A repeated request is a retry, not a second dialog; refresh both the
+            // sender endpoint (in case the headset rebound its UDP port or interface)
+            // and the expiry so approval reaches the active socket.
+            _pending[key] = (sender, _utcNow());
         }
         else
         {
@@ -180,6 +181,9 @@ public sealed class DiscoveryListener : IDisposable
 
         foreach (var key in expired) _pending.Remove(key);
     }
+
+    /// <summary>Number of currently pending (unanswered, unexpired) pair requests.</summary>
+    public int PendingCount => _pending.Count;
 
     /// <summary>Exposes a pending request's endpoint and age for the pairing UI.</summary>
     public bool TryGetPending(byte[] deviceId, out IPEndPoint? sender, out DateTime seen)

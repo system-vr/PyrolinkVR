@@ -84,6 +84,8 @@ public static partial class AdbHeadsetInstaller
                 continue;
 
             var serial = parts[0];
+            if (!AdbReverseManager.IsUsbTransportSerial(serial))
+                continue;
             var state = parts[1].ToLowerInvariant() switch
             {
                 "device" => UsbDeviceAuthState.Ready,

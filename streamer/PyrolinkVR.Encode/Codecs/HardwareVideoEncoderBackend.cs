@@ -481,6 +481,10 @@ public sealed class HardwareVideoEncoderBackend : IVideoEncoderBackend
         [DllImport(DllName, EntryPoint = "hwenc_set_pre_encode_sharpen", CallingConvention = CallingConvention.Cdecl)]
         internal static extern void SetPreEncodeSharpen(nint enc, float strength);
 
+        [DllImport(DllName, EntryPoint = "hwenc_set_hybrid_periph_mask", CallingConvention = CallingConvention.Cdecl)]
+        internal static extern void SetHybridPeriphMask(
+            nint enc, int enableHam, int enableCore, float coreX0, float coreY0, float coreX1, float coreY1);
+
         [DllImport(DllName, EntryPoint = "hwenc_get_encoder_info", CallingConvention = CallingConvention.Cdecl)]
         internal static extern int GetEncoderInfo(nint enc, byte[] outBuf, int outCap);
 
@@ -667,6 +671,24 @@ public sealed class HardwareViewEncoder : IVideoViewEncoder
         {
             if (_disposed || _handle == 0) return;
             HardwareVideoEncoderBackend.Native.SetPreEncodeSharpen(_handle, Math.Clamp(strength, 0f, 0.40f));
+        }
+    }
+
+    public void SetHybridPeriphMask(bool enableHam, bool enableCore, float coreX0, float coreY0, float coreX1, float coreY1)
+    {
+        lock (_lock)
+        {
+            if (_disposed || _handle == 0) return;
+            try
+            {
+                HardwareVideoEncoderBackend.Native.SetHybridPeriphMask(
+                    _handle, enableHam ? 1 : 0, enableCore ? 1 : 0,
+                    coreX0, coreY0, coreX1, coreY1);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                // Older native DLL without static HAM/core lowpass support.
+            }
         }
     }
 

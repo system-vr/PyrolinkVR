@@ -4,6 +4,16 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.130
+
+Major dark-scene and focus-blending visual improvements, full Hybrid mode latency/Wi-Fi resilience upgrades, and desktop tray and installer polish.
+
+- **Smoother Focus Blending & Micro-OLED Dark Scenes:** Replaced the sharp rectangular focus border with a smooth elliptical radial feather across both Hybrid and PyroWave modes so the focus boundary blends naturally instead of showing hard edges or corners. Fixed dark-scene black-level mismatches on micro-OLED headsets (including full-range color handling for AMD and Intel GPUs, disabling dither on native 1:1 focus crops, exact sRGB-to-linear conversion, and dark-void line preservation in Hybrid mode).
+- **Hybrid Mode Wi-Fi Resilience & Latency:** Added adaptive forward error correction (FEC) for Hybrid peripheral video and single-stream hardware codecs to prevent stutters on lossy Wi-Fi, pipelined Hybrid encoding with duplicate-frame skipping to lower PC latency and jitter, and reordered headset decoding so Focus starts decoding ahead of periphery.
+- **Hybrid Mode Visual & Feature Parity:** Brought Hybrid mode up to parity with PyroWave with 1:1 pixel-aligned focus cropping, dynamic foveal quality weighting, saccade and blink bitrate suppression, GPU overload fallbacks, live Conditional Replenishment toggling, YCoCg focus color support, and static outer-lens masking to save peripheral bitrate (aligned to the new elliptical focus feather on fixed-foveated headsets).
+- **Faster Hybrid Startup & Cleaner Session Stats:** Hybrid mode now initializes the headset decoder at the exact target peripheral resolution upfront (eliminating startup stutter and dropped frames), skips allocating unused video memory for a second peripheral view, and resets frame counters cleanly after reconnects or live codec switches.
+- **Desktop Tray, Pairing & Installer Improvements:** The desktop app now surfaces automatically from the system tray when a headset pairing request or SteamVR restart prompt arrives, the Windows installer leaves external ADB servers untouched, and driver installation preserves existing OpenXR layer entries cleanly.
+
 ## 0.129
 
 Added live companion status reporting on both PC and headset, and prevented wireless ADB devices from accidentally triggering Direct USB tunneling.

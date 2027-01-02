@@ -67,6 +67,22 @@ inline std::string NormalizeClientStatusState(const std::string& raw_state) {
     return raw_state;
 }
 
+// Resolves the terminal status written by ClientEngine::Stop(): when stopping after
+// a fatal error (e.g. auto_connect handshake timeout), preserve "error" and the error
+// reason instead of overwriting status.json with "stopped" and an empty error.
+inline void ResolveClientStopStatus(const std::string& prev_state,
+                                    const std::string& prev_error,
+                                    std::string& out_state,
+                                    std::string& out_error) {
+    if (prev_state == "error" && !prev_error.empty()) {
+        out_state = "error";
+        out_error = prev_error;
+    } else {
+        out_state = "stopped";
+        out_error.clear();
+    }
+}
+
 inline std::string JsonEscapeString(const std::string& input) {
     std::string out;
     out.reserve(input.size() + 8);
