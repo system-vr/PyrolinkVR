@@ -1395,6 +1395,77 @@ static void test_steam_frame_crypto_and_refresh_policy() {
     const auto d3 = pyrolinkvr::DecideDisplayRefreshRateRequest(false, {72.0f, 90.0f, 120.0f}, 144.0f, 90.0f);
     CHECK(d3.should_call_xr && std::fabs(d3.target_hz - 120.0f) < 0.1f);
 
+    // 3b. Dynamic OpenXR refresh-rate normalization & lobby choice policy (PFD MR, 207 Hz, Steam Frame).
+    const auto norm_pfd = pyrolinkvr::NormalizeSupportedRefreshRates({90.0f, 72.0f, 80.0f, 80.04f, 0.0f, 300.0f});
+    CHECK(norm_pfd == std::vector<int>({72, 80, 90}));
+    const auto lobby_pfd = pyrolinkvr::BuildLobbyRefreshRateOptions(false, norm_pfd, 80);
+    CHECK(lobby_pfd == std::vector<int>({72, 80, 90})); // 120 Hz hidden on PFD MR
+    const auto norm_hi = pyrolinkvr::NormalizeSupportedRefreshRates({72.0f, 90.0f, 120.0f, 144.0f, 180.0f, 200.0f, 207.0f});
+    CHECK(norm_hi == std::vector<int>({72, 90, 120, 144, 180, 200, 207}));
+    const auto lobby_hi = pyrolinkvr::BuildLobbyRefreshRateOptions(false, norm_hi, 207);
+    CHECK(lobby_hi == std::vector<int>({72, 90, 120, 144, 180, 200, 207}));
+    const auto lobby_sf = pyrolinkvr::BuildLobbyRefreshRateOptions(true, {72}, 144);
+    CHECK(lobby_sf == std::vector<int>({72, 90, 120, 144})); // Steam Frame [72]-only quirk falls back safely
+    const auto lobby_sf_72 = pyrolinkvr::BuildLobbyRefreshRateOptions(true, {72}, 72);
+    CHECK(lobby_sf_72 == std::vector<int>({72, 90, 120, 144})); // Starting at 72 Hz must not hide 90/120/144
+    const auto lobby_sf_drm = pyrolinkvr::BuildLobbyRefreshRateOptions(true, {72}, 72, {72, 80, 90, 120, 144, 180});
+    CHECK(lobby_sf_drm == std::vector<int>({72, 80, 90, 120, 144, 180})); // DRM modes override [72] stub
+    const auto lobby_sf_xr = pyrolinkvr::BuildLobbyRefreshRateOptions(true, {72, 90, 120}, 90, {72, 90, 120, 144});
+    CHECK(lobby_sf_xr == std::vector<int>({72, 90, 120})); // Real multi-rate OpenXR enumeration takes priority
+    const auto lobby_empty = pyrolinkvr::BuildLobbyRefreshRateOptions(false, {}, 207);
+    CHECK(lobby_empty == std::vector<int>({72, 80, 90, 120, 207}));
+    // Steam Frame /sys/class/drm/*/modes dual-eye "2*" parser extracts eye width and sorted Hz.
+    {
+        uint32_t drm_w = 0;
+        std::vector<int> drm_hz;
+        const std::string sample_modes =
+            "1920x1080_60\n"
+            "2*2160x2160_144\n"
+            "2*2160x2160_120\n"
+            "2*2160x2160_90\n"
+            "2*2160x2160_72\n"
+            "2*2160x2160@180\r\n"
+            "2*2160x2160_72\n"
+            "2*2160x2160_300\n"
+            "2*2160x2160_24\n";
+        pyrolinkvr::ParseSteamFrameDrmModes(sample_modes, drm_w, drm_hz);
+        CHECK(drm_w == 2160u);
+        CHECK(drm_hz == std::vector<int>({72, 90, 120, 144, 180}));
+    }
+    // SteamVR driver client_request.txt parser accepts 120, 207, and 240 Hz (and rejects >240).
+    {
+        pyrolinkvr::bridge::Config cfg{};
+        pyrolinkvr::bridge::apply_client_request(cfg, 3292, 120, 4032);
+        CHECK(cfg.fps == 120 && cfg.height == 3292 && cfg.requested_height == 4032u);
+        pyrolinkvr::bridge::apply_client_request(cfg, 3292, 207, 4032);
+        CHECK(cfg.fps == 207);
+        pyrolinkvr::bridge::apply_client_request(cfg, 3292, 240, 4032);
+        CHECK(cfg.fps == 240);
+        pyrolinkvr::bridge::apply_client_request(cfg, 3292, 300, 4032);
+        CHECK(cfg.fps == 240); // Out-of-range req_hz leaves previous valid fps untouched
+    }
+    // Steam Frame / Deckard model & device fallback when controller_family is empty.
+    {
+        pyrolinkvr::bridge::DeviceProfileHint sf_mdl{};
+        sf_mdl.model = "Steam Frame";
+        CHECK(pyrolinkvr::bridge::select_device_specs(sf_mdl, false).family == pyrolinkvr::bridge::ControllerFamily::SteamFrame);
+        pyrolinkvr::bridge::DeviceProfileHint sf_dev{};
+        sf_dev.device = "deckard";
+        CHECK(pyrolinkvr::bridge::select_device_specs(sf_dev, false).family == pyrolinkvr::bridge::ControllerFamily::SteamFrame);
+    }
+    // Linux Wi-Fi 6E/7 unsigned SIOCGIWRATE (>2147 Mbps) & system-battery supply filter.
+    {
+        CHECK(pyrolinkvr::linux_platform::DecodeWirelessLinkRateMbps(0) == 0);
+        CHECK(pyrolinkvr::linux_platform::DecodeWirelessLinkRateMbps(1201000000) == 1201);
+        CHECK(pyrolinkvr::linux_platform::DecodeWirelessLinkRateMbps(static_cast<int32_t>(2402000000u)) == 2402);
+        CHECK(pyrolinkvr::linux_platform::DecodeWirelessLinkRateMbps(static_cast<int32_t>(2882000000u)) == 2882);
+        CHECK(pyrolinkvr::linux_platform::IsSystemBatterySupply("BAT0", "System"));
+        CHECK(pyrolinkvr::linux_platform::IsSystemBatterySupply("qcom-battmgr-bat", ""));
+        CHECK(!pyrolinkvr::linux_platform::IsSystemBatterySupply("hid-00:11-battery", "Device"));
+        CHECK(!pyrolinkvr::linux_platform::IsSystemBatterySupply("frame_controller_left", ""));
+        CHECK(!pyrolinkvr::linux_platform::IsSystemBatterySupply("bt_right_bat", ""));
+    }
+
     // 4. Verify Steam Frame FOV micro-jitter damping.
     const pyrolinkvr::FovAngles base{-0.85f, 0.85f, 0.80f, -0.80f};
     const pyrolinkvr::FovAngles jitter{-0.8508f, 0.8509f, 0.7992f, -0.8005f};
@@ -2547,6 +2618,8 @@ static void test_single_stream_foveation_warp_roundtrip_and_qpmap() {
     CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 1) == 160u);
     CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 10) == 800u);
     CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 80, 300) == 9600u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 207, 10) == 2070u);
+    CHECK(pyrolinkvr::hwcodec::ComputePeriodicIdrIntervalFrames(/*is_focus=*/false, 240, 10) == 2400u);
     CHECK(!pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(799u, 0u, 800u));
     CHECK(pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(800u, 0u, 800u));
     CHECK(!pyrolinkvr::hwcodec::ShouldTriggerPeriodicIdr(850u, 500u, 800u));
@@ -2713,14 +2786,20 @@ int main() {
     // MediaCodec async error recovery rate-limiter & per-headset chaperone universe ID
     {
         pyrolinkvr::MediaCodecErrorRecoveryTracker rt{};
+        CHECK(rt.CanBeginRecovery(1000.0));
+        CHECK(rt.recoveries_in_window == 0); // CanBeginRecovery must not mutate state
         CHECK(rt.TryBeginRecovery(1000.0));
         // Cooldown blocks immediate back-to-back retry (< 2000 ms).
+        CHECK(!rt.CanBeginRecovery(1500.0));
         CHECK(!rt.TryBeginRecovery(1500.0));
+        CHECK(rt.CanBeginRecovery(3500.0));
         CHECK(rt.TryBeginRecovery(3500.0));
         CHECK(rt.TryBeginRecovery(6000.0));
         // 4th attempt inside 60 s window is rejected.
+        CHECK(!rt.CanBeginRecovery(10000.0));
         CHECK(!rt.TryBeginRecovery(10000.0));
         // After 60 s rolling window expires, recovery budget resets.
+        CHECK(rt.CanBeginRecovery(62000.0));
         CHECK(rt.TryBeginRecovery(62000.0));
         rt.Reset();
         CHECK(rt.recoveries_in_window == 0);

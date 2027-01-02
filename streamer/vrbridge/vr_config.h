@@ -234,6 +234,8 @@ inline DeviceSpecs select_device_specs(const DeviceProfileHint& hint, bool has_p
     }
 
     if (contains_ci(fam, "SteamFrame") || contains_ci(ip, "valve/frame_controller") ||
+        contains_ci(mdl, "Steam Frame") || contains_ci(mdl, "SteamFrame") ||
+        contains_ci(mdl, "Deckard") || contains_ci(dev, "deckard") ||
         (contains_ci(mf, "Valve") && contains_ci(mdl, "SM8650"))) {
         s.family = ControllerFamily::SteamFrame;
         s.hmd_model_number = mdl.empty() ? "Steam Frame" : mdl;
@@ -345,6 +347,21 @@ inline void resolve_device_icons(
     }
 }
 
+inline void apply_client_request(Config& config, int req_h, int req_hz, int req_full_h = 0) {
+    if (req_h >= 480 && req_h <= 6144) {
+        config.height = req_h;
+        config.width = req_h * 2;
+    }
+    if (req_hz >= 24 && req_hz <= 240) {
+        config.fps = req_hz;
+    }
+    if (req_full_h >= 480 && req_full_h <= 8192) {
+        config.requested_height = static_cast<uint32_t>(req_full_h);
+    } else {
+        config.requested_height = 0;
+    }
+}
+
 inline Config load_config(const std::string& path) {
     Config config;
     std::ifstream file(path);
@@ -371,25 +388,15 @@ inline Config load_config(const std::string& path) {
     std::ifstream req(appdata_pyro_path("client_request.txt"));
     int req_h = 0, req_hz = 0, req_full_h = 0;
     if (req >> req_h >> req_hz) {
-        if (req_h >= 480 && req_h <= 6144) {
-            config.height = req_h;
-            config.width = req_h * 2;
-        }
-        if (req_hz >= 24 && req_hz <= 200) {
-            config.fps = req_hz;
-        }
-        if ((req >> req_full_h) && req_full_h >= 480 && req_full_h <= 8192) {
-            config.requested_height = static_cast<uint32_t>(req_full_h);
-        } else {
-            config.requested_height = 0;
-        }
+        if (!(req >> req_full_h)) req_full_h = 0;
+        apply_client_request(config, req_h, req_hz, req_full_h);
     }
     config.width &= ~3;
     config.height &= ~1;
     if (config.width < 64) config.width = 64;
     if (config.height < 64) config.height = 64;
     if (config.fps < 30) config.fps = 30;
-    if (config.fps > 144) config.fps = 144;
+    if (config.fps > 240) config.fps = 240;
 
     std::ostringstream summary;
     summary << "config " << config.width << "x" << config.height << "@" << config.fps

@@ -419,8 +419,7 @@ int ObserveControllerContainer(vr::PropertyContainerHandle_t container, const ch
         LighthouseHandSlot& slot = st.hands[side];
         if (slot.container == vr::k_ulInvalidPropertyContainer) {
             slot.container = container;
-            std::strncpy(slot.serial, serial, sizeof(slot.serial) - 1);
-            slot.serial[sizeof(slot.serial) - 1] = '\0';
+            std::snprintf(slot.serial, sizeof(slot.serial), "%s", serial);
             st.external_controller_present[side].store(true, std::memory_order_release);
             if (!slot.logged_discovered) {
                 slot.logged_discovered = true;

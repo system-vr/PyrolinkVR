@@ -513,6 +513,29 @@ public class TrackingUplinkTests
             receiver.LatestFaceEye!.Value.RawWirePacket360.AsSpan(8, 8)));
     }
 
+    [Fact]
+    public void ControlChannel_ClientBye_RaisesEventAndClassifiesAsControl()
+    {
+        var (receiver, clientKeys) = NewPair();
+        int byeCount = 0;
+        receiver.ClientByeReceived += () => byeCount++;
+
+        using var clientSession = new SecureSession(clientKeys, sessionId: 1);
+        var clientCodec = new DatagramCodec(clientSession);
+        var dgram = new byte[clientCodec.DatagramSize];
+
+        var len = clientCodec.SingleFragmented("BYE"u8, Channel.Control, frameIndex: 1, dgram);
+        var result = receiver.ReceiveClassified(dgram.AsSpan(0, len), pcRecvTimeUs: 1000);
+        Assert.Equal(TrackingReceiveResult.Control, result);
+        Assert.Equal(1, byeCount);
+
+        // Non-BYE control payload must not trigger ClientByeReceived.
+        var otherLen = clientCodec.SingleFragmented("KEYR\0\0\0\0"u8, Channel.Control, frameIndex: 2, dgram);
+        var otherResult = receiver.ReceiveClassified(dgram.AsSpan(0, otherLen), pcRecvTimeUs: 2000);
+        Assert.Equal(TrackingReceiveResult.Control, otherResult);
+        Assert.Equal(1, byeCount);
+    }
+
     private static string FindConformanceExe()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

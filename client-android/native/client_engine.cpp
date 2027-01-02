@@ -366,6 +366,15 @@ void ClientEngine::CleanupStreamSessionResources() {
     presenter_.AbortDrawWaits();
     decode_worker_.Stop();
     if (rx_thread_.joinable()) rx_thread_.join();
+    // Notify the PC streamer immediately on client-initiated disconnect (e.g. disconnect
+    // intent, app exit, or XR session loss) before tearing down transport & crypto state
+    // so the host returns to standby immediately instead of waiting 10 s for silence.
+    if ((stop_requested_.load() || cancel_connect_requested_.load(std::memory_order_acquire) ||
+         xr_.session_lost()) &&
+        !clean_bye_received_.load() &&
+        !reconnect_requested_.load(std::memory_order_acquire)) {
+        SendClientBye();
+    }
     vortex_sfx_active_.store(false, std::memory_order_release);
     presenter_.SetWhiteFade(0.0f);
     presenter_.Shutdown();
@@ -767,9 +776,6 @@ void ClientEngine::EngineMainLoop(const std::string& initial_host, int initial_p
             // Hand control of hand-tracking mode over to the PC streamer's HNDP packet.
             xr_.SetHandTrackingMode(HandTrackingMode::Off);
             xr_.set_floor_target_cm(floor_target_cm_);
-            if (req_refresh_hz_ > 0) {
-                xr_.RequestRefreshRate(float(req_refresh_hz_));
-            }
             bool xr_lost = false;
             bool codec_switch_reconnect = false;
             int codec_switch_retries_left = 0;
@@ -1043,7 +1049,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
             if (sep >= 0.005f && sep <= 0.2f) opt.ipd_meters = sep;
         }
         const float raw_hz = xr_.refresh_hz();
-        const float fallback_hz = (req_refresh_hz_ >= 60 && req_refresh_hz_ <= 144)
+        const float fallback_hz = (req_refresh_hz_ >= 60 && req_refresh_hz_ <= 240)
             ? float(req_refresh_hz_)
             : 72.0f;
         if (std::isfinite(raw_hz) && raw_hz >= 50.0f && raw_hz <= 240.0f) {
@@ -1071,6 +1077,28 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
     uint32_t vortex_ok = 0, vortex_no_render = 0, vortex_fail = 0, vortex_not_ready = 0;
     auto pump_vortex_step = [&](bool sleep_if_not_ready) -> bool {
         PumpVortexAudio();
+        if (pairing_pending) {
+            // Awaiting PC pairing approval: render the status panel with live laser pointers so the
+            // in-VR CANCEL button is clickable. RenderFrame keeps `in_lobby` false (handshake in flight).
+            auto render_pairing = [this](float white_fade, bool lobby_backdrop,
+                                         const VortexRenderer::OverlayQuad* e0, uint32_t c0,
+                                         const VortexRenderer::OverlayQuad* e1, uint32_t c1,
+                                         double custom_start, float custom_intensity,
+                                         const LobbyPresenter::QuadLayerInfo* quad_layer) {
+                return RenderVortexFrame(white_fade, lobby_backdrop, e0, c0, e1, c1,
+                                         custom_start, custom_intensity, quad_layer);
+            };
+            if (lobby_.RenderFrame(xr_, vortex_.is_ready(), /*speed_test_mode=*/false, 0.0,
+                                   render_pairing, /*pairing_mode=*/true)) {
+                vortex_ok++;
+                return true;
+            }
+            vortex_not_ready++;
+            if (sleep_if_not_ready) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        }
         bool should_render = false;
         if (xr_.WaitForFrame(should_render)) {
             if (!should_render) {
@@ -1080,22 +1108,7 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                 vortex_fail++;
                 xr_.EndFrame(false);
             } else {
-                bool ok = false;
-                if (pairing_pending) {
-                    LobbyPresenter::QuadLayerInfo status_quad{};
-                    VortexRenderer::OverlayQuad panel_quads[2]{};
-                    if (lobby_.BuildStatusPanelQuadLayer(xr_, status_quad)) {
-                        ok = RenderVortexFrame(0.0f, /*lobby_backdrop=*/true,
-                                               nullptr, 0, nullptr, 0, -1.0, -1.0f, &status_quad);
-                    } else if (lobby_.BuildStatusPanelQuads(xr_, panel_quads)) {
-                        ok = RenderVortexFrame(0.0f, /*lobby_backdrop=*/true,
-                                               &panel_quads[0], 1, &panel_quads[1], 1);
-                    } else {
-                        ok = RenderVortexFrame(0.0f, /*lobby_backdrop=*/true);
-                    }
-                } else {
-                    ok = RenderVortexFrame();
-                }
+                bool ok = RenderVortexFrame();
                 if (!ok) {
                     vortex_fail++;
                     xr_.EndFrame(false);
@@ -1121,8 +1134,10 @@ bool ClientEngine::ProbeAndHandshake(const std::string& host_ip, int port, bool&
                 if (first_pose_ms <= 0.0) first_pose_ms = NowMs();
                 const bool hz_ready = req_refresh_hz_ <= 0 ||
                     (xr_.refresh_hz() > 1.0f && std::fabs(xr_.refresh_hz() - float(req_refresh_hz_)) < 2.0f);
-                if (xr_.eyes_positioned && (hz_ready || NowMs() - first_pose_ms >= 250.0)) break;
-                if (NowMs() - first_pose_ms >= 400.0) break;
+                // Give Horizon OS / OpenXR up to 600 ms to settle a panel clock switch (e.g. 90 -> 120 Hz)
+                // before capturing ClientHello optics; Auto mode (req_refresh_hz_ <= 0) exits immediately.
+                if (xr_.eyes_positioned && (hz_ready || NowMs() - first_pose_ms >= 600.0)) break;
+                if (NowMs() - first_pose_ms >= 700.0) break;
             }
         }
     }
@@ -1527,7 +1542,7 @@ bool ClientEngine::InitStreamingPipeline() {
             // Mirror PC FoveatedGeometry.ComputeHybridPeriphStereoExtent so View 0 is created at
             // the exact packed-stereo HEVC extent upfront (zero Frame-1 MediaCodec destroy/recreate).
             const double p_scale = std::clamp(double(periph_pct_) / 100.0, 0.10, 1.00);
-            const double fps = std::clamp(double(init_hz > 1.0f ? init_hz : 90.0f), 60.0, 144.0);
+            const double fps = std::clamp(double(init_hz > 1.0f ? init_hz : 90.0f), 60.0, 240.0);
             const std::string& fam = xr_.device_traits().controller_family;
             double base90 = 8'500'000.0;
             uint32_t min_px = 5'800'000u, max_px = 9'500'000u, max_w = 4864u, max_h = 2176u;
@@ -1661,12 +1676,37 @@ bool ClientEngine::RunConnectSession(const std::string& host_ip, int port, bool 
     out_xr_lost = false;
     out_was_streaming = false;
     clean_bye_received_.store(false);
+    client_bye_sent_.store(false, std::memory_order_release);
     reconnect_requested_.store(false, std::memory_order_release);
     cancel_connect_requested_.store(false, std::memory_order_release);
     last_log_activity_ms_.store(0.0, std::memory_order_relaxed);
     // Everything logged from here on belongs to this session, so the streamer can be sent
     // just this session's lines instead of the whole accumulated history.
     MarkSessionStart();
+    {
+        const std::vector<int> supported = xr_.supported_refresh_rates();
+        const std::vector<int>& drm_rates = xr_.device_traits().drm_refresh_rates;
+        auto join_rates = [](const std::vector<int>& v) {
+            std::string s;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i > 0) s += ",";
+                s += std::to_string(v[i]);
+            }
+            return s;
+        };
+        if (drm_rates.empty()) {
+            CLOG("session refresh: req=%d Hz, live=%.1f Hz, enumerated=%d, supported=[%s]",
+                 req_refresh_hz_, xr_.refresh_hz(), xr_.refresh_rates_enumerated() ? 1 : 0,
+                 join_rates(supported).c_str());
+        } else {
+            CLOG("session refresh: req=%d Hz, live=%.1f Hz, enumerated=%d, supported=[%s], drm=[%s]",
+                 req_refresh_hz_, xr_.refresh_hz(), xr_.refresh_rates_enumerated() ? 1 : 0,
+                 join_rates(supported).c_str(), join_rates(drm_rates).c_str());
+        }
+        if (req_refresh_hz_ > 0) {
+            xr_.RequestRefreshRate(float(req_refresh_hz_));
+        }
+    }
     {
         std::lock_guard<std::mutex> slk(status_file_mutex_);
         status_host_ = host_ip;
@@ -1809,6 +1849,17 @@ DecodeWorker::HostOps ClientEngine::BuildDecodeWorkerOps() {
             // already initialized the target codec's decoders and presenter views, and bumped
             // codec_switch_generation_ so DecodeWorker discards the pre-switch frame.
             return true;
+        }
+        if (decoder_backend_ && decoder_backend_->NeedsViewRecovery()) {
+            std::string rec_err;
+            const bool recovered = decoder_backend_->RecoverFailedViews(rec_err);
+            hybrid_pre_pushed_frame_.store(UINT32_MAX, std::memory_order_release);
+            hybrid_periph_guard_.Reset();
+            if (!recovered) {
+                CLOG("decoder: synced view recovery failed: %s", rec_err.c_str());
+                return false;
+            }
+            SendKeyframeRequest(0);
         }
         std::string resize_err;
         if (decode_frame_is_single_warped_) {
@@ -2054,7 +2105,7 @@ bool ClientEngine::InitCodec(std::string& error) {
         }
         const double p_scale = std::clamp(double(periph_pct_) / 100.0, 0.10, 1.00);
         const float cur_hz = xr_.refresh_hz();
-        const double fps = std::clamp(double(cur_hz > 1.0f ? cur_hz : 90.0f), 60.0, 144.0);
+        const double fps = std::clamp(double(cur_hz > 1.0f ? cur_hz : 90.0f), 60.0, 240.0);
         const std::string& fam = xr_.device_traits().controller_family;
         double base90 = 8'500'000.0;
         uint32_t min_px = 5'800'000u, max_px = 9'500'000u, max_w = 4864u, max_h = 2176u;
@@ -3523,8 +3574,9 @@ bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uin
     out_ycocg = cur_ycocg;
     out_focus_ycocg = cur_focus_ycocg;
     const bool codec_pending = codec_switch_pending_.load(std::memory_order_acquire);
+    const bool view_recovery = decoder_backend_ && decoder_backend_->NeedsViewRecovery();
     if (decode_frame_is_single_warped_) {
-        bool need = codec_pending || !single_warped_active_ || !presenter_.single_warped_stereo();
+        bool need = codec_pending || view_recovery || !single_warped_active_ || !presenter_.single_warped_stereo();
         if (decode_views_[0] && decode_view_bytes_[0] >= kSingleWarpHeaderSize) {
             uint16_t sw = 0, sh = 0;
             bool has_c = false, want_yc = false;
@@ -3541,9 +3593,9 @@ bool ClientEngine::NeedsFoveatedResize(int required_views, uint16_t& out_pw, uin
     if (single_warped_active_ || presenter_.single_warped_stereo()) return true;
     const bool is_hybrid = (active_codec_id_ == VideoCodecId::HybridHevcPyroWave);
     if (!is_hybrid && (hybrid_periph_active_ || presenter_.hybrid_periph_stereo())) return true;
-    if (layout_ != kLayoutFoveated || required_views != 4) return codec_pending;
+    if (layout_ != kLayoutFoveated || required_views != 4) return codec_pending || view_recovery;
     auto read_u16 = [](const uint8_t* p) -> uint16_t { return uint16_t(p[0] | (p[1] << 8)); };
-    bool need = codec_pending;
+    bool need = codec_pending || view_recovery;
     if (is_hybrid) {
         if (cur_ycocg) {
             out_ycocg = false;
@@ -4103,6 +4155,20 @@ void ClientEngine::SendControlPayload(const uint8_t* payload, size_t len) {
     std::vector<uint8_t> dgram(kDatagramHeaderSize + len + kTagSize);
     ProtectDatagramWithEpoch(keys_, hdr, payload, len, dgram.data());
     SendSessionDatagram(dgram.data(), dgram.size());
+}
+
+void ClientEngine::SendClientBye() {
+    if (!HasSessionTransport() || !video_peer_known_.load()) return;
+    if (client_bye_sent_.exchange(true, std::memory_order_acq_rel)) return;
+    static constexpr uint8_t kBye[3] = {'B', 'Y', 'E'};
+    const int count = use_usb_tcp_ ? 1 : 3;
+    for (int i = 0; i < count; ++i) {
+        SendControlPayload(kBye, sizeof(kBye));
+        if (i + 1 < count) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    CLOG("sent BYE to streamer (%d pkt%s)", count, count == 1 ? "" : "s");
 }
 
 void ClientEngine::EnqueueRemoteSharpnessOptions(uint8_t flags, uint8_t seq) {
@@ -4918,8 +4984,20 @@ bool ClientEngine::RenderVortexFrame(float white_fade, bool lobby_backdrop,
     }
     {
         const float live_hz = xr_.refresh_hz();
+        int rounded_hz = auto_refresh_hz_.load(std::memory_order_relaxed);
         if (std::isfinite(live_hz) && live_hz >= 50.0f && live_hz <= 240.0f) {
-            auto_refresh_hz_.store(static_cast<int>(std::lround(live_hz)), std::memory_order_relaxed);
+            rounded_hz = static_cast<int>(std::lround(live_hz));
+            auto_refresh_hz_.store(rounded_hz, std::memory_order_relaxed);
+        }
+        const auto& drm_rates = xr_.device_traits().drm_refresh_rates;
+        if (xr_.refresh_rates_enumerated() || !drm_rates.empty()) {
+            const bool is_steam_frame = (xr_.device_traits().controller_family == "SteamFrame");
+            const std::vector<int> choices = BuildLobbyRefreshRateOptions(
+                is_steam_frame, xr_.supported_refresh_rates(), rounded_hz, drm_rates);
+            std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+            if (choices != supported_refresh_rates_) {
+                supported_refresh_rates_ = choices;
+            }
         }
     }
     const bool direct_staging_quad =

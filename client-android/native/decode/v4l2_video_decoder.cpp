@@ -52,6 +52,8 @@ bool V4l2HevcDecoderBackend::HasAnyDecoder() const { return false; }
 void V4l2HevcDecoderBackend::Shutdown(Presenter&) {}
 void V4l2HevcDecoderBackend::Warmup(Presenter&, int) {}
 void V4l2HevcDecoderBackend::NotifyInterFrameLoss() {}
+bool V4l2HevcDecoderBackend::NeedsViewRecovery() const { return false; }
+bool V4l2HevcDecoderBackend::RecoverFailedViews(std::string&) { return true; }
 bool V4l2HevcDecoderBackend::PushViewBitstream(int, const uint8_t*, size_t, const PartialDecodeParams&, int& out_err_code) {
     out_err_code = -1;
     return false;
@@ -395,12 +397,14 @@ bool V4l2HevcDecoderBackend::ImportCaptureBuffer(uint32_t index, size_t plane_le
         return false;
     }
 
+    // Per Vulkan spec (VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267),
+    // each VkSubresourceLayout::size MUST be 0 for explicit DRM modifier imports.
     VkSubresourceLayout plane_layouts[2]{};
     plane_layouts[0].offset = 0;
-    plane_layouts[0].size = chroma_offset;
+    plane_layouts[0].size = 0;
     plane_layouts[0].rowPitch = capture_stride_;
     plane_layouts[1].offset = chroma_offset;
-    plane_layouts[1].size = plane_length - chroma_offset;
+    plane_layouts[1].size = 0;
     plane_layouts[1].rowPitch = capture_stride_;
 
     VkImageDrmFormatModifierExplicitCreateInfoEXT drm_ci{
@@ -873,6 +877,38 @@ void V4l2HevcDecoderBackend::NotifyInterFrameLoss() {
     awaiting_idr_drops_ = 0;
 }
 
+bool V4l2HevcDecoderBackend::NeedsViewRecovery() const {
+    if (last_cfg_.width == 0 || last_cfg_.height == 0) {
+        return false;
+    }
+    if (v4l2_fd_ >= 0 && !device_error_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return recovery_tracker_.CanBeginRecovery(SteadyNowMs());
+}
+
+bool V4l2HevcDecoderBackend::RecoverFailedViews(std::string& error) {
+    if (v4l2_fd_ >= 0 && !device_error_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (last_cfg_.width == 0 || last_cfg_.height == 0 ||
+        !recovery_tracker_.TryBeginRecovery(SteadyNowMs())) {
+        error = "V4L2 view 0 recovery throttled or unconfigured";
+        return false;
+    }
+    const VideoDecoderViewConfig saved_cfg = last_cfg_;
+    const MediaCodecErrorRecoveryTracker saved_tracker = recovery_tracker_;
+    CLOG("v4l2_hevc: view 0 device error — synced V4L2 reopen for clean IDR recovery (%d/%d in 60s)",
+         saved_tracker.recoveries_in_window,
+         MediaCodecErrorRecoveryTracker::kMaxRecoveriesPerWindow);
+    const bool ok = CreateViewDecoder(0, saved_cfg, error);
+    recovery_tracker_ = saved_tracker;
+    if (!ok) {
+        CLOG("v4l2_hevc: view 0 synced recovery reopen failed: %s", error.c_str());
+    }
+    return ok;
+}
+
 void V4l2HevcDecoderBackend::WakeWorker() {
     if (wake_fd_ < 0) return;
     uint64_t v = 1;
@@ -1109,25 +1145,11 @@ bool V4l2HevcDecoderBackend::PushViewBitstream(int view_idx, const uint8_t* data
         return false;
     }
     if (v4l2_fd_ < 0 || device_error_.load(std::memory_order_acquire)) {
-        if (last_cfg_.width > 0 && last_cfg_.height > 0 &&
-            recovery_tracker_.TryBeginRecovery(SteadyNowMs())) {
-            const VideoDecoderViewConfig saved_cfg = last_cfg_;
-            const MediaCodecErrorRecoveryTracker saved_tracker = recovery_tracker_;
-            CLOG("v4l2_hevc: view 0 device error — reopening V4L2 decoder for clean IDR recovery (%d/%d in 60s)",
-                 saved_tracker.recoveries_in_window,
-                 MediaCodecErrorRecoveryTracker::kMaxRecoveriesPerWindow);
-            std::string rec_err;
-            if (CreateViewDecoder(0, saved_cfg, rec_err)) {
-                recovery_tracker_ = saved_tracker;
-            } else {
-                CLOG("v4l2_hevc: view 0 recovery reopen failed: %s", rec_err.c_str());
-                out_err_code = -12;
-                return false;
-            }
-        } else {
-            out_err_code = -12;
-            return false;
-        }
+        // Never tear down Vulkan Direct-AHB pipelines/samplers/VkImageViews inline while
+        // the OpenXR render thread is active; DecodeWorker will pause the render thread
+        // via RequestResizeAndWait() and call RecoverFailedViews().
+        out_err_code = -12;
+        return false;
     }
     if (awaiting_idr_) {
         if (!IsBitstreamKeyframe(VideoCodecId::Hevc, data, len)) {

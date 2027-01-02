@@ -326,11 +326,12 @@ int main(int argc, char** argv) {
     uint32_t last_click_seq = 0;
     uint32_t tick = 0;
     bool was_in_lobby = false;
+    bool scan_guard_attempted = false;
     bool unlocked_post_xr = false;
     bool discovery_running = true;
     auto last_telemetry_at = std::chrono::steady_clock::now() - std::chrono::seconds(2);
     std::string last_displayed_state;
-
+    auto last_state_poll_at = std::chrono::steady_clock::now();
     while (!g_quit_requested.load(std::memory_order_acquire)) {
         if (!unlocked_post_xr && engine.IsXrSessionReady()) {
             unlocked_post_xr = true;
@@ -340,6 +341,7 @@ int main(int argc, char** argv) {
         }
         const auto input = engine.GetLobbyInput();
         if (input.in_lobby) {
+            scan_guard_attempted = false;
             if (scan_guard.IsActive()) {
                 scan_guard.Release();
             }
@@ -350,6 +352,10 @@ int main(int argc, char** argv) {
             const bool entered = !was_in_lobby;
             was_in_lobby = true;
             if (entered) {
+                // Returning from a connect attempt (pairing timeout/rejection/cancel): drop any stale
+                // pairing view so the lobby is usable again and a retry re-enters pairing cleanly.
+                lobby_ui.SetPairingHost("");
+                last_displayed_state.clear();
                 const auto stats = engine.GetStats();
                 lobby_ui.SetVersionWarning(engine.GetVersionMismatchWarning());
                 if (!stats.last_error.empty()) {
@@ -359,10 +365,11 @@ int main(int argc, char** argv) {
             lobby_ui.SetEyeAspect(engine.GetEyeAspect());
             lobby_ui.SetAutoResolutionHeight(engine.GetAutoResolutionHeight());
             lobby_ui.SetAutoRefreshHz(engine.GetAutoRefreshHz());
+            lobby_ui.SetSupportedRefreshRates(engine.GetSupportedRefreshRates());
             lobby_ui.SetLiveEyeHeight(engine.GetLiveEyeHeightMeters());
             lobby_ui.SetHosts(discovery.Snapshot());
             const auto st_stats = engine.GetSpeedTestStats();
-            if (st_stats.ui_active) {
+            if (st_stats.ui_active || lobby_ui.view_mode() == pyrolinkvr::LinuxLobbyUi::ViewMode::SpeedTest) {
                 lobby_ui.SetSpeedTestStats(st_stats, active_host);
             }
             lobby_ui.UpdateHover(input.hover_u, input.hover_v);
@@ -374,7 +381,8 @@ int main(int argc, char** argv) {
                 engine.UpdateLobbyPixels(lobby_ui.pixels(), lobby_ui.byte_size());
             }
         } else {
-            if (!scan_guard.IsActive()) {
+            if (!scan_guard.IsActive() && !scan_guard_attempted) {
+                scan_guard_attempted = true;
                 scan_guard.Acquire(active_host.empty() ? initial_host : active_host);
             }
             if (discovery_running) {
@@ -383,7 +391,11 @@ int main(int argc, char** argv) {
             }
             was_in_lobby = false;
             // Surface pairing approval or connection errors even while transitioning out of lobby.
-            if ((tick % 10) == 0) {
+            // Polled every ~50 ms so the pairing prompt appears promptly, and the laser hover/click
+            // is forwarded while the pairing dialog is up so its CANCEL button works.
+            const auto poll_now = std::chrono::steady_clock::now();
+            if (poll_now - last_state_poll_at >= std::chrono::milliseconds(50)) {
+                last_state_poll_at = poll_now;
                 const auto stats = engine.GetStats();
                 if (stats.state != last_displayed_state) {
                     last_displayed_state = stats.state;
@@ -403,6 +415,18 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (lobby_ui.view_mode() == pyrolinkvr::LinuxLobbyUi::ViewMode::Pairing) {
+                lobby_ui.UpdateHover(input.hover_u, input.hover_v);
+                if (input.click_seq != last_click_seq) {
+                    last_click_seq = input.click_seq;
+                    lobby_ui.HandleClick(input.click_u, input.click_v);
+                }
+                if (lobby_ui.RenderIfDirty()) {
+                    engine.UpdateLobbyPixels(lobby_ui.pixels(), lobby_ui.byte_size());
+                }
+            } else {
+                last_click_seq = input.click_seq;
+            }
         }
 
         const auto now_tp = std::chrono::steady_clock::now();
@@ -417,7 +441,8 @@ int main(int argc, char** argv) {
                     cbat.left.valid ? cbat.left.percent : -1, cbat.left.charging,
                     cbat.right.valid ? cbat.right.percent : -1, cbat.right.charging);
             }
-            const auto wifi = pyrolinkvr::linux_platform::ReadWifiStats();
+            const auto wifi = pyrolinkvr::linux_platform::ReadWifiStats(
+                active_host.empty() ? initial_host : active_host);
             if (wifi.valid) {
                 engine.SetWifiStatsV2(wifi.freq_mhz, wifi.link_mbps, wifi.rssi_dbm, wifi.rx_mbps, wifi.tx_mbps);
             }
@@ -430,7 +455,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(input.in_lobby ? 16 : 250));
+        const bool fast_poll = input.in_lobby ||
+            lobby_ui.view_mode() == pyrolinkvr::LinuxLobbyUi::ViewMode::Pairing;
+        std::this_thread::sleep_for(std::chrono::milliseconds(fast_poll ? 16 : 50));
     }
 
     engine.Stop();

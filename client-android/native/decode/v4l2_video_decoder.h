@@ -43,6 +43,8 @@ public:
     void Shutdown(Presenter& presenter) override;
     void Warmup(Presenter& presenter, int view_count) override;
     void NotifyInterFrameLoss() override;
+    bool NeedsViewRecovery() const override;
+    bool RecoverFailedViews(std::string& error) override;
 
     bool PushViewBitstream(int view_idx, const uint8_t* data, size_t len,
                            const PartialDecodeParams& partial, int& out_err_code) override;

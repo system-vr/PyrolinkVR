@@ -28,6 +28,7 @@ struct DeviceTraits {
     uint32_t swapchain_floor_w = 2560;
     uint32_t swapchain_floor_h = 2688;
     uint32_t native_panel_eye_width = 0;
+    std::vector<int> drm_refresh_rates;
     std::vector<std::string> interaction_profiles;
 };
 

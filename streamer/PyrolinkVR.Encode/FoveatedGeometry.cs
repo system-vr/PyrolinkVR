@@ -975,7 +975,7 @@ public static class FoveatedGeometry
         int focusEyeH = 0)
     {
         long clampedTotal = Math.Clamp(totalBitrateBps, 40_000_000L, 4_000_000_000L);
-        double fps = Math.Clamp(targetFps > 0 ? targetFps : 90, 60, 144);
+        double fps = Math.Clamp(targetFps > 0 ? targetFps : 90, 60, 240);
         long periphPx = Math.Max(640L * 256L, (long)Math.Max(64, periphStereoW) * Math.Max(64, periphStereoH));
         double periphPxPerSec = periphPx * fps;
 
@@ -1056,7 +1056,7 @@ public static class FoveatedGeometry
     public static (int MaxStereoPixels, int MaxWidth, int MaxHeight) ComputeHybridPeriphCeiling(
         ControllerFamily headsetFamily, int targetFps)
     {
-        double fps = Math.Clamp(targetFps > 0 ? targetFps : 90, 60, 144);
+        double fps = Math.Clamp(targetFps > 0 ? targetFps : 90, 60, 240);
         var (base90, minPx, maxPx, maxW, maxH) = headsetFamily switch
         {
             ControllerFamily.Quest1 or ControllerFamily.Quest2 or ControllerFamily.Pico3 or ControllerFamily.Pico4 =>
@@ -1103,7 +1103,7 @@ public static class FoveatedGeometry
     public static int ComputeHeadsetDecodeStereoPixelCap(
         ControllerFamily headsetFamily, VideoCodecId codecId, int targetFps)
     {
-        double fps = Math.Clamp(targetFps, 60, 144);
+        double fps = Math.Clamp(targetFps, 60, 240);
         bool pfdmHi = headsetFamily == ControllerFamily.PlayForDreamMR
             && (codecId == VideoCodecId.Hevc || codecId == VideoCodecId.Av1);
         double base90 = headsetFamily switch
@@ -1140,7 +1140,7 @@ public static class FoveatedGeometry
         int targetFps,
         ControllerFamily headsetFamily)
     {
-        double fps = Math.Clamp(targetFps, 60, 144);
+        double fps = Math.Clamp(targetFps, 60, 240);
         int hmdCap = ComputeHeadsetDecodeStereoPixelCap(headsetFamily, codecId, targetFps);
         bool highCap = hmdCap > 8_000_000;
         double pcBase90 = 4_200_000.0;
@@ -1169,8 +1169,8 @@ public static class FoveatedGeometry
         int ceiling = Math.Clamp(hmdCapPixels, 3_600_000, 12_500_000);
         if (probedPixels < 500_000 || !double.IsFinite(medianEncodeMs) || medianEncodeMs <= 0.05)
             return ceiling;
-        double fps = Math.Clamp(targetFps, 60, 144);
-        double targetMs = Math.Clamp((1000.0 / fps) * 0.55, 4.5, 7.5);
+        double fps = Math.Clamp(targetFps, 60, 240);
+        double targetMs = Math.Clamp((1000.0 / fps) * 0.55, 2.2, 7.5);
         if (medianEncodeMs <= targetMs)
             return ceiling;
         double scaled = probedPixels * (targetMs / medianEncodeMs);

@@ -99,15 +99,14 @@ constexpr uint32_t kAccentTextColor = 0xFF9955FFu;
 constexpr uint32_t kProgressTrackColor = 0x0D1220FFu;
 constexpr uint32_t kProgressFillColor = 0x10B981FFu;
 
-constexpr int kRefreshChoices[] = {0, 72, 90, 120, 144};
-
-int NextRefreshHz(int current) {
-    for (size_t i = 0; i < std::size(kRefreshChoices); ++i) {
-        if (kRefreshChoices[i] == current) {
-            return kRefreshChoices[(i + 1) % std::size(kRefreshChoices)];
+int NextRefreshHz(const std::vector<int>& choices, int current) {
+    if (choices.empty()) return 0;
+    for (size_t i = 0; i < choices.size(); ++i) {
+        if (choices[i] == current) {
+            return choices[(i + 1) % choices.size()];
         }
     }
-    return 72;
+    return choices.size() > 1 ? choices[1] : choices[0];
 }
 
 } // namespace
@@ -298,6 +297,30 @@ void LinuxLobbyUi::SetAutoRefreshHz(int hz) {
     }
 }
 
+void LinuxLobbyUi::SetSupportedRefreshRates(const std::vector<int>& rates) {
+    if (rates.empty()) return;
+    std::vector<int> next;
+    next.reserve(rates.size() + 1);
+    next.push_back(0);
+    for (int hz : rates) {
+        if (hz >= 50 && hz <= 240) next.push_back(hz);
+    }
+    if (next.size() <= 1) return;
+    std::sort(next.begin() + 1, next.end());
+    next.erase(std::unique(next.begin() + 1, next.end()), next.end());
+    if (next == refresh_choices_) return;
+    refresh_choices_ = std::move(next);
+    if (req_refresh_hz_ > 0 &&
+        std::find(refresh_choices_.begin(), refresh_choices_.end(), req_refresh_hz_) == refresh_choices_.end()) {
+        req_refresh_hz_ = 0;
+        if (cb_.on_change_refresh_hz) cb_.on_change_refresh_hz(req_refresh_hz_);
+        if (view_mode_ == ViewMode::Main) {
+            RebuildLayout();
+            layout_dirty_ = true;
+        }
+    }
+}
+
 void LinuxLobbyUi::SetRefreshHz(int hz) {
     if (req_refresh_hz_ == hz) return;
     req_refresh_hz_ = hz;
@@ -351,15 +374,38 @@ void LinuxLobbyUi::SetPairingHost(const std::string& host_or_empty) {
 }
 
 void LinuxLobbyUi::SetSpeedTestStats(const SpeedTestWorker::Stats& stats, const std::string& target_host) {
+    const ViewMode prev_mode = view_mode_;
+    const SpeedTestWorker::Stats prev = speed_test_stats_;
+    const std::string next_host = !target_host.empty() ? target_host : speed_test_host_;
+    const bool mode_changed =
+        (stats.ui_active && prev_mode != ViewMode::SpeedTest) ||
+        (!stats.ui_active && prev_mode == ViewMode::SpeedTest);
+    const bool buttons_changed =
+        (prev.completed != stats.completed) ||
+        (prev.error.empty() != stats.error.empty()) ||
+        (next_host != speed_test_host_);
+    const bool content_changed =
+        mode_changed || buttons_changed ||
+        (prev.ui_active != stats.ui_active) ||
+        (prev.running != stats.running) ||
+        (prev.error != stats.error) ||
+        (std::lround(prev.progress * 1000.0f) != std::lround(stats.progress * 1000.0f)) ||
+        (std::lround(prev.current_mbps) != std::lround(stats.current_mbps)) ||
+        (std::lround(prev.peak_clean_mbps) != std::lround(stats.peak_clean_mbps)) ||
+        (std::lround(prev.loss_pct * 10.0f) != std::lround(stats.loss_pct * 10.0f)) ||
+        (std::lround(prev.jitter_ms * 10.0f) != std::lround(stats.jitter_ms * 10.0f));
+    if (!content_changed) {
+        return;
+    }
     speed_test_stats_ = stats;
-    if (!target_host.empty()) speed_test_host_ = target_host;
+    speed_test_host_ = next_host;
     if (stats.ui_active && view_mode_ != ViewMode::SpeedTest) {
         view_mode_ = ViewMode::SpeedTest;
         RebuildLayout();
     } else if (!stats.ui_active && view_mode_ == ViewMode::SpeedTest) {
         view_mode_ = ViewMode::Main;
         RebuildLayout();
-    } else if (view_mode_ == ViewMode::SpeedTest) {
+    } else if (view_mode_ == ViewMode::SpeedTest && buttons_changed) {
         RebuildLayout();
     }
     layout_dirty_ = true;
@@ -688,7 +734,7 @@ void LinuxLobbyUi::RebuildLayout() {
     buttons_.push_back({
         464, set_y, 156, 58, hz_label,
         [this]() {
-            req_refresh_hz_ = NextRefreshHz(req_refresh_hz_);
+            req_refresh_hz_ = NextRefreshHz(refresh_choices_, req_refresh_hz_);
             RebuildLayout();
             layout_dirty_ = true;
             if (cb_.on_change_refresh_hz) cb_.on_change_refresh_hz(req_refresh_hz_);

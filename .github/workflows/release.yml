@@ -24,7 +24,7 @@ jobs:
       prerelease: ${{ steps.ver.outputs.prerelease }}
       draft: ${{ steps.ver.outputs.draft }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Check workflow CLI flags
         # The publish step is the last thing this pipeline does, so a mistyped flag there
@@ -73,12 +73,12 @@ jobs:
     needs: verify-tag
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           submodules: recursive
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
 
@@ -99,10 +99,10 @@ jobs:
     needs: [verify-tag, verify]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
 
@@ -138,7 +138,7 @@ jobs:
           ./scripts/build-portable.ps1 -RequireAdb
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: |
@@ -150,13 +150,13 @@ jobs:
     needs: [verify-tag, verify]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install native codec & Linux packaging dependencies
         run: bash scripts/ci-apt-install.sh cmake ninja-build g++ libx11-dev libxext-dev libpipewire-0.3-dev dpkg-dev curl unzip
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
 
@@ -197,7 +197,7 @@ jobs:
           bash scripts/build-linux-portable.sh --skip-codec --skip-driver
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: |
@@ -211,7 +211,7 @@ jobs:
     needs: [verify-tag, verify]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Android build dependencies
         run: bash scripts/ci-apt-install.sh cmake ninja-build unzip zip python3 curl
@@ -303,7 +303,7 @@ jobs:
           bash scripts/build-client.sh
 
       - name: Upload Android artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-android
           path: dist/pyrolinkvr-*-android.apk
@@ -316,7 +316,7 @@ jobs:
     container:
       image: registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk/arm64:4.0.20260805.254769
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Build native Steam Frame client
         run: bash scripts/build-client-frame.sh
@@ -342,7 +342,7 @@ jobs:
           cp build/pyrolinkvr-steamframe-arm64.zip "dist/pyrolinkvr-${VERSION}-steamframe-arm64.zip"
 
       - name: Upload Steam Frame artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-steamframe
           path: dist/pyrolinkvr-*-steamframe-arm64.zip
@@ -355,7 +355,7 @@ jobs:
       contents: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true

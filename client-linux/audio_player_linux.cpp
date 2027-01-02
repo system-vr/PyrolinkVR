@@ -277,7 +277,8 @@ bool AudioPlayer::EnsureStarted(int sample_rate, int channels) {
     while (true) {
         const pa_stream_state_t ps = pa_stream_get_state(st->stream);
         if (ps == PA_STREAM_READY) break;
-        if (ps == PA_STREAM_FAILED || ps == PA_STREAM_TERMINATED) {
+        if (ps == PA_STREAM_FAILED || ps == PA_STREAM_TERMINATED ||
+            !PA_CONTEXT_IS_GOOD(pa_context_get_state(st->ctx))) {
             CLOG("audio: PulseAudio stream failed: %s", pa_strerror(pa_context_errno(st->ctx)));
             pa_threaded_mainloop_unlock(st->ml);
             DestroyPulseState(st);

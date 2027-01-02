@@ -78,6 +78,7 @@ class VrLobbyUi(
 
     private var autoResHeight: Int = 0
     private var autoRefreshHz: Int = 0
+    private var supportedRefreshRates: List<Int> = emptyList()
     private var liveEyeHeightM: Float = 0f
     private var lastLiveEyeHeightUpdateMs: Long = 0L
 
@@ -100,6 +101,17 @@ class VrLobbyUi(
             autoRefreshHz = hz
             dirty = true
         }
+    }
+
+    fun setSupportedRefreshRates(rates: IntArray) {
+        val clean = rates.filter { it in 50..240 }.distinct().sorted()
+        if (clean.isEmpty() || clean == supportedRefreshRates) return
+        supportedRefreshRates = clean
+        if (refreshHz > 0 && refreshHz !in clean) {
+            refreshHz = 0
+            onOptionChanged(resHeight, refreshHz, floorCm)
+        }
+        dirty = true
     }
 
     fun setLiveEyeHeight(meters: Float) {
@@ -403,12 +415,13 @@ class VrLobbyUi(
             val ty = r.centerY() - (fm.ascent + fm.descent) * 0.5f
             canvas.drawText(label, r.centerX(), ty, textPaint)
         } else {
+            val compact = r.height() < 56f
             textPaint.textSize = textSize
-            canvas.drawText(label, r.centerX(), r.centerY() - 3f, textPaint)
+            canvas.drawText(label, r.centerX(), r.centerY() - (if (compact) 2f else 3f), textPaint)
             textPaint.typeface = mono
-            textPaint.textSize = textSize - 4f
+            textPaint.textSize = (textSize - 4f).coerceAtLeast(10f)
             textPaint.color = if (!enabled) Color.parseColor("#334155") else Color.parseColor("#7EA8C8")
-            canvas.drawText(subLabel, r.centerX(), r.centerY() + 19f, textPaint)
+            canvas.drawText(subLabel, r.centerX(), r.centerY() + (if (compact) 13f else 19f), textPaint)
         }
     }
 
@@ -721,17 +734,25 @@ class VrLobbyUi(
         textPaint.color = Color.parseColor("#D4E4F4")
         canvas.drawText("Refresh Rate Target", 634f, 404f, textPaint)
         val autoHzSub = if (autoRefreshHz in 50..240) "$autoRefreshHz Hz" else null
-        val hzChoices = listOf(
-            0 to ("Auto" to autoHzSub),
-            72 to ("72 Hz" to null),
-            80 to ("80 Hz" to null),
-            90 to ("90 Hz" to null),
-            120 to ("120 Hz" to null)
-        )
-        drawOptionRow("hz", 634f, 420f, 598f, 76f, hzChoices, refreshHz) { chosen ->
-            refreshHz = chosen
-            onOptionChanged(resHeight, refreshHz, floorCm)
-            dirty = true
+        val rateList = if (supportedRefreshRates.isNotEmpty()) supportedRefreshRates else listOf(72, 80, 90, 120)
+        val hzChoices = buildList<Pair<Int, Pair<String, String?>>> {
+            add(0 to ("Auto" to autoHzSub))
+            for (hz in rateList) {
+                add(hz to ("$hz Hz" to null))
+            }
+        }
+        if (hzChoices.size <= 5) {
+            drawOptionRow("hz", 634f, 420f, 598f, 76f, hzChoices, refreshHz) { chosen ->
+                refreshHz = chosen
+                onOptionChanged(resHeight, refreshHz, floorCm)
+                dirty = true
+            }
+        } else {
+            drawOptionGrid("hz", 634f, 414f, 598f, 94f, hzChoices, refreshHz) { chosen ->
+                refreshHz = chosen
+                onOptionChanged(resHeight, refreshHz, floorCm)
+                dirty = true
+            }
         }
 
         // 3) Floor / Eye Height
@@ -806,8 +827,10 @@ class VrLobbyUi(
         height: Float,
         items: List<Pair<Int, Pair<String, String?>>>,
         current: Int,
+        textSize: Float = 19f,
         onSelect: (Int) -> Unit
     ) {
+        if (items.isEmpty()) return
         val gap = 10f
         val btnW = (totalWidth - gap * (items.size - 1)) / items.size
         items.forEachIndexed { idx, (valInt, labels) ->
@@ -819,11 +842,29 @@ class VrLobbyUi(
                 labels.second,
                 selected = (current == valInt),
                 accentHex = "#00E5FF",
-                textSize = 19f
+                textSize = textSize
             ) {
                 onSelect(valInt)
             }
         }
+    }
+
+    private fun drawOptionGrid(
+        prefix: String,
+        left: Float,
+        top: Float,
+        totalWidth: Float,
+        totalHeight: Float,
+        items: List<Pair<Int, Pair<String, String?>>>,
+        current: Int,
+        onSelect: (Int) -> Unit
+    ) {
+        if (items.isEmpty()) return
+        val firstRowCount = (items.size + 1) / 2
+        val rowGap = 8f
+        val rowH = (totalHeight - rowGap) / 2f
+        drawOptionRow(prefix, left, top, totalWidth, rowH, items.subList(0, firstRowCount), current, textSize = 15f, onSelect = onSelect)
+        drawOptionRow(prefix, left, top + rowH + rowGap, totalWidth, rowH, items.subList(firstRowCount, items.size), current, textSize = 15f, onSelect = onSelect)
     }
 
     private fun drawIpKeypadModal() {

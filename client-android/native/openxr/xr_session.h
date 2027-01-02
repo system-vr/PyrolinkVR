@@ -405,6 +405,14 @@ public:
         }
         return 0.0f;
     }
+    std::vector<int> supported_refresh_rates() const {
+        std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+        return supported_refresh_rates_;
+    }
+    bool refresh_rates_enumerated() const {
+        std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+        return refresh_rates_enumerated_;
+    }
 
 private:
     std::unique_lock<std::mutex> LockQueue() {
@@ -477,9 +485,15 @@ private:
     float pending_refresh_hz_ = 0.0f;
     float current_refresh_hz_ = 0.0f;
     bool queried_auto_refresh_rate_ = false;
+    mutable std::mutex supported_refresh_rates_mu_;
+    std::vector<float> supported_refresh_rates_raw_;
+    std::vector<int> supported_refresh_rates_;
+    bool refresh_rates_enumerated_ = false;
+    int refresh_enum_attempts_ = 0;
     FovAngles last_stable_fov_[2]{};
     bool has_stable_fov_[2]{};
     int refresh_attempts_ = 0;
+    bool EnsureSupportedRefreshRatesEnumerated();
     void ApplyPendingRefreshRate();
     void ReadHands();
     bool logged_yvr_velocity_fix_ = false;

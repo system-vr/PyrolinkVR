@@ -22,7 +22,14 @@ $sdk = $env:ANDROID_HOME
 if (-not $sdk -or -not (Test-Path $sdk)) { $sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
 if (-not (Test-Path $sdk)) { throw "Android SDK not found at '$sdk'" }
 
-$buildTools = Join-Path $sdk 'build-tools\36.0.0'
+$buildToolsDir = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory |
+    Sort-Object {
+        $base = ($_.Name -split '-', 2)[0]
+        $isPre = if ($_.Name -match '-') { 0 } else { 1 }
+        [version]$base, $isPre, $_.Name
+    } | Select-Object -Last 1
+if (-not $buildToolsDir) { throw "no Android build-tools installed under '$sdk\build-tools'" }
+$buildTools = $buildToolsDir.FullName
 $platformJar = Get-ChildItem (Join-Path $sdk 'platforms') -Filter 'android.jar' -Recurse |
     Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
 if (-not $platformJar) { throw 'no android.jar platform installed' }

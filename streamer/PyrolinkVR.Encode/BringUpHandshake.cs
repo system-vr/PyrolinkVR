@@ -209,15 +209,15 @@ public static class BringUpHandshake
     }
 
     /// <summary>
-    /// Clamps a client-reported OpenXR refresh rate to a sane VR range (59–145 Hz),
+    /// Clamps a client-reported OpenXR refresh rate to a sane VR range (50–241 Hz),
     /// falling back to the requested refresh rate or <paramref name="defaultHz"/> when
     /// a runtime (such as Valve Lepton) reports 0 or an out-of-range value like 24 Hz.
     /// </summary>
     public static float SanitizeRefreshRateHz(float reportedHz, int requestedHz, float defaultHz = 72f)
     {
-        if (float.IsFinite(reportedHz) && reportedHz >= 59f && reportedHz <= 145f)
+        if (float.IsFinite(reportedHz) && reportedHz >= 50f && reportedHz <= 241f)
             return reportedHz;
-        if (requestedHz >= 60 && requestedHz <= 144)
+        if (requestedHz >= 50 && requestedHz <= 240)
             return requestedHz;
         return defaultHz;
     }

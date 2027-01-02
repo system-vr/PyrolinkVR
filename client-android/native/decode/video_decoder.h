@@ -80,6 +80,16 @@ public:
     // and gate on the next IDR keyframe instead of decoding corrupted P-frames.
     virtual void NotifyInterFrameLoss() {}
 
+    // Returns true when an underlying hardware decoder view hit an async error or
+    // mid-stream SOURCE_CHANGE and requires a render-thread-synced recreate via
+    // RecoverFailedViews() (never tear down Direct-AHB Vulkan resources inline inside
+    // PushViewBitstream while the OpenXR render thread is active).
+    virtual bool NeedsViewRecovery() const { return false; }
+    virtual bool RecoverFailedViews(std::string& error) {
+        (void)error;
+        return true;
+    }
+
     // Associates incoming single-stream warp parameters with the next queued bitstream
     // frame and retrieves the exact warp parameters matching the AImage bound to plane_slot.
     virtual void SetPendingWarpParams(int view_idx, const SingleWarpParams& params) {

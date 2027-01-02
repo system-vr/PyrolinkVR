@@ -49,6 +49,8 @@ public:
     void Shutdown(Presenter& presenter) override;
     void Warmup(Presenter& presenter, int view_count) override;
     void NotifyInterFrameLoss() override;
+    bool NeedsViewRecovery() const override;
+    bool RecoverFailedViews(std::string& error) override;
     void SetPendingWarpParams(int view_idx, const SingleWarpParams& params) override;
     bool TryGetSlotWarpParams(int view_idx, int plane_slot, SingleWarpParams& out_params) const override;
 

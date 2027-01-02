@@ -147,10 +147,8 @@ public:
         };
 
         const char* stick = "/input/joystick";
-        if (!right_) {
-            boolean("/input/system/click", system_);
-            boolean("/input/system/touch", system_touch_);
-        }
+        boolean("/input/system/click", system_);
+        boolean("/input/system/touch", system_touch_);
         boolean("/input/application_menu/click", menu_);
         boolean("/input/grip/click", grip_click_);
         boolean("/input/grip/touch", grip_touch_);
@@ -420,7 +418,11 @@ public:
         const bool menu = (s.buttons & pyrolinkvr::kBtnMenuClick) != 0;
         const bool system = (s.buttons & pyrolinkvr::kBtnSystemClick) != 0;
         const bool secondary = (s.buttons & pyrolinkvr::kBtnSecondaryClick) != 0;
-        const bool system_press = !right_ && (system || menu || (s.grip > 0.5f && secondary));
+        // Keep Grip+Y dashboard shortcut left-hand only so right Grip+B stays free for games,
+        // while mapping right-hand Menu/System (e.g. Steam Frame right menu) to /input/system.
+        const bool system_press = right_
+            ? (system || menu)
+            : (system || menu || (s.grip > 0.5f && secondary));
         set_bool(system_, system_press);
         set_bool(system_touch_, system_press);
         set_bool(menu_, menu);

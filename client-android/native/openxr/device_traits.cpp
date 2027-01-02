@@ -1,4 +1,5 @@
 #include "device_traits.h"
+#include "xr_refresh_policy.h"
 
 #include <algorithm>
 #include <cctype>
@@ -50,34 +51,22 @@ std::string DetectLinuxDeviceModel() {
 }
 
 // Steam Frame exposes dual-eye modes in /sys/class/drm/*/modes prefixed with "2*",
-// e.g. "2*2160x2160_120" -> returns 2160. Returns 0 if not found.
-uint32_t ProbeSteamFrameDrmEyeWidth() {
+// e.g. "2*2160x2160_120" -> extracts eye width (2160) and supported panel refresh rates.
+void ProbeSteamFrameDrmModes(uint32_t& out_eye_width, std::vector<int>& out_refresh_rates) {
+    out_eye_width = 0;
+    out_refresh_rates.clear();
     DIR* dir = ::opendir("/sys/class/drm");
-    if (!dir) return 0;
-    uint32_t max_eye_width = 0;
+    if (!dir) return;
     while (struct dirent* ent = ::readdir(dir)) {
         if (ent->d_name[0] == '.') continue;
         std::string modes_path = std::string("/sys/class/drm/") + ent->d_name + "/modes";
         std::ifstream f(modes_path);
         if (!f.is_open()) continue;
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.rfind("2*", 0) == 0) {
-                const size_t x_pos = line.find('x', 2);
-                if (x_pos != std::string::npos && x_pos > 2) {
-                    try {
-                        uint32_t w = static_cast<uint32_t>(std::stoul(line.substr(2, x_pos - 2)));
-                        if (w >= 1024 && w <= 8192 && w > max_eye_width) {
-                            max_eye_width = w;
-                        }
-                    } catch (...) {
-                    }
-                }
-            }
-        }
+        std::ostringstream buf;
+        buf << f.rdbuf();
+        ParseSteamFrameDrmModes(buf.str(), out_eye_width, out_refresh_rates);
     }
     ::closedir(dir);
-    return max_eye_width;
 }
 #endif
 
@@ -231,10 +220,10 @@ DeviceTraits DetectDeviceTraits(
         return t;
     }
 
+    uint32_t drm_eye_width = 0;
+    std::vector<int> drm_refresh_rates;
 #if defined(__linux__) && !defined(__ANDROID__)
-    const uint32_t drm_eye_width = ProbeSteamFrameDrmEyeWidth();
-#else
-    const uint32_t drm_eye_width = 0;
+    ProbeSteamFrameDrmModes(drm_eye_width, drm_refresh_rates);
 #endif
 
     const bool is_steam_frame = ContainsCI(manufacturer, "Valve") ||
@@ -269,6 +258,7 @@ DeviceTraits DetectDeviceTraits(
             t.swapchain_floor_w = drm_eye_width;
             t.swapchain_floor_h = drm_eye_width;
         }
+        t.drm_refresh_rates = std::move(drm_refresh_rates);
         t.interaction_profiles = {
             "/interaction_profiles/oculus/touch_controller",
             "/interaction_profiles/khr/simple_controller",

@@ -292,7 +292,8 @@ int LobbyPresenter::SampleControllerRays(XrSessionManager& xr, const float p00[3
 
 bool LobbyPresenter::RenderFrame(XrSessionManager& xr, bool vortex_ready,
                                  bool speed_test_mode, double speed_test_start_ms,
-                                 const RenderVortexFn& render_vortex) {
+                                 const RenderVortexFn& render_vortex,
+                                 bool pairing_mode) {
     bool should_render = false;
     if (!xr.WaitForFrame(should_render)) return false;
     if (!should_render || !vortex_ready) {
@@ -323,7 +324,7 @@ bool LobbyPresenter::RenderFrame(XrSessionManager& xr, bool vortex_ready,
     }
     {
         std::lock_guard<std::mutex> lk(mutex_);
-        input_.in_lobby = true;
+        if (!pairing_mode) input_.in_lobby = true;
         input_.active_hands = active_hands;
         input_.hover_u = hover_u;
         input_.hover_v = hover_v;

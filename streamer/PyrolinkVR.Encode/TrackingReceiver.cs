@@ -286,6 +286,15 @@ public sealed class TrackingReceiver
     /// </summary>
     public event Action<bool, byte>? HudStateReported;
 
+    /// <summary>Raised when the headset sends a clean <c>BYE</c> control packet on disconnect.</summary>
+    public event Action? ClientByeReceived;
+
+    public static bool TryParseByePacket(ReadOnlySpan<byte> payload) =>
+        payload.Length >= 3 &&
+        payload[0] == (byte)'B' &&
+        payload[1] == (byte)'Y' &&
+        payload[2] == (byte)'E';
+
     public static bool TryParseHudStatePacket(ReadOnlySpan<byte> payload, out bool enabled, out byte seq)
     {
         enabled = false;
@@ -346,6 +355,12 @@ public sealed class TrackingReceiver
             {
                 var reqFrame = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(_payload.AsSpan(4, 4));
                 KeyframeRequested?.Invoke(reqFrame);
+                return TrackingReceiveResult.Control;
+            }
+
+            if (TryParseByePacket(_payload.AsSpan(0, payloadLength)))
+            {
+                ClientByeReceived?.Invoke();
                 return TrackingReceiveResult.Control;
             }
 

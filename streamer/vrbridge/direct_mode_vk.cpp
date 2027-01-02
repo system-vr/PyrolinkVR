@@ -78,8 +78,32 @@ void DirectMode::ensure_targets(uint32_t eye_width, uint32_t eye_height) {
             ? config_.publish_scale : 1.0f;
     uint32_t pub_eye_width = static_cast<uint32_t>(eye_width * publish_scale) & ~3u;
     uint32_t pub_eye_height = static_cast<uint32_t>(eye_height * publish_scale) & ~1u;
+
+    const uint32_t cap_h = max_eye_height_.load(std::memory_order_relaxed);
+    if (cap_h >= 256u && pub_eye_height > cap_h) {
+        const double scale = static_cast<double>(cap_h) / static_cast<double>(pub_eye_height);
+        pub_eye_height = cap_h & ~15u;
+        pub_eye_width = static_cast<uint32_t>(std::lround(pub_eye_width * scale)) & ~15u;
+        if (pub_eye_width < 256u) pub_eye_width = 256u;
+        if (pub_eye_height < 256u) pub_eye_height = 256u;
+        std::ostringstream clamp_msg;
+        clamp_msg << "direct_mode_vk: clamping vrcompositor eye " << eye_width << "x" << eye_height
+                  << " -> publish " << pub_eye_width << "x" << pub_eye_height
+                  << " (canvas " << (pub_eye_width * 2u) << "x" << pub_eye_height
+                  << ", cap=" << cap_h << ")";
+        log(clamp_msg.str());
+    }
+
     if (pub_eye_width < 64) pub_eye_width = 64;
     if (pub_eye_height < 64) pub_eye_height = 64;
+
+    constexpr uint32_t kMaxPublishedEyeWidth = 6656;
+    if (pub_eye_width > kMaxPublishedEyeWidth) {
+        const double scale = static_cast<double>(kMaxPublishedEyeWidth) / static_cast<double>(pub_eye_width);
+        pub_eye_width = kMaxPublishedEyeWidth;
+        pub_eye_height = (static_cast<uint32_t>(std::lround(pub_eye_height * scale)) + 1u) & ~1u;
+        if (pub_eye_height < 64) pub_eye_height = 64;
+    }
 
     const uint32_t full_w = pub_eye_width * 2;
     for (int i = 0; i < kTargets; ++i) {

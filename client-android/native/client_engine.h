@@ -123,6 +123,10 @@ public:
     int GetAutoResolutionHeight() const { return auto_res_height_.load(std::memory_order_relaxed); }
     float GetLiveEyeHeightMeters() const { return live_eye_height_m_.load(std::memory_order_relaxed); }
     int GetAutoRefreshHz() const { return auto_refresh_hz_.load(std::memory_order_relaxed); }
+    std::vector<int> GetSupportedRefreshRates() const {
+        std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+        return supported_refresh_rates_;
+    }
     static int ComputeAutoResolutionHeight(uint32_t panel_eye_w, uint32_t panel_eye_h) {
         const uint32_t base = (panel_eye_h > 0) ? panel_eye_h : panel_eye_w;
         if (base == 0) return 0;
@@ -737,10 +741,13 @@ private:
     std::atomic<int> auto_res_height_{0};
     std::atomic<float> live_eye_height_m_{0.0f};
     std::atomic<int> auto_refresh_hz_{0};
+    mutable std::mutex supported_refresh_rates_mu_;
+    std::vector<int> supported_refresh_rates_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> cancel_connect_requested_{false};
     std::atomic<bool> clean_bye_received_{false};
+    std::atomic<bool> client_bye_sent_{false};
     std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> debug_log_{false};
     uint8_t last_log_seq_ = 0;
@@ -754,6 +761,7 @@ private:
     void ServicePendingLogRequest();
     void SendLogChunk(uint8_t request_seq, uint16_t index, uint16_t count, uint32_t total);
     void SendControlPayload(const uint8_t* payload, size_t len);
+    void SendClientBye();
 
     // The request being served, or 0 when idle. Written by the receive thread and read by
     // the frame thread, so it is atomic rather than mutex-guarded.

@@ -742,6 +742,7 @@ public sealed partial class MainWindow : Window
         if (AdaptiveBitrateToggle is null || _initializing || _applyingProfile) return;
         RefreshLatestSessionConfig();
         UpdateProfileBadge();
+        ApplyControlLockState();
         if (!_session.IsRunning) return;
         var on = AdaptiveBitrateToggle.IsChecked == true;
         _session.ApplyLiveCommand(on ? "abr on" : "abr off", out _);
@@ -2059,6 +2060,18 @@ public sealed partial class MainWindow : Window
 
         var resolved = _profiles.ResolveForHeadset(clientDevice, out var detectedKey);
         var profileLabel = detectedKey ?? resolved.ProfileKey;
+        if (_session.IsCodecSwitchReconnectPending && _latestSessionConfig is { } liveCfg)
+        {
+            string? activeDetected;
+            lock (_profileUiLock)
+                activeDetected = _detectedHeadsetKey;
+            if (string.IsNullOrEmpty(activeDetected) ||
+                string.Equals(activeDetected, profileLabel, StringComparison.Ordinal))
+            {
+                LogLine($"  profile     {profileLabel} (preserving live session settings across codec switch)");
+                return liveCfg with { ResolvedProfileKey = profileLabel };
+            }
+        }
         LogLine($"  profile     {profileLabel} ({HeadsetProfileStore.FormatSourceLabel(resolved.Source)})");
 
         Dispatcher.UIThread.Post(() =>
@@ -2103,14 +2116,17 @@ public sealed partial class MainWindow : Window
         {
             case HostSessionState.WaitingForHeadset:
                 ClearConnectedResolutionState();
-                lock (_profileUiLock)
+                if (!_session.IsCodecSwitchReconnectPending)
                 {
-                    if (_selectedProfileKey == AutoProfileSelectionKey && _detectedHeadsetKey is not null)
+                    lock (_profileUiLock)
                     {
-                        _detectedHeadsetKey = null;
-                        ApplyProfileSettingsToUi(
-                            _profiles.ResolveByKey(HeadsetProfileStore.DefaultKey),
-                            keepSelection: true);
+                        if (_selectedProfileKey == AutoProfileSelectionKey && _detectedHeadsetKey is not null)
+                        {
+                            _detectedHeadsetKey = null;
+                            ApplyProfileSettingsToUi(
+                                _profiles.ResolveByKey(HeadsetProfileStore.DefaultKey),
+                                keepSelection: true);
+                        }
                     }
                 }
                 SetRunningState(true, "Broadcasting // Waiting for headset...", streamingActive: false);
@@ -2196,10 +2212,14 @@ public sealed partial class MainWindow : Window
     {
         StatFps.Text = $"{snap.Fps:F1} fps";
 
-        bool abrThrottled = snap.ActiveAbrMbps < snap.ConfiguredMbps - 5.0;
-        StatMbps.Text = Math.Abs(snap.ActiveAbrMbps - snap.ConfiguredMbps) > 5.0
+        double baseAbrMbps = snap.BaseAbrMbps > 0.0 ? snap.BaseAbrMbps : snap.ActiveAbrMbps;
+        bool abrThrottled = baseAbrMbps < snap.ConfiguredMbps - 5.0;
+        bool motionTrimmed = !abrThrottled && snap.ActiveAbrMbps < snap.ConfiguredMbps - 5.0;
+        StatMbps.Text = abrThrottled
             ? $"{snap.MeanMbps:F0} Mbps (ABR {snap.ActiveAbrMbps:F0})"
-            : $"{snap.MeanMbps:F0} Mbps";
+            : motionTrimmed
+                ? $"{snap.MeanMbps:F0} Mbps (Motion {snap.ActiveAbrMbps:F0})"
+                : $"{snap.MeanMbps:F0} Mbps";
         StatMbps.Foreground = Brush.Parse(abrThrottled ? "#FBBF24" : "#E879F9");
         if (StatBitrateCard is not null)
             StatBitrateCard.BorderBrush = Brush.Parse(abrThrottled ? "#B45309" : "#6B21A8");
@@ -2990,7 +3010,7 @@ public sealed partial class MainWindow : Window
             }
         }
         AdaptiveBitrateRow.IsEnabled = !autoWaiting;
-        MotionBitrateRow.IsEnabled = !autoWaiting;
+        MotionBitrateRow.IsEnabled = !autoWaiting && AdaptiveBitrateToggle.IsChecked == true;
         DynamicPeriphRow.IsEnabled = isPyroWave && !autoWaiting && (editableSettings || isVrFoveated);
         GpuGovernorRow.IsEnabled = !autoWaiting && (editableSettings || isVrFoveated);
         ConditionalReplenishmentRow.IsEnabled = hasPyroWaveFocus && !autoWaiting && (editableSettings || isVrFoveated);

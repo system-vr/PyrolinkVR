@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.pyrolinkvr.client"
-    android:versionCode="130"
-    android:versionName="0.130">
+    android:versionCode="131"
+    android:versionName="0.131">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="32" />
 
@@ -68,6 +68,9 @@
         android:theme="@style/PyrolinkVR.Splash">
 
         <meta-data android:name="com.yvr.application.mode" android:value="vr_only" />
+        <!-- Exit Meta Horizon OS Quest 2 compatibility mode so Quest 3 / 3S / Pro expose
+             native capabilities and full display refresh rates (including 120+ Hz). -->
+        <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s|vrglasses" />
 
         <!-- The immersive session, and the sole launcher entry point - this is how the YVR
              SDK samples (HelloXR, Compositor) are declared: MAIN + LAUNCHER + the VR categories. The shell performs the display takeover for an

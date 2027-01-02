@@ -497,6 +497,9 @@ public sealed class BringUpStreamer : IDisposable
     private Thread? _hwFinishThread;
     private volatile bool _hwFinishStop;
     private volatile bool _suppressByeOnDispose;
+    private int _clientDisconnected;
+    /// <summary>True once the connected headset has sent an authenticated <c>BYE</c> control packet.</summary>
+    public bool ClientDisconnected => Volatile.Read(ref _clientDisconnected) != 0;
     private bool _hwFinishPending;
     private HardwareViewEncoder? _hwJobEnc;
     private int _hwJobSlot;
@@ -600,6 +603,29 @@ public sealed class BringUpStreamer : IDisposable
             lock (_settingsLock) return _liveViewSplit;
         }
     }
+    /// <summary>Current congestion-ABR bitrate ceiling in Mbps, excluding transient head-turn motion scaling.</summary>
+    public double BaseAbrBitrateMbps
+    {
+        get
+        {
+            lock (_settingsLock)
+            {
+                return _rateController is not null ? _rateController.CurrentBps / 1_000_000.0 : _configuredBitrateMbps;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Motion bitrate scaling is active only in VR Auto-ABR mode for non-inter-frame/hybrid codecs;
+    /// setting Adaptive Bitrate (ABR) to Fixed pins the exact configured ceiling without motion dips.
+    /// </summary>
+    public static bool ShouldApplyMotionBitrateScaling(
+        bool adaptiveBitrateEnabled,
+        bool motionBitrateEnabled,
+        bool isVrSource,
+        bool isInterFrame) =>
+        isVrSource && adaptiveBitrateEnabled && motionBitrateEnabled && !isInterFrame;
+
     public double ActiveBitrateMbps
     {
         get
@@ -607,7 +633,9 @@ public sealed class BringUpStreamer : IDisposable
             lock (_settingsLock)
             {
                 var baseMbps = _rateController is not null ? _rateController.CurrentBps / 1_000_000.0 : _configuredBitrateMbps;
-                return _options.Source == FrameSource.Vr && _motionBitrateEnabled
+                return ShouldApplyMotionBitrateScaling(
+                    _adaptiveBitrateEnabled, _motionBitrateEnabled,
+                    _options.Source == FrameSource.Vr, _backend.Capabilities.IsInterFrame)
                     ? ComputeEffectiveBitrateMbps(baseMbps, _configuredBitrateMbps, _motionBitrateScale)
                     : baseMbps;
             }
@@ -642,6 +670,21 @@ public sealed class BringUpStreamer : IDisposable
     public double MotionBitrateScale
     {
         get { lock (_settingsLock) return _motionBitrateScale; }
+    }
+
+    /// <summary>
+    /// Compensates a hardware encoder's target bitrate when live headset refresh rate diverges
+    /// from the encoder's baked-in frame rate so per-frame bits (bps / fps) stay accurate.
+    /// </summary>
+    public static int ScaleBitrateForHardwareEncoderFps(int targetBps, int liveFps, int encoderConfiguredFps)
+    {
+        if (targetBps <= 0 || liveFps <= 0 || encoderConfiguredFps <= 0 ||
+            Math.Abs(liveFps - encoderConfiguredFps) < 2)
+        {
+            return targetBps;
+        }
+        var scaled = (long)Math.Round(targetBps * ((double)encoderConfiguredFps / liveFps));
+        return (int)Math.Clamp(scaled, 2_000_000L, 1_000_000_000L);
     }
 
     public static int ComputeSocketSendBufferBytes(int targetMbps, int refreshHz)
@@ -1217,8 +1260,12 @@ public sealed class BringUpStreamer : IDisposable
                     _abrDelayStreak = 0;
                     _abrCutWindowCount = 0;
                     _abrCutWindowStartTick = 0;
-                    if (!abrOn && _rateController is not null)
-                        _rateController.SetCeilingBps(_rateController.MaxBps);
+                    if (!abrOn)
+                    {
+                        _motionBitrateScale = 1.0;
+                        if (_rateController is not null)
+                            _rateController.SetCeilingBps(_rateController.MaxBps);
+                    }
                 }
                 summary = $"live        adaptive bitrate (ABR) -> {(abrOn ? "auto" : "fixed")}";
                 return true;
@@ -2516,7 +2563,7 @@ public sealed class BringUpStreamer : IDisposable
             // Adopt the headset's own refresh rate. Everything derived from the frame rate —
             // above all the per-frame byte budget — must follow the device, not a constant.
             var hz = (int)Math.Round(s.RefreshHz);
-            if (hz >= 60 && hz <= 144 && hz != _targetFps)
+            if (hz >= 50 && hz <= 240 && hz != _targetFps)
             {
                 _targetFps = hz;
                 Console.WriteLine($"  rate        headset reports {hz} Hz; frame budget now follows it");
@@ -3022,6 +3069,11 @@ public sealed class BringUpStreamer : IDisposable
             };
         }
         _tracking.KeyframeRequested += _ => RequestKeyframeAll();
+        _tracking.ClientByeReceived += () =>
+        {
+            Interlocked.Exchange(ref _clientDisconnected, 1);
+            _suppressByeOnDispose = true;
+        };
         _posePublisher = options.Source == FrameSource.Vr ? VrPublisherFactory.CreatePose() : null;
         _posePublisher?.SetHapticsStrength(Volatile.Read(ref _hapticsStrengthPercent));
         if (options.Source == FrameSource.Vr)
@@ -3585,7 +3637,7 @@ public sealed class BringUpStreamer : IDisposable
             {
                 var baseMbps = _rateController is not null ? (_rateController.CurrentBps / 1_000_000.0) : _configuredBitrateMbps;
                 baseMbpsSnapshot = baseMbps;
-                if (_options.Source == FrameSource.Vr && _motionBitrateEnabled && !_backend.Capabilities.IsInterFrame)
+                if (ShouldApplyMotionBitrateScaling(_adaptiveBitrateEnabled, _motionBitrateEnabled, _options.Source == FrameSource.Vr, _backend.Capabilities.IsInterFrame))
                 {
                     if (angSpeedRadPerSec > StreamerScheduling.MotionDeadzoneRadPerSec)
                         _lastTurnActivityTick = nowMotionTick;
@@ -5447,6 +5499,8 @@ public sealed class BringUpStreamer : IDisposable
             _session = nextSession;
             _wire = nextWire;
             _tracking.ResetCodec(nextWire);
+            Interlocked.Exchange(ref _clientDisconnected, 0);
+            _suppressByeOnDispose = false;
             _lastPublishedPoseId = 0;
             _lastWirePoseId = 0;
             _lastWireFrameIndex = 0;
@@ -6942,7 +6996,8 @@ public sealed class BringUpStreamer : IDisposable
 
             var maxWarpPayload = Math.Max(cap * 2, 2_097_152);
             var neededBuf = FoveatedGeometry.SingleStreamWarpHeaderSize + maxWarpPayload;
-            var bps = ClampHardwareInterFrameBitrateBps(_backend.CodecId, activeMbps);
+            var bps = ScaleBitrateForHardwareEncoderFps(
+                ClampHardwareInterFrameBitrateBps(_backend.CodecId, activeMbps), _targetFps, hwWarp.ConfiguredFps);
             if (useZeroCopy)
             {
                 // Recover from any Frame N-1 async finish fault BEFORE submitting Frame N to NVENC
@@ -7061,7 +7116,8 @@ public sealed class BringUpStreamer : IDisposable
             var singleCap = Math.Max(cap, 524_288);
             if (_singleViewPayloadBuffer is null || _singleViewPayloadBuffer.Length < singleCap)
                 _singleViewPayloadBuffer = new byte[singleCap];
-            var bps = ClampHardwareInterFrameBitrateBps(_backend.CodecId, activeMbps);
+            var bps = ScaleBitrateForHardwareEncoderFps(
+                ClampHardwareInterFrameBitrateBps(_backend.CodecId, activeMbps), _targetFps, hwSingle.ConfiguredFps);
             var encBytes = useZeroCopy
                 ? hwSingle.EncodeD3D11Shared(sharedHandleName!, fenceHandleName, zeroCopyFenceVal, 0, 0, sourceWidth, sourceHeight, bps, _singleViewPayloadBuffer, 0, out _)
                 : hwSingle.EncodeBgra(frame.Codec!, sourceWidth, sourceHeight, sourceWidth * 4, 0, 0, sourceWidth, sourceHeight, bps, _singleViewPayloadBuffer, 0, out _);
@@ -7222,6 +7278,7 @@ public sealed class BringUpStreamer : IDisposable
                                   Stopwatch.GetTimestamp() >= Volatile.Read(ref _pendingResizeApplyTick);
         var (desiredPeriphW, desiredPeriphH) = FoveatedGeometry.ComputeHybridPeriphStereoExtent(hdrEyeW, hdrEyeH, split.PeripheralScale, _clientFamily, _targetFps);
         var periphDimChanged = Math.Abs(desiredPeriphW - periphW) >= 64 || Math.Abs(desiredPeriphH - periphH) >= 64;
+        var periphFpsChanged = hwPeriph.ConfiguredFps > 0 && Math.Abs(_targetFps - hwPeriph.ConfiguredFps) >= 2;
         var nowFocusSec = Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         var (focusSrcEyeW, focusSrcEyeH) = _gameEyeFilter.Resolve(
             hdrEyeW, hdrEyeH, _latestReportedGameEyeW, _latestReportedGameEyeH, nowFocusSec);
@@ -7268,7 +7325,7 @@ public sealed class BringUpStreamer : IDisposable
         if (resizeDebounceReady && (periphDimChanged || focusDimChanged))
             Volatile.Write(ref _pendingResizeApplyTick, 0L);
 
-        if (periphDimChanged && resizeDebounceReady)
+        if ((periphDimChanged && resizeDebounceReady) || periphFpsChanged)
         {
             DrainViewFinish(ref sendMs);
             var (nextPeriphInitBps, _) = FoveatedGeometry.SplitHybridBitrateBps(
@@ -7296,7 +7353,8 @@ public sealed class BringUpStreamer : IDisposable
             _lastHybridPeriphMask = null;
             periphW = hwPeriph.Width;
             periphH = hwPeriph.Height;
-            Console.WriteLine($"  hybrid      periph resized -> {periphW}x{periphH} HEVC (View 0, {split.PeripheralScale:0.00}x) [{FormatHardwareViewSummary(null, hwPeriph)}]");
+            var periphReason = periphDimChanged ? "resized" : $"fps -> {_targetFps} Hz";
+            Console.WriteLine($"  hybrid      periph {periphReason} -> {periphW}x{periphH}@{hwPeriph.ConfiguredFps}Hz HEVC (View 0, {split.PeripheralScale:0.00}x) [{FormatHardwareViewSummary(null, hwPeriph)}]");
         }
 
         var focusRecreated = focusChromaChanged || focusWaveletChanged || (focusDimChanged && resizeDebounceReady);
@@ -7380,8 +7438,9 @@ public sealed class BringUpStreamer : IDisposable
                 desiredPeriphMask.CoreX0, desiredPeriphMask.CoreY0,
                 desiredPeriphMask.CoreX1, desiredPeriphMask.CoreY1);
         }
-        var (periphHevcBps, focusPyroWaveBps) = FoveatedGeometry.SplitHybridBitrateBps(
+        var (rawPeriphHevcBps, focusPyroWaveBps) = FoveatedGeometry.SplitHybridBitrateBps(
             totalBps, periphW, periphH, _targetFps, focusW, focusH);
+        var periphHevcBps = ScaleBitrateForHardwareEncoderFps(rawPeriphHevcBps, _targetFps, hwPeriph.ConfiguredFps);
         var focusCapPerEye = Math.Clamp(
             ((int)Math.Round((focusPyroWaveBps / 8.0 / Math.Max(1, _targetFps)) * 0.5)) & ~3,
             8192,

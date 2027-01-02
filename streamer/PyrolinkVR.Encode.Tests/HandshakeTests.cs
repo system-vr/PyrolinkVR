@@ -706,6 +706,12 @@ public class HandshakeTests
         Assert.Equal(72f, BringUpHandshake.SanitizeRefreshRateHz(float.NaN, 0));
         Assert.Equal(90f, BringUpHandshake.SanitizeRefreshRateHz(90f, 120));
         Assert.Equal(144f, BringUpHandshake.SanitizeRefreshRateHz(144f, 90));
+        Assert.Equal(180f, BringUpHandshake.SanitizeRefreshRateHz(180f, 0));
+        Assert.Equal(200f, BringUpHandshake.SanitizeRefreshRateHz(200f, 0));
+        Assert.Equal(207f, BringUpHandshake.SanitizeRefreshRateHz(207f, 0));
+        Assert.Equal(240f, BringUpHandshake.SanitizeRefreshRateHz(240f, 0));
+        Assert.Equal(207f, BringUpHandshake.SanitizeRefreshRateHz(0f, 207));
+        Assert.Equal(72f, BringUpHandshake.SanitizeRefreshRateHz(300f, 0));
     }
 
     [Fact]
@@ -849,5 +855,54 @@ public class HandshakeTests
         var parsedLegacy = PyrolinkVR.Protocol.Settings.GetRootAsSettings(fbLegacy.DataBuffer);
         Assert.Equal(1920, parsedLegacy.CanvasW);
         Assert.Null(parsedLegacy.StreamerVersion);
+    }
+
+    [Fact]
+    public void SteamFrame_HybridCodec_FallsBackToPyroWave_WhenPcGpuUnsupported()
+    {
+        var (codec, msg) = HostSessionService.ResolveEffectiveClientCodec(
+            PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave,
+            isSteamFrameClient: true,
+            clientSupportsHybridHevc: true,
+            isSupportedOnThisMachine: _ => false);
+
+        Assert.Equal(PyrolinkVR.Video.VideoCodecId.PyroWave, codec);
+        Assert.Contains("not supported on this GPU", msg);
+    }
+
+    [Fact]
+    public void SteamFrame_HybridCodec_StaysHybrid_WhenBothClientAndPcGpuSupportIt()
+    {
+        var (codec, msg) = HostSessionService.ResolveEffectiveClientCodec(
+            PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave,
+            isSteamFrameClient: true,
+            clientSupportsHybridHevc: true,
+            isSupportedOnThisMachine: _ => true);
+
+        Assert.Equal(PyrolinkVR.Video.VideoCodecId.HybridHevcPyroWave, codec);
+        Assert.Contains("V4L2 DMA-BUF Hybrid HEVC", msg);
+    }
+
+    [Fact]
+    public void SteamFrame_SingleStreamHevc_FallsBackToPyroWave()
+    {
+        var (codec, msg) = HostSessionService.ResolveEffectiveClientCodec(
+            PyrolinkVR.Video.VideoCodecId.Hevc,
+            isSteamFrameClient: true,
+            clientSupportsHybridHevc: true,
+            isSupportedOnThisMachine: _ => true);
+
+        Assert.Equal(PyrolinkVR.Video.VideoCodecId.PyroWave, codec);
+        Assert.Contains("requires Hybrid or PyroWave", msg);
+    }
+
+    [Theory]
+    [InlineData(200f, 200, 200f)]
+    [InlineData(240f, 240, 240f)]
+    public void RefreshRate_200And240Hz_ArePreservedWithoutClamping(float opticsHz, int reqHz, float expectedHz)
+    {
+        Assert.Equal(expectedHz, BringUpHandshake.SanitizeRefreshRateHz(opticsHz, reqHz));
+        var (maxPx, maxW, maxH) = FoveatedGeometry.ComputeHybridPeriphCeiling(ControllerFamily.SteamFrame, reqHz);
+        Assert.True(maxPx > 0 && maxW > 0 && maxH > 0);
     }
 }

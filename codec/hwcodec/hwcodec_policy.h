@@ -177,7 +177,7 @@ inline bool ShouldUseSplitFrameNvEnc(int32_t codec_id,
 inline uint32_t ComputeHeadsetDecodeStereoPixelCap(int32_t headset_family,
                                                    int32_t codec_id,
                                                    int32_t target_fps) {
-    const double fps = static_cast<double>(std::clamp(target_fps, 60, 144));
+    const double fps = static_cast<double>(std::clamp(target_fps, 60, 240));
     const bool pfdm_hi = (headset_family == 6 && (codec_id == 2 || codec_id == 3));
     double base_90 = 8'000'000.0;
     switch (headset_family) {
@@ -223,7 +223,7 @@ inline uint32_t ComputeHardwareAutoStereoPixelBudget(int encoder_engines,
                                                      int32_t codec_id,
                                                      int32_t target_fps,
                                                      int32_t headset_family) {
-    const double fps = static_cast<double>(std::clamp(target_fps, 60, 144));
+    const double fps = static_cast<double>(std::clamp(target_fps, 60, 240));
     const uint32_t hmd_cap = ComputeHeadsetDecodeStereoPixelCap(headset_family, codec_id, target_fps);
     const bool high_cap = (hmd_cap > 8'000'000u);
     double pc_base_90 = 4'200'000.0;
@@ -254,8 +254,8 @@ inline uint32_t CalibratePixelBudgetFromWarmupMs(uint32_t hmd_cap_px,
     if (probed_px < 500'000u || !std::isfinite(median_encode_ms) || median_encode_ms <= 0.05) {
         return ceiling;
     }
-    const double fps = static_cast<double>(std::clamp(target_fps, 60, 144));
-    const double target_ms = std::clamp((1000.0 / fps) * 0.55, 4.5, 7.5);
+    const double fps = static_cast<double>(std::clamp(target_fps, 60, 240));
+    const double target_ms = std::clamp((1000.0 / fps) * 0.55, 2.2, 7.5);
     if (median_encode_ms <= target_ms) {
         return ceiling;
     }
@@ -335,7 +335,7 @@ inline uint32_t ComputePeriodicIdrIntervalFrames(bool is_focus,
     if (is_focus) return 0u;
     if (override_seconds <= 0) return 0u;
     const int32_t sec = std::clamp(override_seconds, 2, 120);
-    const uint32_t clamped_fps = static_cast<uint32_t>(std::clamp(fps, 30, 144));
+    const uint32_t clamped_fps = static_cast<uint32_t>(std::clamp(fps, 30, 240));
     return clamped_fps * static_cast<uint32_t>(sec);
 }
 

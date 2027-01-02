@@ -1078,6 +1078,21 @@ public class MotionBitrateTests
     }
 
     [Fact]
+    public void ShouldApplyMotionBitrateScaling_DisabledWhenAbrFixedOrInterFrameOrNonVr()
+    {
+        Assert.True(BringUpStreamer.ShouldApplyMotionBitrateScaling(
+            adaptiveBitrateEnabled: true, motionBitrateEnabled: true, isVrSource: true, isInterFrame: false));
+        Assert.False(BringUpStreamer.ShouldApplyMotionBitrateScaling(
+            adaptiveBitrateEnabled: false, motionBitrateEnabled: true, isVrSource: true, isInterFrame: false));
+        Assert.False(BringUpStreamer.ShouldApplyMotionBitrateScaling(
+            adaptiveBitrateEnabled: true, motionBitrateEnabled: false, isVrSource: true, isInterFrame: false));
+        Assert.False(BringUpStreamer.ShouldApplyMotionBitrateScaling(
+            adaptiveBitrateEnabled: true, motionBitrateEnabled: true, isVrSource: false, isInterFrame: false));
+        Assert.False(BringUpStreamer.ShouldApplyMotionBitrateScaling(
+            adaptiveBitrateEnabled: true, motionBitrateEnabled: true, isVrSource: true, isInterFrame: true));
+    }
+
+    [Fact]
     public void MotionFloorConstants_RespectSoftenedMinimums()
     {
         Assert.Equal(0.88, StreamerScheduling.MotionCleanMinScale, precision: 3);

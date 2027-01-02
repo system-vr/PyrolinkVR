@@ -80,6 +80,7 @@ mkdir -p "${INSTALL_DIR}/bin" "${APPS_DIR}" "${ICON_DIR}"
 
 SRC_REAL="$(readlink -f "${SCRIPT_DIR}")"
 DST_REAL="$(readlink -f "${INSTALL_DIR}")"
+INSTALL_DIR="${DST_REAL}"
 
 if [[ "${SRC_REAL}" != "${DST_REAL}" ]]; then
     cp -a "${SCRIPT_DIR}/bin/." "${INSTALL_DIR}/bin/"

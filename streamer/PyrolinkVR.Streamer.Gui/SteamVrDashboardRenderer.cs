@@ -24,7 +24,8 @@ public readonly record struct DashboardTelemetrySnapshot(
     bool UsesGpuEncode,
     MotionReprojectionMode MotionReprojection,
     bool HudEnabled,
-    string? FeedbackMessage);
+    string? FeedbackMessage,
+    double BaseAbrMbps = 0.0);
 
 /// <summary>
 /// Renders a 1280x800 RGBA8 VR-friendly quick-control dashboard for the SteamVR overlay
@@ -457,9 +458,14 @@ public sealed class SteamVrDashboardRenderer : IDisposable
         string mbpsVal = snap.IsStreaming
             ? string.Create(CultureInfo.InvariantCulture, $"{snap.MeanMbps:F0} Mbps")
             : string.Create(CultureInfo.InvariantCulture, $"{snap.ConfiguredMbps:F0} Mbps");
-        string mbpsSub = snap.IsStreaming && Math.Abs(snap.ActiveAbrMbps - snap.ConfiguredMbps) > 5.0
+        double baseAbr = snap.BaseAbrMbps > 0.0 ? snap.BaseAbrMbps : snap.ActiveAbrMbps;
+        bool abrThrottled = snap.IsStreaming && baseAbr < snap.ConfiguredMbps - 5.0;
+        bool motionTrimmed = snap.IsStreaming && !abrThrottled && snap.ActiveAbrMbps < snap.ConfiguredMbps - 5.0;
+        string mbpsSub = abrThrottled
             ? string.Create(CultureInfo.InvariantCulture, $"CAP {snap.ConfiguredMbps:F0} · ABR {snap.ActiveAbrMbps:F0}")
-            : string.Create(CultureInfo.InvariantCulture, $"TARGET {snap.ConfiguredMbps:F0} Mbps");
+            : motionTrimmed
+                ? string.Create(CultureInfo.InvariantCulture, $"CAP {snap.ConfiguredMbps:F0} · MOT {snap.ActiveAbrMbps:F0}")
+                : string.Create(CultureInfo.InvariantCulture, $"TARGET {snap.ConfiguredMbps:F0} Mbps");
         DrawStatCard(338, 146, 292, 152, "BITRATE", mbpsVal,
             PurpleBorder, magentaTextPaint, mbpsSub, mutedTextPaint);
 

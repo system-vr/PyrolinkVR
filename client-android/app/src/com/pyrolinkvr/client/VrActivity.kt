@@ -262,6 +262,10 @@ class VrActivity : Activity() {
                         if (liveAutoHz > 0) {
                             ui.setAutoRefreshHz(liveAutoHz)
                         }
+                        val supportedRates = NativeBridge.supportedRefreshRates()
+                        if (supportedRates.isNotEmpty()) {
+                            ui.setSupportedRefreshRates(supportedRates)
+                        }
                     }
                     if (!inSpeedTestUi && (ui.renderIfDirty() || enteredLobby)) {
                         NativeBridge.updateLobbyPixels(ui.bitmap)
@@ -386,7 +390,7 @@ class VrActivity : Activity() {
                 } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
                     return
                 }
-                val baseLevel = info.protectionLevel and android.content.pm.PermissionInfo.PROTECTION_MASK_BASE
+                val baseLevel = info.protection
                 if (baseLevel != android.content.pm.PermissionInfo.PROTECTION_DANGEROUS) return
             }
             needed.add(perm)

@@ -13,7 +13,6 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
 find_package(Vulkan REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse)
-pkg_check_modules(PULSE_SIMPLE REQUIRED IMPORTED_TARGET libpulse-simple)
 
 set(SODIUM_ROOT "" CACHE PATH "Optional prefix containing include/sodium.h and lib/libsodium.a")
 if(SODIUM_ROOT AND EXISTS "${SODIUM_ROOT}/lib/libsodium.a")
@@ -138,7 +137,6 @@ target_link_libraries(pyrolinkvr-frame PRIVATE
     ${OPENXR_TARGET}
     Vulkan::Vulkan
     PkgConfig::PULSE
-    PkgConfig::PULSE_SIMPLE
     ${SODIUM_TARGET}
     "${PYROWAVE_LIB_DIR}/libpyrowave-shared-0.so"
     pthread

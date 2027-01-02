@@ -60,7 +60,8 @@ public sealed partial class App : Application
                 UsesGpuEncode: t?.UsesGpuEncode ?? true,
                 MotionReprojection: reprojMode,
                 HudEnabled: hudEnabled,
-                FeedbackMessage: feedback);
+                FeedbackMessage: feedback,
+                BaseAbrMbps: (t is not null && t.BaseAbrMbps > 0) ? t.BaseAbrMbps : ((t is not null && t.ActiveAbrMbps > 0) ? t.ActiveAbrMbps : cfgMbps));
         }
     }
 

@@ -304,7 +304,7 @@ public sealed class HardwareVideoEncoderBackend : IVideoEncoderBackend
         // require 8-pixel (macroblock/CTU) alignment at high VR resolutions.
         var w = Math.Max(64, config.Width & ~7);
         var h = Math.Max(64, config.Height & ~7);
-        var fps = Math.Clamp(config.TargetFps, 30, 144);
+        var fps = Math.Clamp(config.TargetFps, 30, 240);
         var initialBitrate = Math.Clamp(config.InitialBitrateBps, 2_000_000, 1_000_000_000);
         var errBuf = new byte[512];
         var enc = Native.CreateEncoder(_device, (int)_codecId, w, h, fps, initialBitrate, config.IsFocus ? 1 : 0, config.TenBit ? 1 : 0, errBuf, errBuf.Length);
@@ -317,7 +317,7 @@ public sealed class HardwareVideoEncoderBackend : IVideoEncoderBackend
         var infoBuf = new byte[160];
         var infoLen = Native.GetEncoderInfo(enc, infoBuf, infoBuf.Length);
         var info = infoLen > 0 ? Encoding.UTF8.GetString(infoBuf, 0, infoLen) : (_isNvEnc ? "NVENC" : (_isAmf ? "AMF" : "MFT HW"));
-        return new HardwareViewEncoder(enc, _codecId, w, h, initialBitrate, info);
+        return new HardwareViewEncoder(enc, _codecId, w, h, fps, initialBitrate, info);
     }
 
     /// <summary>
@@ -597,12 +597,13 @@ public sealed class HardwareViewEncoder : IVideoViewEncoder
     private readonly int _initialBitrateBps;
     private bool _disposed;
 
-    internal HardwareViewEncoder(nint handle, VideoCodecId codecId, int width, int height, int initialBitrateBps, string encoderInfo)
+    internal HardwareViewEncoder(nint handle, VideoCodecId codecId, int width, int height, int configuredFps, int initialBitrateBps, string encoderInfo)
     {
         _handle = handle;
         CodecId = codecId;
         Width = width;
         Height = height;
+        ConfiguredFps = configuredFps;
         _initialBitrateBps = initialBitrateBps;
         EncoderInfo = encoderInfo;
     }
@@ -615,6 +616,7 @@ public sealed class HardwareViewEncoder : IVideoViewEncoder
     public VideoCodecId CodecId { get; }
     public int Width { get; }
     public int Height { get; }
+    public int ConfiguredFps { get; }
     public bool IsInterFrame => true;
     public string EncoderInfo { get; }
 

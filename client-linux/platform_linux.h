@@ -42,8 +42,45 @@ BatteryInfo ReadBattery();
 // Scans /sys/class/power_supply/* for wireless controller batteries (HID/Bluetooth/USB).
 ControllerBatteries ReadControllerBatteries();
 
+// Interprets Linux SIOCGIWRATE 32-bit bitrate value as unsigned bps (avoids signed
+// 32-bit overflow above 2147 Mbps on Wi-Fi 6E / Wi-Fi 7 2402-2882 Mbps links).
+inline int DecodeWirelessLinkRateMbps(int32_t raw_bitrate_value) {
+    if (raw_bitrate_value == 0) return 0;
+    const uint32_t bps = static_cast<uint32_t>(raw_bitrate_value);
+    return static_cast<int>(bps / 1000000u);
+}
+
+// Returns true when a Linux /sys/class/power_supply entry belongs to the main
+// headset system battery rather than an attached HID/Bluetooth controller.
+inline bool IsSystemBatterySupply(const std::string& name, const std::string& scope) {
+    if (scope == "Device") return false;
+    auto contains_ci = [](const std::string& hay, const char* needle) {
+        size_t nlen = 0;
+        while (needle[nlen] != '\0') ++nlen;
+        if (nlen == 0 || hay.size() < nlen) return false;
+        for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+            bool match = true;
+            for (size_t j = 0; j < nlen; ++j) {
+                unsigned char a = static_cast<unsigned char>(hay[i + j]);
+                unsigned char b = static_cast<unsigned char>(needle[j]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + ('a' - 'A'));
+                if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + ('a' - 'A'));
+                if (a != b) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+    if (contains_ci(name, "hid") || contains_ci(name, "controller") ||
+        contains_ci(name, "left") || contains_ci(name, "right")) {
+        return false;
+    }
+    return true;
+}
+
 // Reads active Wi-Fi RSSI/frequency/bitrate from /proc/net/wireless + wireless ioctls.
-WifiStats ReadWifiStats();
+// When peer_ip is non-empty, selects the egress interface used to reach that peer.
+WifiStats ReadWifiStats(const std::string& peer_ip = "");
 
 // Reads /sys/firmware/devicetree/base/model, falling back to DMI product_name.
 std::string ReadDeviceModel();

@@ -75,9 +75,13 @@ public:
 
     // Waits one OpenXR frame, updates laser input, and renders lobby panel + pointers onto Vortex.
     // Returns false if OpenXR failed WaitForFrame (caller should check session_lost).
+    // `pairing_mode` keeps the laser pointer and hover/click input live (so a CANCEL button works
+    // while awaiting PC pairing approval) without reporting `in_lobby`, because the connect
+    // handshake is still in flight.
     bool RenderFrame(XrSessionManager& xr, bool vortex_ready,
                      bool speed_test_mode, double speed_test_start_ms,
-                     const RenderVortexFn& render_vortex);
+                     const RenderVortexFn& render_vortex,
+                     bool pairing_mode = false);
 
     // Projects the lobby/status panel quad in front of the headset for non-interactive status
     // banners (e.g. awaiting PC pairing approval during handshake). Returns false if pose is unavailable.

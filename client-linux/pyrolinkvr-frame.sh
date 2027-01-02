@@ -64,21 +64,39 @@ fi
 # over the OpenXR view, while preserving SteamAppId/SteamGameId for SteamVR.
 if [[ -n "${SteamAppId:-}" ]] && [[ -z "${PYROLINKVR_IN_SYSTEMD_RUN:-}" ]] && command -v systemd-run >/dev/null 2>&1; then
     UNIT_NAME="pyrolinkvr-frame-$$"
-    exec systemd-run --user \
+    # Only forward variables that are actually set: passing "VAR=" would overwrite a valid value
+    # held by the systemd user manager (PipeWire/Wayland/OpenXR lookup) with an empty string.
+    SETENV_ARGS=(
+        "--setenv=PYROLINKVR_IN_SYSTEMD_RUN=1"
+        "--setenv=SteamAppId=${SteamAppId}"
+        "--setenv=SteamGameId=${SteamGameId:-${SteamAppId}}"
+        "--setenv=SteamOverlayGameId=${SteamOverlayGameId:-${SteamAppId}}"
+        "--setenv=DISABLE_VULKAN_FDM_INJECTION_LAYER=${DISABLE_VULKAN_FDM_INJECTION_LAYER}"
+        "--setenv=VK_LOADER_LAYERS_DISABLE=${VK_LOADER_LAYERS_DISABLE}"
+    )
+    for var in XDG_RUNTIME_DIR DISPLAY WAYLAND_DISPLAY XR_RUNTIME_JSON; do
+        if [[ -n "${!var:-}" ]]; then
+            SETENV_ARGS+=("--setenv=${var}=${!var}")
+        fi
+    done
+
+    # Run in the background and forward Steam's "Stop" (SIGTERM) to the transient unit so the
+    # client shuts down cleanly (sends BYE) instead of being orphaned when systemd-run exits.
+    systemd-run --user \
         --unit="${UNIT_NAME}" \
         --collect \
         --wait \
-        --setenv="PYROLINKVR_IN_SYSTEMD_RUN=1" \
-        --setenv="SteamAppId=${SteamAppId}" \
-        --setenv="SteamGameId=${SteamGameId:-${SteamAppId}}" \
-        --setenv="SteamOverlayGameId=${SteamOverlayGameId:-${SteamAppId}}" \
-        --setenv="XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}" \
-        --setenv="DISPLAY=${DISPLAY:-}" \
-        --setenv="WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}" \
-        --setenv="XR_RUNTIME_JSON=${XR_RUNTIME_JSON:-}" \
-        --setenv="DISABLE_VULKAN_FDM_INJECTION_LAYER=${DISABLE_VULKAN_FDM_INJECTION_LAYER}" \
-        --setenv="VK_LOADER_LAYERS_DISABLE=${VK_LOADER_LAYERS_DISABLE}" \
-        "${BIN_PATH}" "$@" >> "${CONSOLE_LOG}" 2>&1
+        "${SETENV_ARGS[@]}" \
+        "${BIN_PATH}" "$@" >> "${CONSOLE_LOG}" 2>&1 &
+    RUN_PID=$!
+    stop_unit() {
+        systemctl --user stop "${UNIT_NAME}.service" >/dev/null 2>&1 || true
+        wait "${RUN_PID}" 2>/dev/null || true
+        exit 0
+    }
+    trap stop_unit TERM INT HUP
+    wait "${RUN_PID}"
+    exit $?
 fi
 
 exec "${BIN_PATH}" "$@" >> "${CONSOLE_LOG}" 2>&1

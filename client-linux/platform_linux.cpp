@@ -31,6 +31,11 @@
 #include <vector>
 
 namespace pyrolinkvr {
+
+namespace {
+std::string ResolveEgressInterfaceForPeer(const std::string& peer_ip);
+} // namespace
+
 namespace linux_platform {
 
 namespace {
@@ -112,8 +117,10 @@ BatteryInfo ReadBattery() {
     if (!dir) return info;
     while (struct dirent* ent = ::readdir(dir)) {
         if (ent->d_name[0] == '.') continue;
-        std::string base = std::string("/sys/class/power_supply/") + ent->d_name;
+        const std::string name(ent->d_name);
+        std::string base = "/sys/class/power_supply/" + name;
         if (ReadFirstLine(base + "/type") != "Battery") continue;
+        if (!IsSystemBatterySupply(name, ReadFirstLine(base + "/scope"))) continue;
         std::string cap = ReadFirstLine(base + "/capacity");
         if (!cap.empty()) {
             try {
@@ -191,8 +198,9 @@ ControllerBatteries ReadControllerBatteries() {
     return out;
 }
 
-WifiStats ReadWifiStats() {
+WifiStats ReadWifiStats(const std::string& peer_ip) {
     WifiStats out;
+    const std::string preferred_iface = ResolveEgressInterfaceForPeer(peer_ip);
     std::ifstream f("/proc/net/wireless");
     if (!f.is_open()) return out;
 
@@ -210,6 +218,7 @@ WifiStats ReadWifiStats() {
         while (!cand.empty() && std::isspace(static_cast<unsigned char>(cand.front()))) cand.erase(cand.begin());
         while (!cand.empty() && std::isspace(static_cast<unsigned char>(cand.back()))) cand.pop_back();
         if (cand.empty()) continue;
+        if (!preferred_iface.empty() && cand != preferred_iface) continue;
 
         std::istringstream iss(line.substr(colon + 1));
         int status = 0;
@@ -230,8 +239,8 @@ WifiStats ReadWifiStats() {
     if (fd >= 0) {
         struct iwreq req{};
         std::strncpy(req.ifr_name, iface.c_str(), IFNAMSIZ - 1);
-        if (::ioctl(fd, SIOCGIWRATE, &req) == 0 && req.u.bitrate.value > 0) {
-            out.link_mbps = req.u.bitrate.value / 1000000;
+        if (::ioctl(fd, SIOCGIWRATE, &req) == 0 && req.u.bitrate.value != 0) {
+            out.link_mbps = DecodeWirelessLinkRateMbps(req.u.bitrate.value);
             out.rx_mbps = out.link_mbps;
             out.tx_mbps = out.link_mbps;
         }

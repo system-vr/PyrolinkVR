@@ -188,6 +188,16 @@ public sealed class HudControlTests
     }
 
     [Fact]
+    public void TryParseByePacket_ParsesValidAndRejectsInvalid()
+    {
+        Assert.True(TrackingReceiver.TryParseByePacket([(byte)'B', (byte)'Y', (byte)'E']));
+        Assert.True(TrackingReceiver.TryParseByePacket([(byte)'B', (byte)'Y', (byte)'E', 0]));
+        Assert.False(TrackingReceiver.TryParseByePacket([(byte)'B', (byte)'Y']));
+        Assert.False(TrackingReceiver.TryParseByePacket([(byte)'B', (byte)'A', (byte)'D']));
+        Assert.False(TrackingReceiver.TryParseByePacket([]));
+    }
+
+    [Fact]
     public void ClientHudStateReported_DeduplicatesSeq_InTrackingReceiverEvent()
     {
         int calls = 0;

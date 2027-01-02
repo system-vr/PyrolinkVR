@@ -71,6 +71,7 @@ object NativeBridge {
     external fun nativeGetAutoResolutionHeight(): Int
     external fun nativeGetLiveEyeHeightMeters(): Float
     external fun nativeGetAutoRefreshHz(): Int
+    external fun nativeGetSupportedRefreshRates(): IntArray
     external fun nativeSetLogPath(path: String)
     external fun nativeSetStatusPath(path: String)
     external fun nativeSetStatusHeartbeatMs(intervalMs: Int)
@@ -273,6 +274,15 @@ object NativeBridge {
             nativeGetAutoRefreshHz()
         } catch (_: Throwable) {
             0
+        }
+    }
+
+    fun supportedRefreshRates(): IntArray {
+        if (!loaded) return IntArray(0)
+        return try {
+            nativeGetSupportedRefreshRates()
+        } catch (_: Throwable) {
+            IntArray(0)
         }
     }
 

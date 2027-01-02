@@ -63,6 +63,7 @@ public:
     void SetEyeAspect(float aspect);
     void SetAutoResolutionHeight(int height);
     void SetAutoRefreshHz(int hz);
+    void SetSupportedRefreshRates(const std::vector<int>& rates);
     void SetRefreshHz(int hz);
     void SetFloorCm(int cm);
     void SetLiveEyeHeight(float meters);
@@ -121,6 +122,7 @@ private:
     int res_draft_custom_height_ = kCustomResDefault;
     int req_refresh_hz_ = 0;
     int auto_refresh_hz_ = 0;
+    std::vector<int> refresh_choices_ = {0, 72, 90, 120, 144};
     int floor_cm_ = 0;
     float live_eye_height_m_ = 0.0f;
     double last_live_eye_height_ms_ = 0.0;

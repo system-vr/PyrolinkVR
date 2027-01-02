@@ -4,6 +4,17 @@ All notable changes to PyrolinkVR are documented in this file. Tagged releases a
 published as [GitHub Releases](https://github.com/system-vr/PyrolinkVR/releases), which
 carry the full auto-generated change lists; the entries below are the curated highlights.
 
+## 0.131
+
+Dynamic headset refresh-rate discovery up to 240 Hz, instant clean disconnects, true fixed-bitrate mode, and CI/build warning cleanups.
+
+- **Dynamic Refresh Rates & 240 Hz Support:** The in-headset lobby on Android and Steam Frame now automatically detects and lists each headset's actual supported panel refresh rates (with a compact two-row layout when many rates are available), and the desktop app, SteamVR driver, and encoder budgets now support targets up to **240 Hz**.
+- **Instant Clean Disconnects:** Headsets now notify the PC streamer immediately when disconnecting cleanly, so the desktop app returns to waiting for a headset right away instead of waiting for a connection timeout.
+- **True Fixed Bitrate Mode:** Turning **Adaptive Bitrate (ABR)** to **Fixed** now also disables motion-based bitrate trims, keeping your stream pinned at the exact configured bitrate ceiling.
+- **Build, CI & Compatibility Polish:** Upgraded GitHub Actions workflows to Node 24, added CMake 4.x compatibility for the native codec build, updated the Android build script to automatically pick the newest installed SDK Build-Tools, and cleared compiler and deprecation warnings across C#, Kotlin, and the Windows/Linux SteamVR driver.
+- **Steam Frame & Linux Reliability Fixes:** Fixed the right-hand Menu button in SteamVR, made the in-VR pairing dialog responsive with a working **Cancel** button, ensured clicking **Stop** in Steam exits cleanly and notifies the PC, fixed Wi-Fi 6E/7 link-speed reporting and headset battery detection, eliminated unnecessary Speed Test UI redraws and background Wi-Fi scan-guard retries on wired links, made hardware video decoder recovery safer, and respected resolution caps on Linux hosts.
+- **Live Codec & Refresh-Rate Stability:** Kept hardware encoder rate control accurate when a headset changes refresh rate mid-session, ensured Steam Frame cleanly falls back to PyroWave when the PC GPU lacks HEVC encoding, and fixed a state bug that could keep old session settings stuck after a live codec switch.
+
 ## 0.130
 
 Major dark-scene and focus-blending visual improvements, full Hybrid mode latency/Wi-Fi resilience upgrades, and desktop tray and installer polish.

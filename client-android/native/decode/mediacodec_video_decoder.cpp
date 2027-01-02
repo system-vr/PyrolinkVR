@@ -329,7 +329,7 @@ bool MediaCodecDecoderBackend::ConfigureAndStartCodec(ViewDecoder& vd,
                              (presenter_->single_warped_stereo() || presenter_->hybrid_periph_stereo());
     const auto op_rate_candidates = BuildMediaCodecOperatingRateCandidates(vd.target_fps, single_view);
     const int32_t bitrate_hint_bps = ComputeMediaCodecBitrateHintBps(single_view);
-    const int32_t frame_rate = std::clamp(static_cast<int32_t>(vd.target_fps + 0.5f), 30, 144);
+    const int32_t frame_rate = std::clamp(static_cast<int32_t>(vd.target_fps + 0.5f), 30, 240);
     const auto ladder = BuildMediaCodecTuningLadder(vd.is_qti);
 
     media_status_t st = AMEDIA_ERROR_UNKNOWN;
@@ -840,7 +840,7 @@ bool MediaCodecDecoderBackend::CreateViewDecoder(int view_idx, const VideoDecode
     vd.last_cfg = cfg;
     vd.width = cfg.width;
     vd.height = cfg.height;
-    vd.target_fps = (cfg.target_fps >= 30.0f && cfg.target_fps <= 144.0f) ? cfg.target_fps : 90.0f;
+    vd.target_fps = (cfg.target_fps >= 30.0f && cfg.target_fps <= 240.0f) ? cfg.target_fps : 90.0f;
     vd.stride = static_cast<int32_t>(cfg.width);
     vd.slice_height = static_cast<int32_t>(cfg.height);
     vd.color_format = kColorFormatYuv420SemiPlanar;
@@ -1064,6 +1064,57 @@ bool MediaCodecDecoderBackend::TryGetSlotWarpParams(int view_idx, int plane_slot
 #endif
 }
 
+bool MediaCodecDecoderBackend::NeedsViewRecovery() const {
+#ifdef __ANDROID__
+    const double now_ms = SteadyNowMs();
+    for (int v = 0; v < kMaxViews; ++v) {
+        const ViewDecoder& vd = views_[v];
+        if (!vd.configured && !vd.deferred_csd_config) continue;
+        if (vd.last_cfg.width == 0 || vd.last_cfg.height == 0) continue;
+        if ((vd.codec_error.load(std::memory_order_acquire) || (vd.configured && !vd.codec)) &&
+            vd.recovery_tracker.CanBeginRecovery(now_ms)) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+bool MediaCodecDecoderBackend::RecoverFailedViews(std::string& error) {
+#ifdef __ANDROID__
+    const double now_ms = SteadyNowMs();
+    bool all_ok = true;
+    for (int v = 0; v < kMaxViews; ++v) {
+        ViewDecoder& vd = views_[v];
+        if (!vd.configured && !vd.deferred_csd_config) continue;
+        if (!(vd.codec_error.load(std::memory_order_acquire) || (vd.configured && !vd.codec))) continue;
+        if (vd.last_cfg.width == 0 || vd.last_cfg.height == 0 ||
+            !vd.recovery_tracker.TryBeginRecovery(now_ms)) {
+            if (error.empty()) error = "mediacodec recovery throttled or unconfigured";
+            all_ok = false;
+            continue;
+        }
+        const VideoDecoderViewConfig saved_cfg = vd.last_cfg;
+        const MediaCodecErrorRecoveryTracker saved_tracker = vd.recovery_tracker;
+        CLOG("mediacodec: view %d async codec error — synced decoder reset for clean IDR recovery (%d/%d in 60s)",
+             v, saved_tracker.recoveries_in_window,
+             MediaCodecErrorRecoveryTracker::kMaxRecoveriesPerWindow);
+        std::string rec_err;
+        const bool ok = CreateViewDecoder(v, saved_cfg, rec_err);
+        vd.recovery_tracker = saved_tracker;
+        if (!ok) {
+            CLOG("mediacodec: view %d synced recovery re-arm failed: %s", v, rec_err.c_str());
+            if (error.empty()) error = rec_err;
+            all_ok = false;
+        }
+    }
+    return all_ok;
+#else
+    (void)error;
+    return true;
+#endif
+}
+
 bool MediaCodecDecoderBackend::PushViewBitstream(int view_idx, const uint8_t* data, size_t len,
                                                  const PartialDecodeParams& partial, int& out_err_code) {
     (void)partial;
@@ -1084,25 +1135,11 @@ bool MediaCodecDecoderBackend::PushViewBitstream(int view_idx, const uint8_t* da
     }
 
     if (vd.codec_error.load(std::memory_order_acquire) || (vd.configured && !vd.codec)) {
-        if (vd.last_cfg.width > 0 && vd.last_cfg.height > 0 &&
-            vd.recovery_tracker.TryBeginRecovery(SteadyNowMs())) {
-            const VideoDecoderViewConfig saved_cfg = vd.last_cfg;
-            const MediaCodecErrorRecoveryTracker saved_tracker = vd.recovery_tracker;
-            CLOG("mediacodec: view %d async codec error — resetting decoder for clean IDR recovery (%d/%d in 60s)",
-                 view_idx, saved_tracker.recoveries_in_window,
-                 MediaCodecErrorRecoveryTracker::kMaxRecoveriesPerWindow);
-            std::string rec_err;
-            if (CreateViewDecoder(view_idx, saved_cfg, rec_err)) {
-                vd.recovery_tracker = saved_tracker;
-            } else {
-                CLOG("mediacodec: view %d recovery re-arm failed: %s", view_idx, rec_err.c_str());
-                out_err_code = -12;
-                return false;
-            }
-        } else {
-            out_err_code = -12;
-            return false;
-        }
+        // Never tear down Vulkan Direct-AHB pipelines/samplers/VkImageViews inline while
+        // the OpenXR render thread is active; DecodeWorker will pause the render thread
+        // via RequestResizeAndWait() and call RecoverFailedViews().
+        out_err_code = -12;
+        return false;
     }
 
     if (vd.awaiting_idr || !vd.configured) {

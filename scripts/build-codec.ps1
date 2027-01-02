@@ -150,7 +150,7 @@ if (Test-Path $overlayDir) {
 # 4. Configure + build. vcvars and cmake must share one cmd.exe process, otherwise
 #    cl.exe is not on PATH and CMake reports the compilers as NOTFOUND.
 $cmd = "call `"$vcvars`" >nul && cd /d `"$stage`" && " +
-       "`"$cmake`" -S . -B `"$out`" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM=`"$ninja`" && " +
+       "`"$cmake`" -S . -B `"$out`" -G Ninja --no-warn-unused-cli -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10 -DCMAKE_MAKE_PROGRAM=`"$ninja`" && " +
        "`"$cmake`" --build `"$out`" --config Release --target pyrowave-shared"
 & $env:ComSpec /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "Codec build failed with exit code $LASTEXITCODE" }

@@ -18,10 +18,10 @@ jobs:
     # the .NET streamer is developed here first.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
 
@@ -73,7 +73,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results
           path: '**/TestResults/results.trx'
@@ -81,13 +81,13 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install native codec & Linux capture dependencies
         run: bash scripts/ci-apt-install.sh cmake ninja-build g++ gcc pkg-config libx11-dev libxext-dev libpipewire-0.3-dev dpkg-dev libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers spirv-tools dbus pipewire wireplumber python3-dbus python3-gi
 
       - name: Set up .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
 
@@ -134,7 +134,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-linux
           path: '**/TestResults/results-linux.trx'
@@ -144,7 +144,7 @@ jobs:
     # documentation cross-reference points at a file that does not exist.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Check internal doc links
         shell: pwsh
@@ -179,7 +179,7 @@ jobs:
   android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Android codec & client build dependencies
         # Mirrors the provisioning in release.yml's android job: the client build
@@ -300,7 +300,7 @@ jobs:
       image: registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk/arm64:4.0.20260805.254769
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Build native Steam Frame client
         run: bash scripts/build-client-frame.sh
@@ -319,7 +319,7 @@ jobs:
           fi
 
       - name: Upload Steam Frame bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pyrolinkvr-steamframe-arm64
           path: build/pyrolinkvr-steamframe-arm64.zip

@@ -93,6 +93,14 @@ void HybridVideoDecoderBackend::NotifyInterFrameLoss() {
     if (hevc_periph_) hevc_periph_->NotifyInterFrameLoss();
 }
 
+bool HybridVideoDecoderBackend::NeedsViewRecovery() const {
+    return hevc_periph_ && hevc_periph_->NeedsViewRecovery();
+}
+
+bool HybridVideoDecoderBackend::RecoverFailedViews(std::string& error) {
+    return !hevc_periph_ || hevc_periph_->RecoverFailedViews(error);
+}
+
 bool HybridVideoDecoderBackend::PushViewBitstream(int view_idx, const uint8_t* data, size_t len,
                                                   const PartialDecodeParams& partial, int& out_err_code) {
     if (view_idx == 0) {

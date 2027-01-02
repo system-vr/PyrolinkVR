@@ -1,4 +1,4 @@
-# Cross-builds the vendored codec for Android arm64, for the on-device decode probe.
+﻿# Cross-builds the vendored codec for Android arm64, for the on-device decode probe.
 #
 # The codec's CMakeLists already handles Android (GRANITE_PLATFORM "headless"), so this is
 # the Windows build script with a different toolchain, PYROWAVE_DEVEL=OFF (no sandbox
@@ -145,11 +145,12 @@ if (Test-Path $overlayDir) {
 # --- configure + build ----------------------------------------------------------------
 
 Write-Host "Configuring for android-arm64 (API 29)..."
-& $cmake -S $stage -B $out -G Ninja `
+& $cmake -S $stage -B $out -G Ninja --no-warn-unused-cli `
     "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
     "-DANDROID_ABI=arm64-v8a" `
     "-DANDROID_PLATFORM=android-29" `
     "-DCMAKE_BUILD_TYPE=Release" `
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.10" `
     "-DCMAKE_MAKE_PROGRAM=$ninja" `
     "-DPYROWAVE_DEVEL=OFF" `
     "-DPYROWAVE_UTILS=OFF"

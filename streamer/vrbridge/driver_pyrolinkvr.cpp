@@ -618,7 +618,7 @@ private:
                                                : HmdQuaternion_t{1, 0, 0, 0};
                 pose_.have_eyes = true;
             }
-            if (refresh_hz > 20.0f && refresh_hz < 200.0f) pose_.refresh_hz = refresh_hz;
+            if (refresh_hz > 20.0f && refresh_hz <= 241.0f) pose_.refresh_hz = refresh_hz;
         }
 
         pose_.id.store(id);

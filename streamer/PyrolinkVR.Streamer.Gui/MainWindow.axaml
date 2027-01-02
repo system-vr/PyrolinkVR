@@ -304,7 +304,7 @@
                   <TextBlock x:Name="FpsLabel" Grid.Column="1" Text="Auto" FontSize="12" FontWeight="SemiBold" Foreground="#22D3EE" />
                 </Grid>
                 <TextBlock Classes="FieldHint" FontSize="10.5" Text="0 (Auto) follows the headset's active refresh rate; set a fixed Hz before streaming." />
-                <Slider x:Name="FpsSlider" Minimum="0" Maximum="120" Value="0" TickFrequency="10" IsSnapToTickEnabled="True"
+                <Slider x:Name="FpsSlider" Minimum="0" Maximum="240" Value="0" TickFrequency="10" IsSnapToTickEnabled="True"
                         ValueChanged="OnSliderChanged" />
               </StackPanel>
 
@@ -735,10 +735,10 @@
 
                 <Grid x:Name="AdaptiveBitrateRow" Classes="SettingRow" ColumnDefinitions="*,Auto"
                       ToolTip.ShowOnDisabled="True"
-                      ToolTip.Tip="Auto (recommended): steps bitrate down automatically on Wi-Fi congestion or packet loss and recovers once the link clears. Fixed: pins bitrate at your configured ceiling with zero ABR cuts (best for wired USB/Ethernet or clean dedicated 6 GHz links; may stutter on congested Wi-Fi). Applies live.">
+                      ToolTip.Tip="Auto (recommended): steps bitrate down automatically on Wi-Fi congestion or packet loss and recovers once the link clears. Fixed: pins bitrate at your exact configured ceiling with zero ABR cuts or motion-scaling trims (best for wired USB/Ethernet or clean dedicated 6 GHz links; may stutter on congested Wi-Fi). Applies live.">
                   <StackPanel Spacing="1" VerticalAlignment="Center" Margin="0,0,10,0">
                     <TextBlock Text="Adaptive Bitrate (ABR)" FontSize="12" Foreground="#DCE2EC" />
-                    <TextBlock Classes="FieldHint" FontSize="10.5" Text="Auto cuts bitrate on congestion; Fixed pins your exact ceiling (may stutter on noisy Wi-Fi)." />
+                    <TextBlock Classes="FieldHint" FontSize="10.5" Text="Auto adapts on congestion; Fixed pins your exact ceiling (disables ABR &amp; motion scaling)." />
                   </StackPanel>
                   <ToggleSwitch x:Name="AdaptiveBitrateToggle" Grid.Column="1" IsChecked="True" OnContent="Auto" OffContent="Fixed"
                                 VerticalAlignment="Center" IsCheckedChanged="OnAdaptiveBitrateChanged" />

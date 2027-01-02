@@ -371,6 +371,17 @@ Java_com_pyrolinkvr_client_NativeBridge_nativeGetAutoRefreshHz(JNIEnv*, jobject)
     return static_cast<jint>(g_engine->GetAutoRefreshHz());
 }
 
+JNIEXPORT jintArray JNICALL
+Java_com_pyrolinkvr_client_NativeBridge_nativeGetSupportedRefreshRates(JNIEnv* env, jobject) {
+    const std::vector<int> rates = g_engine ? g_engine->GetSupportedRefreshRates() : std::vector<int>{};
+    jintArray arr = env->NewIntArray(static_cast<jsize>(rates.size()));
+    if (arr && !rates.empty()) {
+        std::vector<jint> tmp(rates.begin(), rates.end());
+        env->SetIntArrayRegion(arr, 0, static_cast<jsize>(tmp.size()), tmp.data());
+    }
+    return arr;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_pyrolinkvr_client_NativeBridge_nativeUploadLogToHost(
     JNIEnv* env, jobject, jstring j_host_ip, jint port, jstring j_log_path) {

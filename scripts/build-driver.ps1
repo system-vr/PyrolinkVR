@@ -33,7 +33,7 @@ $src = Join-Path $bridge 'driver_pyrolinkvr.cpp'
 $dmSrc = Join-Path $bridge 'direct_mode.cpp'
 $lfoSrc = Join-Path $bridge 'lighthouse_finger_overlay.cpp'
 $dll = Join-Path $pkg 'driver_pyrolinkvr.dll'
-$cmd = "call `"$vcvars`" >nul && cd /d `"$bridge`" && cl /nologo /std:c++17 /O2 /EHsc /W3 /MD /LD " +
+$cmd = "call `"$vcvars`" >nul && cd /d `"$bridge`" && cl /nologo /std:c++17 /O2 /EHsc /W3 /MD /LD /D_CRT_SECURE_NO_WARNINGS " +
        "/I`"$openvr`" /I`"$bridge`" /Fo`"$obj\\`" /Fe`"$dll`" `"$src`" `"$dmSrc`" `"$lfoSrc`" " +
        "/link d3d11.lib dxgi.lib d3dcompiler.lib user32.lib"
 & $env:ComSpec /c $cmd
@@ -69,7 +69,7 @@ $openxrInc = Join-Path $repo 'client-android\third_party\openxr\include'
 $layerSrc = Join-Path $bridge 'pyrolinkvr_openxr_layer.cpp'
 $layerDef = Join-Path $bridge 'pyrolinkvr_openxr_layer.def'
 $layerDll = Join-Path $pkg 'pyrolinkvr_openxr_layer.dll'
-$layerCmd = "call `"$vcvars`" >nul && cd /d `"$bridge`" && cl /nologo /std:c++17 /O2 /EHsc /W3 /MD /LD " +
+$layerCmd = "call `"$vcvars`" >nul && cd /d `"$bridge`" && cl /nologo /std:c++17 /O2 /EHsc /W3 /MD /LD /D_CRT_SECURE_NO_WARNINGS " +
             "/I`"$openxrInc`" /I`"$bridge`" /Fo`"$obj\\`" /Fe`"$layerDll`" `"$layerSrc`" " +
             "/link /DEF:`"$layerDef`" kernel32.lib"
 & $env:ComSpec /c $layerCmd

@@ -98,7 +98,8 @@ public sealed record HostTelemetrySnapshot(
     FocusResolutionStatus FocusStatus = default,
     bool IsUsbTransport = false,
     FocusQualityStatus FocusQuality = default,
-    PeripheralQualityStatus PeripheralQuality = default);
+    PeripheralQualityStatus PeripheralQuality = default,
+    double BaseAbrMbps = 0.0);
 
 /// <summary>
 /// Headless host streaming orchestrator shared by both the CLI and the Avalonia GUI.
@@ -276,6 +277,11 @@ public sealed class HostSessionService : IDisposable
         }
         if (collector.ActiveSessionId is null) return;
 
+        var isCodecRestart = _skipFinalLogOnCodecRestart;
+        _skipFinalLogOnCodecRestart = false;
+        var isClientBye = _skipFinalLogOnClientBye;
+        _skipFinalLogOnClientBye = false;
+
         // With auto-collection off the marker is still written, so the session has to be
         // closed out; only the bundle is skipped.
         if (!_globalSettings.AutoCollectSessionLogs)
@@ -286,16 +292,18 @@ public sealed class HostSessionService : IDisposable
 
         try
         {
-            // Skip the 3 s client-log pull when restarting solely for a codec switch so the
-            // host re-opens the handshake socket immediately before the headset reconnects.
-            var isCodecRestart = _skipFinalLogOnCodecRestart;
-            _skipFinalLogOnCodecRestart = false;
-            if (isCodecRestart)
+            // Skip the 3 s client-log pull when restarting for a codec switch or after a
+            // client-initiated BYE (the headset has already closed its socket) so the host
+            // re-opens the handshake socket and returns to waiting_for_headset immediately.
+            if (isCodecRestart || isClientBye)
             {
+                var skipNote = isCodecRestart
+                    ? "skipped client log capture during codec-switch reconnect"
+                    : "headset disconnected cleanly (BYE); skipped client log pull for instant standby";
                 var findings = _health.GetSessionHistoryFindings();
                 _ = collector.EndSessionBackground(
                     clientLogText: null,
-                    clientLogNote: "skipped client log capture during codec-switch reconnect",
+                    clientLogNote: skipNote,
                     liveHealthFindings: findings).ContinueWith(t =>
                 {
                     if (t.IsCompletedSuccessfully && t.Result is { } bgBundle)
@@ -325,6 +333,13 @@ public sealed class HostSessionService : IDisposable
     private volatile bool _codecReconnectPending;
     private volatile bool _preserveLiveCodecOnNextConnect;
     private volatile bool _skipFinalLogOnCodecRestart;
+    private volatile bool _skipFinalLogOnClientBye;
+    private bool? _liveAbrOverride;
+    private bool? _liveMotionOverride;
+    private int? _liveBitrateOverrideMbps;
+
+    /// <summary>True while a host-initiated clean codec-switch reconnect is in progress.</summary>
+    public bool IsCodecSwitchReconnectPending => _preserveLiveCodecOnNextConnect || _codecReconnectPending;
 
     /// <summary>
     /// Updates the motion reprojection cadence lock mode for both future sessions and any active stream.
@@ -367,6 +382,7 @@ public sealed class HostSessionService : IDisposable
     {
         int clamped = Math.Clamp(targetMbps, 50, 4000);
         Volatile.Write(ref _configuredMbps, clamped);
+        lock (_stateLock) _liveBitrateOverrideMbps = clamped;
         BringUpStreamer? s;
         lock (_stateLock) s = _activeStreamer;
         bool ok;
@@ -720,8 +736,24 @@ public sealed class HostSessionService : IDisposable
                 if (parts.Length >= 2 && parts[0].Equals("mbps", StringComparison.OrdinalIgnoreCase)
                     && int.TryParse(parts[1], out var parsedMbps))
                 {
-                    Volatile.Write(ref _configuredMbps, Math.Clamp(parsedMbps, 50, 4000));
+                    var clampedMbps = Math.Clamp(parsedMbps, 50, 4000);
+                    Volatile.Write(ref _configuredMbps, clampedMbps);
+                    lock (_stateLock) _liveBitrateOverrideMbps = clampedMbps;
                     LiveStateChanged?.Invoke();
+                }
+                else if (parts.Length >= 2 && parts[0].Equals("abr", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (parts[1].Equals("on", StringComparison.OrdinalIgnoreCase))
+                        lock (_stateLock) _liveAbrOverride = true;
+                    else if (parts[1].Equals("off", StringComparison.OrdinalIgnoreCase))
+                        lock (_stateLock) _liveAbrOverride = false;
+                }
+                else if (parts.Length >= 2 && parts[0].Equals("motion", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (parts[1].Equals("on", StringComparison.OrdinalIgnoreCase))
+                        lock (_stateLock) _liveMotionOverride = true;
+                    else if (parts[1].Equals("off", StringComparison.OrdinalIgnoreCase))
+                        lock (_stateLock) _liveMotionOverride = false;
                 }
                 else if (parts.Length >= 2 && parts[0].Equals("hud", StringComparison.OrdinalIgnoreCase))
                 {
@@ -797,6 +829,38 @@ public sealed class HostSessionService : IDisposable
         {
             PublishStatus(new HostSessionStatus(HostSessionState.WaitingForHeadset, "Broadcasting // Waiting for headset..."));
         }
+    }
+
+    internal static (VideoCodecId Codec, string? LogMessage) ResolveEffectiveClientCodec(
+        VideoCodecId requestedCodec,
+        bool isSteamFrameClient,
+        bool clientSupportsHybridHevc,
+        Func<VideoCodecId, bool> isSupportedOnThisMachine)
+    {
+        if (requestedCodec == VideoCodecId.HybridHevcPyroWave && !clientSupportsHybridHevc)
+        {
+            var msg = isSteamFrameClient
+                ? $"  codec       Steam Frame client did not advertise V4L2 Hybrid HEVC support; falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(requestedCodec).DisplayName}"
+                : $"  codec       headset client did not advertise Hybrid HEVC support (older APK?); falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(requestedCodec).DisplayName}";
+            return (VideoCodecId.PyroWave, msg);
+        }
+        if (isSteamFrameClient && requestedCodec != VideoCodecId.PyroWave &&
+            requestedCodec != VideoCodecId.HybridHevcPyroWave)
+        {
+            return (VideoCodecId.PyroWave,
+                $"  codec       Steam Frame (Linux client) requires Hybrid or PyroWave; falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(requestedCodec).DisplayName}");
+        }
+        if (requestedCodec != VideoCodecId.PyroWave && !isSupportedOnThisMachine(requestedCodec))
+        {
+            return (VideoCodecId.PyroWave,
+                $"  codec       {VideoCodecCatalog.GetCapabilities(requestedCodec).DisplayName} is not supported on this GPU; falling back to PyroWave");
+        }
+        if (isSteamFrameClient && requestedCodec == VideoCodecId.HybridHevcPyroWave)
+        {
+            return (VideoCodecId.HybridHevcPyroWave,
+                "  codec       Steam Frame advertised V4L2 DMA-BUF Hybrid HEVC support");
+        }
+        return (requestedCodec, null);
     }
 
     private static bool SyncHandTrackingConfig(string stateDir, HandTrackingMode mode, Action<string>? log)
@@ -891,6 +955,14 @@ public sealed class HostSessionService : IDisposable
 
         EmitLog("PyrolinkVR bring-up streamer (host mode)");
 
+        _codecReconnectPending = false;
+        _preserveLiveCodecOnNextConnect = false;
+        lock (_stateLock)
+        {
+            _liveAbrOverride = null;
+            _liveMotionOverride = null;
+            _liveBitrateOverrideMbps = null;
+        }
         try
         {
             _pendingIdn1Requests.Clear();
@@ -1002,7 +1074,7 @@ public sealed class HostSessionService : IDisposable
                     ?? config;
                 if (clientOptics.HasValue &&
                     (!float.IsFinite(clientOptics.Value.RefreshHz) ||
-                     clientOptics.Value.RefreshHz < 59f || clientOptics.Value.RefreshHz > 145f))
+                     clientOptics.Value.RefreshHz < 50f || clientOptics.Value.RefreshHz > 241f))
                 {
                     var clampedHz = BringUpHandshake.SanitizeRefreshRateHz(clientOptics.Value.RefreshHz, reqHz);
                     EmitLog($"  client opt  clamped invalid refresh rate {clientOptics.Value.RefreshHz:0.##} Hz -> {clampedHz:0.#} Hz");
@@ -1010,6 +1082,24 @@ public sealed class HostSessionService : IDisposable
                 }
                 var preserveLiveCodec = _preserveLiveCodecOnNextConnect;
                 _preserveLiveCodecOnNextConnect = false;
+                bool? preservedAbr = null;
+                bool? preservedMotion = null;
+                int? preservedBitrateMbps = null;
+                lock (_stateLock)
+                {
+                    if (preserveLiveCodec)
+                    {
+                        preservedAbr = _liveAbrOverride;
+                        preservedMotion = _liveMotionOverride;
+                        preservedBitrateMbps = _liveBitrateOverrideMbps;
+                    }
+                    else
+                    {
+                        _liveAbrOverride = null;
+                        _liveMotionOverride = null;
+                        _liveBitrateOverrideMbps = null;
+                    }
+                }
                 var effectiveCodec = _videoCodec;
                 if (!preserveLiveCodec && config.HasExplicitProfileVideoCodec)
                 {
@@ -1030,37 +1120,18 @@ public sealed class HostSessionService : IDisposable
                 }
                 var isSteamFrameClient = clientDevice?.Family == ControllerFamily.SteamFrame ||
                     string.Equals(HeadsetProfileStore.ResolveHeadsetKey(clientDevice), "SteamFrame", StringComparison.OrdinalIgnoreCase);
-                if (effectiveCodec == VideoCodecId.HybridHevcPyroWave && clientDevice?.SupportsHybridHevc != true)
+                var (resolvedCodec, codecNote) = ResolveEffectiveClientCodec(
+                    effectiveCodec,
+                    isSteamFrameClient,
+                    clientDevice?.SupportsHybridHevc == true,
+                    VideoEncoderFactory.IsSupportedOnThisMachine);
+                if (!string.IsNullOrEmpty(codecNote))
                 {
-                    EmitLog(isSteamFrameClient
-                        ? $"  codec       Steam Frame client did not advertise V4L2 Hybrid HEVC support; falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName}"
-                        : $"  codec       headset client did not advertise Hybrid HEVC support (older APK?); falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName}");
-                    effectiveCodec = VideoCodecId.PyroWave;
-                    if (_videoCodec != effectiveCodec)
-                    {
-                        _videoCodec = effectiveCodec;
-                        LiveStateChanged?.Invoke();
-                    }
+                    EmitLog(codecNote);
                 }
-                else if (isSteamFrameClient && effectiveCodec != VideoCodecId.PyroWave &&
-                    effectiveCodec != VideoCodecId.HybridHevcPyroWave)
+                if (resolvedCodec != effectiveCodec)
                 {
-                    EmitLog($"  codec       Steam Frame (Linux client) requires Hybrid or PyroWave; falling back to PyroWave instead of {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName}");
-                    effectiveCodec = VideoCodecId.PyroWave;
-                    if (_videoCodec != effectiveCodec)
-                    {
-                        _videoCodec = effectiveCodec;
-                        LiveStateChanged?.Invoke();
-                    }
-                }
-                else if (isSteamFrameClient && effectiveCodec == VideoCodecId.HybridHevcPyroWave)
-                {
-                    EmitLog("  codec       Steam Frame advertised V4L2 DMA-BUF Hybrid HEVC support");
-                }
-                else if (effectiveCodec != VideoCodecId.PyroWave && !VideoEncoderFactory.IsSupportedOnThisMachine(effectiveCodec))
-                {
-                    EmitLog($"  codec       {VideoCodecCatalog.GetCapabilities(effectiveCodec).DisplayName} is not supported on this GPU; falling back to PyroWave");
-                    effectiveCodec = VideoCodecId.PyroWave;
+                    effectiveCodec = resolvedCodec;
                     if (_videoCodec != effectiveCodec)
                     {
                         _videoCodec = effectiveCodec;
@@ -1077,12 +1148,22 @@ public sealed class HostSessionService : IDisposable
                         LiveStateChanged?.Invoke();
                     }
                 }
-                options = config.StreamerOptions with { LogLevel = _logLevel, MotionReprojectionMode = _reprojectionMode, ReprojectionBackend = _reprojectionBackend, VideoCodec = effectiveCodec, HardwareWarpMode = effectiveWarp };
+                options = config.StreamerOptions with
+                {
+                    LogLevel = _logLevel,
+                    MotionReprojectionMode = _reprojectionMode,
+                    ReprojectionBackend = _reprojectionBackend,
+                    VideoCodec = effectiveCodec,
+                    HardwareWarpMode = effectiveWarp,
+                    AdaptiveBitrate = preservedAbr ?? config.StreamerOptions.AdaptiveBitrate,
+                    MotionBitrateScaling = preservedMotion ?? config.StreamerOptions.MotionBitrateScaling,
+                    BitrateMbps = preservedBitrateMbps ?? config.StreamerOptions.BitrateMbps,
+                };
                 rateHz = options.FramesPerSecond > 0
                     ? options.FramesPerSecond
-                    : (clientOptics is { RefreshHz: >= 59f and <= 145f } optHz
+                    : (clientOptics is { RefreshHz: >= 50f and <= 241f } optHz
                         ? (int)Math.Round(optHz.RefreshHz)
-                        : (reqHz is >= 60 and <= 144 ? reqHz : 90));
+                        : (reqHz is >= 50 and <= 240 ? reqHz : 90));
 
                 int canvasWidth, canvasHeight;
                 int codedWidth, codedHeight;
@@ -1433,6 +1514,7 @@ public sealed class HostSessionService : IDisposable
 
                 using var clientCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 lock (_stateLock) _activeClientCts = clientCts;
+                bool codecReconnectLogged = false;
                 try
                 {
                     RunStreamingLoop(streamer, handshake, options, codedWidth, codedHeight, layout, clientKey, ref clientDevice, stageLabel, config.Continuous, config.AutoApprovePairing, clientCts.Token);
@@ -1442,6 +1524,7 @@ public sealed class HostSessionService : IDisposable
                     if (_codecReconnectPending)
                     {
                         _codecReconnectPending = false;
+                        codecReconnectLogged = true;
                         EmitLog($"  codec       waiting for headset clean reconnect -> {PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(_videoCodec).DisplayName}...");
                     }
                     else
@@ -1451,6 +1534,20 @@ public sealed class HostSessionService : IDisposable
                 }
                 finally
                 {
+                    // Always clear _codecReconnectPending in finally (both on clean clientCts exit
+                    // and on unexpected exceptions) so IsCodecSwitchReconnectPending can never stick true.
+                    if (_codecReconnectPending)
+                    {
+                        _codecReconnectPending = false;
+                        if (!codecReconnectLogged && !ct.IsCancellationRequested && clientCts.IsCancellationRequested)
+                        {
+                            EmitLog($"  codec       waiting for headset clean reconnect -> {PyrolinkVR.Video.VideoCodecCatalog.GetCapabilities(_videoCodec).DisplayName}...");
+                        }
+                        else if (!clientCts.IsCancellationRequested)
+                        {
+                            _preserveLiveCodecOnNextConnect = false;
+                        }
+                    }
                     streamer.AttachControlTcpChannel(null);
                     try { ownedUsbCtrlChannel?.Dispose(); } catch { }
                     streamer.ClientHudStateChanged -= OnStreamerClientHudStateChanged;
@@ -1797,12 +1894,24 @@ public sealed class HostSessionService : IDisposable
             }
 
             var startedFrame = Stopwatch.GetTimestamp();
+            if (streamer.ClientDisconnected)
+            {
+                _skipFinalLogOnClientBye = true;
+                EmitLog("  headset sent BYE; returning to standby immediately (SteamVR stays running).");
+                break;
+            }
             if (options.Source == FrameSource.Vr && Volatile.Read(ref vrServerExited) != 0)
             {
                 EmitLog("  SteamVR exited or restarted; stopping stream immediately to release shared handles.");
                 break;
             }
             var stats = streamer.SendOneFrame();
+            if (streamer.ClientDisconnected)
+            {
+                _skipFinalLogOnClientBye = true;
+                EmitLog("  headset sent BYE; returning to standby immediately (SteamVR stays running).");
+                break;
+            }
             if (stats is not null)
             {
                 var deliveredTick = Stopwatch.GetTimestamp();
@@ -2072,7 +2181,8 @@ public sealed class HostSessionService : IDisposable
                     streamer.LatestFocusStatus,
                     streamer.IsUsbTcp,
                     streamer.LatestFocusQualityStatus,
-                    streamer.LatestPeripheralQualityStatus));
+                    streamer.LatestPeripheralQualityStatus,
+                    BaseAbrMbps: streamer.BaseAbrBitrateMbps));
 
                 if ((now - _lastStatusHeartbeatTick) >= Stopwatch.Frequency * 2L)
                 {
@@ -2083,7 +2193,7 @@ public sealed class HostSessionService : IDisposable
                 _health.OnTelemetryTick(new LiveHealthSample(
                     FramePeriodMs: framePeriodMs,
                     ConfiguredMbps: streamer.ConfiguredBitrateMbps,
-                    ActiveAbrMbps: streamer.ActiveBitrateMbps,
+                    ActiveAbrMbps: streamer.BaseAbrBitrateMbps,
                     GameMs: gMs,
                     EncodeMs: encMs,
                     RejectedFragmentsDelta: rejected,

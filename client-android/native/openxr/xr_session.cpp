@@ -145,8 +145,8 @@ bool PumpEvents(XrInstance instance, XrSession session, bool& running, bool& rea
             CLOG("display refresh rate changed: %.1f -> %.1f Hz",
                  dr->fromDisplayRefreshRate, dr->toDisplayRefreshRate);
             if (current_refresh_hz_out && std::isfinite(dr->toDisplayRefreshRate) &&
-                dr->toDisplayRefreshRate >= 59.0f &&
-                dr->toDisplayRefreshRate <= 145.0f) {
+                dr->toDisplayRefreshRate >= 50.0f &&
+                dr->toDisplayRefreshRate <= 241.0f) {
                 *current_refresh_hz_out = dr->toDisplayRefreshRate;
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT) {
@@ -1140,43 +1140,76 @@ void XrSessionManager::RequestRefreshRate(float hz) {
     }
 }
 
+bool XrSessionManager::EnsureSupportedRefreshRatesEnumerated() {
+    if (!session_focused_ || session_ == XR_NULL_HANDLE) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+        if (refresh_rates_enumerated_) {
+            return true;
+        }
+    }
+    if (!has_display_refresh_rate_ || !enumerate_refresh_rates_fb_) {
+        std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+        refresh_rates_enumerated_ = true;
+        return true;
+    }
+    uint32_t count = 0;
+    const XrResult er = enumerate_refresh_rates_fb_(session_, 0, &count, nullptr);
+    if (er == XR_SUCCESS && count > 0) {
+        std::vector<float> rates(count);
+        if (enumerate_refresh_rates_fb_(session_, count, &count, rates.data()) == XR_SUCCESS && count > 0) {
+            rates.resize(count);
+            const std::vector<int> normalized = NormalizeSupportedRefreshRates(rates);
+            std::string list;
+            for (size_t i = 0; i < normalized.size(); ++i) {
+                if (i > 0) list += ",";
+                list += std::to_string(normalized[i]);
+            }
+            CLOG("display refresh rates supported: [%s]", list.c_str());
+            std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+            supported_refresh_rates_raw_ = std::move(rates);
+            supported_refresh_rates_ = normalized;
+            refresh_rates_enumerated_ = true;
+            refresh_enum_attempts_ = 0;
+            return true;
+        }
+    } else {
+        CLOG("xrEnumerateDisplayRefreshRatesFB: %s (%d), count=%u (attempt=%d)",
+             XrResultString(er), (int)er, count, refresh_enum_attempts_ + 1);
+    }
+    if (refresh_enum_attempts_ < 10) {
+        refresh_enum_attempts_++;
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+    refresh_rates_enumerated_ = true;
+    return true;
+}
+
 void XrSessionManager::ApplyPendingRefreshRate() {
     if (pending_refresh_hz_ <= 0.0f || !has_display_refresh_rate_ ||
         !request_refresh_rate_fb_ || session_ == XR_NULL_HANDLE || !session_focused_) {
         return;
     }
     const float hz = pending_refresh_hz_;
-    std::vector<float> rates;
-    uint32_t count = 0;
-    if (enumerate_refresh_rates_fb_) {
-        const XrResult er = enumerate_refresh_rates_fb_(session_, 0, &count, nullptr);
-        if (er == XR_SUCCESS && count > 0) {
-            rates.resize(count);
-            if (enumerate_refresh_rates_fb_(session_, count, &count, rates.data()) == XR_SUCCESS && count > 0) {
-                rates.resize(count);
-                std::string list;
-                for (uint32_t i = 0; i < count; i++) {
-                    if (i > 0) list += ",";
-                    list += std::to_string((int)std::lround(rates[i]));
-                }
-                CLOG("display refresh rates supported: [%s] (requested %.1f Hz)", list.c_str(), hz);
-            } else {
-                rates.clear();
-            }
-        } else {
-            CLOG("xrEnumerateDisplayRefreshRatesFB: %s (%d), count=%u (attempt=%d)",
-                 XrResultString(er), (int)er, count, refresh_attempts_ + 1);
-            if (refresh_attempts_ < 10) {
-                refresh_attempts_++;
-                return;
-            }
+    if (!EnsureSupportedRefreshRatesEnumerated()) {
+        if (refresh_attempts_ < 10) {
+            refresh_attempts_++;
+            return;
         }
+    }
+    std::vector<float> rates;
+    {
+        std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+        rates = supported_refresh_rates_raw_;
     }
     pending_refresh_hz_ = 0.0f;
     refresh_attempts_ = 0;
     float cur_hz = 0.0f;
     if (get_refresh_rate_fb_ && get_refresh_rate_fb_(session_, &cur_hz) == XR_SUCCESS &&
-        std::isfinite(cur_hz) && cur_hz >= 59.0f && cur_hz <= 145.0f) {
+        std::isfinite(cur_hz) && cur_hz >= 50.0f && cur_hz <= 241.0f) {
         current_refresh_hz_ = cur_hz;
     }
     const float measured_hz = refresh_hz();
@@ -1192,7 +1225,7 @@ void XrSessionManager::ApplyPendingRefreshRate() {
     }
     const float target = decision.target_hz;
     const XrResult rr = request_refresh_rate_fb_(session_, target);
-    if (rr == XR_SUCCESS && std::isfinite(target) && target >= 59.0f && target <= 145.0f) {
+    if (rr == XR_SUCCESS && std::isfinite(target) && target >= 50.0f && target <= 241.0f) {
         current_refresh_hz_ = target;
     }
     CLOG("xrRequestDisplayRefreshRateFB(%.1f, cur=%.1f): %s (%d)",
@@ -1773,6 +1806,9 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
         return false;
     }
     if (!logged_first_render_) { CLOG("WaitForFrame: first frame"); logged_first_render_ = true; }
+    if (session_focused_ && session_ != XR_NULL_HANDLE) {
+        EnsureSupportedRefreshRatesEnumerated();
+    }
     if (pending_refresh_hz_ > 0.0f && session_focused_) {
         ApplyPendingRefreshRate();
     } else if (session_focused_ && !queried_auto_refresh_rate_ && get_refresh_rate_fb_ && session_ != XR_NULL_HANDLE) {
@@ -1788,7 +1824,15 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
     XrFrameWaitInfo wait_info{XR_TYPE_FRAME_WAIT_INFO};
     frame_state_ = {XR_TYPE_FRAME_STATE};
     XrResult r = xrWaitFrame(session_, &wait_info, &frame_state_);
-    if (r != XR_SUCCESS) { LOGE("xrWaitFrame: %s", XrResultString(r)); return false; }
+    if (r != XR_SUCCESS) {
+        LOGE("xrWaitFrame: %s", XrResultString(r));
+        if (r == XR_ERROR_SESSION_LOST || r == XR_ERROR_INSTANCE_LOST) {
+            logged_pump_fail_ = true;
+            running_ = false;
+            session_focused_ = false;
+        }
+        return false;
+    }
 
     struct timespec wake_mono_ts{};
     clock_gettime(CLOCK_MONOTONIC, &wake_mono_ts);
@@ -1831,7 +1875,15 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
     // Per OpenXR Vulkan spec, xrBeginFrame does not submit on the graphics queue; avoid
     // contending with DecodeWorker's queue lock right before pose & gaze sampling.
     r = xrBeginFrame(session_, &begin_info);
-    if (r != XR_SUCCESS) { LOGE("xrBeginFrame: %s", XrResultString(r)); return false; }
+    if (r != XR_SUCCESS) {
+        LOGE("xrBeginFrame: %s", XrResultString(r));
+        if (r == XR_ERROR_SESSION_LOST || r == XR_ERROR_INSTANCE_LOST) {
+            logged_pump_fail_ = true;
+            running_ = false;
+            session_focused_ = false;
+        }
+        return false;
+    }
     frame_open_ = true;
 
     // Locate views for the predicted display time. This must happen every frame: the runtime
@@ -1857,6 +1909,11 @@ bool XrSessionManager::WaitForFrame(bool& should_render) {
             xrEndFrame(session_, &end_info);
         }
         frame_open_ = false;
+        if (r == XR_ERROR_SESSION_LOST || r == XR_ERROR_INSTANCE_LOST) {
+            logged_pump_fail_ = true;
+            running_ = false;
+            session_focused_ = false;
+        }
         return false;
     }
 
@@ -3052,6 +3109,13 @@ void XrSessionManager::Shutdown() {
     session_focused_ = false;
     pending_refresh_hz_ = 0.0f;
     queried_auto_refresh_rate_ = false;
+    {
+        std::lock_guard<std::mutex> lk(supported_refresh_rates_mu_);
+        supported_refresh_rates_raw_.clear();
+        supported_refresh_rates_.clear();
+        refresh_rates_enumerated_ = false;
+    }
+    refresh_enum_attempts_ = 0;
     has_stable_fov_[0] = false;
     has_stable_fov_[1] = false;
     refresh_attempts_ = 0;

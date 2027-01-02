@@ -132,7 +132,7 @@ public:
                 config_.height = req_h;
                 config_.width = req_h * 2;
             }
-            if (req_hz >= 24 && req_hz <= 200) {
+            if (req_hz >= 24 && req_hz <= 240) {
                 cached_refresh_hz_ = float(req_hz);
             }
         }

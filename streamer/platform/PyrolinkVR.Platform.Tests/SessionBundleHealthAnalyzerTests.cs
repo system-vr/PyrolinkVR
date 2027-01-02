@@ -333,8 +333,9 @@ public class SessionBundleHealthAnalyzerTests
             });
 
             var report = SessionBundleHealthAnalyzer.AnalyzeDirectory(dir);
-            Assert.Equal("BT.709+FocusYCoCg", report.Summary.ColorSpace);
-            Assert.Equal("LogQuant+Compact1", report.Summary.Bitstream);
+            Assert.NotNull(report.Summary);
+            Assert.Equal("BT.709+FocusYCoCg", report.Summary!.ColorSpace);
+            Assert.Equal("LogQuant+Compact1", report.Summary!.Bitstream);
         }
         finally
         {

@@ -100,11 +100,12 @@ if [ -d "$overlay_dir" ]; then
 fi
 
 log "Configuring android-arm64 (API 29)"
-cmake -S "$stage" -B "$out" -G Ninja \
+cmake -S "$stage" -B "$out" -G Ninja --no-warn-unused-cli \
     -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
     -DANDROID_ABI=arm64-v8a \
     -DANDROID_PLATFORM=android-29 \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.10 \
     -DPYROWAVE_DEVEL=OFF \
     -DPYROWAVE_UTILS=OFF
 

@@ -131,8 +131,9 @@ fi
 
 # 4. Configure + build.
 log 'configuring'
-cmake -S "$stage" -B "$out" -G Ninja \
+cmake -S "$stage" -B "$out" -G Ninja --no-warn-unused-cli \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.10 \
     -DCMAKE_MAKE_PROGRAM="$(command -v ninja)"
 
 log 'building pyrowave-shared'

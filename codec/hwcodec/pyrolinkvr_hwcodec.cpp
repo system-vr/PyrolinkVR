@@ -1517,7 +1517,7 @@ HWCODEC_API HwEncoderInstance* hwenc_create_encoder(
     enc->codec_id = codec_id;
     enc->width = std::max(64, width & ~7);
     enc->height = std::max(64, height & ~7);
-    enc->fps = std::clamp(fps, 30, 144);
+    enc->fps = std::clamp(fps, 30, 240);
     enc->bitrate_bps = std::clamp(initial_bitrate_bps, 2'000'000, 1'000'000'000);
     enc->is_focus = (is_focus != 0);
     enc->ten_bit = (ten_bit != 0) && (hwenc_supports_10bit(dev, codec_id) != 0);

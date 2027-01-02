@@ -413,6 +413,18 @@ struct MediaCodecErrorRecoveryTracker {
         recoveries_in_window = 0;
     }
 
+    bool CanBeginRecovery(double now_ms) const {
+        if (now_ms <= 0.0) now_ms = 1.0;
+        if (last_recovery_ms > 0.0 && (now_ms - last_recovery_ms) < kCooldownMs) {
+            return false;
+        }
+        if (window_start_ms > 0.0 && (now_ms - window_start_ms) < kWindowMs &&
+            recoveries_in_window >= kMaxRecoveriesPerWindow) {
+            return false;
+        }
+        return true;
+    }
+
     bool TryBeginRecovery(double now_ms) {
         if (now_ms <= 0.0) now_ms = 1.0;
         if (last_recovery_ms > 0.0 && (now_ms - last_recovery_ms) < kCooldownMs) {

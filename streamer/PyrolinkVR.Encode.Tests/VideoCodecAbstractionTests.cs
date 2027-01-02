@@ -440,4 +440,16 @@ public sealed class VideoCodecAbstractionTests
         Assert.InRange(pPfdmHi, 75_000_000, 90_000_000);
         Assert.Equal(450_000_000 - pPfdmHi, fPfdmHi);
     }
+
+    [Fact]
+    public void ScaleBitrateForHardwareEncoderFps_CompensatesLiveRefreshChanges()
+    {
+        // Within 1 Hz delta: unchanged.
+        Assert.Equal(80_000_000, BringUpStreamer.ScaleBitrateForHardwareEncoderFps(80_000_000, liveFps: 90, encoderConfiguredFps: 90));
+        Assert.Equal(80_000_000, BringUpStreamer.ScaleBitrateForHardwareEncoderFps(80_000_000, liveFps: 91, encoderConfiguredFps: 90));
+        // Steam Frame jumps 72 -> 144 Hz while encoder was created at 72 Hz: halve nominal bps so per-frame bytes match 144 Hz.
+        Assert.Equal(40_000_000, BringUpStreamer.ScaleBitrateForHardwareEncoderFps(80_000_000, liveFps: 144, encoderConfiguredFps: 72));
+        // Drops 144 -> 72 Hz while encoder was created at 144 Hz: double nominal bps so per-frame bytes match 72 Hz.
+        Assert.Equal(160_000_000, BringUpStreamer.ScaleBitrateForHardwareEncoderFps(80_000_000, liveFps: 72, encoderConfiguredFps: 144));
+    }
 }
